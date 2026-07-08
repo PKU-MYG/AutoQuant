@@ -1,0 +1,26 @@
+# Qwen3.5-35B-A3B (hybrid linear/full-attention MoE) on 8 GPUs:
+# RTN + QuaRot Hadamard rotation + phase-2 ReQuant, block-wise multi-GPU offload.
+run_name: qwen3.5-35b-rtn-rotate-requant
+pretrained_model: /home/mayongge/GPTQ_plus-main/modelzoo/Qwen3/Qwen3.5-35B-A3B
+output_dir: outputs/qwen35-35b-rtn-rot-rq
+backend: standalone
+device_map: "0,1,2,3,4,5,6,7"         # blocks spread round-robin across 8 GPUs
+gptq_plus_root: /home/mayongge/GPTQ_plus-main
+eval_ppl: true
+
+quant:
+  algorithm: requant
+  bits: 4
+  group_size: -1
+  use_requant: true
+  requant:
+    num_sweeps: 2
+    num_candidates: 2
+  rotation:
+    enabled: true
+    mode: hadamard
+    online_compensation: true
+
+calibration:
+  nsamples: 128
+  seqlen: 2048

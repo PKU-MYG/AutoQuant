@@ -1,0 +1,17 @@
+# W4A16 round-to-nearest (RTN) baseline.
+# Load with: python scripts/run_quantization.py --config configs/w4a16/rtn.yaml
+run_name: w4a16-rtn
+pretrained_model: /path/to/model      # override on the CLI or here
+output_dir: outputs/w4a16-rtn
+backend: standalone
+device_map: "0"
+eval_ppl: true
+
+quant:
+  algorithm: rtn
+  bits: 4
+  group_size: -1                      # per-channel
+
+calibration:
+  nsamples: 128
+  seqlen: 2048

@@ -1,0 +1,767 @@
+"""Run AutoQuant post-training quantization.
+
+Default backend runs block-wise multi-GPU offload::
+
+    python scripts/run_quantization.py \\
+        --pretrained-model /path/to/model \\
+        --quantized-model-dir ./outputs/my-model-w4 \\
+        --device-map 0,1,2,3 \\
+        --low-gpu-mem-usage
+
+Use ``--backend standalone`` for the single-process ``AutoQuant`` driver.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+
+_NON_MAIN_LOG_FH = None
+
+
+def _redirect_non_main_rank_output_early() -> None:
+    """Keep torchrun terminal logs readable by hiding duplicate non-rank0 output.
+
+    This must run before importing torch/transformers because those imports can
+    emit warnings/progress from every rank.  Non-main rank output is
+    redirected to per-rank files instead of being discarded, so failures can
+    still be inspected when needed.
+    """
+    global _NON_MAIN_LOG_FH
+    if os.environ.get("AUTOQUANT_SHOW_ALL_RANK_LOGS", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    if world <= 1 or rank == 0:
+        return
+
+    log_dir = Path(os.environ.get("AUTOQUANT_RANK_LOG_DIR", "/tmp"))
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        _NON_MAIN_LOG_FH = open(log_dir / f"autoquant_rank{rank}.log", "a", buffering=1)
+        os.dup2(_NON_MAIN_LOG_FH.fileno(), sys.stdout.fileno())
+        os.dup2(_NON_MAIN_LOG_FH.fileno(), sys.stderr.fileno())
+    except Exception:
+        # Last resort: do not break quantization just because log redirection
+        # failed. The run will keep the old noisy behavior.
+        _NON_MAIN_LOG_FH = None
+
+
+_redirect_non_main_rank_output_early()
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from auto_quant.calibration.data import (
+    build_calibration_batches,
+    get_calibration_batches,
+    resolve_tokens_cache_path,
+)
+
+
+def get_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run AutoQuant PTQ on a causal LM.")
+    parser.add_argument(
+        "--pretrained-model",
+        type=str,
+        required=True,
+        help="Path to the unquantized HF model directory.",
+    )
+    parser.add_argument(
+        "--quantized-model-dir",
+        type=str,
+        required=True,
+        help="Output directory for the quantized model and run summary.",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        default="standalone",
+        choices=("standalone",),
+        help="In-tree AutoQuant driver.",
+    )
+    parser.add_argument(
+        "--algorithm",
+        type=str,
+        default="gptq",
+        choices=("rtn", "gptq", "gptaq"),
+        help="Phase-1 quantization algorithm.",
+    )
+    parser.add_argument("--bits", type=int, default=4, help="Weight bit width.")
+    parser.add_argument("--group-size", type=int, default=-1, help="Per-channel when -1.")
+    parser.add_argument(
+        "--w-asym",
+        action="store_true",
+        help="Use asymmetric weight quantization.",
+    )
+    parser.add_argument(
+        "--act-order",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Use GPTQ activation-order column sorting.",
+    )
+    parser.add_argument(
+        "--w-clip",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Use MSE clipping when finding weight scale/zp.",
+    )
+    parser.add_argument(
+        "--n-samples",
+        type=int,
+        default=128,
+        help="Number of wikitext-2 calibration windows.",
+    )
+    parser.add_argument("--seq-len", type=int, default=2048, help="Calibration sequence length.")
+    parser.add_argument(
+        "--device-map",
+        type=str,
+        default="0",
+        help="Device map: GPU index, comma list (e.g. 0,1,2,3), or 'auto'. "
+        "Indices are relative to CUDA_VISIBLE_DEVICES.",
+    )
+    parser.add_argument(
+        "--low-gpu-mem-usage",
+        action="store_true",
+        help="Enable block-wise GPU offload (recommended for large models).",
+    )
+    parser.add_argument(
+        "--disk-layerwise",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Stream blocks from disk (meta skeleton; hydrate each block from the "
+        "source safetensors right before quantization, save it to an incremental "
+        "per-layer checkpoint right after, release it, and assemble the final HF "
+        "checkpoint at the end). Keeps CPU memory at a few GB regardless of "
+        "model size. Not compatible with --rotate yet.",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=str,
+        default=None,
+        help="[disk-layerwise only] Resume an interrupted run from this run "
+        "directory: reuse its layers/ checkpoints, restart at the first "
+        "unfinished block, and reload activations from activations/ instead of "
+        "re-capturing from block 0. Usually the same path as "
+        "--quantized-model-dir.",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="[standalone only] Single device, e.g. cuda:0.",
+    )
+    parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
+    parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
+    parser.add_argument("--rotate", action="store_true", help="Apply Hadamard rotation.")
+    parser.add_argument(
+        "--rotation-mode",
+        type=str,
+        default="hadamard",
+        choices=("hadamard", "spinquant"),
+        help="With --rotate, choose the rotation backend: 'hadamard' (in-tree "
+        "Hadamard, default) or 'spinquant' (fixed-Hadamard preprocessor).",
+    )
+    parser.add_argument(
+        "--online-compensation",
+        action="store_true",
+        help="With --rotate (hadamard mode), keep the down_proj online Hadamard compensation.",
+    )
+    parser.add_argument(
+        "--optimized-rotation-path",
+        type=str,
+        default=None,
+        help="Path to a fixed R1/R2 rotation checkpoint.",
+    )
+    parser.add_argument(
+        "--no-tie-gating",
+        action="store_true",
+        help="Disable GPTQ_plus tie-gating: untie lm_head and apply full R1+R2 "
+        "rotation (recommended for Qwen3 dense models).",
+    )
+    parser.add_argument(
+        "--spinquant-r1",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="[rotation-mode spinquant] Apply R1 residual/hidden rotation (offline-fused).",
+    )
+    parser.add_argument(
+        "--spinquant-r2",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="[rotation-mode spinquant] Apply R2 head-dim rotation on v/o (offline-fused).",
+    )
+    parser.add_argument(
+        "--spinquant-r3",
+        action="store_true",
+        help="[rotation-mode spinquant] Apply R3 online Q/K post-RoPE rotation (registers hooks).",
+    )
+    parser.add_argument(
+        "--spinquant-r4",
+        action="store_true",
+        help="[rotation-mode spinquant] Apply R4 online down_proj-input rotation (registers hooks).",
+    )
+    parser.add_argument(
+        "--spinquant-online-r1",
+        action="store_true",
+        help="[rotation-mode spinquant] Use online (hooked) R1 instead of offline-fused R1. "
+        "Online R1 is NOT serialized by save_pretrained.",
+    )
+    parser.add_argument(
+        "--awq",
+        action="store_true",
+        help="Prepend an AWQ activation-aware smoothing preprocessor before the "
+        "GPTQ-family block quantizer (composes [AWQ, GPTQ-family]).",
+    )
+    parser.add_argument(
+        "--awq-duo-scaling",
+        type=str,
+        default="true",
+        choices=("true", "false", "both"),
+        help="AWQ scaling search mode: 'true' (duo), 'false' (activation-only), or 'both'.",
+    )
+    parser.add_argument("--awq-n-grid", type=int, default=20, help="AWQ scaling-ratio grid-search points.")
+    parser.add_argument("--requant", action="store_true", help="Enable ReQuant phase-2 refinement.")
+    parser.add_argument("--alpha", type=float, default=0.25, help="GPTAQ phase-1 correction strength.")
+    parser.add_argument("--requant-sweeps", type=int, default=4)
+    parser.add_argument("--requant-candidates", type=int, default=2)
+    parser.add_argument("--requant-beta", type=float, default=0.25)
+    parser.add_argument("--requant-min-gain-eps", type=float, default=0.2)
+    parser.add_argument("--eval-ppl", action="store_true", help="Run a wikitext-2 PPL subset after quant.")
+    parser.add_argument(
+        "--eval-max-batches",
+        type=int,
+        default=16,
+        help="Number of 2048-token windows for PPL eval. <=0 evaluates the full "
+        "wikitext2 test set.",
+    )
+    parser.add_argument(
+        "--gptq-plus-root",
+        type=str,
+        default=None,
+        help="Root of a local reference repo (offline models/datasets/token cache). "
+        "Defaults to env GPTQ_PLUS_ROOT.",
+    )
+    parser.add_argument(
+        "--tokens-cache",
+        type=str,
+        default=None,
+        help="Pre-tokenized calibration cache (.pt). Auto-resolved under "
+        "{root}/cache/tokens/ when omitted.",
+    )
+    parser.add_argument(
+        "--dataset",
+        type=str,
+        default="wikitext2",
+        help="Calibration dataset name (uses a local mirror when available).",
+    )
+    parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+        help="Load an ExperimentConfig YAML preset (see configs/). Explicit CLI "
+        "flags override the values it provides.",
+    )
+    parser.add_argument(
+        "--save-config",
+        type=str,
+        default=None,
+        help="Write the resolved ExperimentConfig here (default: {output_dir}/config.yaml).",
+    )
+    # A --config preset seeds argparse defaults, so any explicit CLI flag still
+    # wins. A minimal pre-parser reads --config without triggering the main
+    # parser's required-argument checks; then a full parse applies defaults.
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=str, default=None)
+    pre, _ = pre_parser.parse_known_args()
+    if pre.config:
+        _apply_config_defaults(parser, pre.config)
+    return parser.parse_args()
+
+
+def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) -> None:
+    from auto_quant.config import ExperimentConfig
+
+    e = ExperimentConfig.load(config_path)
+    # The CLI expresses "RTN+ReQuant" as algorithm=rtn + --requant, whereas the
+    # schema has a dedicated ``requant`` algorithm; normalize to the CLI convention.
+    algorithm = "rtn" if str(e.quant.algorithm) == "requant" else str(e.quant.algorithm)
+    defaults = {
+        "pretrained_model": e.pretrained_model or None,
+        "quantized_model_dir": e.output_dir or None,
+        "backend": e.backend,
+        "device_map": e.device_map,
+        "device": e.device,
+        "disk_layerwise": e.disk_layerwise,
+        "eval_ppl": e.eval_ppl,
+        "eval_max_batches": e.eval_max_batches,
+        "gptq_plus_root": e.gptq_plus_root,
+        "algorithm": algorithm,
+        "bits": e.quant.bits,
+        "group_size": e.quant.group_size,
+        "w_asym": not e.quant.sym,
+        "act_order": e.quant.act_order,
+        "requant": e.quant.use_requant,
+        "rotate": e.quant.rotation.enabled,
+        "rotation_mode": str(e.quant.rotation.mode),
+        "online_compensation": e.quant.rotation.online_compensation,
+        "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
+        "no_tie_gating": not e.quant.rotation.gptq_plus_tie_gating,
+        "requant_sweeps": e.quant.requant.num_sweeps,
+        "requant_candidates": e.quant.requant.num_candidates,
+        "requant_beta": e.quant.requant.beta,
+        "requant_min_gain_eps": e.quant.requant.min_gain_eps,
+        "n_samples": e.calibration.nsamples,
+        "seq_len": e.calibration.seqlen,
+        "batch_size": e.calibration.batch_size,
+    }
+    defaults = {k: v for k, v in defaults.items() if v is not None}
+    parser.set_defaults(**defaults)
+    # Args the preset already supplies no longer need to be on the CLI.
+    for action in parser._actions:
+        if action.dest in defaults and getattr(action, "required", False):
+            action.required = False
+
+
+def _experiment_from_args(args: argparse.Namespace):
+    """Reconstruct the resolved ExperimentConfig from parsed args (for saving)."""
+    from auto_quant.config import ExperimentConfig
+
+    return ExperimentConfig.new(
+        run_name=Path(args.quantized_model_dir).name,
+        pretrained_model=args.pretrained_model,
+        output_dir=str(args.quantized_model_dir),
+        backend=args.backend,
+        device_map=args.device_map,
+        device=args.device,
+        disk_layerwise=args.disk_layerwise,
+        eval_ppl=args.eval_ppl,
+        eval_max_batches=args.eval_max_batches,
+        gptq_plus_root=args.gptq_plus_root,
+        quant={
+            "algorithm": args.algorithm,
+            "bits": args.bits,
+            "group_size": args.group_size,
+            "sym": not args.w_asym,
+            "act_order": args.act_order,
+            "use_requant": args.requant,
+            "requant": {
+                "num_sweeps": args.requant_sweeps,
+                "num_candidates": args.requant_candidates,
+                "beta": args.requant_beta,
+                "min_gain_eps": args.requant_min_gain_eps,
+            },
+            "rotation": {
+                "enabled": args.rotate,
+                "mode": args.rotation_mode,
+                "online_compensation": args.online_compensation,
+                "optimized_rotation_path": args.optimized_rotation_path,
+            },
+        },
+        calibration={
+            "nsamples": args.n_samples,
+            "seqlen": args.seq_len,
+            "batch_size": args.batch_size,
+        },
+    )
+
+
+def _build_standalone_quant_config(args: argparse.Namespace):
+    from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig, RotationConfig
+    from auto_quant.config import ReQuantHParams
+
+    rotation = RotationConfig(
+        enabled=args.rotate,
+        mode=getattr(args, "rotation_mode", "hadamard"),
+        online_compensation=getattr(args, "online_compensation", False),
+        optimized_rotation_path=getattr(args, "optimized_rotation_path", None),
+        gptq_plus_tie_gating=not getattr(args, "no_tie_gating", False),
+    )
+    requant = ReQuantHParams(
+        num_sweeps=args.requant_sweeps,
+        num_candidates=args.requant_candidates,
+        beta=args.requant_beta,
+        min_gain_eps=args.requant_min_gain_eps,
+    )
+    common = dict(
+        bits=args.bits,
+        sym=not args.w_asym,
+        group_size=args.group_size,
+        act_order=args.act_order,
+        mse=args.w_clip,
+        use_requant=args.requant,
+        requant=requant,
+        rotation=rotation,
+    )
+    if args.algorithm == "rtn":
+        return RTNConfig(**common)
+    if args.algorithm == "gptaq":
+        return GPTAQConfig(**common, alpha=args.alpha)
+    return GPTQConfig(**common)
+
+
+def _build_rotated_model(args: argparse.Namespace):
+    """Load the FP model and apply Hadamard rotation before quantization.
+
+    By default this uses the hook-free R1/R2-only path.  Passing
+    ``--online-compensation`` keeps the down_proj input Hadamard via a
+    serializable module wrapper.
+    """
+    from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+    from auto_quant.algorithms.transforms.rotation.transform import RotationTransform
+    from auto_quant.modeling.moe_unfuse import (
+        patch_fused_moe_loading,
+        prepare_fused_moe_after_load,
+    )
+
+    first_dev = str(args.device_map).split(",")[0].strip()
+    rot_device = f"cuda:{first_dev}" if first_dev.isdigit() else (first_dev or "cuda:0")
+
+    mode = getattr(args, "rotation_mode", "hadamard")
+    if mode == "spinquant":
+        print(
+            f"[Info] applying SpinQuant rotation "
+            f"(r1={int(args.spinquant_r1)} r2={int(args.spinquant_r2)} "
+            f"r3={int(args.spinquant_r3)} r4={int(args.spinquant_r4)} "
+            f"online_r1={int(args.spinquant_online_r1)}) on {rot_device}"
+        )
+    else:
+        print(f"[Info] applying Hadamard rotation (online_compensation={int(args.online_compensation)}) on {rot_device}")
+
+    # Unfuse stacked MoE expert tensors into per-expert nn.Linear so the rotation
+    # + per-expert GPTQ walk can see them (load-time class swap, then in-memory
+    # fallback).  No-op for dense / unsupported models.
+    moe_patched = patch_fused_moe_loading(args.pretrained_model)
+    model = AutoModelForCausalLM.from_pretrained(
+        args.pretrained_model,
+        dtype=torch.bfloat16,
+        device_map=rot_device,
+        trust_remote_code=True,
+    )
+    prepare_fused_moe_after_load(model, moe_patched)
+
+    if mode == "spinquant":
+        rot_cfg = RotationConfig(
+            enabled=True,
+            mode="spinquant",
+            spinquant_r1=args.spinquant_r1,
+            spinquant_r2=args.spinquant_r2,
+            spinquant_r3=args.spinquant_r3,
+            spinquant_r4=args.spinquant_r4,
+            spinquant_online_r1=args.spinquant_online_r1,
+        )
+    else:
+        rot_cfg = RotationConfig(
+            enabled=True,
+            mode="hadamard",
+            optimized_rotation_path=getattr(args, "optimized_rotation_path", None),
+            online_compensation=args.online_compensation,
+        )
+
+    RotationTransform(rot_cfg).apply(model, device=rot_device)
+    return model
+
+
+@torch.no_grad()
+def eval_wikitext2_ppl(model, tokenizer, device, seqlen=2048, max_batches=16, gptq_plus_root=None) -> float:
+    from datasets import load_dataset
+
+    from auto_quant.calibration.data import _resolve_gptq_plus_root
+
+    model.eval()
+    root = _resolve_gptq_plus_root(gptq_plus_root)
+    if root is not None and (root / "datasets" / "wikitext").is_dir():
+        data = load_dataset(str(root / "datasets" / "wikitext"), "wikitext-2-raw-v1", split="test")
+    else:
+        data = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+    text = "\n\n".join(data["text"])
+    enc = tokenizer(text, return_tensors="pt")
+    input_ids = enc.input_ids.to(device)
+    nll = 0.0
+    ntok = 0
+    full_limit = input_ids.shape[1] // seqlen * seqlen
+    if max_batches is None or max_batches <= 0:
+        limit = full_limit
+    else:
+        limit = min(full_limit, max_batches * seqlen)
+    for i in range(0, limit, seqlen):
+        chunk = input_ids[:, i : i + seqlen]
+        labels = chunk.clone()
+        out = model(chunk, labels=labels)
+        nll += out.loss.item() * (seqlen - 1)
+        ntok += seqlen - 1
+    return float(torch.exp(torch.tensor(nll / max(ntok, 1))))
+
+
+def _resolve_eval_device(model, fallback: str) -> str:
+    if hasattr(model, "device"):
+        return str(model.device)
+    try:
+        return str(next(model.parameters()).device)
+    except StopIteration:
+        return fallback
+
+
+def _load_calibration_dataset(args: argparse.Namespace, tokenizer, model_name: str):
+    raw = get_calibration_batches(
+        tokenizer,
+        nsamples=args.n_samples,
+        seqlen=args.seq_len,
+        model_name=model_name,
+        dataset=args.dataset,
+        gptq_plus_root=args.gptq_plus_root,
+        tokens_cache=args.tokens_cache,
+    )
+    return build_calibration_batches(raw, seqlen=args.seq_len, device="cpu")
+
+
+def _standalone_device_map(args: argparse.Namespace):
+    """Multi-GPU / offload device map for the standalone backend, or ``None``.
+
+    Reuses ``--device-map``: a single index (``"0"``) stays single-GPU; anything
+    naming more than one device (``"0,1,2,3"``), ``"auto"``, or including ``cpu``
+    enables the block-wise driver's spread / CPU-offload placement. Blocks are
+    placed on different devices but the per-block math is unchanged, so results
+    are bit-identical to the single-GPU run.
+    """
+    dm = getattr(args, "device_map", None)
+    if not dm:
+        return None
+    s = str(dm).replace(" ", "")
+    parts = [p for p in s.split(",") if p]
+    if len(parts) > 1 or any(p in ("cpu", "offload", "auto") for p in parts):
+        return s
+    return None
+
+
+def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, cache_path) -> dict:
+    import inspect
+
+    from auto_quant import AutoQuant, CalibrationConfig
+
+    from auto_quant.modeling.moe_unfuse import (
+        patch_fused_moe_loading,
+        prepare_fused_moe_after_load,
+    )
+
+    device = args.device or "cuda:0"
+    device_map = _standalone_device_map(args)
+    load_device_map = "cpu" if device_map else device
+    if device_map:
+        print(f"[Info] backend=standalone device_map={device_map} (multi-GPU/offload) primary={device}")
+    else:
+        print(f"[Info] backend=standalone device={device}")
+
+    disk_layerwise = bool(getattr(args, "disk_layerwise", False))
+    resume_from = getattr(args, "resume_from", None)
+    disk_ctx = None
+    run_dir = Path(resume_from) if resume_from else out_dir
+    layers_dir = run_dir / "layers"
+    if resume_from and not disk_layerwise:
+        raise RuntimeError("--resume-from requires --disk-layerwise.")
+    if disk_layerwise:
+        if args.rotate:
+            raise RuntimeError("--disk-layerwise does not support --rotate yet; drop one of the two.")
+        from auto_quant.modeling.disk_layerwise import (
+            DiskLayerwiseContext,
+            build_meta_model,
+            hydrate_non_block_modules_,
+        )
+        from auto_quant.modeling.fused_moe.replace_modules import apply_replacements
+
+        print(f"[Info] disk-layerwise: meta skeleton; blocks stream from {args.pretrained_model}")
+        if resume_from:
+            print(f"[Info] disk-layerwise resume: reusing {layers_dir} and its activations/")
+        model = build_meta_model(args.pretrained_model, dtype=torch.bfloat16)
+        apply_replacements(model)
+        disk_ctx = DiskLayerwiseContext(
+            args.pretrained_model, model, save_dir=layers_dir, dtype=torch.bfloat16,
+            resume=bool(resume_from),
+        )
+        hydrate_non_block_modules_(model, disk_ctx.loader, device="cpu", dtype=torch.bfloat16)
+    else:
+        moe_patched = patch_fused_moe_loading(args.pretrained_model)
+        model = AutoModelForCausalLM.from_pretrained(
+            args.pretrained_model,
+            dtype=torch.bfloat16,
+            device_map=load_device_map,
+            trust_remote_code=True,
+        )
+        prepare_fused_moe_after_load(model, moe_patched)
+    tokenizer = AutoTokenizer.from_pretrained(args.pretrained_model, trust_remote_code=True)
+
+    calib_batches = _load_calibration_dataset(args, tokenizer, model_name)
+    quant_config = _build_standalone_quant_config(args)
+    calib_config = CalibrationConfig(nsamples=args.n_samples, seqlen=args.seq_len)
+
+    aq_kwargs = dict(
+        quant_config=quant_config,
+        calibration_config=calib_config,
+        tokenizer=tokenizer,
+        calib_data=calib_batches,
+        device=device,
+    )
+    if device_map and "device_map" in inspect.signature(AutoQuant.__init__).parameters:
+        aq_kwargs["device_map"] = device_map
+    if disk_ctx is not None:
+        aq_kwargs["disk_ctx"] = disk_ctx
+
+    from auto_quant.utils import distributed as dp
+
+    tick = time.time()
+    quant = AutoQuant(model, **aq_kwargs)
+    quantizers = quant.quantize()
+    elapsed_min = (time.time() - tick) / 60.0
+
+    if not dp.is_main():
+        return {"backend": "standalone", "device": device, "quantized_layers": len(quantizers)}
+
+    print(f"Elapsed time: {elapsed_min:.2f} minutes. Quantized {len(quantizers)} layers.")
+
+    if disk_layerwise:
+        from auto_quant.modeling.disk_layerwise import assemble_hf_checkpoint
+
+        assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
+        tokenizer.save_pretrained(out_dir)
+    else:
+        quant.export(str(out_dir))
+        tokenizer.save_pretrained(out_dir)
+
+    summary = {
+        "backend": "standalone",
+        "device": device,
+        "quantized_layers": len(quantizers),
+        "elapsed_min": elapsed_min,
+        "disk_layerwise": disk_layerwise,
+    }
+
+    # In DP every rank kept its replica on CPU, so after quant all GPUs are free:
+    # rank 0 spreads the full model across them for PPL (the other ranks idle at
+    # the barrier in ``main``).
+    if dp.get_world_size() > 1:
+        device_map = ",".join(str(i) for i in range(dp.get_world_size()))
+
+    if args.eval_ppl:
+        if disk_layerwise:
+            del model
+            torch.cuda.empty_cache()
+            reload_map = "auto" if device_map else device
+            print(f"[Info] disk-layerwise: reloading assembled checkpoint from {out_dir} (device_map={reload_map})")
+            model = AutoModelForCausalLM.from_pretrained(
+                str(out_dir),
+                dtype=torch.bfloat16,
+                device_map=reload_map,
+                trust_remote_code=True,
+            )
+            eval_device = _resolve_eval_device(model, device)
+        elif device_map:
+            try:
+                from accelerate import dispatch_model
+                from accelerate.utils import infer_auto_device_map
+
+                gpu_ids = [int(x) for x in str(device_map).split(",") if x.strip().isdigit()]
+                max_memory = {i: "0GiB" for i in range(torch.cuda.device_count())}
+                for gid in gpu_ids:
+                    max_memory[gid] = "999GiB"
+                dm = infer_auto_device_map(model, max_memory=max_memory)
+                model = dispatch_model(model, device_map=dm)
+                eval_device = _resolve_eval_device(model, device)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[Warn] multi-GPU eval dispatch failed ({exc}); moving model to {device}.")
+                model = model.to(device)
+                eval_device = device
+        else:
+            eval_device = _resolve_eval_device(model, device)
+        ppl = eval_wikitext2_ppl(
+            model,
+            tokenizer,
+            eval_device,
+            seqlen=min(args.seq_len, 2048),
+            max_batches=args.eval_max_batches,
+            gptq_plus_root=args.gptq_plus_root,
+        )
+        summary["wikitext2_ppl_subset"] = ppl
+        print(f"wikitext-2 PPL (subset): {ppl:.4f}")
+
+    return summary
+
+
+def main() -> None:
+    from auto_quant.utils import distributed as dp
+
+    rank, world, local_rank = dp.init_distributed()
+    dp.configure_rank_logging(rank)
+    args = get_args()
+
+    if world > 1:
+        # Samples are sharded across ranks; Hessians are all-reduced in the driver
+        # so each rank applies the same solved weights.
+        args.device = f"cuda:{local_rank}"
+        args.device_map = f"{local_rank},cpu"
+
+    out_dir = Path(args.quantized_model_dir)
+    if dp.is_main():
+        out_dir.mkdir(parents=True, exist_ok=True)
+    model_name = Path(args.pretrained_model).resolve().name
+
+    # Persist the resolved config into the run folder for reproducibility.
+    if dp.is_main():
+        cfg_path = Path(args.save_config) if args.save_config else out_dir / "config.yaml"
+        _experiment_from_args(args).save(str(cfg_path))
+        print(f"[Info] resolved config -> {cfg_path}")
+        if world > 1:
+            print(f"[Info] data-parallel across {world} GPUs (torchrun); samples sharded per rank.")
+
+    cache_path = resolve_tokens_cache_path(
+        model_name=model_name,
+        nsamples=args.n_samples,
+        seqlen=args.seq_len,
+        dataset=args.dataset,
+        gptq_plus_root=args.gptq_plus_root,
+        tokens_cache=args.tokens_cache,
+    )
+
+    if dp.is_main():
+        print(f"[Info] pretrained_model={args.pretrained_model}")
+        print(f"[Info] quantized_model_dir={out_dir}")
+        print(f"[Info] gptq_plus_root={args.gptq_plus_root or 'env GPTQ_PLUS_ROOT'}")
+        print(f"[Info] tokens_cache={cache_path or args.tokens_cache or 'auto/offline wikitext'}")
+        print(
+            f"[Info] algorithm={args.algorithm} W{args.bits} rotate={int(args.rotate)} "
+            f"requant={int(args.requant)} n_samples={args.n_samples} seq_len={args.seq_len}"
+        )
+
+    run_summary = _run_standalone(args, out_dir, model_name, cache_path)
+
+    if dp.is_main():
+        summary = {
+            "pretrained_model": args.pretrained_model,
+            "quantized_model_dir": str(out_dir),
+            "algorithm": args.algorithm,
+            "bits": args.bits,
+            "group_size": args.group_size,
+            "w_asym": args.w_asym,
+            "act_order": args.act_order,
+            "w_clip": args.w_clip,
+            "rotate": args.rotate,
+            "requant": args.requant,
+            "n_samples": args.n_samples,
+            "seq_len": args.seq_len,
+            "tokens_cache": str(cache_path) if cache_path else None,
+            "gptq_plus_root": args.gptq_plus_root,
+            **run_summary,
+        }
+        (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("Done.")
+
+    dp.barrier()
+    dp.cleanup_distributed()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+# W4A16 GPTAQ (GPTQ + phase-1 dXXT activation correction).
+run_name: w4a16-gptaq
+pretrained_model: /path/to/model
+output_dir: outputs/w4a16-gptaq
+backend: standalone
+device_map: "0"
+eval_ppl: true
+
+quant:
+  algorithm: gptaq
+  bits: 4
+  group_size: -1
+  act_order: true
+
+calibration:
+  nsamples: 128
+  seqlen: 2048

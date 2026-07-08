@@ -1,0 +1,17 @@
+# W4A16 GPTQ (Hessian error-feedback).
+run_name: w4a16-gptq
+pretrained_model: /path/to/model
+output_dir: outputs/w4a16-gptq
+backend: standalone
+device_map: "0"
+eval_ppl: true
+
+quant:
+  algorithm: gptq
+  bits: 4
+  group_size: -1
+  act_order: true
+
+calibration:
+  nsamples: 128
+  seqlen: 2048

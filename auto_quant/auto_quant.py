@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Optional, Sequence
+
+from auto_quant.algorithms.registry import resolve_quantizer
+from auto_quant.config import CalibrationConfig, QuantConfig
+from auto_quant.utils.logging import logger
+
+if TYPE_CHECKING:
+    import torch
+
+
+class AutoQuant:
+    """Small orchestration class for model quantization.
+
+    The class is intentionally thin: model loading, calibration, quantization, and export
+    stay in separate modules so new algorithms can be added without changing this entry point.
+    """
+
+    def __init__(
+        self,
+        model: "torch.nn.Module",
+        quant_config: QuantConfig | None = None,
+        calibration_config: CalibrationConfig | None = None,
+        tokenizer: Any | None = None,
+        calib_data: Optional[Sequence] = None,
+        device: Any | None = None,
+        device_map: Any | None = None,
+        disk_ctx: Any | None = None,
+    ) -> None:
+        self.model = model
+        self.tokenizer = tokenizer
+        self.quant_config = quant_config or QuantConfig()
+        self.calibration_config = calibration_config or CalibrationConfig()
+        self.calib_data = calib_data
+        self.device = device
+        # Optional multi-GPU / CPU-offload placement for the block-wise driver.
+        # Examples: "0,1,2,3" (spread blocks round-robin), "auto" (all GPUs),
+        # "0,cpu" (stream blocks CPU<->GPU0). None -> single-device (``device``).
+        self.device_map = device_map
+        # Optional DiskLayerwiseContext: blocks hydrated from disk per layer,
+        # saved incrementally after quantization, and released again (the model
+        # is a ``meta`` skeleton; see auto_quant.modeling.disk_layerwise).
+        self.disk_ctx = disk_ctx
+
+    def _build_calib_batches(self):
+        """Return a list of token-id batches, or ``None`` if not needed/available."""
+        from auto_quant.calibration.data import (
+            build_calibration_batches,
+            get_calibration_batches,
+        )
+
+        seqlen = self.calibration_config.seqlen
+        if self.calib_data is not None:
+            return build_calibration_batches(self.calib_data, seqlen=seqlen)
+        if self.tokenizer is not None:
+            model_name = getattr(getattr(self.model, "config", None), "_name_or_path", None)
+            if model_name:
+                model_name = str(model_name).rstrip("/").split("/")[-1]
+            return get_calibration_batches(
+                self.tokenizer,
+                nsamples=self.calibration_config.nsamples,
+                seqlen=seqlen,
+                model_name=model_name,
+            )
+        return None
+
+    def quantize(self) -> dict[str, Any]:
+        quantizer_cls = resolve_quantizer(self.quant_config.algorithm)
+        quantizer = quantizer_cls(self.model, self.quant_config)
+        logger.info("Running %s quantization", self.quant_config.algorithm)
+        batches = self._build_calib_batches()
+        return quantizer.quantize(
+            calib_batches=batches,
+            device=self.device,
+            seqlen=self.calibration_config.seqlen,
+            device_map=self.device_map,
+            disk_ctx=self.disk_ctx,
+        )
+
+    def export(self, output_dir: str, format: str = "auto_quant") -> None:
+        from auto_quant.export import export_model
+
+        export_model(self.model, output_dir, format=format, quant_config=self.quant_config)

@@ -1,0 +1,36 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from auto_quant.config import QuantConfig
+
+if TYPE_CHECKING:
+    import torch
+
+
+def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_config: QuantConfig) -> None:
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    if hasattr(model, "save_pretrained"):
+        model.save_pretrained(output_path)
+    else:
+        import torch
+
+        torch.save(model.state_dict(), output_path / "pytorch_model.bin")
+
+    (output_path / "quant_config.json").write_text(_format_quant_config(format, quant_config), encoding="utf-8")
+
+
+def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
+    import json
+
+    payload = {
+        "format": format,
+        "bits": quant_config.bits,
+        "group_size": quant_config.group_size,
+        "sym": quant_config.sym,
+        "algorithm": quant_config.algorithm,
+    }
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"

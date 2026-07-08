@@ -1,0 +1,35 @@
+# Qwen3-0.6B parity check: GPTQ + ReQuant + full Hadamard rotation.
+# Launch with torchrun (DP); calibration samples are sharded per rank.
+run_name: qwen3-0.6b-gptq-requant-rotate
+pretrained_model: /home/mayongge/GPTQ_plus-main/modelzoo/Qwen3/Qwen3-0.6B
+output_dir: outputs/Qwen3-0.6B/gptq_rot_requant_dp_verify
+backend: standalone
+device_map: "0,cpu"
+gptq_plus_root: /home/mayongge/GPTQ_plus-main
+eval_ppl: true
+eval_max_batches: 16
+
+quant:
+  algorithm: gptq
+  bits: 4
+  group_size: -1
+  sym: true
+  act_order: true
+  mse: true
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+    beta: 0.25
+    min_gain_eps: 0.2
+  rotation:
+    enabled: true
+    mode: hadamard
+    online_compensation: true
+    # false = untie lm_head + full QuaRot (LN fusion + R1 + R2). Do NOT set true
+    # unless you intentionally want GPTQ_plus tie-gating (R1 skipped, R2 only).
+    gptq_plus_tie_gating: false
+
+calibration:
+  nsamples: 512
+  seqlen: 2048
