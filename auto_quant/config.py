@@ -81,14 +81,24 @@ class BaseConfig:
             raw = yaml.safe_load(f) or {}
         return cls.new(**raw)._merge(overrides or {})
 
+    #: Accepted legacy YAML/CLI keys remapped onto current field names.
+    _FIELD_ALIASES: dict[str, str] = {
+        "gptq_plus_root": "dataset_root",
+        "gptq_plus_tie_gating": "tie_gating",
+    }
+
     def _merge(self: C, overrides: dict[str, Any]) -> C:
         result = deepcopy(self)
         valid = {f.name for f in fields(result)}  # type: ignore[arg-type]
         for key, value in overrides.items():
             if key not in valid:
-                raise AutoQuantConfigurationError(
-                    f"Unknown field {key!r} for {type(self).__name__}"
-                )
+                alias = self._FIELD_ALIASES.get(key)
+                if alias is not None and alias in valid and alias not in overrides:
+                    key = alias
+                else:
+                    raise AutoQuantConfigurationError(
+                        f"Unknown field {key!r} for {type(self).__name__}"
+                    )
             current = getattr(result, key)
             if is_dataclass(current) and isinstance(value, dict):
                 value = (
@@ -197,6 +207,12 @@ class CalibrationConfig(BaseConfig):
     batch_size: int = 1
     """Calibration forward batch size."""
 
+    dataset: str = "neuralmagic"
+    """Calibration corpus. Default ``neuralmagic`` =
+    ``neuralmagic/LLM_compression_calibration`` (Open-Platypus). Also supports
+    ``wikitext2`` / ``ultrachat_2k`` / ``numinamath``. Prefer a local
+    ``dataset_root`` mirror or HF hub."""
+
     collect_moe_routing: bool = True
     """Record MoE router assignments during calibration."""
 
@@ -218,7 +234,12 @@ class ExperimentConfig(BaseConfig):
     """Human-readable name for the run (used in logs / output naming)."""
 
     pretrained_model: str = ""
-    """Path to the unquantized HF model directory."""
+    """Path to the unquantized HF model directory (e.g. ``/home/mayongge/models/...``)."""
+
+    dataset_root: str | None = None
+    """Offline dataset mirrors root (e.g. ``/home/mayongge/dataset``). Must contain
+    ``LLM_compression_calibration``, ``wikitext``, etc. Overrides
+    ``AUTOQUANT_DATA_ROOT`` when set."""
 
     output_dir: str = ""
     """Where the quantized model and run summary are written."""
@@ -237,7 +258,8 @@ class ExperimentConfig(BaseConfig):
     hydrated from the source safetensors right before quantization, saved to an
     incremental per-layer checkpoint right after, and released. The final HF
     checkpoint is assembled from the incremental checkpoints (CPU stays at a
-    few GB regardless of model size). Not compatible with rotation yet."""
+    few GB regardless of model size). Compatible with Hadamard rotation via
+    streaming rotate-on-hydrate."""
 
     seed: int = 0
     """Random seed for Hadamard sampling / calibration shuffling."""
@@ -245,11 +267,11 @@ class ExperimentConfig(BaseConfig):
     eval_ppl: bool = False
     """Run a wikitext-2 perplexity check after quantization."""
 
+    eval_seqlen: int = 2048
+    """Token window length for post-quant PPL (independent of calibration seqlen)."""
+
     eval_max_batches: int = 16
     """PPL eval windows; ``<=0`` evaluates the full wikitext-2 test set."""
-
-    gptq_plus_root: str | None = None
-    """Root of a local reference repo providing offline models / datasets / token cache."""
 
     quant: QuantConfig = field(default_factory=QuantConfig)
     """Weight-quantization configuration."""

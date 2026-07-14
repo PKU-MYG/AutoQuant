@@ -253,17 +253,27 @@ def save_quantized_layer(
     """Persist one quantized block (state dict + its weight quantizers) to disk."""
     save_dir = Path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
-    state = {k: v.detach().to("cpu").contiguous() for k, v in layer.state_dict().items()}
+    # OnlineHadamardLinear nests weights under ``.module``; flatten so refuse /
+    # HF assemble sees standard ``down_proj.weight`` keys.
+    state = {}
+    for k, v in layer.state_dict().items():
+        flat = k.replace(".module.", ".")
+        if flat.endswith(".module.weight"):
+            flat = flat[: -len(".module.weight")] + ".weight"
+        elif flat.endswith(".module.bias"):
+            flat = flat[: -len(".module.bias")] + ".bias"
+        state[flat] = v.detach().to("cpu").contiguous()
     layer_prefix = f"model.layers.{layer_idx}."
     layer_quantizers = {}
     for key, q in quantizers.items():
         if not key.startswith(layer_prefix):
             continue
+        flat_key = key.replace(".module.", ".")
         try:
             q = q.cpu()
         except Exception:  # noqa: BLE001
             pass
-        layer_quantizers[key] = q
+        layer_quantizers[flat_key] = q
     path = save_dir / f"layer_{layer_idx:04d}.pt"
     tmp = save_dir / f".layer_{layer_idx:04d}.pt.tmp"
     torch.save(
@@ -304,6 +314,7 @@ class DiskLayerwiseContext:
         save_dir: str | Path | None,
         dtype: torch.dtype = torch.bfloat16,
         resume: bool = False,
+        streaming_rotation=None,
     ):
         from auto_quant.modeling.analyzer import ModelAnalyzer
 
@@ -316,6 +327,7 @@ class DiskLayerwiseContext:
         self.resume = bool(resume)
         self.rank = dp.get_rank()
         self.start_layer = 0
+        self.streaming_rotation = streaming_rotation
 
     @staticmethod
     def _is_meta(module: nn.Module) -> bool:
@@ -328,6 +340,8 @@ class DiskLayerwiseContext:
             logger.debug("disk-layerwise: hydrated block %d onto %s", i, dev)
         else:
             layer = layer.to(dev)
+        if self.streaming_rotation is not None:
+            self.streaming_rotation.apply_block(layer, i, dev)
         layers[i] = layer
         return layer
 
@@ -495,6 +509,39 @@ def _refuse_layer_entries(
     return entries
 
 
+def save_rotated_non_block(
+    model: nn.Module,
+    save_dir: str | Path,
+    loader: ShardedSafetensorsLoader,
+) -> Path:
+    """Persist rotated embed / norm / lm_head (everything outside decoder blocks).
+
+    ``assemble_hf_checkpoint`` prefers this file over the source checkpoint for
+    matching keys so streaming rotation survives export.
+    """
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+
+    save_dir = Path(save_dir)
+    save_dir.mkdir(parents=True, exist_ok=True)
+    block_prefix = ModelAnalyzer(model).block_path + "."
+    state: dict[str, torch.Tensor] = {}
+    for name, param in model.named_parameters():
+        if name.startswith(block_prefix):
+            continue
+        ckpt_key = loader.resolve(name)
+        if ckpt_key is None:
+            # Untied lm_head may only exist in-memory; store under the in-memory name
+            # and also try the usual lm_head checkpoint key.
+            ckpt_key = name
+        state[ckpt_key] = param.detach().to("cpu").contiguous()
+    path = save_dir / "non_block.pt"
+    tmp = save_dir / ".non_block.pt.tmp"
+    torch.save({"state_dict": state}, tmp)
+    os.replace(tmp, path)
+    logger.info("Saved rotated non-block tensors (%d) -> %s", len(state), path)
+    return path
+
+
 def assemble_hf_checkpoint(
     model_path: str | Path,
     layers_dir: str | Path,
@@ -506,9 +553,9 @@ def assemble_hf_checkpoint(
     Streams one layer at a time: quantized blocks come from
     ``layers/layer_XXXX.pt`` (per-expert weights re-fused into the checkpoint's
     stacked format); every other tensor (embeddings, norm, lm_head, vision /
-    MTP towers of multimodal checkpoints, ...) is copied verbatim from the
-    source shards. Aux files (config/tokenizer/...) are copied as-is, so the
-    output is a drop-in replacement for the source checkpoint.
+    MTP towers of multimodal checkpoints, ...) is copied from ``non_block.pt``
+    when present (rotated embed/head), otherwise verbatim from the source shards.
+    Aux files (config/tokenizer/...) are copied as-is.
     """
     model_path = Path(model_path)
     layers_dir = Path(layers_dir)
@@ -536,10 +583,42 @@ def assemble_hf_checkpoint(
         quantizers.update(blob.get("quantizers", {}))
         del blob, entries
 
+    non_block_path = layers_dir / "non_block.pt"
+    non_block: dict[str, torch.Tensor] = {}
+    if non_block_path.is_file():
+        non_block = torch.load(non_block_path, map_location="cpu", weights_only=False)["state_dict"]
+        logger.info("Using rotated non-block tensors from %s (%d keys)", non_block_path, len(non_block))
+
     for key in loader.weight_map:
         if key in emitted:
             continue
+        if key in non_block:
+            writer.add(key, non_block[key])
+            emitted.add(key)
+            continue
+        # Also accept in-memory names that resolve to this checkpoint key.
+        matched = False
+        for nb_key, tensor in list(non_block.items()):
+            if loader.resolve(nb_key) == key or nb_key == key:
+                writer.add(key, tensor)
+                emitted.add(key)
+                matched = True
+                break
+        if matched:
+            continue
         writer.add(key, loader.load(key, device="cpu"))
+
+    # Untied lm_head (or other extras) present only in non_block.
+    for key, tensor in non_block.items():
+        if key in emitted:
+            continue
+        resolved = loader.resolve(key) or key
+        if resolved in emitted:
+            continue
+        if resolved in loader.weight_map or key.endswith("lm_head.weight"):
+            writer.add(resolved if resolved in loader.weight_map else key, tensor)
+            emitted.add(resolved)
+
     writer.finalize()
     loader.close()
 

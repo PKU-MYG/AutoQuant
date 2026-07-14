@@ -1,16 +1,18 @@
 """Hadamard / SpinQuant rotation.
 
 Fuses RMSNorm scales into the following linears and rotates the weights of
-RMSNorm causal LMs (Llama / Qwen2 dense and MoE), followed by wrapping
-``down_proj`` with a runtime online Hadamard. Applied to the FP model *before*
-quantization. The transform is output-preserving in full precision (all
-rotations cancel) and improves the quantizability of the weights.
+RMSNorm causal LMs (Llama / Qwen2 / Qwen3.5 / Gemma-family dense and MoE),
+followed by wrapping ``down_proj`` with a runtime online Hadamard. Applied to
+the FP model *before* quantization. The transform is output-preserving in full
+precision (all rotations cancel) and improves the quantizability of the weights.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
-from typing import TYPE_CHECKING, Optional
+import re
+from typing import TYPE_CHECKING, Literal, Optional
 
 from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 
@@ -18,6 +20,20 @@ if TYPE_CHECKING:
     import torch
 
 logger = logging.getLogger("auto_quant")
+
+# RMSNorm scale semantics:
+#   * ``direct``    — Llama / Qwen2 / Qwen3:     y = RMS(x) * weight          (identity: weight=1)
+#   * ``unit_plus`` — Qwen3.5 / Gemma-family:    y = RMS(x) * (1 + weight)    (identity: weight=0)
+RmsNormScaleStyle = Literal["direct", "unit_plus"]
+
+# Class-name substrings that are known to use ``(1 + weight)`` (checked case-insensitively).
+# Source inspection is preferred; this is the fallback when ``forward`` is not readable.
+_UNIT_PLUS_RMSNORM_NAME_HINTS = (
+    "qwen3_5",
+    "qwen3.5",
+    "qwen3next",
+    "gemma",  # Gemma / VaultGemma / RecurrentGemma / T5Gemma / ...
+)
 
 
 def _resolve_device(model, device):
@@ -28,6 +44,49 @@ def _resolve_device(model, device):
     return next(model.parameters()).device
 
 
+def rms_norm_scale_style(layernorm) -> RmsNormScaleStyle:
+    """Detect whether ``layernorm`` applies ``weight`` or ``(1 + weight)``.
+
+    Multi-model rotation needs this: folding the wrong scale into the following
+    Linear silently destroys FP equivalence (observed as PPL exploding to 1e7+
+    on Qwen3.5 when Llama-style fuse was used).
+    """
+    # 1) Prefer reading the forward body (works for HF modules and local copies).
+    try:
+        src = inspect.getsource(layernorm.forward)
+    except (OSError, TypeError):
+        src = ""
+    if src:
+        # Match ``(1.0 + self.weight...)`` / ``(1 + self.weight...)`` as used by
+        # Qwen3.5 / Gemma; avoid matching unrelated ``1 +`` arithmetic.
+        if re.search(r"\(\s*1(?:\.0)?\s*\+\s*self\.weight", src):
+            return "unit_plus"
+        if re.search(r"self\.weight\s*\*\s*|^\s*return\s+self\.weight\s*\*", src, re.M):
+            return "direct"
+
+    # 2) Class-name fallback for torchscript / C++ / hub kernels without source.
+    name = layernorm.__class__.__name__.lower()
+    if any(h in name for h in _UNIT_PLUS_RMSNORM_NAME_HINTS):
+        return "unit_plus"
+    return "direct"
+
+
+def rms_norm_scale(layernorm) -> "torch.Tensor":
+    """Per-channel multiplicative scale applied *after* unit RMSNorm."""
+    w = layernorm.weight.double()
+    if rms_norm_scale_style(layernorm) == "unit_plus":
+        return 1.0 + w
+    return w
+
+
+def _reset_rms_norm_to_identity(layernorm) -> None:
+    """Reset the norm parameter so its post-RMS scale becomes 1 everywhere."""
+    if rms_norm_scale_style(layernorm) == "unit_plus":
+        layernorm.weight.data.zero_()  # 1 + 0 = 1
+    else:
+        layernorm.weight.data.fill_(1.0)
+
+
 def _fuse_ln_into_weight(layernorm, weight) -> None:
     """Fold the RMSNorm scale into a following weight (Linear.weight or bare Parameter).
 
@@ -36,22 +95,32 @@ def _fuse_ln_into_weight(layernorm, weight) -> None:
     reset the norm scale -- the caller resets it once *after* every reader is fused.
     """
     dtype = weight.dtype
-    weight.data = (weight.data.double() * layernorm.weight.double()).to(dtype)
+    weight.data = (weight.data.double() * rms_norm_scale(layernorm)).to(dtype)
 
 
 def _fuse_ln_linears(layernorm, linears, params=()) -> None:
-    """Fuse a norm's scale/bias into all of its readers, then reset the norm to 1.
+    """Fuse a norm's scale/bias into all of its readers, then reset to identity.
 
     ``linears`` are ``nn.Linear`` readers; ``params`` are bare ``nn.Parameter``
     readers (e.g. an MoE router weight).  Every reader of this norm MUST be passed
-    so no scale is lost when the norm weight is reset to 1.
+    so no scale is lost when the norm parameter is reset.
     """
     import torch
+
+    # Materialize once -- callers may pass generators.
+    linears = list(linears)
+    params = list(params)
+    scale = rms_norm_scale(layernorm)
+    style = rms_norm_scale_style(layernorm)
+    logger.debug(
+        "Fusing %s RMSNorm (%s) into %d Linear + %d Parameter readers.",
+        layernorm.__class__.__name__, style, len(linears), len(params),
+    )
 
     for linear in linears:
         dtype = linear.weight.dtype
         W_ = linear.weight.data.double()
-        linear.weight.data = (W_ * layernorm.weight.double()).to(dtype)
+        linear.weight.data = (W_ * scale).to(dtype)
         if getattr(layernorm, "bias", None) is not None:
             if linear.bias is None:
                 linear.bias = torch.nn.Parameter(
@@ -63,7 +132,7 @@ def _fuse_ln_linears(layernorm, linears, params=()) -> None:
             linear.bias.data = linear.bias.data.to(dtype)
     for param in params:
         _fuse_ln_into_weight(layernorm, param)
-    layernorm.weight.data.fill_(1.0)
+    _reset_rms_norm_to_identity(layernorm)
 
 
 def _fuse_layer_norms(analyzer) -> None:
@@ -275,6 +344,222 @@ def _wrap_down_proj_online_hadamard(analyzer) -> int:
     return count
 
 
+def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
+    from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+        OnlineHadamardLinear,
+    )
+
+    count = 0
+    for owner, attr, down in analyzer.get_down_proj_owners(block):
+        if not isinstance(down, OnlineHadamardLinear):
+            setattr(owner, attr, OnlineHadamardLinear(down))
+            count += 1
+    return count
+
+
+def wrap_online_hadamard_for_inference(model: "torch.nn.Module") -> int:
+    """Re-wrap every ``down_proj`` after loading a rotated checkpoint.
+
+    Disk-layerwise assemble writes standard Linear / fused-expert weights. After
+    unfuse, call this so the offline down_proj Hadamard is cancelled at runtime.
+    """
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+
+    return _wrap_down_proj_online_hadamard(ModelAnalyzer(model))
+
+
+def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
+    """Replace ``OnlineHadamardLinear`` wrappers with the inner ``nn.Linear``.
+
+    HF ``save_pretrained`` otherwise writes ``down_proj.module.weight``, which
+    fails to reload as a plain ``down_proj.weight``. Callers that still need
+    FP-equivalent forward after export should re-wrap with
+    :func:`wrap_online_hadamard_for_inference`.
+    """
+    from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+        OnlineHadamardLinear,
+    )
+
+    count = 0
+    for module in model.modules():
+        for name, child in list(module.named_children()):
+            if isinstance(child, OnlineHadamardLinear):
+                setattr(module, name, child.module)
+                count += 1
+    return count
+
+
+def _fuse_block_layer_norms(analyzer, block) -> None:
+    input_ln, post_ln = analyzer.get_layernorms(block)
+    attn_readers = analyzer.get_attn_readers(block)
+    mlp_readers = analyzer._mlp_input_linears(block)
+    router_params = analyzer.get_router_params(block)
+    if input_ln is not None and attn_readers:
+        _fuse_ln_linears(input_ln, attn_readers)
+    if post_ln is not None and (mlp_readers or router_params):
+        _fuse_ln_linears(post_ln, mlp_readers, params=router_params)
+
+
+class StreamingRotation:
+    """Hadamard rotation compatible with disk-layerwise streaming.
+
+    Builds global R1 / per-block R2 up front (seeded, identical across DP ranks),
+    applies embed/head + final-norm fuse once, then fuses+rotates each block
+    immediately after it is hydrated from the source checkpoint.
+    """
+
+    def __init__(self, analyzer, config: RotationConfig, *, seed: int = 0):
+        import torch
+
+        from auto_quant.algorithms.transforms.rotation.hadamard import (
+            is_pow2,
+            random_hadamard_matrix,
+        )
+
+        self.config = config
+        self.analyzer = analyzer
+        self.skip_r1 = bool(config.tie_gating and analyzer.tie_word_embeddings)
+        self.head_dim = analyzer.head_dim
+        self.rotate_down = bool(config.rotate_mlp and config.online_compensation)
+        self._non_block_done = False
+        self._rotated_blocks: set[int] = set()
+
+        n_layers = len(analyzer.get_layers())
+        hidden = analyzer.hidden_size
+        cpu = torch.device("cpu")
+        # Match full-model RNG order: R1 first, then R2 for each block in order.
+        # Seed so every DP rank draws the same matrices without broadcasting.
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(seed)
+        try:
+            if config.optimized_rotation_path is not None:
+                ckpt = torch.load(config.optimized_rotation_path, map_location="cpu")
+                self.R1 = ckpt["R1"].to(device=cpu, dtype=torch.float64)
+            else:
+                ckpt = None
+                self.R1 = random_hadamard_matrix(hidden, cpu).to(torch.float64)
+
+            can_r2 = config.rotate_attention and is_pow2(self.head_dim)
+            layer_types = getattr(analyzer.text_config, "layer_types", None)
+            gated = bool(getattr(analyzer.text_config, "attn_output_gate", False))
+            self.R2s: list = []
+            for idx in range(n_layers):
+                is_full = True
+                if layer_types is not None and idx < len(layer_types):
+                    is_full = str(layer_types[idx]) == "full_attention"
+                # R2 is independent of skip_r1 (tie-gating keeps OV rotation).
+                # When layer_types is unknown, still reserve an R2 slot but apply_block
+                # skips if v/o are missing or attention is gated.
+                do_r2 = bool(can_r2 and is_full and not gated)
+                R2 = None
+                if do_r2:
+                    if ckpt is not None:
+                        R2 = ckpt[f"model.layers.{idx}.self_attn.R2"].to(
+                            device=cpu, dtype=torch.float64
+                        )
+                    else:
+                        R2 = random_hadamard_matrix(self.head_dim, cpu).to(torch.float64)
+                self.R2s.append(R2)
+        finally:
+            torch.random.set_rng_state(rng_state)
+
+    def apply_non_block(self, device) -> None:
+        """Fuse final norm into lm_head and R1-rotate embed / head (once)."""
+        import torch
+
+        if self._non_block_done:
+            return
+        analyzer = self.analyzer
+        config = self.config
+        with torch.no_grad():
+            if self.skip_r1:
+                logger.info(
+                    "Streaming rotation (tie-gating): skipping LN fusion + R1 on "
+                    "embed/head; per-block R2 + down_proj Hadamard only."
+                )
+            else:
+                if analyzer.tie_word_embeddings:
+                    head = analyzer.get_lm_head()
+                    head.weight = torch.nn.Parameter(head.weight.data.clone())
+                    analyzer.model.config.tie_word_embeddings = False
+                    logger.info("Untied lm_head from embeddings to enable rotation.")
+                if config.fuse_layer_norms:
+                    _fuse_ln_linears(analyzer.get_norm_before_head(), [analyzer.get_lm_head()])
+                R1 = self.R1.to(device)
+                if config.rotate_embeddings:
+                    emb = analyzer.get_embed_layer()
+                    _staged(emb, device, lambda: _rotate_in_place_input(emb, R1))
+                if config.rotate_head:
+                    head = analyzer.get_lm_head()
+                    _staged(head, device, lambda: _rotate_in_place_input(head, R1))
+        self._non_block_done = True
+        logger.info(
+            "Streaming rotation: non-block transform done (skip_r1=%s, online=%s).",
+            self.skip_r1, self.rotate_down,
+        )
+
+    def apply_block(self, block, idx: int, device) -> None:
+        """Fuse LN + R1/R2 + optional online Hadamard wrap for one hydrated block."""
+        import torch
+
+        from auto_quant.algorithms.transforms.rotation.hadamard import (
+            apply_exact_had_to_linear,
+        )
+        from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+            OnlineHadamardLinear,
+        )
+
+        if idx in self._rotated_blocks:
+            return
+        # Already wrapped => this block was rotated earlier in the run.
+        downs = self.analyzer.get_down_projs(block)
+        if downs and isinstance(downs[0], OnlineHadamardLinear):
+            self._rotated_blocks.add(idx)
+            return
+
+        analyzer = self.analyzer
+        config = self.config
+        with torch.no_grad():
+            if not self.skip_r1 and config.fuse_layer_norms:
+                _fuse_block_layer_norms(analyzer, block)
+
+            R1 = None if self.skip_r1 else self.R1.to(device)
+            R2 = self.R2s[idx]
+            if R2 is not None:
+                R2 = R2.to(device)
+
+            def _apply():
+                if R1 is not None:
+                    for W in [m for grp in analyzer.get_input_module_groups(block) for m in grp]:
+                        _rotate_in_place_input(W, R1)
+                    for param in analyzer.get_router_params(block):
+                        _rotate_param_input(param, R1)
+                    for W in [m for grp in analyzer.get_output_module_groups(block) for m in grp]:
+                        _rotate_in_place_output(W, R1)
+                if self.rotate_down:
+                    for down in analyzer.get_down_projs(block):
+                        apply_exact_had_to_linear(down, had_dim=-1, output=False)
+                if R2 is not None:
+                    v_proj = analyzer.get_v_proj(block)
+                    o_proj = analyzer.get_o_proj(block)
+                    if (
+                        v_proj is not None
+                        and o_proj is not None
+                        and not analyzer.is_gated_attention(block)
+                    ):
+                        apply_exact_had_to_linear(
+                            v_proj, had_dim=self.head_dim, output=True, R2=R2
+                        )
+                        apply_exact_had_to_linear(
+                            o_proj, had_dim=self.head_dim, output=False, R2=R2
+                        )
+
+            _staged(block, device, _apply)
+            if self.rotate_down:
+                _wrap_block_down_proj_online_hadamard(analyzer, block)
+        self._rotated_blocks.add(idx)
+
+
 class RotationTransform:
     """Apply Hadamard rotation to an FP causal LM, in place."""
 
@@ -306,7 +591,7 @@ class RotationTransform:
         # For tied-embedding models, skip LN fusion and the entire R1 residual
         # rotation (embed/head/attn-mlp in&out), keeping only the R2 (OV) rotation
         # + down_proj online Hadamard, so the same rotated model is quantized.
-        tie_gated = bool(self.config.gptq_plus_tie_gating and analyzer.tie_word_embeddings)
+        tie_gated = bool(self.config.tie_gating and analyzer.tie_word_embeddings)
         with torch.no_grad():
             if tie_gated:
                 logger.info(

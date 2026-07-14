@@ -1,0 +1,124 @@
+"""lm-eval QA accuracy wrapper."""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections import OrderedDict
+from pathlib import Path
+from typing import Sequence
+
+logger = logging.getLogger("auto_quant.eval")
+
+DEFAULT_QA_TASKS = (
+    "piqa",
+    "hellaswag",
+    "arc_easy",
+    "arc_challenge",
+    "winogrande",
+    "openbookqa",
+    "social_iqa",
+    "boolq",
+    "lambada_openai",
+    "ceval-valid",
+)
+
+
+def _resolve_custom_task_dir(dataset_root: str | Path | None) -> str | None:
+    candidates: list[Path] = []
+    if dataset_root is not None:
+        root = Path(dataset_root)
+        candidates.append(root / "lm_eval_configs" / "tasks")
+        candidates.append(root / "datasets" / "lm_eval_configs" / "tasks")
+    candidates.append(Path.home() / "dataset" / "lm_eval_configs" / "tasks")
+    for c in candidates:
+        if c.is_dir():
+            return str(c.resolve())
+    return None
+
+
+def run_qa_eval(
+    model,
+    tokenizer,
+    *,
+    tasks: Sequence[str] = DEFAULT_QA_TASKS,
+    batch_size: int = 4,
+    dataset_root: str | Path | None = None,
+) -> OrderedDict[str, float]:
+    """Run lm-eval accuracy tasks; returns per-task acc (%) plus ``acc_avg``."""
+    try:
+        import lm_eval
+        from lm_eval import utils as lm_eval_utils
+        from lm_eval.models.huggingface import HFLM
+        from lm_eval.models.huggingface import eval_logger
+    except ImportError as exc:
+        raise ImportError(
+            "lm-eval is required for QA eval. Install with: pip install 'auto-quant-moe[eval]'"
+        ) from exc
+
+    import torch
+
+    eval_logger.setLevel(logging.ERROR)
+    os.environ.setdefault("TQDM_DISABLE", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    for name in ("lm_eval", "datasets", "huggingface_hub", "transformers"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+
+    hflm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=batch_size)
+    hflm.pretrained = getattr(model.config, "_name_or_path", "local-model")
+
+    tm_kwargs: dict = {"include_defaults": True}
+    custom = _resolve_custom_task_dir(dataset_root)
+    if custom is not None:
+        tm_kwargs["include_path"] = custom
+        logger.info("lm-eval custom tasks from %s", custom)
+    task_manager = lm_eval.tasks.TaskManager(**tm_kwargs)
+    task_names = lm_eval_utils.pattern_match(list(tasks), task_manager.all_tasks)
+    if not task_names:
+        logger.warning("No lm-eval tasks matched %s", list(tasks))
+        return OrderedDict()
+
+    results: OrderedDict[str, float] = OrderedDict()
+    for task_name in task_names:
+        logger.info("Evaluating QA task %s ...", task_name)
+        current_bs = max(1, int(batch_size))
+        out = None
+        while True:
+            hflm.batch_size_per_gpu = current_bs
+            try:
+                out = lm_eval.simple_evaluate(
+                    hflm, tasks=[task_name], task_manager=task_manager
+                )["results"][task_name]
+                break
+            except Exception as e:
+                is_oom = isinstance(e, torch.OutOfMemoryError) or (
+                    "out of memory" in str(e).lower()
+                )
+                if not is_oom:
+                    logger.warning("Skipping task %s: %s", task_name, e)
+                    out = None
+                    break
+                if current_bs <= 1:
+                    logger.warning("OOM on %s even at batch_size=1; skipping", task_name)
+                    out = None
+                    break
+                current_bs = max(1, current_bs // 2)
+                logger.warning("OOM on %s; retry batch_size=%d", task_name, current_bs)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        if out is None:
+            continue
+        if "acc_norm,none" in out or "acc,none" in out:
+            acc = round(out.get("acc_norm,none", out["acc,none"]) * 100, 2)
+            results[task_name] = acc
+            logger.info("%s acc=%.2f%%", task_name, acc)
+        else:
+            logger.warning("Unsupported metrics for %s: %s", task_name, list(out.keys()))
+
+    if results:
+        acc_avg = round(sum(results.values()) / len(results), 2)
+        results["acc_avg"] = acc_avg
+        from eval.ppl import pretty_print_metrics
+
+        pretty_print_metrics(results)
+    return results

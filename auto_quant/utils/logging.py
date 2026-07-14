@@ -1,14 +1,20 @@
 """Logging for AutoQuant.
 
-Use a colorized :mod:`rich` handler when attached to an interactive terminal,
-but fall back to a plain formatter for non-interactive sinks (pipes / redirected
-log files such as ``... > run.log``). This keeps interactive runs readable while
-never polluting log files with ANSI escape codes. If ``rich`` is unavailable the
-module degrades to plain logging.
+Use a colorized :mod:`rich` handler when a real terminal is available, matching
+the single-GPU interactive look even under ``torchrun`` or ``| tee``.
+
+``torchrun`` (and pipes) make worker ``stderr`` a non-TTY, which would otherwise
+disable live progress bars. When ``/dev/tty`` is available we paint rich there
+instead — same in-place spinner/bar as a direct single-process run. If there is
+no controlling terminal, fall back to forcing ANSI on stderr (OLMo-core /
+Beaker ``FORCE_COLOR`` style).
+
+Non-rank0 under torchrun stays plain (usually redirected to per-rank log files).
 
 Environment overrides:
     ``AUTOQUANT_NONINTERACTIVE`` / ``NO_COLOR`` -> force plain output.
-    ``AUTOQUANT_FORCE_RICH``                    -> force rich even off-TTY.
+    ``AUTOQUANT_FORCE_RICH`` / ``AUTOQUANT_RICH_LOGGING`` -> force rich even
+        without a TTY (ANSI on stderr).
 """
 
 from __future__ import annotations
@@ -20,6 +26,7 @@ import sys
 logger = logging.getLogger("auto_quant")
 
 _CONSOLE = None
+_TTY_FILE = None  # keep /dev/tty open for the process lifetime
 
 # Explicit color design: make the log theme (``log.time`` / ``logging.level.*`` /
 # ``log.path``) explicit and add matching progress-bar styles so the quantization
@@ -47,15 +54,50 @@ def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _want_rich() -> bool:
-    """True only when a rich, interactive terminal is the right target.
+def _stderr_is_tty() -> bool:
+    isatty = getattr(sys.stderr, "isatty", None)
+    return bool(isatty and isatty())
 
-    A ``RichHandler`` is great in a TTY, but emits ANSI escape codes that
-    corrupt redirected log files. Gate on ``isatty()`` so piped runs stay
-    plain-text and greppable.
+
+def _under_torchrun() -> bool:
+    """True when launched via torchrun / torch.distributed.elastic."""
+    if "TORCHELASTIC_RUN_ID" in os.environ or "LOCAL_RANK" in os.environ:
+        return True
+    try:
+        return int(os.environ.get("WORLD_SIZE", "1")) > 1
+    except ValueError:
+        return False
+
+
+def _process_rank() -> int:
+    try:
+        return int(os.environ.get("RANK", "0"))
+    except ValueError:
+        return 0
+
+
+def _open_controlling_tty():
+    """Return an open write handle to the controlling terminal, or ``None``."""
+    global _TTY_FILE
+    if _TTY_FILE is not None and not _TTY_FILE.closed:
+        return _TTY_FILE
+    try:
+        _TTY_FILE = open("/dev/tty", "w", buffering=1)
+    except OSError:
+        _TTY_FILE = None
+    return _TTY_FILE
+
+
+def _want_rich() -> bool:
+    """Whether to enable rich logging / progress bars.
+
+    Preference order:
+      1. ``AUTOQUANT_FORCE_RICH`` / ``AUTOQUANT_RICH_LOGGING`` -> on
+      2. ``AUTOQUANT_NONINTERACTIVE`` / ``NO_COLOR`` -> off
+      3. non-rank0 under torchrun -> off (avoid N duplicate UIs)
+      4. stderr is a TTY, or ``/dev/tty`` is available, or torchrun rank0 -> on
     """
-    # Explicit opt-in wins over the ambient NO_COLOR / non-interactive hints.
-    if _env_flag("AUTOQUANT_FORCE_RICH"):
+    if _env_flag("AUTOQUANT_FORCE_RICH") or _env_flag("AUTOQUANT_RICH_LOGGING"):
         return True
     if _env_flag("AUTOQUANT_NONINTERACTIVE") or _env_flag("NO_COLOR"):
         return False
@@ -63,12 +105,19 @@ def _want_rich() -> bool:
         import rich  # noqa: F401
     except Exception:
         return False
-    isatty = getattr(sys.stderr, "isatty", None)
-    return bool(isatty and isatty())
+    if _under_torchrun() and _process_rank() != 0:
+        return False
+    if _stderr_is_tty():
+        return True
+    # Piped stderr (torchrun / tee): still rich if a real terminal exists.
+    if _open_controlling_tty() is not None:
+        return True
+    # No controlling TTY (batch): rank0 under torchrun can still emit ANSI.
+    return _under_torchrun() and _process_rank() == 0
 
 
 def get_console():
-    """Return the shared rich ``Console`` (stderr), or ``None`` when off-TTY."""
+    """Return the shared rich ``Console``, or ``None`` when plain mode."""
     global _CONSOLE
     if _CONSOLE is not None:
         return _CONSOLE
@@ -77,7 +126,23 @@ def get_console():
     from rich.console import Console
     from rich.theme import Theme
 
-    _CONSOLE = Console(stderr=True, theme=Theme(_THEME_STYLES))
+    # Prefer a real TTY so live progress matches single-GPU interactive runs.
+    # stderr is often a pipe under torchrun / tee; /dev/tty bypasses that.
+    stream = sys.stderr
+    force = False
+    if not _stderr_is_tty():
+        tty = _open_controlling_tty()
+        if tty is not None:
+            stream = tty
+        else:
+            force = True  # batch / no tty: ANSI on the pipe (Beaker-style)
+
+    _CONSOLE = Console(
+        file=stream,
+        theme=Theme(_THEME_STYLES),
+        force_terminal=True if force else None,
+        force_interactive=True if force else None,
+    )
     return _CONSOLE
 
 
@@ -164,7 +229,7 @@ class _NullProgress:
 
 
 def get_progress_bar(*columns, transient: bool = False):
-    """Return a configured rich ``Progress`` on a TTY, else a silent no-op.
+    """Return a configured rich ``Progress`` when rich is enabled, else a no-op.
 
     Example::
 
@@ -204,7 +269,7 @@ def get_progress_bar(*columns, transient: bool = False):
 
 
 def install_rich_traceback() -> None:
-    """Enable rich-rendered uncaught-exception tracebacks (interactive only)."""
+    """Enable rich-rendered uncaught-exception tracebacks when rich is on."""
     console = get_console()
     if console is None:
         return

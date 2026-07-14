@@ -115,7 +115,7 @@ def get_args() -> argparse.Namespace:
         "--n-samples",
         type=int,
         default=128,
-        help="Number of wikitext-2 calibration windows.",
+        help="Number of calibration windows.",
     )
     parser.add_argument("--seq-len", type=int, default=2048, help="Calibration sequence length.")
     parser.add_argument(
@@ -138,7 +138,8 @@ def get_args() -> argparse.Namespace:
         "source safetensors right before quantization, save it to an incremental "
         "per-layer checkpoint right after, release it, and assemble the final HF "
         "checkpoint at the end). Keeps CPU memory at a few GB regardless of "
-        "model size. Not compatible with --rotate yet.",
+        "model size. Compatible with Hadamard --rotate via streaming "
+        "rotate-on-hydrate.",
     )
     parser.add_argument(
         "--resume-from",
@@ -181,7 +182,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-tie-gating",
         action="store_true",
-        help="Disable GPTQ_plus tie-gating: untie lm_head and apply full R1+R2 "
+        help="Disable tie-gating: untie lm_head and apply full R1+R2 "
         "rotation (recommended for Qwen3 dense models).",
     )
     parser.add_argument(
@@ -234,31 +235,41 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--requant-min-gain-eps", type=float, default=0.2)
     parser.add_argument("--eval-ppl", action="store_true", help="Run a wikitext-2 PPL subset after quant.")
     parser.add_argument(
+        "--eval-seq-len",
+        type=int,
+        default=2048,
+        help="Token window length for post-quant PPL (default 2048; independent "
+        "of --seq-len calibration length).",
+    )
+    parser.add_argument(
         "--eval-max-batches",
         type=int,
         default=16,
-        help="Number of 2048-token windows for PPL eval. <=0 evaluates the full "
+        help="Number of eval-seq-len windows for PPL eval. <=0 evaluates the full "
         "wikitext2 test set.",
     )
     parser.add_argument(
-        "--gptq-plus-root",
+        "--dataset-root",
         type=str,
         default=None,
-        help="Root of a local reference repo (offline models/datasets/token cache). "
-        "Defaults to env GPTQ_PLUS_ROOT.",
+        help="Root containing datasets/ (+ optional cache/) for offline "
+        "calibration mirrors. Defaults to AUTOQUANT_DATA_ROOT or <repo>/ when "
+        "<repo>/datasets exists. Missing mirrors fall back to the HF hub.",
     )
     parser.add_argument(
         "--tokens-cache",
         type=str,
         default=None,
         help="Pre-tokenized calibration cache (.pt). Auto-resolved under "
-        "{root}/cache/tokens/ when omitted.",
+        "{cache}/tokens/ when omitted.",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default="wikitext2",
-        help="Calibration dataset name (uses a local mirror when available).",
+        default="neuralmagic",
+        choices=("neuralmagic", "wikitext2", "ultrachat_2k", "numinamath"),
+        help="Calibration dataset. Default neuralmagic = "
+        "neuralmagic/LLM_compression_calibration (Open-Platypus).",
     )
     parser.add_argument(
         "--config",
@@ -299,19 +310,21 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "device": e.device,
         "disk_layerwise": e.disk_layerwise,
         "eval_ppl": e.eval_ppl,
+        "eval_seq_len": e.eval_seqlen,
         "eval_max_batches": e.eval_max_batches,
-        "gptq_plus_root": e.gptq_plus_root,
+        "dataset_root": e.dataset_root,
         "algorithm": algorithm,
         "bits": e.quant.bits,
         "group_size": e.quant.group_size,
         "w_asym": not e.quant.sym,
         "act_order": e.quant.act_order,
+        "w_clip": e.quant.mse,
         "requant": e.quant.use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
         "online_compensation": e.quant.rotation.online_compensation,
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
-        "no_tie_gating": not e.quant.rotation.gptq_plus_tie_gating,
+        "no_tie_gating": not e.quant.rotation.tie_gating,
         "requant_sweeps": e.quant.requant.num_sweeps,
         "requant_candidates": e.quant.requant.num_candidates,
         "requant_beta": e.quant.requant.beta,
@@ -319,6 +332,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
+        "dataset": e.calibration.dataset,
     }
     defaults = {k: v for k, v in defaults.items() if v is not None}
     parser.set_defaults(**defaults)
@@ -341,14 +355,16 @@ def _experiment_from_args(args: argparse.Namespace):
         device=args.device,
         disk_layerwise=args.disk_layerwise,
         eval_ppl=args.eval_ppl,
+        eval_seqlen=getattr(args, "eval_seq_len", 2048),
         eval_max_batches=args.eval_max_batches,
-        gptq_plus_root=args.gptq_plus_root,
+        dataset_root=getattr(args, "dataset_root", None),
         quant={
             "algorithm": args.algorithm,
             "bits": args.bits,
             "group_size": args.group_size,
             "sym": not args.w_asym,
             "act_order": args.act_order,
+            "mse": args.w_clip,
             "use_requant": args.requant,
             "requant": {
                 "num_sweeps": args.requant_sweeps,
@@ -361,12 +377,14 @@ def _experiment_from_args(args: argparse.Namespace):
                 "mode": args.rotation_mode,
                 "online_compensation": args.online_compensation,
                 "optimized_rotation_path": args.optimized_rotation_path,
+                "tie_gating": not getattr(args, "no_tie_gating", False),
             },
         },
         calibration={
             "nsamples": args.n_samples,
             "seqlen": args.seq_len,
             "batch_size": args.batch_size,
+            "dataset": args.dataset,
         },
     )
 
@@ -380,7 +398,7 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         mode=getattr(args, "rotation_mode", "hadamard"),
         online_compensation=getattr(args, "online_compensation", False),
         optimized_rotation_path=getattr(args, "optimized_rotation_path", None),
-        gptq_plus_tie_gating=not getattr(args, "no_tie_gating", False),
+        tie_gating=not getattr(args, "no_tie_gating", False),
     )
     requant = ReQuantHParams(
         num_sweeps=args.requant_sweeps,
@@ -468,15 +486,24 @@ def _build_rotated_model(args: argparse.Namespace):
 
 
 @torch.no_grad()
-def eval_wikitext2_ppl(model, tokenizer, device, seqlen=2048, max_batches=16, gptq_plus_root=None) -> float:
+def eval_wikitext2_ppl(
+    model,
+    tokenizer,
+    device,
+    seqlen=2048,
+    max_batches=16,
+    dataset_root=None,
+) -> float:
     from datasets import load_dataset
 
-    from auto_quant.calibration.data import _resolve_gptq_plus_root
+    from auto_quant.calibration.data import resolve_data_root, resolve_datasets_dir
 
     model.eval()
-    root = _resolve_gptq_plus_root(gptq_plus_root)
-    if root is not None and (root / "datasets" / "wikitext").is_dir():
-        data = load_dataset(str(root / "datasets" / "wikitext"), "wikitext-2-raw-v1", split="test")
+    data_root = resolve_data_root(dataset_root)
+    datasets_dir = resolve_datasets_dir(data_root)
+    wiki_local = datasets_dir / "wikitext" if datasets_dir is not None else None
+    if wiki_local is not None and wiki_local.is_dir():
+        data = load_dataset(str(wiki_local), "wikitext-2-raw-v1", split="test")
     else:
         data = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
     text = "\n\n".join(data["text"])
@@ -512,9 +539,10 @@ def _load_calibration_dataset(args: argparse.Namespace, tokenizer, model_name: s
         tokenizer,
         nsamples=args.n_samples,
         seqlen=args.seq_len,
+        seed=getattr(args, "seed", 0) or 0,
         model_name=model_name,
         dataset=args.dataset,
-        gptq_plus_root=args.gptq_plus_root,
+        dataset_root=getattr(args, "dataset_root", None),
         tokens_cache=args.tokens_cache,
     )
     return build_calibration_batches(raw, seqlen=args.seq_len, device="cpu")
@@ -565,8 +593,6 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     if resume_from and not disk_layerwise:
         raise RuntimeError("--resume-from requires --disk-layerwise.")
     if disk_layerwise:
-        if args.rotate:
-            raise RuntimeError("--disk-layerwise does not support --rotate yet; drop one of the two.")
         from auto_quant.modeling.disk_layerwise import (
             DiskLayerwiseContext,
             build_meta_model,
@@ -575,6 +601,8 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         from auto_quant.modeling.fused_moe.replace_modules import apply_replacements
 
         print(f"[Info] disk-layerwise: meta skeleton; blocks stream from {args.pretrained_model}")
+        if args.rotate:
+            print("[Info] disk-layerwise + rotate: streaming rotate-on-hydrate")
         if resume_from:
             print(f"[Info] disk-layerwise resume: reusing {layers_dir} and its activations/")
         model = build_meta_model(args.pretrained_model, dtype=torch.bfloat16)
@@ -647,17 +675,26 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         device_map = ",".join(str(i) for i in range(dp.get_world_size()))
 
     if args.eval_ppl:
+        # Export unwraps OnlineHadamardLinear for HF-compatible keys; re-wrap
+        # before PPL so rotated down_proj stays FP-equivalent.
         if disk_layerwise:
             del model
             torch.cuda.empty_cache()
             reload_map = "auto" if device_map else device
-            print(f"[Info] disk-layerwise: reloading assembled checkpoint from {out_dir} (device_map={reload_map})")
+            print(
+                f"[Info] disk-layerwise: reloading assembled checkpoint from "
+                f"{out_dir} (device_map={reload_map})"
+            )
             model = AutoModelForCausalLM.from_pretrained(
                 str(out_dir),
                 dtype=torch.bfloat16,
                 device_map=reload_map,
                 trust_remote_code=True,
             )
+            if args.rotate and args.online_compensation:
+                from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
+
+                prepare_fused_moe_after_load(model, False)
             eval_device = _resolve_eval_device(model, device)
         elif device_map:
             try:
@@ -677,16 +714,26 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
                 eval_device = device
         else:
             eval_device = _resolve_eval_device(model, device)
+
+        if args.rotate and args.online_compensation:
+            from auto_quant.algorithms.transforms.rotation.transform import (
+                wrap_online_hadamard_for_inference,
+            )
+
+            n = wrap_online_hadamard_for_inference(model)
+            print(f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval")
+
+        eval_seqlen = int(getattr(args, "eval_seq_len", 2048) or 2048)
         ppl = eval_wikitext2_ppl(
             model,
             tokenizer,
             eval_device,
-            seqlen=min(args.seq_len, 2048),
+            seqlen=eval_seqlen,
             max_batches=args.eval_max_batches,
-            gptq_plus_root=args.gptq_plus_root,
+            dataset_root=getattr(args, "dataset_root", None),
         )
         summary["wikitext2_ppl_subset"] = ppl
-        print(f"wikitext-2 PPL (subset): {ppl:.4f}")
+        print(f"wikitext-2 PPL (seqlen={eval_seqlen}, subset): {ppl:.4f}")
 
     return summary
 
@@ -697,6 +744,15 @@ def main() -> None:
     rank, world, local_rank = dp.init_distributed()
     dp.configure_rank_logging(rank)
     args = get_args()
+
+    if world > 1 and args.rotate and not args.disk_layerwise:
+        raise RuntimeError(
+            "torchrun + rotate without --disk-layerwise would load a full CPU "
+            "model replica per rank (~70GB+). Prefer:\n"
+            "  torchrun --nproc_per_node=8 scripts/run_quantization.py \\\n"
+            "    --config configs/qwen3.5/qwen3.5-35b-rtn-rotate-requant.yaml\n"
+            "(disk_layerwise + streaming rotate), or single-process CPU offload."
+        )
 
     if world > 1:
         # Samples are sharded across ranks; Hessians are all-reduced in the driver
@@ -722,15 +778,19 @@ def main() -> None:
         nsamples=args.n_samples,
         seqlen=args.seq_len,
         dataset=args.dataset,
-        gptq_plus_root=args.gptq_plus_root,
+        dataset_root=getattr(args, "dataset_root", None),
         tokens_cache=args.tokens_cache,
     )
 
     if dp.is_main():
         print(f"[Info] pretrained_model={args.pretrained_model}")
         print(f"[Info] quantized_model_dir={out_dir}")
-        print(f"[Info] gptq_plus_root={args.gptq_plus_root or 'env GPTQ_PLUS_ROOT'}")
-        print(f"[Info] tokens_cache={cache_path or args.tokens_cache or 'auto/offline wikitext'}")
+        data_root_msg = (
+            getattr(args, "dataset_root", None)
+            or "AUTOQUANT_DATA_ROOT / ~/dataset / HF hub"
+        )
+        print(f"[Info] dataset_root={data_root_msg}")
+        print(f"[Info] tokens_cache={cache_path or args.tokens_cache or 'auto'}")
         print(
             f"[Info] algorithm={args.algorithm} W{args.bits} rotate={int(args.rotate)} "
             f"requant={int(args.requant)} n_samples={args.n_samples} seq_len={args.seq_len}"
@@ -753,7 +813,7 @@ def main() -> None:
             "n_samples": args.n_samples,
             "seq_len": args.seq_len,
             "tokens_cache": str(cache_path) if cache_path else None,
-            "gptq_plus_root": args.gptq_plus_root,
+            "dataset_root": getattr(args, "dataset_root", None),
             **run_summary,
         }
         (out_dir / "run_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

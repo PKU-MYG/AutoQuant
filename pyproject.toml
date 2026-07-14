@@ -26,7 +26,7 @@ gptq-ref = ["sentencepiece", "requests", "loguru", "termcolor"]
 extras = ["protobuf", "einops", "matplotlib"]
 
 [tool.setuptools.packages.find]
-include = ["auto_quant", "auto_quant.*"]
+include = ["auto_quant*", "eval*"]
 
 [tool.black]
 line-length = 120

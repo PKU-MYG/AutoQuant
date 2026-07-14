@@ -468,13 +468,45 @@ def _fasterquant(wrapper, config):
 def _assert_disk_ctx_supported(config, disk_ctx) -> None:
     if disk_ctx is None:
         return
+    # Rotation is supported via StreamingRotation (rotate-on-hydrate). SpinQuant
+    # still requires a fully materialised model.
     rotation = getattr(config, "rotation", None)
-    if rotation is not None and getattr(rotation, "enabled", False):
+    if (
+        rotation is not None
+        and getattr(rotation, "enabled", False)
+        and getattr(rotation, "mode", "hadamard") == "spinquant"
+    ):
         raise NotImplementedError(
-            "disk-layerwise streaming does not support pre-quantization rotation "
-            "yet (rotation touches several blocks at once). Disable rotation or "
-            "disable disk-layerwise loading."
+            "disk-layerwise streaming does not support SpinQuant rotation; "
+            "use mode='hadamard' or disable disk-layerwise."
         )
+
+
+def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
+    """Attach StreamingRotation to ``disk_ctx`` and rotate non-block modules."""
+    rotation = getattr(config, "rotation", None)
+    if rotation is None or not getattr(rotation, "enabled", False):
+        return
+    if disk_ctx is None:
+        return
+    if getattr(disk_ctx, "streaming_rotation", None) is not None:
+        return
+    from auto_quant.algorithms.transforms.rotation.transform import StreamingRotation
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+    from auto_quant.modeling.disk_layerwise import save_rotated_non_block
+
+    analyzer = ModelAnalyzer(model)
+    if not analyzer.supports_rotation():
+        raise NotImplementedError(
+            "Rotation currently supports RMSNorm causal LMs with the Llama/Qwen "
+            "layout; this model is not supported under disk-layerwise streaming."
+        )
+    stream = StreamingRotation(analyzer, rotation, seed=0)
+    stream.apply_non_block(device)
+    disk_ctx.streaming_rotation = stream
+    if disk_ctx.save_dir is not None and dp.is_main():
+        save_rotated_non_block(model, disk_ctx.save_dir, disk_ctx.loader)
+    logger.info("disk-layerwise: streaming Hadamard rotation enabled (rotate-on-hydrate).")
 
 
 def _restore_inps(disk_ctx, start_layer, inps, fp_inps, local_js) -> None:
@@ -518,6 +550,8 @@ def run_gptq_family(model, config, batches, *, device=None, seqlen=2048, device_
     dev = plan.primary
     if disk_ctx is None:
         _maybe_rotate(model, config, dev, device_map=device_map)
+    else:
+        _setup_streaming_rotation(model, config, dev, disk_ctx)
     analyzer = ModelAnalyzer(model)
     _assert_calibration_supported(analyzer)
     _warn_fused_experts(analyzer)
@@ -697,6 +731,8 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
     dev = plan.primary
     if disk_ctx is None:
         _maybe_rotate(model, config, dev, device_map=device_map)
+    else:
+        _setup_streaming_rotation(model, config, dev, disk_ctx)
     analyzer = ModelAnalyzer(model)
     _warn_fused_experts(analyzer)
     layers = analyzer.get_layers()

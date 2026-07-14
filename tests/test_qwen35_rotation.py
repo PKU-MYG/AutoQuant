@@ -35,14 +35,17 @@ from auto_quant.modeling.analyzer import ModelAnalyzer
 
 
 class RMSNorm(nn.Module):
+    """Qwen3.5 / Gemma-style RMSNorm: ``RMS(x) * (1 + weight)``, weight init 0."""
+
     def __init__(self, d, eps=1e-6):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(d))
+        self.weight = nn.Parameter(torch.zeros(d))
         self.eps = eps
 
     def forward(self, x):
         v = x.float().pow(2).mean(-1, keepdim=True)
-        return (self.weight * (x.float() * torch.rsqrt(v + self.eps))).to(x.dtype)
+        out = x.float() * torch.rsqrt(v + self.eps)
+        return (out * (1.0 + self.weight.float())).to(x.dtype)
 
 
 class LinearAttn(nn.Module):
@@ -199,7 +202,8 @@ class Qwen35Like(nn.Module):
 def _init_nontrivial(m):
     for mod in m.modules():
         if isinstance(mod, RMSNorm):
-            nn.init.normal_(mod.weight, mean=1.0, std=0.15)  # non-unit -> LN fusion matters
+            # Non-zero (1+w) scale so LN fusion is non-trivial under unit_plus semantics.
+            nn.init.normal_(mod.weight, mean=0.0, std=0.15)
     for p in m.parameters():
         if p.dim() >= 2:
             nn.init.normal_(p, std=0.05)
@@ -257,10 +261,47 @@ def test_qwen35_rotation_output_preserving():
     return True
 
 
+def test_qwen35_streaming_rotation_output_preserving():
+    """disk-layerwise path: rotate non-block once, then each block after hydrate."""
+    from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+    from auto_quant.algorithms.transforms.rotation.transform import StreamingRotation
+
+    torch.manual_seed(0)
+    m = Qwen35Like().eval()
+    _init_nontrivial(m)
+    m.config.text_config.layer_types = [
+        "linear_attention", "linear_attention", "linear_attention", "full_attention"
+    ]
+    m.config.text_config.attn_output_gate = True
+
+    ids = torch.randint(0, 32, (2, 6))
+    with torch.no_grad():
+        ref = m(ids)
+
+    a = ModelAnalyzer(m)
+    cfg = RotationConfig(
+        enabled=True, mode="hadamard", online_compensation=True, tie_gating=False
+    )
+    stream = StreamingRotation(a, cfg, seed=0)
+    stream.apply_non_block(torch.device("cpu"))
+    for i, block in enumerate(a.get_layers()):
+        stream.apply_block(block, i, torch.device("cpu"))
+
+    with torch.no_grad():
+        got = m(ids)
+    max_abs = (got - ref).abs().max().item()
+    rel = max_abs / (ref.abs().max().item() + 1e-6)
+    ok = rel < 1e-3
+    print(f"streaming_rotation(qwen3.5): max_abs_diff={max_abs:.3e} rel={rel:.3e} -> {'OK' if ok else 'FAIL'}")
+    assert ok, f"streaming rotation not output-preserving (rel={rel:.3e})"
+    return True
+
+
 def main():
     ok = True
     ok &= test_analyzer_qwen35_layout()
     ok &= test_qwen35_rotation_output_preserving()
+    ok &= test_qwen35_streaming_rotation_output_preserving()
     print("\nQWEN3.5 ROTATION OK" if ok else "\nQWEN3.5 ROTATION FAILED")
     sys.exit(0 if ok else 1)
 

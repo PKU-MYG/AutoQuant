@@ -10,8 +10,26 @@ if TYPE_CHECKING:
 
 
 def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_config: QuantConfig) -> None:
+    """Save a quantized HF model with standard Linear weight keys.
+
+    Unwraps any :class:`OnlineHadamardLinear` wrappers first so checkpoints use
+    ``down_proj.weight`` (not ``down_proj.module.weight``). Reloading for
+    rotated models must call ``wrap_online_hadamard_for_inference``.
+    """
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
+
+    from auto_quant.algorithms.transforms.rotation.transform import (
+        unwrap_online_hadamard_for_export,
+    )
+
+    n_unwrapped = unwrap_online_hadamard_for_export(model)
+    if n_unwrapped:
+        import logging
+
+        logging.getLogger("auto_quant").info(
+            "Unwrapped %d OnlineHadamardLinear modules before export.", n_unwrapped
+        )
 
     if hasattr(model, "save_pretrained"):
         model.save_pretrained(output_path)

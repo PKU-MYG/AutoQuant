@@ -33,7 +33,7 @@ ReQuant reuses phase-1 scales/zero-points and only refines **integer weight code
 | Area | Support |
 | --- | --- |
 | **Algorithms** | RTN, GPTQ, GPTAQ — each optionally `+ ReQuant` |
-| **Rotation** | QuaRot / SpinQuant-style Hadamard (**not** with disk-layerwise yet) |
+| **Rotation** | QuaRot / SpinQuant-style Hadamard; **disk-layerwise uses streaming rotate-on-hydrate** |
 | **MoE** | Qwen3.5 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
 | **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 linear / full attention mix) |
 | **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce) |
@@ -71,7 +71,7 @@ pip install -e ".[eval]"       # lm-eval
 
 `pip install -e .` is required so `torchrun` workers can import `auto_quant` without setting `PYTHONPATH`.
 
-**Dependencies:** PyTorch, Transformers ≥ 4.38, safetensors. For calibration data mirroring, set `GPTQ_PLUS_ROOT` to a local [GPTQ_plus](https://github.com/PKU-MYG/GPTQ_plus) checkout (or use cached Hugging Face datasets).
+**Dependencies:** PyTorch, Transformers ≥ 4.38, safetensors. Calibration loaders are in-tree. Offline mirrors default to ``~/dataset`` (e.g. `/home/mayongge/dataset`); models used by configs live under ``~/models``.
 
 ---
 
@@ -178,15 +178,30 @@ python scripts/eval_int4_model.py \
   --max-batches 16
 ```
 
-GPTQ_plus-style PPL / KL / lm-eval benchmark (optional, requires `GPTQ_PLUS_ROOT`):
+After packing, evaluate with the in-tree eval package:
 
 ```bash
-python scripts/run_gptq_style_benchmark.py \
-  --fp-model /path/to/Qwen3.5-35B-A3B \
+python -m eval \
   --quant-model outputs/qwen35-35b-rtn-rq-norotate \
-  --output-dir outputs/qwen35-35b-rtn-rq-norotate/gptq_bench
+  --dataset-root /home/mayongge/dataset \
+  --eval-mode ppl \
+  --eval-datasets wikitext2 \
+  --max-batches 16 \
+  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
 ```
 
+FP vs quant (PPL + top-20 KL + lm-eval QA):
+
+```bash
+python -m eval \
+  --fp-model /home/mayongge/models/Qwen3.5-35B-A3B \
+  --quant-model outputs/qwen35-35b-rtn-rq-norotate \
+  --dataset-root /home/mayongge/dataset \
+  --eval-mode both \
+  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
+```
+
+See ``eval/README.md`` for details.
 ---
 
 ## Disk-layerwise output layout
@@ -233,7 +248,7 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--disk-layerwise` | off | Stream blocks from disk |
 | `--resume-from` | — | Resume directory (disk-layerwise) |
 | `--eval-ppl` | off | Wikitext-2 PPL subset after quant |
-| `--rotate` | off | Hadamard rotation (incompatible with disk-layerwise) |
+| `--rotate` | off | Hadamard rotation (works with disk-layerwise via streaming) |
 
 \*Not required when `--config` provides `pretrained_model` and `output_dir`.
 
@@ -243,7 +258,8 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | --- | --- | --- |
 | `AUTOQUANT_ACT_KEEP` | `2` | Max activation checkpoints kept per rank |
 | `AUTOQUANT_RANK_LOG_DIR` | `/tmp` | Per-rank log files under torchrun |
-| `GPTQ_PLUS_ROOT` | — | Local mirror for datasets / token cache |
+| `AUTOQUANT_DATA_ROOT` | `~/dataset` | Offline dataset mirrors root (default: `/home/mayongge/dataset` when present) |
+| `AUTOQUANT_CACHE_DIR` | `<data_root>/cache` | Token cache directory |
 
 ---
 
@@ -321,7 +337,7 @@ scripts/
   run_quantization.py
   pack_int4_checkpoint.py
   eval_int4_model.py
-  run_gptq_style_benchmark.py
+eval/                   # PPL / KL / lm-eval QA (python -m eval)
 configs/
 tests/
 ```
@@ -331,27 +347,23 @@ tests/
 ## Tests
 
 ```bash
-# kernel bit-exact equivalence vs reference implementation
-PYTHONPATH=/path/to/GPTQ_plus-main:$PWD python tests/test_kernel_equivalence.py
-
-# end-to-end on a tiny model (all method combos)
-PYTHONPATH=$PWD python tests/test_end_to_end.py
-
-# MoE analyzer
-PYTHONPATH=$PWD python tests/test_moe.py
-
 # hybrid decoder ReQuant
 PYTHONPATH=$PWD python tests/test_hybrid_requant.py
 
-# QuaRot rotation
-PYTHONPATH=$PWD python tests/test_rotation.py
+# QuaRot / Qwen3.5 rotation
+PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
+
+# RMSNorm fuse
+PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 ```
 
 ---
 
 ## Limitations
 
-- Disk-layerwise + rotation: not supported yet
+- SpinQuant trainable rotation is not implemented (Hadamard / QuaRot path only)
+- A16W4 fake-quant for accuracy; int4 pack is a separate export step
+- lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'``
 - SpinQuant training path: optional deps; not wired for disk-layerwise
 - Resume: requires identical DP world size and calibration settings
 - GPTQ / GPTAQ drivers: not supported on hybrid Qwen3.5 decoders (use RTN + ReQuant)

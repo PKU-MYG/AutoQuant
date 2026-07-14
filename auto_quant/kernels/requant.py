@@ -42,7 +42,9 @@ class FPInputsCache:
         self.fp_cache[name].append(x.t())
 
     def _cache_pre(self, _m, inp, name):
-        x = inp[0].detach()
+        # Keep FP activation shards on CPU: unfused MoE has hundreds of linears;
+        # caching them on GPU OOMs 24GB cards during ReQuant.
+        x = inp[0].detach().cpu()
         if x.dim() == 3:
             x = x.reshape(-1, x.shape[-1])
         self.fp_cache[name].append(x.t())

@@ -1,10 +1,12 @@
 # W4A16 GPTQ + phase-2 ReQuant coordinate-descent refinement.
 run_name: w4a16-gptq-requant
 pretrained_model: /path/to/model
+dataset_root: /home/mayongge/dataset
 output_dir: outputs/w4a16-gptq-requant
 backend: standalone
 device_map: "0"
 eval_ppl: true
+eval_seqlen: 2048
 
 quant:
   algorithm: gptq

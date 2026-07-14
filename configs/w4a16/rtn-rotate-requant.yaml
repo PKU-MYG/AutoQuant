@@ -1,10 +1,12 @@
 # W4A16 RTN + QuaRot Hadamard rotation + phase-2 ReQuant.
 run_name: w4a16-rtn-rotate-requant
 pretrained_model: /path/to/model
+dataset_root: /home/mayongge/dataset
 output_dir: outputs/w4a16-rtn-rotate-requant
 backend: standalone
 device_map: "0"
 eval_ppl: true
+eval_seqlen: 2048
 
 quant:
   algorithm: requant                  # RTN phase-1 + ReQuant phase-2 preset

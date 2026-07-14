@@ -1,7 +1,8 @@
 # Qwen3.5-35B-A3B diagnostic: RTN + ReQuant, NO rotation (isolate rotation as the
 # cause of the broken PPL). Small calibration for a fast A/B vs the rotated run.
 run_name: qwen3.5-35b-rtn-requant-norotate
-pretrained_model: /home/mayongge/GPTQ_plus-main/modelzoo/Qwen3/Qwen3.5-35B-A3B
+pretrained_model: /home/mayongge/models/Qwen3.5-35B-A3B
+dataset_root: /home/mayongge/dataset
 output_dir: outputs/qwen35-35b-rtn-rq-norotate
 backend: standalone
 device_map: "0,1,2,3,4,5,6,7"
@@ -9,8 +10,8 @@ device_map: "0,1,2,3,4,5,6,7"
 # ~63 GB); each quantized block is saved to layers/layer_XXXX.pt immediately
 # and the final HF checkpoint is assembled from those at the end.
 disk_layerwise: true
-gptq_plus_root: /home/mayongge/GPTQ_plus-main
 eval_ppl: true
+eval_seqlen: 2048
 
 quant:
   algorithm: requant
@@ -24,5 +25,6 @@ quant:
     enabled: false
 
 calibration:
+  dataset: neuralmagic
   nsamples: 256
   seqlen: 1024

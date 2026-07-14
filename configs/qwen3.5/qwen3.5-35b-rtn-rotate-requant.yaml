@@ -1,12 +1,18 @@
-# Qwen3.5-35B-A3B (hybrid linear/full-attention MoE) on 8 GPUs:
-# RTN + QuaRot Hadamard rotation + phase-2 ReQuant, block-wise multi-GPU offload.
+# Qwen3.5-35B-A3B: RTN + ReQuant + QuaRot Hadamard rotation.
+# disk-layerwise + streaming rotate-on-hydrate (same launch style as norotate).
+#
+#   cd /home/mayongge/AutoQuant-MoE && conda activate gptq
+#   export AUTOQUANT_ACT_KEEP=50
+#   bash scripts/run_qwen35_rotate.sh
 run_name: qwen3.5-35b-rtn-rotate-requant
-pretrained_model: /home/mayongge/GPTQ_plus-main/modelzoo/Qwen3/Qwen3.5-35B-A3B
+pretrained_model: /home/mayongge/models/Qwen3.5-35B-A3B
+dataset_root: /home/mayongge/dataset
 output_dir: outputs/qwen35-35b-rtn-rot-rq
 backend: standalone
-device_map: "0,1,2,3,4,5,6,7"         # blocks spread round-robin across 8 GPUs
-gptq_plus_root: /home/mayongge/GPTQ_plus-main
+device_map: "0,1,2,3,4,5,6,7"
+disk_layerwise: true
 eval_ppl: true
+eval_seqlen: 2048
 
 quant:
   algorithm: requant
@@ -22,5 +28,6 @@ quant:
     online_compensation: true
 
 calibration:
-  nsamples: 128
-  seqlen: 2048
+  dataset: neuralmagic
+  nsamples: 256
+  seqlen: 1024

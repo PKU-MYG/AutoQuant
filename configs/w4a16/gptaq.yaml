@@ -1,10 +1,12 @@
 # W4A16 GPTAQ (GPTQ + phase-1 dXXT activation correction).
 run_name: w4a16-gptaq
 pretrained_model: /path/to/model
+dataset_root: /home/mayongge/dataset
 output_dir: outputs/w4a16-gptaq
 backend: standalone
 device_map: "0"
 eval_ppl: true
+eval_seqlen: 2048
 
 quant:
   algorithm: gptaq

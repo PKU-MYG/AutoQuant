@@ -63,7 +63,7 @@ def main() -> None:
     parser.add_argument("--device-map", default="auto")
     parser.add_argument("--ppl", action="store_true", help="Run wikitext-2 PPL")
     parser.add_argument("--ppl-max-batches", type=int, default=16)
-    parser.add_argument("--gptq-plus-root", default=None)
+    parser.add_argument("--dataset-root", default=None)
     parser.add_argument("--lm-eval", action="store_true", help="Run lm-eval harness")
     parser.add_argument("--tasks", default="arc_easy,hellaswag,winogrande")
     parser.add_argument("--limit", type=float, default=50.0)
@@ -98,7 +98,7 @@ def main() -> None:
             tokenizer,
             device,
             max_batches=args.ppl_max_batches,
-            gptq_plus_root=args.gptq_plus_root,
+            dataset_root=args.dataset_root,
         )
         summary["wikitext2_ppl"] = ppl
         print(f"wikitext-2 PPL (subset): {ppl:.4f}")

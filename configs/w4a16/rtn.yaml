@@ -2,10 +2,12 @@
 # Load with: python scripts/run_quantization.py --config configs/w4a16/rtn.yaml
 run_name: w4a16-rtn
 pretrained_model: /path/to/model      # override on the CLI or here
+dataset_root: /home/mayongge/dataset
 output_dir: outputs/w4a16-rtn
 backend: standalone
 device_map: "0"
 eval_ppl: true
+eval_seqlen: 2048
 
 quant:
   algorithm: rtn

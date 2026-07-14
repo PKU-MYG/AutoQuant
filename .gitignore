@@ -53,6 +53,7 @@ Thumbs.db
 # Run outputs (quantized models, layer checkpoints, activations)
 outputs/
 !outputs/.gitkeep
+eval_results/
 
 # Logs
 *.log
@@ -65,6 +66,8 @@ cache/
 
 # Hugging Face / datasets (local mirrors under the repo)
 .cache/
+datasets/*
+!datasets/README.md
 
 # Large model artifacts (do not commit weights)
 *.safetensors
