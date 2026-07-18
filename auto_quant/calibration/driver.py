@@ -428,13 +428,24 @@ def _run_block(layer, hidden, extra_args, kwargs, dev):
     return layer(hidden.unsqueeze(0).to(dev), *extra_args, **kwargs)[0]
 
 
-def _make_quantizer(config):
+def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
+    """Build a per-channel :class:`WeightQuantizer` from ``config``.
+
+    Args:
+        config: Quantization config (``bits``, ``sym``, ``w_clip``, …).
+        weight_groupsize: Group size for group-wise scale search; ``-1`` means
+            per-channel (same as ``QuantConfig.group_size <= 0``).
+
+    Returns:
+        A configured but not-yet-fitted quantizer (call ``find_params`` next).
+    """
     q = WeightQuantizer()
     q.configure(
         config.bits,
         perchannel=True,
         sym=config.sym,
-        mse=getattr(config, "mse", False),
+        w_clip=bool(getattr(config, "w_clip", True)),
+        weight_groupsize=weight_groupsize,
     )
     return q
 
@@ -845,22 +856,18 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
                 if not _skip(name, config)
             }
 
+        # Phase-1 RTN: fit scale/zero (optional w_clip grid), then overwrite
+        # weights with fake-quant. Phase-2 ReQuant (below) only moves integer
+        # codes and keeps these scales fixed.
         layer_dtype = next(iter(layer.parameters())).dtype
         for name, mod in full.items():
             if _skip(name, config):
                 continue
-            quantizer = WeightQuantizer()
-            quantizer.configure(
-                config.bits,
-                perchannel=True,
-                sym=config.sym,
-                mse=getattr(config, "mse", False),
-                weight_groupsize=gs,
-            )
-            W = mod.weight.data
-            quantizer.find_params(W)
-            q, _, _ = quantizer.fake_quantize(W)
-            mod.weight.data = q.to(layer_dtype)
+            quantizer = _make_quantizer(config, weight_groupsize=gs)
+            weight = mod.weight.data
+            quantizer.find_params(weight)
+            q_weight, _, _ = quantizer.fake_quantize(weight)
+            mod.weight.data = q_weight.to(layer_dtype)
             quantizers[f"model.layers.{i}.{name}"] = quantizer.cpu()
 
         if use_requant:

@@ -16,7 +16,7 @@ quant:
   group_size: -1
   sym: true
   act_order: true
-  mse: true
+  w_clip: true
   use_requant: true
   requant:
     num_sweeps: 4

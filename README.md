@@ -19,7 +19,7 @@ PTQ in AutoQuant is a **two-stage** pipeline when ReQuant is enabled:
 
 | Stage | What happens | Scale | Weights |
 | --- | --- | --- | --- |
-| **Phase-1** (RTN / GPTQ / GPTAQ / AWQ) | Per-channel quant params + initial fake-quant | MSE clip grid search when `--w-clip` (default on; [QuaRot](https://arxiv.org/abs/2404.00456)-style) | RTN: round-to-nearest; GPTQ-family: greedy column-wise |
+| **Phase-1** (RTN / GPTQ / GPTAQ) | Per-channel quant params + initial fake-quant | Weight-clip grid search when `--w-clip` / `quant.w_clip` (default on; [QuaRot](https://arxiv.org/abs/2404.00456)-style) | RTN: round-to-nearest; GPTQ-family: greedy column-wise |
 | **Phase-2** (**ReQuant**, optional) | Coordinate descent on the **fixed** int grid | **Fixed** from phase-1 | Search integer codes `W_int` with Hessian (+ optional `dXXT`) |
 
 ReQuant reuses phase-1 scales/zero-points and only refines **integer weight codes** — it does not re-search scale. See the ReQuant repository for the full objective and acceptance rule.
@@ -239,7 +239,7 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--config` | — | YAML preset under `configs/` |
 | `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
 | `--requant` | off | Enable ReQuant phase-2 |
-| `--w-clip` / `--no-w-clip` | on | MSE clip grid search for scale (phase-1) |
+| `--w-clip` / `--no-w-clip` | on | Weight-clip grid search for scale (phase-1; YAML: `quant.w_clip`) |
 | `--bits` | 4 | Weight bit width |
 | `--group-size` | `-1` | `-1` = per-output-channel; `128` = group-wise |
 | `--n-samples` | 128 | Calibration windows (wikitext-2) |

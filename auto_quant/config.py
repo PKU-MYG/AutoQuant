@@ -11,7 +11,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
-from typing import Any, Iterable, Optional, Type, TypeVar
+from typing import Any, ClassVar, Iterable, Optional, Type, TypeVar
 
 from auto_quant.exceptions import AutoQuantConfigurationError
 
@@ -42,31 +42,89 @@ class Algorithm(StrEnum):
     """Weight-quantization algorithm selector."""
 
     rtn = "rtn"
+    """Round-to-nearest (phase-1)."""
+
     gptq = "gptq"
+    """GPTQ column-wise error feedback (phase-1)."""
+
     gptaq = "gptaq"
+    """GPTAQ activation-aware GPTQ variant (phase-1)."""
+
     requant = "requant"
+    """RTN+ReQuant selector; the CLI normalizes this to ``rtn`` + ``use_requant``."""
 
 
 class BaseConfig:
     """Mixin adding construction/serialization helpers to dataclass configs."""
 
+    # Inherited by subclasses. An alias is applied only when the *target* field
+    # exists on that subclass, so unused remaps are ignored rather than accepted.
+    _FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "gptq_plus_root": "dataset_root",
+        "gptq_plus_tie_gating": "tie_gating",
+    }
+
     @classmethod
     def new(cls: Type[C], **overrides: Any) -> C:
-        """Build a config from defaults, applying ``overrides`` (nested-aware)."""
+        """
+        Build a config from defaults, applying ``overrides``.
+
+        Nested dataclass fields accept a ``dict`` of sub-field overrides (merged
+        recursively). Unknown keys raise unless remapped by ``_FIELD_ALIASES``.
+
+        Args:
+            **overrides: Field names and values to apply on top of defaults.
+
+        Returns:
+            A new config instance with defaults and ``overrides`` applied.
+
+        Raises:
+            AutoQuantConfigurationError: If an override key is not a valid field
+                (and has no applicable alias).
+        """
         return cls()._merge(overrides)  # type: ignore[call-arg]
 
     def update_with(self: C, **overrides: Any) -> C:
-        """Return a copy with ``overrides`` applied, leaving ``self`` untouched."""
+        """
+        Return a copy with ``overrides`` applied, leaving ``self`` untouched.
+
+        Args:
+            **overrides: Field names and values to apply on the copy.
+
+        Returns:
+            A deep-copied config with ``overrides`` merged in.
+
+        Raises:
+            AutoQuantConfigurationError: If an override key is not a valid field
+                (and has no applicable alias).
+        """
         return self._merge(overrides)
 
     def asdict(self, exclude: Optional[Iterable[str]] = None) -> dict[str, Any]:
+        """
+        Convert this config to a plain ``dict`` suitable for YAML / JSON.
+
+        :class:`Enum` values are serialized to their ``.value``. Nested
+        dataclasses are converted recursively.
+
+        Args:
+            exclude: Optional field names to omit from the result.
+
+        Returns:
+            A deep ``dict`` representation of this config.
+        """
         out = asdict(self, dict_factory=_dict_factory)  # type: ignore[call-overload]
         for name in exclude or ():
             out.pop(name, None)
         return out
 
     def save(self, path: str) -> None:
-        """Serialize to a YAML file."""
+        """
+        Serialize this config to a YAML file.
+
+        Args:
+            path: Destination file path. Overwrites if it already exists.
+        """
         import yaml
 
         with open(path, "w") as f:
@@ -74,20 +132,45 @@ class BaseConfig:
 
     @classmethod
     def load(cls: Type[C], path: str, overrides: Optional[dict[str, Any]] = None) -> C:
-        """Load from a YAML file, then apply optional ``overrides``."""
+        """
+        Load a config from a YAML file, then apply optional ``overrides``.
+
+        Args:
+            path: Path to a YAML file whose top-level mapping matches this schema.
+            overrides: Extra field overrides applied after the file contents.
+                Defaults to no extra overrides.
+
+        Returns:
+            A config instance built from the file (and ``overrides``, if any).
+
+        Raises:
+            AutoQuantConfigurationError: If the file or ``overrides`` contain an
+                unknown field (with no applicable alias).
+        """
         import yaml
 
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
         return cls.new(**raw)._merge(overrides or {})
 
-    #: Accepted legacy YAML/CLI keys remapped onto current field names.
-    _FIELD_ALIASES: dict[str, str] = {
-        "gptq_plus_root": "dataset_root",
-        "gptq_plus_tie_gating": "tie_gating",
-    }
-
     def _merge(self: C, overrides: dict[str, Any]) -> C:
+        """
+        Deep-copy ``self`` and apply ``overrides``, including nested dataclasses.
+
+        Legacy keys listed in ``_FIELD_ALIASES`` are rewritten when the alias
+        target exists on this class and was not also supplied explicitly. Nested
+        :class:`BaseConfig` values are merged via ``_merge``; other dataclasses
+        are reconstructed from ``{**asdict(current), **value}``.
+
+        Args:
+            overrides: Mapping of field name (or legacy alias) to new value.
+
+        Returns:
+            A new config instance; ``self`` is never mutated.
+
+        Raises:
+            AutoQuantConfigurationError: If a key is unknown and cannot be aliased.
+        """
         result = deepcopy(self)
         valid = {f.name for f in fields(result)}  # type: ignore[arg-type]
         for key, value in overrides.items():
@@ -110,11 +193,12 @@ class BaseConfig:
         return result
 
 
-def _dict_factory(items):
+def _dict_factory(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
+    """``dataclasses.asdict`` factory that flattens enums to their values."""
     return {k: (v.value if isinstance(v, Enum) else v) for k, v in items}
 
 
-def _default_rotation():
+def _default_rotation() -> Any:
     # Lazy import breaks the config <- rotation.config <- config cycle.
     from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 
@@ -148,6 +232,11 @@ class ReQuantHParams(BaseConfig):
 class QuantConfig(BaseConfig):
     """Top-level weight-quantization configuration."""
 
+    # Replaces BaseConfig._FIELD_ALIASES (not merged). Legacy YAML/CLI ``mse`` → ``w_clip``.
+    _FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "mse": "w_clip",
+    }
+
     bits: int = 4
     """Weight bit-width."""
 
@@ -169,8 +258,13 @@ class QuantConfig(BaseConfig):
     layer_config: dict[str, dict[str, Any]] = field(default_factory=dict)
     """Optional per-layer overrides keyed by module name."""
 
-    mse: bool = False
-    """Use MSE-optimal clipping when searching quantization params."""
+    w_clip: bool = True
+    """Enable weight-clip scale search (CLI ``--w-clip``, YAML ``quant.w_clip``).
+
+    When True, phase-1 shrinks per-channel ``xmin``/``xmax`` on a grid and
+    keeps the reconstruction-error–optimal scale/zero. Legacy YAML key ``mse``
+    remaps here. Default matches the CLI (enabled when omitted).
+    """
 
     block_size: int = 128
     """GPTQ error-feedback column block size."""
@@ -208,10 +302,13 @@ class CalibrationConfig(BaseConfig):
     """Calibration forward batch size."""
 
     dataset: str = "neuralmagic"
-    """Calibration corpus. Default ``neuralmagic`` =
+    """Calibration corpus name.
+
+    Default ``neuralmagic`` maps to
     ``neuralmagic/LLM_compression_calibration`` (Open-Platypus). Also supports
-    ``wikitext2`` / ``ultrachat_2k`` / ``numinamath``. Prefer a local
-    ``dataset_root`` mirror or HF hub."""
+    ``wikitext2``, ``ultrachat_2k``, and ``numinamath``. Prefer a local
+    ``dataset_root`` mirror or the Hugging Face hub.
+    """
 
     collect_moe_routing: bool = True
     """Record MoE router assignments during calibration."""
@@ -224,8 +321,8 @@ class CalibrationConfig(BaseConfig):
 class ExperimentConfig(BaseConfig):
     """A full, reproducible quantization run.
 
-    Top-level config nesting the quantization and calibration configs plus run
-    metadata, so a single YAML under ``configs/`` fully describes a run.
+    Nests quantization and calibration configs plus run metadata so a single
+    YAML under ``configs/`` fully describes a run.
     ``scripts/run_quantization.py`` loads it with ``--config`` and writes the
     resolved config back to ``{output_dir}/config.yaml``.
     """
@@ -234,12 +331,14 @@ class ExperimentConfig(BaseConfig):
     """Human-readable name for the run (used in logs / output naming)."""
 
     pretrained_model: str = ""
-    """Path to the unquantized HF model directory (e.g. ``/home/mayongge/models/...``)."""
+    """Path to the unquantized Hugging Face model directory."""
 
     dataset_root: str | None = None
-    """Offline dataset mirrors root (e.g. ``/home/mayongge/dataset``). Must contain
-    ``LLM_compression_calibration``, ``wikitext``, etc. Overrides
-    ``AUTOQUANT_DATA_ROOT`` when set."""
+    """Offline dataset mirrors root (e.g. ``~/dataset``).
+
+    Must contain mirrors such as ``LLM_compression_calibration`` and
+    ``wikitext``. Overrides ``AUTOQUANT_DATA_ROOT`` when set.
+    """
 
     output_dir: str = ""
     """Where the quantized model and run summary are written."""
@@ -254,12 +353,15 @@ class ExperimentConfig(BaseConfig):
     """[standalone] single device override, e.g. ``cuda:0``."""
 
     disk_layerwise: bool = False
-    """Stream blocks from disk: the model is a meta skeleton, each block is
-    hydrated from the source safetensors right before quantization, saved to an
-    incremental per-layer checkpoint right after, and released. The final HF
-    checkpoint is assembled from the incremental checkpoints (CPU stays at a
-    few GB regardless of model size). Compatible with Hadamard rotation via
-    streaming rotate-on-hydrate."""
+    """Stream blocks from disk to keep host RAM bounded.
+
+    The model is a meta skeleton; each block is hydrated from the source
+    safetensors right before quantization, saved to an incremental per-layer
+    checkpoint right after, and released. The final HF checkpoint is assembled
+    from those incremental checkpoints (CPU stays at a few GB regardless of
+    model size). Compatible with Hadamard rotation via streaming
+    rotate-on-hydrate.
+    """
 
     seed: int = 0
     """Random seed for Hadamard sampling / calibration shuffling."""

@@ -17,6 +17,7 @@ quant:
   algorithm: requant
   bits: 4
   group_size: -1
+  w_clip: true       # weight clip scale search (--w-clip)
   use_requant: true
   requant:
     num_sweeps: 2
