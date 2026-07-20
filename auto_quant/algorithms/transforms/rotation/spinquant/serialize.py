@@ -621,32 +621,34 @@ def _has_spinquant_buffers(module: nn.Module) -> bool:
 def _get_online_r1_target_names(model: nn.Module) -> set:
     """Get full qualified names of modules that should have online R1 rotation.
 
-    These are: q_proj, k_proj, v_proj, gate_proj, up_proj
-    (the modules whose input channels were rotated during preprocessing).
+    Dense/MoE residual readers: attn q/k/v (+ linear-attn in_proj_*), every
+    MLP/expert input linear (gate/up, Mixtral w1/w3, Linear routers).
     """
-    targets = set()
-    r1_proj_names = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")
+    from auto_quant.modeling.analyzer import ModelAnalyzer
 
-    for name, module in model.named_modules():
-        # Match by suffix (handles both attn.q_proj and self_attn.q_proj patterns)
-        parts = name.split(".")
-        if parts and parts[-1] in r1_proj_names:
-            targets.add(name)
-
-    return targets
+    analyzer = ModelAnalyzer(model)
+    id_targets = set()
+    for block in analyzer.get_layers():
+        for mod in analyzer.get_attn_readers(block):
+            id_targets.add(id(mod))
+        for mod in analyzer._mlp_input_linears(block):
+            id_targets.add(id(mod))
+    return {name for name, mod in model.named_modules() if id(mod) in id_targets}
 
 
 def _get_r4_target_names(model: nn.Module) -> set:
     """Get full qualified names of modules that should have R4 rotation.
 
-    R4 is applied to the input of down_proj.
+    R4 is applied to the input of every down projection (``down_proj`` / ``w2``).
     """
-    targets = set()
-    for name, module in model.named_modules():
-        parts = name.split(".")
-        if parts and parts[-1] == "down_proj":
-            targets.add(name)
-    return targets
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+
+    analyzer = ModelAnalyzer(model)
+    id_targets = set()
+    for block in analyzer.get_layers():
+        for down in analyzer.get_down_projs(block):
+            id_targets.add(id(down))
+    return {name for name, mod in model.named_modules() if id(mod) in id_targets}
 
 
 def _get_stored_rotation(model: nn.Module, param_name: str) -> Optional[torch.Tensor]:

@@ -27,7 +27,7 @@ def main() -> None:
     #   RTNConfig(bits=4, use_requant=True)     -> RTN + ReQuant
     config = GPTAQConfig(bits=4, sym=True, use_requant=True, alpha=0.25)
     # Add QuaRot/SpinQuant-style Hadamard rotation (ROTATE=1 in the ablation script):
-    #   config.rotation = RotationConfig(enabled=True, mode="hadamard")
+    #   config.rotation = RotationConfig(enabled=True, mode="quarot")
 
     quant = AutoQuant(
         model,

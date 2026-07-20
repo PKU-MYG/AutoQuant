@@ -73,26 +73,33 @@ class TrainableR1Linear(nn.Module):
 
 
 def _iter_r1_targets(model: nn.Module):
-    """Yield ``(parent, attr_name, linear)`` for online-R1 target projections."""
+    """Yield ``(parent, attr_name, linear)`` for online-R1 target projections.
+
+    Dense: q/k/v + gate/up.  MoE: same plus Linear routers, every expert's
+    gate/up (or Mixtral ``w1``/``w3``), and shared-expert inputs.  Bare
+    Parameter routers are fused offline after training (not wrapped).
+    """
     from auto_quant.modeling.analyzer import ModelAnalyzer
 
     analyzer = ModelAnalyzer(model)
+    targets: list[nn.Linear] = []
     for block in analyzer.get_layers():
-        _, attn = analyzer.get_attn_module(block)
-        if attn is not None:
-            for name in ("q_proj", "k_proj", "v_proj"):
-                mod = getattr(attn, name, None)
-                if isinstance(mod, nn.Linear):
-                    yield attn, name, mod
-        mlp = getattr(block, "mlp", None) or getattr(block, "block_sparse_moe", None)
-        if mlp is None:
+        targets.extend(analyzer.get_attn_readers(block))
+        targets.extend(analyzer._mlp_input_linears(block))
+
+    id_to_name = {id(mod): name for name, mod in model.named_modules()}
+    for linear in targets:
+        if not isinstance(linear, nn.Linear):
             continue
-        # Dense gate/up; MoE: wrap each expert + shared.
-        for parent_name, parent in mlp.named_modules():
-            for name in ("gate_proj", "up_proj"):
-                mod = getattr(parent, name, None)
-                if isinstance(mod, nn.Linear):
-                    yield parent, name, mod
+        full_name = id_to_name.get(id(linear))
+        if not full_name:
+            continue
+        if "." in full_name:
+            parent_path, attr = full_name.rsplit(".", 1)
+            parent = model.get_submodule(parent_path)
+        else:
+            parent, attr = model, full_name
+        yield parent, attr, linear
 
 
 def install_trainable_r1_wrappers(model: nn.Module, R1: nn.Parameter) -> int:

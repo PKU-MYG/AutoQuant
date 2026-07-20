@@ -30,9 +30,10 @@ class GPTQ:
     def add_batch(self, inp, out):
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
-        tmp = inp.shape[0]
-        if len(inp.shape) == 3:
-            inp = inp.reshape((-1, inp.shape[-1]))
+        # Normalize by tokens so batched and one-window-at-a-time collection
+        # produce the same Hessian, including uneven final batches.
+        tmp = inp.shape[0] * inp.shape[1]
+        inp = inp.reshape((-1, inp.shape[-1]))
         inp = inp.t()
         hdev = self.H.device
         self.H *= self.nsamples / (self.nsamples + tmp)

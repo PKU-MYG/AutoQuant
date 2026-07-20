@@ -142,7 +142,7 @@ def parse_expert_id(name: str) -> Optional[int]:
 
 
 def owner_for_linear(name: str, world_size: int) -> int:
-    """Rank that owns RTN/ReQuant solve for ``name``.
+    """Rank that owns the quantization solve for ``name``.
 
     Routed ``experts.{e}`` → ``e % world_size``; everything else → rank 0.
     """
@@ -197,7 +197,12 @@ def broadcast_tensor_(
     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
         return tensor
 
-    work = _comm_device(device)
+    backend = dist.get_backend(group)
+    work = (
+        _comm_device(device)
+        if backend == "nccl"
+        else torch.device("cpu")
+    )
     orig_device = tensor.device
     buf = tensor if tensor.device == work else tensor.to(work)
     # Ensure contiguous for NCCL.
@@ -318,22 +323,45 @@ def merge_hessian_(
     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
         return float(n_local)
 
-    n_buf = torch.tensor([float(n_local)], device=device, dtype=torch.float64)
-    H.mul_(float(n_local))
+    backend = dist.get_backend(group)
+    reduce_device = _comm_device(device) if backend == "nccl" else H.device
+    H_work = H if H.device == reduce_device else H.to(reduce_device)
+    dXXT_work = None
     if dXXT is not None:
-        dXXT.mul_(float(n_local))
+        dXXT_work = (
+            dXXT if dXXT.device == reduce_device else dXXT.to(reduce_device)
+        )
+
+    n_buf = torch.tensor(
+        [float(n_local)], device=reduce_device, dtype=torch.float64
+    )
+    H_work.mul_(float(n_local))
+    if dXXT_work is not None:
+        dXXT_work.mul_(float(n_local))
     dist.all_reduce(n_buf, op=dist.ReduceOp.SUM, group=group)
-    dist.all_reduce(H, op=dist.ReduceOp.SUM, group=group)
-    if dXXT is not None:
-        dist.all_reduce(dXXT, op=dist.ReduceOp.SUM, group=group)
+    dist.all_reduce(H_work, op=dist.ReduceOp.SUM, group=group)
+    if dXXT_work is not None:
+        dist.all_reduce(dXXT_work, op=dist.ReduceOp.SUM, group=group)
     n_total = float(n_buf.item())
     # A routed MoE expert can receive zero tokens across all ranks; leave H at the
     # summed value (all-zero) so downstream dead-column handling makes it a no-op,
     # matching the single-GPU path instead of raising.
     if n_total > 0:
-        H.div_(n_total)
-        if dXXT is not None:
-            dXXT.div_(n_total)
+        H_work.div_(n_total)
+        if dXXT_work is not None:
+            dXXT_work.div_(n_total)
+
+    if H_work.data_ptr() != H.data_ptr() or H_work.device != H.device:
+        H.copy_(H_work.to(H.device))
+    if (
+        dXXT is not None
+        and dXXT_work is not None
+        and (
+            dXXT_work.data_ptr() != dXXT.data_ptr()
+            or dXXT_work.device != dXXT.device
+        )
+    ):
+        dXXT.copy_(dXXT_work.to(dXXT.device))
     return n_total
 
 

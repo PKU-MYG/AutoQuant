@@ -49,15 +49,19 @@ def build_calibration_batches(
     samples: Sequence,
     *,
     seqlen: int,
+    batch_size: int = 1,
     device: str | torch.device = "cpu",
 ) -> list[torch.Tensor]:
-    """Normalize calibration ``samples`` into a list of ``[1, seqlen]`` LongTensors.
+    """Normalize samples and group windows into ``[batch, seqlen]`` tensors.
 
     Accepts:
       * a list of 1-D / 2-D LongTensors of token ids
       * a list of python lists of token ids
     """
-    batches: list[torch.Tensor] = []
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+
+    windows: list[torch.Tensor] = []
     for sample in samples:
         if not torch.is_tensor(sample):
             sample = torch.tensor(sample, dtype=torch.long)
@@ -66,8 +70,12 @@ def build_calibration_batches(
             sample = sample.unsqueeze(0)
         if sample.shape[-1] > seqlen:
             sample = sample[..., :seqlen]
-        batches.append(sample.to(device))
-    return batches
+        windows.extend(row.unsqueeze(0) for row in sample)
+
+    return [
+        torch.cat(windows[start : start + batch_size], dim=0).to(device)
+        for start in range(0, len(windows), batch_size)
+    ]
 
 
 def _repo_root() -> Path:

@@ -21,9 +21,11 @@ verifies the new ``_capture_per_type_kwargs`` / ``_BlockContext`` path:
 
 Runs on CPU; no download.
 """
+import copy
 import os
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -36,9 +38,12 @@ from auto_quant.calibration.driver import (
     _BlockContext,
     _block_layer_types,
     _capture_per_type_kwargs,
+    _fp_cache_names,
     _hybrid_reason,
+    run_gptq_family,
     run_rtn,
 )
+from auto_quant.kernels.requant import FPInputsCache
 
 
 class RMSNorm(nn.Module):
@@ -303,6 +308,68 @@ def test_per_block_kwargs_reconstruct_true_forward():
     return True
 
 
+def test_fp_cache_skips_routed_experts():
+    """Routed expert inputs are unused by dXXT and must not be cached."""
+    routed_name = "mlp.experts.0.gate_proj"
+    shared_name = "mlp.shared_expert.gate_proj"
+    sequential = [[routed_name], [shared_name]]
+    modules = {
+        routed_name: nn.Linear(4, 3, bias=False),
+        shared_name: nn.Linear(4, 3, bias=False),
+    }
+    cache = FPInputsCache(
+        sequential,
+        device="cpu",
+        names=_fp_cache_names(sequential),
+    )
+    cache.add_hook(modules)
+    assert len(cache.handles) == 1
+
+    x = torch.randn(2, 4)
+    modules[routed_name](x)
+    modules[shared_name](x)
+    cache.clear_hook()
+
+    assert routed_name not in cache.fp_cache
+    assert len(cache.fp_cache[shared_name]) == 1
+    assert torch.equal(cache.fp_cache[shared_name][0], x.t())
+
+
+def test_filtered_fp_cache_preserves_requant_weights():
+    """Skipping unused routed caches must not change quantized weights."""
+    from auto_quant import RTNConfig
+    from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+    from auto_quant.config import ReQuantHParams
+
+    T = 4
+    filtered_model = _build(T=T, n_layers=1, seed=11)
+    legacy_model = copy.deepcopy(filtered_model)
+    generator = torch.Generator().manual_seed(13)
+    batches = [
+        torch.randint(0, 32, (1, T), generator=generator)
+        for _ in range(2)
+    ]
+    cfg = RTNConfig(
+        bits=4,
+        sym=True,
+        group_size=-1,
+        use_requant=True,
+        requant=ReQuantHParams(num_sweeps=1, num_candidates=1),
+        rotation=RotationConfig(enabled=False),
+    )
+
+    run_rtn(filtered_model, cfg, batches, device="cpu", seqlen=T)
+    with patch(
+        "auto_quant.calibration.driver._fp_cache_names",
+        side_effect=lambda groups: [name for group in groups for name in group],
+    ):
+        run_rtn(legacy_model, cfg, batches, device="cpu", seqlen=T)
+
+    for name, filtered_param in filtered_model.named_parameters():
+        legacy_param = dict(legacy_model.named_parameters())[name]
+        assert torch.equal(filtered_param, legacy_param), name
+
+
 def test_rtn_rotate_requant_runs_on_hybrid():
     """End-to-end: rtn + rotate + requant completes on a hybrid decoder and quantizes."""
     from auto_quant import RTNConfig
@@ -314,11 +381,11 @@ def test_rtn_rotate_requant_runs_on_hybrid():
     before = {n: p.detach().clone() for n, p in m.named_parameters()
               if "layers" in n and "experts.0.gate_proj" in n}
 
-    batches = [torch.randint(0, 32, (1, T)) for _ in range(4)]
+    batches = [torch.randint(0, 32, (2, T)) for _ in range(2)]
     cfg = RTNConfig(
         bits=4, sym=True, group_size=-1,
         use_requant=True, requant=ReQuantHParams(num_sweeps=2, num_candidates=2),
-        rotation=RotationConfig(enabled=True, mode="hadamard", online_compensation=True),
+        rotation=RotationConfig(enabled=True, mode="quarot", online_compensation=True),
     )
     quantizers = run_rtn(m, cfg, batches, device="cpu", seqlen=T)
     assert quantizers, "no quantizers produced"
@@ -329,10 +396,75 @@ def test_rtn_rotate_requant_runs_on_hybrid():
     return True
 
 
+def test_gptq_family_runs_on_hybrid():
+    """GPTQ/GPTAQ must use the correct forward kwargs for each block type."""
+    from auto_quant import GPTAQConfig, GPTQConfig
+    from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+
+    T = 4
+    batches = [torch.randint(0, 32, (2, T))]
+    for config_cls in (GPTQConfig, GPTAQConfig):
+        reference_model = _build(T=T, n_layers=4, seed=17)
+        expert_parallel_model = copy.deepcopy(reference_model)
+        before = (
+            reference_model.model.language_model.layers[3]
+            .self_attn.q_proj.weight.clone()
+        )
+        config = config_cls(
+            bits=4,
+            sym=True,
+            group_size=-1,
+            act_order=False,
+            clip_scale_search=False,
+            rotation=RotationConfig(enabled=False),
+        )
+
+        reference_quantizers = run_gptq_family(
+            reference_model,
+            config,
+            batches,
+            device="cpu",
+            seqlen=T,
+        )
+        expert_parallel_quantizers = run_gptq_family(
+            expert_parallel_model,
+            config,
+            batches,
+            device="cpu",
+            seqlen=T,
+            expert_parallel_solve="true",
+        )
+
+        assert reference_quantizers, f"{config.algorithm} produced no quantizers"
+        after = (
+            reference_model.model.language_model.layers[3]
+            .self_attn.q_proj.weight
+        )
+        assert not torch.equal(before, after), (
+            f"{config.algorithm} did not quantize the full-attention block"
+        )
+        for name, reference_param in reference_model.named_parameters():
+            parallel_param = dict(expert_parallel_model.named_parameters())[name]
+            assert torch.equal(reference_param, parallel_param), (
+                config.algorithm,
+                name,
+            )
+        assert set(reference_quantizers) == set(expert_parallel_quantizers)
+        for key, reference_quantizer in reference_quantizers.items():
+            parallel_quantizer = expert_parallel_quantizers[key]
+            assert torch.equal(reference_quantizer.scale, parallel_quantizer.scale)
+            assert torch.equal(reference_quantizer.zero, parallel_quantizer.zero)
+    print("hybrid GPTQ/GPTAQ: per-layer-type kwargs -> OK")
+    return True
+
+
 def main():
     ok = True
     ok &= test_per_block_kwargs_reconstruct_true_forward()
+    test_fp_cache_skips_routed_experts()
+    test_filtered_fp_cache_preserves_requant_weights()
     ok &= test_rtn_rotate_requant_runs_on_hybrid()
+    ok &= test_gptq_family_runs_on_hybrid()
     print("\nHYBRID REQUANT OK" if ok else "\nHYBRID REQUANT FAILED")
     sys.exit(0 if ok else 1)
 

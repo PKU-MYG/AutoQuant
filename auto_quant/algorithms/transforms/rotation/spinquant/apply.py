@@ -132,8 +132,18 @@ class SpinQuantRotation(BaseRotation, SerializerMixin):
             )
 
             short_name = layer_name.split(".")[-1]
-            r1_proj_names = ("q_proj", "k_proj", "v_proj", "gate_proj", "up_proj")
-            r4_proj_names = ("down_proj",)
+            # Dense + Mixtral leaf names; MoE experts use the same gate/up/down.
+            r1_proj_names = (
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "gate_proj",
+                "up_proj",
+                "w1",
+                "w3",
+                "gate",
+            )
+            r4_proj_names = ("down_proj", "w2")
 
             if config.r1 and config.online_r1_rotation and short_name in r1_proj_names:
                 hidden_size = _get_hidden_size(model)

@@ -58,16 +58,26 @@ class AutoQuant:
 
         seqlen = self.calibration_config.seqlen
         if self.calib_data is not None:
-            return build_calibration_batches(self.calib_data, seqlen=seqlen)
+            return build_calibration_batches(
+                self.calib_data,
+                seqlen=seqlen,
+                batch_size=self.calibration_config.batch_size,
+            )
         if self.tokenizer is not None:
             model_name = getattr(getattr(self.model, "config", None), "_name_or_path", None)
             if model_name:
                 model_name = str(model_name).rstrip("/").split("/")[-1]
-            return get_calibration_batches(
+            samples = get_calibration_batches(
                 self.tokenizer,
                 nsamples=self.calibration_config.nsamples,
                 seqlen=seqlen,
                 model_name=model_name,
+                seed=self.calibration_config.seed,
+            )
+            return build_calibration_batches(
+                samples,
+                seqlen=seqlen,
+                batch_size=self.calibration_config.batch_size,
             )
         return None
 

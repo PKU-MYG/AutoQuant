@@ -1,4 +1,4 @@
-"""Unit tests for expert-parallel RTN/ReQuant solve helpers."""
+"""Unit tests for expert-parallel quantization solve helpers."""
 
 from __future__ import annotations
 
@@ -67,3 +67,11 @@ def test_sync_helpers_noop_single_process():
     qkeys = {"mlp.experts.1.down_proj": "model.layers.0.mlp.experts.1.down_proj"}
     sync_quantizer_state_(quantizers, qkeys, owners, modules_by_name=mods)
     assert torch.allclose(q.scale, torch.full_like(q.scale, 0.1))
+
+
+if __name__ == "__main__":
+    test_parse_expert_id()
+    test_owner_for_linear()
+    test_expert_parallel_enabled()
+    test_sync_helpers_noop_single_process()
+    print("expert-parallel solve tests: OK")

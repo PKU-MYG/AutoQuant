@@ -31,8 +31,14 @@ class ReQuantQuantizer(BaseQuantizer):
         if calib_batches is None:
             raise ValueError("ReQuant requires calibration batches.")
         return run_rtn(
-            self.model, self.config, calib_batches, device=device, seqlen=seqlen,
-            device_map=device_map, disk_ctx=disk_ctx,
-            acts_device=acts_device, hessian_device=hessian_device,
+            self.model,
+            self.config,
+            calib_batches,
+            device=device,
+            seqlen=seqlen,
+            device_map=device_map,
+            disk_ctx=disk_ctx,
+            acts_device=acts_device,
+            hessian_device=hessian_device,
             expert_parallel_solve=expert_parallel_solve,
         )

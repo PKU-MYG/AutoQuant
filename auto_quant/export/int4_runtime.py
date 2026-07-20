@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from pathlib import Path
@@ -10,7 +11,13 @@ from typing import Iterable
 import torch
 import torch.nn as nn
 
-from auto_quant.export.int4_pack import Int4LinearEntry, dequant_linear_entry, entry_from_dict, pack_linear_weight
+from auto_quant.export.int4_pack import (
+    Int4LinearEntry,
+    dequant_linear_entry,
+    entry_from_dict,
+    entry_to_dict,
+    pack_linear_weight,
+)
 from auto_quant.modeling.analyzer import ModelAnalyzer
 
 logger = logging.getLogger("auto_quant")
@@ -118,22 +125,36 @@ def _set_param_on_module(layer: nn.Module, rel_name: str, weight: torch.Tensor) 
 
 
 @torch.no_grad()
+def _pack_layer_blob(
+    blob: dict,
+    source: str | Path,
+    block_prefix: str,
+) -> dict[str, Int4LinearEntry]:
+    state = blob["state_dict"]
+    layer_idx = blob["layer_index"]
+    prefix = f"{block_prefix}.{layer_idx}."
+    entries: dict[str, Int4LinearEntry] = {}
+    for key, quantizer in blob["quantizers"].items():
+        relative_name = (
+            key[len(prefix) :]
+            if key.startswith(prefix)
+            else key.split(f".{layer_idx}.", 1)[-1]
+        )
+        weight_key = relative_name + ".weight"
+        if weight_key not in state:
+            raise KeyError(f"Missing weight '{weight_key}' in {source}")
+        entries[key] = pack_linear_weight(state[weight_key], quantizer)
+    return entries
+
+
+@torch.no_grad()
 def pack_layer_from_checkpoint(
     layer_path: str | Path,
     block_prefix: str = "model.layers",
 ) -> dict[str, Int4LinearEntry]:
     """Pack every quantizer in one ``layers/layer_XXXX.pt`` checkpoint."""
     blob = torch.load(layer_path, map_location="cpu", weights_only=False)
-    state = blob["state_dict"]
-    prefix = f"{block_prefix}.{blob['layer_index']}."
-    out: dict[str, Int4LinearEntry] = {}
-    for key, quantizer in blob["quantizers"].items():
-        rel = key[len(prefix) :] if key.startswith(prefix) else key.split(f".{blob['layer_index']}.", 1)[-1]
-        weight_key = rel + ".weight"
-        if weight_key not in state:
-            raise KeyError(f"Missing weight '{weight_key}' in {layer_path}")
-        out[key] = pack_linear_weight(state[weight_key], quantizer)
-    return out
+    return _pack_layer_blob(blob, layer_path, block_prefix)
 
 
 @torch.no_grad()
@@ -159,16 +180,21 @@ def pack_model_from_layer_dir(
         "layers": [],
     }
     total = 0
+    entry_symmetries: set[bool] = set()
     for layer_file in layer_files:
         blob = torch.load(layer_file, map_location="cpu", weights_only=False)
         block_prefix = blob.get("block_prefix", "model.layers")
-        entries = pack_layer_from_checkpoint(layer_file, block_prefix=block_prefix)
+        entries = _pack_layer_blob(blob, layer_file, block_prefix)
+        entry_symmetries.update(entry.sym for entry in entries.values())
         out_file = output_dir / layer_file.name.replace("layer_", "int4_")
         torch.save(
             {
                 "layer_index": blob["layer_index"],
                 "block_prefix": block_prefix,
-                "entries": {k: {"shape": list(e.shape), "packed": e.packed, "scale": e.scale, "sym": e.sym, "bits": e.bits} for k, e in entries.items()},
+                "entries": {
+                    key: entry_to_dict(entry)
+                    for key, entry in entries.items()
+                },
             },
             out_file,
         )
@@ -176,8 +202,12 @@ def pack_model_from_layer_dir(
         manifest["layers"].append(out_file.name)
         logger.info("packed %s (%d entries)", out_file.name, len(entries))
 
-    import json
-
+    if entry_symmetries:
+        manifest["sym"] = (
+            next(iter(entry_symmetries))
+            if len(entry_symmetries) == 1
+            else None
+        )
     (output_dir / "int4_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     logger.info("packed %d int4 entries -> %s", total, output_dir)
     return output_dir

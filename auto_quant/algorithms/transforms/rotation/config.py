@@ -8,21 +8,24 @@ from auto_quant.config import BaseConfig, StrEnum
 class RotationMode(StrEnum):
     """Which rotation implementation to apply before quantization."""
 
-    hadamard = "hadamard"
-    """In-tree Hadamard rotation path (default)."""
+    quarot = "quarot"
+    """QuaRot Hadamard rotation path (default)."""
 
     spinquant = "spinquant"
-    """Delegate to the backend's SpinQuant preprocessor (fixed-Hadamard)."""
+    """SpinQuant path (R1–R4 via SpinQuantPreprocessor; dense + MoE; hybrid unsupported)."""
 
 
 @dataclass
 class RotationConfig(BaseConfig):
-    """Hadamard / SpinQuant rotation applied to the FP model pre-quantization."""
+    """QuaRot / SpinQuant rotation applied to the FP model pre-quantization."""
 
     enabled: bool = False
     """Master switch for the rotation transform."""
 
-    mode: RotationMode = RotationMode.hadamard
+    seed: int = 0
+    """Seed used to construct random Hadamard matrices."""
+
+    mode: RotationMode = RotationMode.quarot
     """Rotation implementation (see :class:`RotationMode`)."""
 
     fuse_layer_norms: bool = True
@@ -63,7 +66,11 @@ class RotationConfig(BaseConfig):
     """SpinQuant: apply the online R3 (post-RoPE Q/K) rotation."""
 
     spinquant_r4: bool = False
-    """SpinQuant: apply the online R4 (down_proj input) rotation."""
+    """SpinQuant: apply the online R4 (down_proj input) rotation.
+
+    When ``online_compensation`` is True and ``mode=spinquant``, R4 is also
+    enabled even if this flag is False (QuaRot-style down_proj compensation).
+    """
 
     spinquant_online_r1: bool = False
     """Keep R1 online (forward hooks) instead of fusing it offline. Offline R1
@@ -71,3 +78,12 @@ class RotationConfig(BaseConfig):
 
     spinquant_rotation_size: int | None = None
     """Power-of-two block-rotation size override (None = full dims)."""
+
+    spinquant_trainable: bool = False
+    """Learn R1/R2 with Cayley SGD before fusing (requires calibration batches)."""
+
+    spinquant_train_iters: int = 200
+    """Cayley training iterations when ``spinquant_trainable`` is True."""
+
+    spinquant_train_lr: float = 1e-4
+    """SGDG learning rate for trainable SpinQuant rotations."""

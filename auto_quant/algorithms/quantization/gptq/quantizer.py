@@ -29,10 +29,9 @@ class GPTQQuantizer(BaseQuantizer):
 
         if calib_batches is None:
             raise ValueError(f"{self.config.algorithm} requires calibration batches.")
-        # expert_parallel_solve is RTN+ReQuant only (scheme A); ignored here.
-        _ = expert_parallel_solve
         return run_gptq_family(
             self.model, self.config, calib_batches, device=device, seqlen=seqlen,
             device_map=device_map, disk_ctx=disk_ctx,
             acts_device=acts_device, hessian_device=hessian_device,
+            expert_parallel_solve=expert_parallel_solve,
         )

@@ -32,6 +32,17 @@ from auto_quant.algorithms.transforms.rotation.spinquant.rotation_utils import (
 logger = logging.getLogger("auto_quant.spinquant")
 
 
+def _iter_r4_linears(model: nn.Module):
+    """Yield every MLP/expert down projection (``down_proj`` or Mixtral ``w2``)."""
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+
+    analyzer = ModelAnalyzer(model)
+    for block in analyzer.get_layers():
+        for down in analyzer.get_down_projs(block):
+            if isinstance(down, nn.Linear):
+                yield down
+
+
 def register_spinquant_hooks(
     model: nn.Module,
     config: Any,
@@ -171,13 +182,12 @@ def register_spinquant_hooks(
                 return hook
 
             r4_count = 0
-            for name, module in list(model.named_modules()):
-                if "down_proj" in name and isinstance(module, nn.Linear):
-                    hook = _make_r4_hook_matrix(R4, r4_size, need_block_rotation)
-                    hook._spinquant_hook = True
-                    handle = module.register_forward_pre_hook(hook)
-                    handles.append(handle)
-                    r4_count += 1
+            for module in _iter_r4_linears(model):
+                hook = _make_r4_hook_matrix(R4, r4_size, need_block_rotation)
+                hook._spinquant_hook = True
+                handle = module.register_forward_pre_hook(hook)
+                handles.append(handle)
+                r4_count += 1
 
             logger.info(
                 f"[SpinQuant] R4: Registered forward_pre_hook(rotation_size={r4_size}, "
@@ -216,13 +226,14 @@ def register_spinquant_hooks(
                     return hook
 
                 r4_count = 0
-                for name, module in list(model.named_modules()):
-                    if "down_proj" in name and isinstance(module, nn.Linear):
-                        hook = _make_r4_hook_butterfly(had_K_mat, had_K_val, r4_size, need_block_rotation)
-                        hook._spinquant_hook = True
-                        handle = module.register_forward_pre_hook(hook)
-                        handles.append(handle)
-                        r4_count += 1
+                for module in _iter_r4_linears(model):
+                    hook = _make_r4_hook_butterfly(
+                        had_K_mat, had_K_val, r4_size, need_block_rotation
+                    )
+                    hook._spinquant_hook = True
+                    handle = module.register_forward_pre_hook(hook)
+                    handles.append(handle)
+                    r4_count += 1
 
                 logger.info(
                     f"[SpinQuant] R4: Registered forward_pre_hook(rotation_size={r4_size}, "

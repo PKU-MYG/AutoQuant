@@ -30,19 +30,17 @@ from auto_quant.kernels.hessian import (
 #  FPInputsCache: store full-precision sub-layer inputs for dXXT
 
 class FPInputsCache:
-    def __init__(self, sequential, device=None):
-        self.names = [n for names in sequential for n in names]
+    def __init__(self, sequential, device=None, names: Optional[Sequence[str]] = None):
+        self.names = (
+            list(names)
+            if names is not None
+            else [name for group in sequential for name in group]
+        )
         self.fp_cache = {n: [] for n in self.names}
         self.handles = []
         # Default CPU: unfused MoE has hundreds of linears; GPU cache can OOM.
         # Override via ``acts_device`` (driver passes ``plan.inps_device``).
         self.device = torch.device("cpu") if device is None else torch.device(device)
-
-    def _cache(self, _m, inp, _out, name):
-        x = inp[0].detach().to(self.device)
-        if x.dim() == 3:
-            x = x.reshape(-1, x.shape[-1])
-        self.fp_cache[name].append(x.t())
 
     def _cache_pre(self, _m, inp, name):
         x = inp[0].detach().to(self.device)
@@ -67,13 +65,11 @@ class FPInputsCache:
     def clear_hook(self):
         for h in self.handles:
             h.remove()
-        self.handles = []
-        cleanup_memory()
+        self.handles.clear()
 
     def clear_cache(self):
         for name in self.names:
-            self.fp_cache[name] = []
-        cleanup_memory()
+            self.fp_cache[name].clear()
 
 
 #  Core: vectorised per-row coordinate descent (PTQ-agnostic)
@@ -139,7 +135,7 @@ def requant_from_config(
         del WB
     L_row.clamp_min_(1e-12)
 
-    H_diag = torch.diag(H_orig)
+    H_diag = H_orig.diagonal()
     ks_list = [k for k in range(-cfg.num_candidates, cfg.num_candidates + 1) if k != 0]
     if not ks_list:
         return Q, W_int, 0
@@ -150,9 +146,17 @@ def requant_from_config(
     lam = float(cfg.lambda_anchor)
     Q_anchor = Q.clone() if lam > 0 else None
     total_improved = 0
+    early_stop_cols = int(cfg.early_stop_consecutive_cols)
 
     for sweep in range(cfg.num_sweeps):
-        sweep_improved = 0
+        # Keep the update count on-device when early stopping is disabled. The
+        # previous per-column ``.item()`` forced a CUDA synchronization for every
+        # column even though the count is only needed for end-of-sweep logging.
+        sweep_improved = (
+            0
+            if early_stop_cols > 0
+            else torch.zeros((), dtype=torch.int64, device=dev)
+        )
         streak = 0
         for j in range(d):
             s_j = Scale[:, j]
@@ -176,26 +180,34 @@ def requant_from_config(
             best_gain, best_idx = delta_L.min(dim=0)
             eps_row = min_gain_eps * (L_row / d)
             improve = best_gain < -eps_row
-            n = int(improve.sum().item())
-            if n == 0:
-                streak += 1
-                esc = cfg.early_stop_consecutive_cols
-                if 0 < esc <= streak:
-                    total_improved += sweep_improved
-                    logging.info("  requant early stop at col-streak=%d", streak)
-                    return Q, W_int, total_improved
-                continue
+            n_updates = improve.sum()
+            if early_stop_cols > 0:
+                n = int(n_updates.item())
+                if n == 0:
+                    streak += 1
+                    if early_stop_cols <= streak:
+                        total_improved += sweep_improved
+                        logging.info("  requant early stop at col-streak=%d", streak)
+                        return Q, W_int, total_improved
+                    continue
+                sweep_improved += n
+            else:
+                sweep_improved += n_updates
 
-            sweep_improved += n
             int_step = ks[best_idx, 0].to(W_int.dtype) * improve.to(W_int.dtype)
             W_int[:, j] += int_step
             Q[:, j] = (
                 W_int[:, j].to(s_j.dtype) - W_zero[:, j].to(s_j.dtype)
             ) * s_j
             G.sub_(torch.outer(int_step.to(s_j.dtype) * s_j, H_orig[j, :]))
-            L_row.add_(best_gain * improve.to(best_gain.dtype)).clamp_min_(1e-12)
+            accepted_gain = torch.where(
+                improve, best_gain, torch.zeros_like(best_gain)
+            )
+            L_row.add_(accepted_gain).clamp_min_(1e-12)
             streak = 0
 
+        if torch.is_tensor(sweep_improved):
+            sweep_improved = int(sweep_improved.item())
         total_improved += sweep_improved
         logging.info(
             "  requant sweep %d/%d: %d updates",
@@ -567,6 +579,22 @@ def _recover_w_int(Q: torch.Tensor, quantizer) -> torch.Tensor:
     return torch.clamp(torch.round(Qf / scale) + zero, 0, maxq)
 
 
+def _resize_batch_context(value, source_batch_size: int, batch_size: int):
+    if torch.is_tensor(value):
+        if value.ndim > 0 and value.shape[0] == source_batch_size:
+            return value[:batch_size]
+        return value
+    if isinstance(value, tuple):
+        return tuple(
+            _resize_batch_context(item, source_batch_size, batch_size) for item in value
+        )
+    if isinstance(value, list):
+        return [
+            _resize_batch_context(item, source_batch_size, batch_size) for item in value
+        ]
+    return value
+
+
 @torch.no_grad()
 def requant_layer(
     layer: nn.Module,
@@ -585,6 +613,8 @@ def requant_layer(
     group: Optional[Any] = None,
     fp_inputs_cache: Optional[dict] = None,
     expert_parallel_solve: bool = False,
+    forward_batch_size: int = 1,
+    context_batch_size: int = 1,
 ):
     """Collect H/dXXT on a quantised block and run ``requant_from_config``.
 
@@ -687,12 +717,21 @@ def requant_layer(
 
         handles.append(first_mod.register_forward_hook(_make_hook(state)))
 
-    for j in sample_indices:
+    sample_indices = list(sample_indices)
+    for start in range(0, len(sample_indices), forward_batch_size):
+        indices = sample_indices[start : start + forward_batch_size]
+        batch_size = len(indices)
         layer(
-            inps[j].unsqueeze(0).to(dev),
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            position_embeddings=position_embeddings,
+            inps[indices].to(dev),
+            attention_mask=_resize_batch_context(
+                attention_mask, context_batch_size, batch_size
+            ),
+            position_ids=_resize_batch_context(
+                position_ids, context_batch_size, batch_size
+            ),
+            position_embeddings=_resize_batch_context(
+                position_embeddings, context_batch_size, batch_size
+            ),
         )
     for h in handles:
         h.remove()
@@ -748,7 +787,7 @@ def requant_layer(
             if expert_parallel_solve and owner != rank:
                 continue
 
-            Q_w = mod.weight.data.float().clone()
+            Q_w = mod.weight.data.to(dtype=torch.float32, copy=True)
             Q_w[:, dead] = 0
             W_orig = fp_weights.get(q_key, fp_weights.get(name, None))
             if W_orig is None:
@@ -758,7 +797,11 @@ def requant_layer(
                     layer_idx, name, q_key, name,
                 )
                 continue
-            W_orig = W_orig.to(device=Q_w.device, dtype=Q_w.dtype).clone()
+            W_orig = W_orig.to(
+                device=Q_w.device,
+                dtype=Q_w.dtype,
+                copy=True,
+            )
             W_orig[:, dead] = 0
             scale = quantizer.scale.to(dev).float()
             zero = quantizer.zero.to(dev).float()

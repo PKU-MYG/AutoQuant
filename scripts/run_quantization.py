@@ -176,24 +176,26 @@ def get_args() -> argparse.Namespace:
         "--expert-parallel-solve",
         type=str,
         default="false",
-        help="Shard RTN/ReQuant solve across torchrun ranks by expert id: "
-        "false|true|auto. auto/true enable when world_size>1.",
+        help="Shard RTN/ReQuant linears and GPTQ/GPTAQ sequential groups across "
+        "torchrun ranks by expert id: false|true|auto. auto/true enable when "
+        "world_size>1.",
     )
     parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
+    parser.add_argument("--seed", type=int, default=0, help="Calibration and rotation seed.")
     parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
     parser.add_argument("--rotate", action="store_true", help="Apply Hadamard rotation.")
     parser.add_argument(
         "--rotation-mode",
         type=str,
-        default="hadamard",
-        choices=("hadamard", "spinquant"),
-        help="With --rotate, choose the rotation backend: 'hadamard' (in-tree "
-        "Hadamard, default) or 'spinquant' (fixed-Hadamard preprocessor).",
+        default="quarot",
+        choices=("quarot", "spinquant"),
+        help="With --rotate, choose the rotation backend: 'quarot' (QuaRot, "
+        "default) or 'spinquant'.",
     )
     parser.add_argument(
         "--online-compensation",
         action="store_true",
-        help="With --rotate (hadamard mode), keep the down_proj online Hadamard compensation.",
+        help="With --rotate (QuaRot), keep the down_proj online Hadamard compensation.",
     )
     parser.add_argument(
         "--optimized-rotation-path",
@@ -234,6 +236,25 @@ def get_args() -> argparse.Namespace:
         action="store_true",
         help="[rotation-mode spinquant] Use online (hooked) R1 instead of offline-fused R1. "
         "Online R1 is NOT serialized by save_pretrained.",
+    )
+    parser.add_argument(
+        "--spinquant-train",
+        action="store_true",
+        help="[rotation-mode spinquant] Learn R1/R2 with Cayley SGD before quantization "
+        "(requires calibration data). Prefer scripts/optimize_spinquant_rotation.py "
+        "then --optimized-rotation-path for production.",
+    )
+    parser.add_argument(
+        "--spinquant-train-iters",
+        type=int,
+        default=200,
+        help="[rotation-mode spinquant] Cayley training iterations.",
+    )
+    parser.add_argument(
+        "--spinquant-train-lr",
+        type=float,
+        default=1e-4,
+        help="[rotation-mode spinquant] SGDG learning rate for trainable rotations.",
     )
     parser.add_argument(
         "--awq",
@@ -338,6 +359,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "eval_seq_len": e.eval_seqlen,
         "eval_max_batches": e.eval_max_batches,
         "dataset_root": e.dataset_root,
+        "seed": e.seed,
         "algorithm": algorithm,
         "bits": e.quant.bits,
         "group_size": e.quant.group_size,
@@ -350,6 +372,14 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "online_compensation": e.quant.rotation.online_compensation,
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
         "no_tie_gating": not e.quant.rotation.tie_gating,
+        "spinquant_r1": e.quant.rotation.spinquant_r1,
+        "spinquant_r2": e.quant.rotation.spinquant_r2,
+        "spinquant_r3": e.quant.rotation.spinquant_r3,
+        "spinquant_r4": e.quant.rotation.spinquant_r4,
+        "spinquant_online_r1": e.quant.rotation.spinquant_online_r1,
+        "spinquant_train": e.quant.rotation.spinquant_trainable,
+        "spinquant_train_iters": e.quant.rotation.spinquant_train_iters,
+        "spinquant_train_lr": e.quant.rotation.spinquant_train_lr,
         "requant_sweeps": e.quant.requant.num_sweeps,
         "requant_candidates": e.quant.requant.num_candidates,
         "requant_beta": e.quant.requant.beta,
@@ -382,6 +412,7 @@ def _experiment_from_args(args: argparse.Namespace):
         hessian_device=getattr(args, "hessian_device", "auto"),
         expert_parallel_solve=getattr(args, "expert_parallel_solve", "false"),
         disk_layerwise=args.disk_layerwise,
+        seed=args.seed,
         eval_ppl=args.eval_ppl,
         eval_seqlen=getattr(args, "eval_seq_len", 2048),
         eval_max_batches=args.eval_max_batches,
@@ -402,16 +433,26 @@ def _experiment_from_args(args: argparse.Namespace):
             },
             "rotation": {
                 "enabled": args.rotate,
+                "seed": args.seed,
                 "mode": args.rotation_mode,
                 "online_compensation": args.online_compensation,
                 "optimized_rotation_path": args.optimized_rotation_path,
                 "tie_gating": not getattr(args, "no_tie_gating", False),
+                "spinquant_r1": getattr(args, "spinquant_r1", True),
+                "spinquant_r2": getattr(args, "spinquant_r2", True),
+                "spinquant_r3": getattr(args, "spinquant_r3", False),
+                "spinquant_r4": getattr(args, "spinquant_r4", False),
+                "spinquant_online_r1": getattr(args, "spinquant_online_r1", False),
+                "spinquant_trainable": getattr(args, "spinquant_train", False),
+                "spinquant_train_iters": getattr(args, "spinquant_train_iters", 200),
+                "spinquant_train_lr": getattr(args, "spinquant_train_lr", 1e-4),
             },
         },
         calibration={
             "nsamples": args.n_samples,
             "seqlen": args.seq_len,
             "batch_size": args.batch_size,
+            "seed": args.seed,
             "dataset": args.dataset,
         },
     )
@@ -423,10 +464,19 @@ def _build_standalone_quant_config(args: argparse.Namespace):
 
     rotation = RotationConfig(
         enabled=args.rotate,
-        mode=getattr(args, "rotation_mode", "hadamard"),
+        seed=args.seed,
+        mode=getattr(args, "rotation_mode", "quarot"),
         online_compensation=getattr(args, "online_compensation", False),
         optimized_rotation_path=getattr(args, "optimized_rotation_path", None),
         tie_gating=not getattr(args, "no_tie_gating", False),
+        spinquant_r1=getattr(args, "spinquant_r1", True),
+        spinquant_r2=getattr(args, "spinquant_r2", True),
+        spinquant_r3=getattr(args, "spinquant_r3", False),
+        spinquant_r4=getattr(args, "spinquant_r4", False),
+        spinquant_online_r1=getattr(args, "spinquant_online_r1", False),
+        spinquant_trainable=getattr(args, "spinquant_train", False),
+        spinquant_train_iters=getattr(args, "spinquant_train_iters", 200),
+        spinquant_train_lr=getattr(args, "spinquant_train_lr", 1e-4),
     )
     requant = ReQuantHParams(
         num_sweeps=args.requant_sweeps,
@@ -449,68 +499,6 @@ def _build_standalone_quant_config(args: argparse.Namespace):
     if args.algorithm == "gptaq":
         return GPTAQConfig(**common, alpha=args.alpha)
     return GPTQConfig(**common)
-
-
-def _build_rotated_model(args: argparse.Namespace):
-    """Load the FP model and apply Hadamard rotation before quantization.
-
-    By default this uses the hook-free R1/R2-only path.  Passing
-    ``--online-compensation`` keeps the down_proj input Hadamard via a
-    serializable module wrapper.
-    """
-    from auto_quant.algorithms.transforms.rotation.config import RotationConfig
-    from auto_quant.algorithms.transforms.rotation.transform import RotationTransform
-    from auto_quant.modeling.moe_unfuse import (
-        patch_fused_moe_loading,
-        prepare_fused_moe_after_load,
-    )
-
-    first_dev = str(args.device_map).split(",")[0].strip()
-    rot_device = f"cuda:{first_dev}" if first_dev.isdigit() else (first_dev or "cuda:0")
-
-    mode = getattr(args, "rotation_mode", "hadamard")
-    if mode == "spinquant":
-        print(
-            f"[Info] applying SpinQuant rotation "
-            f"(r1={int(args.spinquant_r1)} r2={int(args.spinquant_r2)} "
-            f"r3={int(args.spinquant_r3)} r4={int(args.spinquant_r4)} "
-            f"online_r1={int(args.spinquant_online_r1)}) on {rot_device}"
-        )
-    else:
-        print(f"[Info] applying Hadamard rotation (online_compensation={int(args.online_compensation)}) on {rot_device}")
-
-    # Unfuse stacked MoE expert tensors into per-expert nn.Linear so the rotation
-    # + per-expert GPTQ walk can see them (load-time class swap, then in-memory
-    # fallback).  No-op for dense / unsupported models.
-    moe_patched = patch_fused_moe_loading(args.pretrained_model)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.pretrained_model,
-        dtype=torch.bfloat16,
-        device_map=rot_device,
-        trust_remote_code=True,
-    )
-    prepare_fused_moe_after_load(model, moe_patched)
-
-    if mode == "spinquant":
-        rot_cfg = RotationConfig(
-            enabled=True,
-            mode="spinquant",
-            spinquant_r1=args.spinquant_r1,
-            spinquant_r2=args.spinquant_r2,
-            spinquant_r3=args.spinquant_r3,
-            spinquant_r4=args.spinquant_r4,
-            spinquant_online_r1=args.spinquant_online_r1,
-        )
-    else:
-        rot_cfg = RotationConfig(
-            enabled=True,
-            mode="hadamard",
-            optimized_rotation_path=getattr(args, "optimized_rotation_path", None),
-            online_compensation=args.online_compensation,
-        )
-
-    RotationTransform(rot_cfg).apply(model, device=rot_device)
-    return model
 
 
 @torch.no_grad()
@@ -573,7 +561,12 @@ def _load_calibration_dataset(args: argparse.Namespace, tokenizer, model_name: s
         dataset_root=getattr(args, "dataset_root", None),
         tokens_cache=args.tokens_cache,
     )
-    return build_calibration_batches(raw, seqlen=args.seq_len, device="cpu")
+    return build_calibration_batches(
+        raw,
+        seqlen=args.seq_len,
+        batch_size=args.batch_size,
+        device="cpu",
+    )
 
 
 def _standalone_device_map(args: argparse.Namespace):
@@ -653,7 +646,12 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
     calib_batches = _load_calibration_dataset(args, tokenizer, model_name)
     quant_config = _build_standalone_quant_config(args)
-    calib_config = CalibrationConfig(nsamples=args.n_samples, seqlen=args.seq_len)
+    calib_config = CalibrationConfig(
+        nsamples=args.n_samples,
+        seqlen=args.seq_len,
+        batch_size=args.batch_size,
+        seed=args.seed,
+    )
 
     aq_kwargs = dict(
         quant_config=quant_config,
@@ -681,7 +679,11 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         f"hessian_device={aq_kwargs['hessian_device']} "
         f"expert_parallel_solve={aq_kwargs['expert_parallel_solve']}"
     )
-    quantizers = quant.quantize()
+    try:
+        quantizers = quant.quantize()
+    finally:
+        if disk_ctx is not None:
+            disk_ctx.close()
     elapsed_min = (time.time() - tick) / 60.0
 
     if not dp.is_main():
@@ -753,7 +755,15 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         else:
             eval_device = _resolve_eval_device(model, device)
 
-        if args.rotate and args.online_compensation:
+        if args.rotate and getattr(args, "rotation_mode", "quarot") == "spinquant":
+            from auto_quant.algorithms.transforms.rotation.spinquant import (
+                restore_spinquant_hooks_for_inference,
+            )
+
+            n = restore_spinquant_hooks_for_inference(model)
+            if n:
+                print(f"[Info] restored SpinQuant online hooks ({n}) for PPL eval")
+        elif args.rotate and args.online_compensation:
             from auto_quant.algorithms.transforms.rotation.transform import (
                 wrap_online_hadamard_for_inference,
             )

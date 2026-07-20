@@ -39,6 +39,7 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
         torch.save(model.state_dict(), output_path / "pytorch_model.bin")
 
     (output_path / "quant_config.json").write_text(_format_quant_config(format, quant_config), encoding="utf-8")
+    _maybe_save_spinquant_config(model, output_path)
 
 
 def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
@@ -52,3 +53,30 @@ def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
         "algorithm": quant_config.algorithm,
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def _maybe_save_spinquant_config(model, output_path: Path) -> None:
+    """Persist SpinQuant online-rotation flags for reload / PPL restore."""
+    import json
+    import logging
+
+    cfg = getattr(model, "_spinquant_config", None)
+    if cfg is None:
+        return
+    payload = {
+        "r1": bool(getattr(cfg, "r1", True)),
+        "r2": bool(getattr(cfg, "r2", True)),
+        "r3": bool(getattr(cfg, "r3", False)),
+        "r4": bool(getattr(cfg, "r4", False)),
+        "online_r1_rotation": bool(getattr(cfg, "online_r1_rotation", False)),
+        "random_r3": bool(getattr(cfg, "random_r3", False)),
+        "random_r4": bool(getattr(cfg, "random_r4", False)),
+        "rotation_size": getattr(cfg, "rotation_size", None),
+    }
+    (output_path / "spinquant_config.json").write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    logging.getLogger("auto_quant").info(
+        "Wrote spinquant_config.json (reload needs restore_spinquant_hooks_for_inference)."
+    )

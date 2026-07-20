@@ -640,14 +640,26 @@ def get_model_arch_info(model: nn.Module) -> dict:
         model_type = getattr(cfg, "model_type", "unknown")
         num_q = getattr(cfg, "num_attention_heads", 0)
         num_kv = getattr(cfg, "num_key_value_heads", num_q)
-        inter = getattr(cfg, "intermediate_size", 0)
+        # MoE configs often expose moe_intermediate_size; fall back to the first
+        # down_proj.in_features so R4 matches expert FFN width.
+        inter = getattr(cfg, "moe_intermediate_size", None) or getattr(
+            cfg, "intermediate_size", 0
+        )
+        try:
+            for block in analyzer.get_layers():
+                downs = analyzer.get_down_projs(block)
+                if downs and isinstance(downs[0], nn.Linear) and downs[0].in_features > 0:
+                    inter = downs[0].in_features
+                    break
+        except Exception:
+            pass
         return {
             "model_type": model_type,
             "hidden_size": analyzer.hidden_size,
             "head_dim": analyzer.head_dim,
             "num_q_heads": num_q,
             "num_kv_heads": num_kv,
-            "intermediate_size": inter,
+            "intermediate_size": inter or 0,
         }
     except Exception:
         pass

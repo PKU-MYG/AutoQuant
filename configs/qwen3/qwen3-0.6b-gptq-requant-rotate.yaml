@@ -25,7 +25,7 @@ quant:
     min_gain_eps: 0.2
   rotation:
     enabled: true
-    mode: hadamard
+    mode: quarot
     online_compensation: true
     # false = untie lm_head + full QuaRot (LN fusion + R1 + R2). Do NOT set true
     # unless you intentionally want tie-gating (R1 skipped, R2 only).

@@ -157,7 +157,7 @@ def _group_size(config) -> int:
     return gs
 
 
-def _maybe_rotate(model, config, device, device_map=None) -> None:
+def _maybe_rotate(model, config, device, device_map=None, calib_batches=None) -> None:
     rotation = getattr(config, "rotation", None)
     if rotation is None or not getattr(rotation, "enabled", False):
         return
@@ -172,11 +172,19 @@ def _maybe_rotate(model, config, device, device_map=None) -> None:
     if device_map is not None:
         devs, _offload = _parse_device_map(device_map)
         gpus = [d for d in devs if d.type == "cuda"]
+    mode = getattr(rotation, "mode", "quarot")
     logger.info(
-        "Applying Hadamard rotation before quantization (compute=%s, gpus=%s).",
-        device, [str(g) for g in gpus] if gpus else "1",
+        "Applying %s rotation before quantization (compute=%s, gpus=%s).",
+        mode,
+        device,
+        [str(g) for g in gpus] if gpus else "1",
     )
-    RotationTransform(rotation).apply(model, device=device, compute_devices=gpus)
+    RotationTransform(rotation).apply(
+        model,
+        device=device,
+        compute_devices=gpus,
+        calib_batches=calib_batches,
+    )
 
 
 _STANDARD_ATTN_ATTRS = {None, "self_attn", "attn", "attention", "self_attention"}
@@ -214,26 +222,6 @@ def _hybrid_reason(analyzer) -> Optional[str]:
     if layer_types and len(set(layer_types)) > 1:
         return f"mixed config.layer_types ({sorted(set(layer_types))})"
     return None
-
-
-def _assert_calibration_supported(analyzer) -> None:
-    """Guard block-wise calibration against hybrid / linear-attention decoders.
-
-    Used by the GPTQ / GPTAQ Hessian path, which does not yet thread per-block
-    forward kwargs. ``run_rtn`` (RTN + ReQuant) instead handles hybrid decoders via
-    :func:`_capture_per_type_kwargs` + :class:`_BlockContext` and does *not* call
-    this guard.
-    """
-    reason = _hybrid_reason(analyzer)
-    if reason is not None:
-        raise NotImplementedError(
-            "Block-wise calibration (GPTQ / GPTAQ) is not supported for this "
-            f"model: {reason}. Hybrid / linear-attention blocks need per-layer-type "
-            "forward kwargs that the GPTQ/GPTAQ Hessian path does not thread yet, so "
-            "a shared block-0 forward context would corrupt the Hessian. Use RTN "
-            "(optionally with ReQuant and Hadamard rotation) for this architecture -- "
-            "that path is hybrid-aware (per-layer-type calibration kwargs)."
-        )
 
 
 def _block_layer_types(analyzer) -> list[str]:
@@ -315,6 +303,28 @@ def _capture_per_type_kwargs(model, analyzer, batch, dev, layer_types):
     return per_type, shared, box.get("extra", ())
 
 
+def _resize_batch_context(value, source_batch_size: int, batch_size: int):
+    """Slice captured per-batch forward context for a smaller final batch."""
+    if torch.is_tensor(value):
+        if value.ndim > 0 and value.shape[0] == source_batch_size:
+            return value[:batch_size]
+        return value
+    if isinstance(value, tuple):
+        return tuple(
+            _resize_batch_context(item, source_batch_size, batch_size) for item in value
+        )
+    if isinstance(value, list):
+        return [
+            _resize_batch_context(item, source_batch_size, batch_size) for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _resize_batch_context(item, source_batch_size, batch_size)
+            for key, item in value.items()
+        }
+    return value
+
+
 class _BlockContext:
     """Per-block forward kwargs for the calibration re-forwards.
 
@@ -325,9 +335,17 @@ class _BlockContext:
       ``position_ids`` shared.
     """
 
-    def __init__(self, extra_args, kwargs, per_type=None, layer_types=None):
+    def __init__(
+        self,
+        extra_args,
+        kwargs,
+        per_type=None,
+        layer_types=None,
+        batch_size=1,
+    ):
         self.extra_args = extra_args
         self._kwargs = kwargs
+        self.batch_size = batch_size
         self._per_type = per_type
         self._layer_types = layer_types
         self.hybrid = per_type is not None
@@ -338,6 +356,58 @@ class _BlockContext:
         kw = dict(self._kwargs)
         kw["attention_mask"] = self._per_type.get(self._layer_types[i])
         return kw
+
+    def resized(self, i, batch_size):
+        return (
+            _resize_batch_context(self.extra_args, self.batch_size, batch_size),
+            _resize_batch_context(self.kwargs(i), self.batch_size, batch_size),
+        )
+
+
+def _build_block_context(
+    model,
+    analyzer,
+    batches,
+    device,
+    extra_args,
+    kwargs,
+    disk_ctx=None,
+) -> _BlockContext:
+    """Build shared or per-layer-type kwargs for calibration re-forwards."""
+    reason = _hybrid_reason(analyzer)
+    batch_size = batches[0].shape[0]
+    if reason is None:
+        return _BlockContext(extra_args, kwargs, batch_size=batch_size)
+
+    layer_types = _block_layer_types(analyzer)
+    if disk_ctx is not None:
+        first_of_type: dict[str, int] = {}
+        for layer_idx, layer_type in enumerate(layer_types):
+            first_of_type.setdefault(layer_type, layer_idx)
+        layers = analyzer.get_layers()
+        for layer_idx in range(max(first_of_type.values()) + 1):
+            disk_ctx.load_block(layers, layer_idx, device)
+
+    per_type, shared_kwargs, captured_args = _capture_per_type_kwargs(
+        model,
+        analyzer,
+        batches[0],
+        device,
+        layer_types,
+    )
+    logger.info(
+        "Hybrid decoder detected (%s); using per-layer-type calibration "
+        "kwargs (types: %s).",
+        reason,
+        sorted(set(layer_types)),
+    )
+    return _BlockContext(
+        captured_args,
+        shared_kwargs,
+        per_type,
+        layer_types,
+        batch_size=batch_size,
+    )
 
 
 def _warn_fused_experts(analyzer) -> None:
@@ -372,6 +442,79 @@ def _skip(name: str, config) -> bool:
     return any(skip in name for skip in getattr(config, "ignore_layers", ()))
 
 
+def _fp_cache_names(sequential: Sequence[Sequence[str]]) -> list[str]:
+    """Linears whose full-precision inputs are consumed by dXXT.
+
+    Routed experts deliberately use H-only ReQuant/GPTQ because FP and quantized
+    routing may select different token subsets, so caching their FP inputs is
+    both unused and expensive.
+    """
+    return [
+        name
+        for group in sequential
+        for name in group
+        if ".experts." not in name
+    ]
+
+
+def _capture_fp_block_inputs(
+    layer: nn.Module,
+    linears: dict[str, nn.Module],
+    sequential: Sequence[Sequence[str]],
+    fp_inps: torch.Tensor,
+    input_indices: Sequence[int],
+    ctx: _BlockContext,
+    layer_idx: int,
+    compute_device: torch.device,
+    cache_device: torch.device,
+) -> FPInputsCache:
+    """Advance FP activations while caching inputs consumed by dXXT."""
+    cache = FPInputsCache(
+        sequential,
+        device=cache_device,
+        names=_fp_cache_names(sequential),
+    )
+    cache.add_hook(linears)
+    try:
+        _forward_calibration_batches(
+            layer,
+            fp_inps,
+            input_indices,
+            ctx,
+            layer_idx,
+            compute_device,
+            update=True,
+        )
+    finally:
+        cache.clear_hook()
+    return cache
+
+
+def _clone_requant_fp_weights(
+    full: dict[str, nn.Module],
+    layer_idx: int,
+    config,
+    dpc: dp.DPContext,
+    expert_parallel_solve: bool,
+) -> dict[str, torch.Tensor]:
+    """Clone only weights this rank will use as ReQuant FP anchors."""
+    fp_weights = {}
+    for name, module in full.items():
+        if _skip(name, config):
+            continue
+        if expert_parallel_solve and dpc.owner_for_linear(name) != dpc.rank:
+            continue
+        key = f"model.layers.{layer_idx}.{name}"
+        fp_weights[key] = module.weight.data.to(dtype=torch.float32, copy=True)
+    return fp_weights
+
+
+def _solve_group_owner(names: Sequence[str], dpc: dp.DPContext) -> int:
+    """Assign a sequential group to one rank, preferring its routed expert id."""
+    routed_name = next((name for name in names if ".experts." in name), None)
+    return dpc.owner_for_linear(routed_name or names[0])
+
+
 class _Catcher(nn.Module):
     """Captures the input (and forward kwargs) of the first decoder block."""
 
@@ -390,10 +533,13 @@ class _Catcher(nn.Module):
             hidden = kwargs.pop("hidden_states")
             rest = ()
         idx = self._store["i"]
-        self._store["inps"][idx] = hidden[0]
-        self._store["i"] = idx + 1
-        self._store["args"] = rest
-        self._store["kwargs"] = kwargs
+        next_idx = idx + hidden.shape[0]
+        self._store["inps"][idx:next_idx] = hidden.to(self._store["dst"])
+        self._store["i"] = next_idx
+        if not self._store["context_captured"]:
+            self._store["args"] = rest
+            self._store["kwargs"] = kwargs
+            self._store["context_captured"] = True
         raise _StopForward
 
 
@@ -419,12 +565,19 @@ def _capture_block_inputs(model, analyzer, batches, seqlen, dev, inps_device=Non
     layers[0] = layers[0].to(dev)
 
     dtype = next(iter(model.parameters())).dtype
-    nsamples = len(batches)
+    nsamples = sum(batch.shape[0] for batch in batches)
     hidden_size = analyzer.hidden_size
     inps = torch.zeros(
         (nsamples, seqlen, hidden_size), dtype=dtype, device=inps_device
     )
-    store = {"i": 0, "inps": inps, "args": (), "kwargs": {}, "dst": inps_device}
+    store = {
+        "i": 0,
+        "inps": inps,
+        "args": (),
+        "kwargs": {},
+        "dst": inps_device,
+        "context_captured": False,
+    }
 
     layers[0] = _Catcher(layers[0], store)
     for batch in batches:
@@ -445,7 +598,33 @@ def _run_block(layer, hidden, extra_args, kwargs, dev):
     # blocks are spread across GPUs; a no-op copy-free move on the single-GPU path).
     extra_args = _to_dev(extra_args, dev)
     kwargs = _to_dev(kwargs, dev)
-    return layer(hidden.unsqueeze(0).to(dev), *extra_args, **kwargs)[0]
+    if hidden.dim() == 2:
+        hidden = hidden.unsqueeze(0)
+    return layer(hidden.to(dev), *extra_args, **kwargs)[0]
+
+
+def _iter_index_batches(indices: Sequence[int], batch_size: int):
+    indices = list(indices)
+    for start in range(0, len(indices), batch_size):
+        yield indices[start : start + batch_size]
+
+
+def _forward_calibration_batches(
+    layer,
+    activations,
+    input_indices,
+    ctx,
+    layer_idx,
+    dev,
+    *,
+    update=False,
+):
+    """Forward one rank's calibration shard in configured-size batches."""
+    for indices in _iter_index_batches(input_indices, ctx.batch_size):
+        extra_args, kwargs = ctx.resized(layer_idx, len(indices))
+        output = _run_block(layer, activations[indices], extra_args, kwargs, dev)
+        if update:
+            activations[indices] = output.to(activations.device)
 
 
 def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
@@ -505,11 +684,11 @@ def _assert_disk_ctx_supported(config, disk_ctx) -> None:
     if (
         rotation is not None
         and getattr(rotation, "enabled", False)
-        and getattr(rotation, "mode", "hadamard") == "spinquant"
+        and getattr(rotation, "mode", "quarot") == "spinquant"
     ):
         raise NotImplementedError(
             "disk-layerwise streaming does not support SpinQuant rotation; "
-            "use mode='hadamard' or disable disk-layerwise."
+            "use mode='quarot' or disable disk-layerwise."
         )
 
 
@@ -532,12 +711,12 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
             "Rotation currently supports RMSNorm causal LMs with the Llama/Qwen "
             "layout; this model is not supported under disk-layerwise streaming."
         )
-    stream = StreamingRotation(analyzer, rotation, seed=0)
+    stream = StreamingRotation(analyzer, rotation, seed=rotation.seed)
     stream.apply_non_block(device)
     disk_ctx.streaming_rotation = stream
     if disk_ctx.save_dir is not None and dp.is_main():
         save_rotated_non_block(model, disk_ctx.save_dir, disk_ctx.loader)
-    logger.info("disk-layerwise: streaming Hadamard rotation enabled (rotate-on-hydrate).")
+    logger.info("disk-layerwise: streaming QuaRot rotation enabled (rotate-on-hydrate).")
 
 
 def _restore_inps(disk_ctx, start_layer, inps, fp_inps, local_js) -> None:
@@ -573,6 +752,7 @@ def run_gptq_family(
     disk_ctx=None,
     acts_device: str = "auto",
     hessian_device: str = "auto",
+    expert_parallel_solve: str = "false",
 ):
     """GPTQ / GPTAQ / GPTQ+ReQuant / GPTAQ+ReQuant block-wise driver.
 
@@ -581,6 +761,9 @@ def run_gptq_family(
     the per-block math, so results are identical to the single-GPU path.
 
     ``acts_device`` / ``hessian_device``: ``auto`` | ``cpu`` | ``cuda`` (or ``gpu``).
+
+    ``expert_parallel_solve`` assigns each sequential group to one rank under
+    torchrun and synchronizes its weights/quantizer state before the next group.
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
@@ -593,25 +776,33 @@ def run_gptq_family(
     layers = analyzer.get_layers()
     plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
     dev = plan.primary
+    dpc = dp.DPContext.current()
+    ep_solve = dp.expert_parallel_enabled(
+        expert_parallel_solve,
+        dpc.world_size,
+    )
     if dp.is_main():
         logger.info(
-            "Placement: mode=%s acts_device=%s hessian_device=%s",
+            "Placement: mode=%s acts_device=%s hessian_device=%s "
+            "expert_parallel_solve=%s (enabled=%s)",
             plan.mode,
             plan.inps_device,
             hessian_device,
+            expert_parallel_solve,
+            ep_solve,
         )
     if disk_ctx is None:
-        _maybe_rotate(model, config, dev, device_map=device_map)
+        _maybe_rotate(
+            model, config, dev, device_map=device_map, calib_batches=batches
+        )
     else:
         _setup_streaming_rotation(model, config, dev, disk_ctx)
     analyzer = ModelAnalyzer(model)
-    _assert_calibration_supported(analyzer)
     _warn_fused_experts(analyzer)
     layers = analyzer.get_layers()
     if disk_ctx is None:
         _apply_placement(analyzer, plan, layers)
 
-    dpc = dp.DPContext.current()
     use_requant = bool(getattr(config, "use_requant", False))
     use_phase1_dxxt = config.algorithm == "gptaq"
     collect_dxxt = use_phase1_dxxt or use_requant
@@ -625,7 +816,16 @@ def run_gptq_family(
     inps, extra_args, kwargs = _capture_block_inputs(
         model, analyzer, batches, seqlen, dev, inps_device=plan.inps_device
     )
-    nsamples = len(batches)
+    ctx = _build_block_context(
+        model,
+        analyzer,
+        batches,
+        dev,
+        extra_args,
+        kwargs,
+        disk_ctx,
+    )
+    nsamples = inps.shape[0]
     # Data-parallel sample shard for this rank (full range single-GPU). Each rank
     # accumulates a partial Hessian on its shard; the per-rank Hessians are merged
     # before the solve so weights match a single-GPU run and stay in sync.
@@ -662,14 +862,21 @@ def run_gptq_family(
             layer = layers[i].to(dev)
         full = analyzer.find_block_linears(layer)
         sequential = analyzer.get_sequential_groups(layer)
+        block_kwargs = ctx.kwargs(i)
 
         fp_cache = None
         if needs_fp:
-            fp_cache = FPInputsCache(sequential, device=plan.inps_device)
-            fp_cache.add_hook(full)
-            for j in local_js:
-                fp_inps[j] = _run_block(layer, fp_inps[j], extra_args, kwargs, dev).to(fp_inps.device)
-            fp_cache.clear_hook()
+            fp_cache = _capture_fp_block_inputs(
+                layer,
+                full,
+                sequential,
+                fp_inps,
+                local_js,
+                ctx,
+                i,
+                dev,
+                plan.inps_device,
+            )
 
         for names in sequential:
             names = [n for n in names if not _skip(n, config) and full.get(n) is not None]
@@ -710,8 +917,7 @@ def run_gptq_family(
                 for name in names:
                     handles.append(full[name].register_forward_hook(_hook(name)))
 
-            for j in local_js:
-                _run_block(layer, inps[j], extra_args, kwargs, dev)
+            _forward_calibration_batches(layer, inps, local_js, ctx, i, dev)
             for h in handles:
                 h.remove()
 
@@ -733,13 +939,37 @@ def run_gptq_family(
                         wrappers[name].H, None, wrappers[name].nsamples, device=dev
                     )
 
+            group_owner = _solve_group_owner(names, dpc)
+            group_owners = {name: group_owner for name in names}
+            group_qkeys = {}
             for name in names:
-                _fasterquant(wrappers[name], config)
-                quantizers[f"model.layers.{i}.{name}"] = wrappers[name].quantizer
+                q_key = f"model.layers.{i}.{name}"
+                group_qkeys[name] = q_key
+                quantizers[q_key] = wrappers[name].quantizer
+                if not ep_solve or group_owner == dpc.rank:
+                    _fasterquant(wrappers[name], config)
                 wrappers[name].free()
 
-        for j in local_js:
-            inps[j] = _run_block(layer, inps[j], extra_args, kwargs, dev).to(inps.device)
+            if ep_solve:
+                # Synchronize before collecting the next group's Hessian: later
+                # forwards must observe the same already-quantized prefix.
+                dpc.sync_module_weights_(
+                    full,
+                    names,
+                    group_owners,
+                    device=dev,
+                )
+                dpc.sync_quantizer_state_(
+                    quantizers,
+                    group_qkeys,
+                    group_owners,
+                    modules_by_name=full,
+                    device=dev,
+                )
+
+        _forward_calibration_batches(
+            layer, inps, local_js, ctx, i, dev, update=True
+        )
 
         if fp_cache is not None:
             fp_cache.clear_cache()
@@ -811,7 +1041,9 @@ def run_rtn(
             ep_solve,
         )
     if disk_ctx is None:
-        _maybe_rotate(model, config, dev, device_map=device_map)
+        _maybe_rotate(
+            model, config, dev, device_map=device_map, calib_batches=batches
+        )
     else:
         _setup_streaming_rotation(model, config, dev, disk_ctx)
     analyzer = ModelAnalyzer(model)
@@ -839,33 +1071,17 @@ def run_rtn(
         inps, extra_args, kwargs = _capture_block_inputs(
             model, analyzer, batches, seqlen, dev, inps_device=plan.inps_device
         )
-        # Hybrid decoders (Qwen3.5-MoE: interleaved linear/SSM + full attention)
-        # need per-layer-type forward kwargs; the shared block-0 context is only
-        # correct for homogeneous full-attention stacks.
-        reason = _hybrid_reason(analyzer)
-        if reason is None:
-            ctx = _BlockContext(extra_args, kwargs)
-        else:
-            layer_types = _block_layer_types(analyzer)
-            if disk_ctx is not None:
-                # The per-type capture forwards through the first block of each
-                # layer type; hydrate that prefix of blocks from disk.
-                first_of_type: dict[str, int] = {}
-                for _i, _t in enumerate(layer_types):
-                    first_of_type.setdefault(_t, _i)
-                for _i in range(max(first_of_type.values()) + 1):
-                    disk_ctx.load_block(layers, _i, dev)
-            per_type, shared_kwargs, extra2 = _capture_per_type_kwargs(
-                model, analyzer, batches[0], dev, layer_types
-            )
-            ctx = _BlockContext(extra2, shared_kwargs, per_type, layer_types)
-            logger.info(
-                "Hybrid decoder detected (%s); using per-layer-type calibration "
-                "kwargs (types: %s).",
-                reason, sorted(set(layer_types)),
-            )
+        ctx = _build_block_context(
+            model,
+            analyzer,
+            batches,
+            dev,
+            extra_args,
+            kwargs,
+            disk_ctx,
+        )
         fp_inps = inps.clone()
-        nsamples = len(batches)
+        nsamples = inps.shape[0]
         # Data-parallel: this rank owns a contiguous shard of the samples. It runs
         # block forwards only on its shard (fp + quant statistics); ``requant_layer``
         # merges the per-rank Hessians so every rank applies the same update and
@@ -918,16 +1134,24 @@ def run_rtn(
         if use_requant:
             block_kwargs = ctx.kwargs(i)
             _t = time.time()
-            fp_cache = FPInputsCache(sequential, device=plan.inps_device)
-            fp_cache.add_hook(full)
-            for j in local_js:
-                fp_inps[j] = _run_block(layer, fp_inps[j], ctx.extra_args, block_kwargs, dev).to(fp_inps.device)
-            fp_cache.clear_hook()
-            fp_weights = {
-                f"model.layers.{i}.{name}": mod.weight.data.float().clone()
-                for name, mod in full.items()
-                if not _skip(name, config)
-            }
+            fp_cache = _capture_fp_block_inputs(
+                layer,
+                full,
+                sequential,
+                fp_inps,
+                local_js,
+                ctx,
+                i,
+                dev,
+                plan.inps_device,
+            )
+            fp_weights = _clone_requant_fp_weights(
+                full,
+                i,
+                config,
+                dpc,
+                ep_solve,
+            )
             t_fp_fwd = time.time() - _t
 
         # Phase-1 RTN: fit scale/zero (optional clip_scale_search grid), then
@@ -969,10 +1193,6 @@ def run_rtn(
             )
             t_rtn_sync = time.time() - _t
 
-        for name in sync_names:
-            q_key = qkeys_by_name[name]
-            quantizers[q_key] = quantizers[q_key].cpu()
-
         if use_requant:
             _t = time.time()
             dev_kwargs = _to_dev(block_kwargs, dev)
@@ -984,13 +1204,23 @@ def run_rtn(
                 group=dpc.group,
                 fp_inputs_cache=fp_cache.fp_cache,
                 expert_parallel_solve=ep_solve,
+                forward_batch_size=ctx.batch_size,
+                context_batch_size=ctx.batch_size,
             )
             fp_cache.clear_cache()
+            for name in sync_names:
+                q_key = qkeys_by_name[name]
+                quantizers[q_key] = quantizers[q_key].cpu()
             t_requant = time.time() - _t
             _t = time.time()
-            for j in local_js:
-                inps[j] = _run_block(layer, inps[j], ctx.extra_args, block_kwargs, dev).to(inps.device)
+            _forward_calibration_batches(
+                layer, inps, local_js, ctx, i, dev, update=True
+            )
             t_inps_upd = time.time() - _t
+        else:
+            for name in sync_names:
+                q_key = qkeys_by_name[name]
+                quantizers[q_key] = quantizers[q_key].cpu()
 
         _t = time.time()
         if disk_ctx is not None:

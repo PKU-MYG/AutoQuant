@@ -280,7 +280,7 @@ class QuantConfig(BaseConfig):
     """ReQuant phase-2 hyperparameters (used when ``use_requant``)."""
 
     rotation: Any = field(default_factory=_default_rotation)
-    """Hadamard rotation applied before quantization."""
+    """QuaRot rotation applied before quantization."""
 
 
 @dataclass
@@ -295,6 +295,9 @@ class CalibrationConfig(BaseConfig):
 
     batch_size: int = 1
     """Calibration forward batch size."""
+
+    seed: int = 0
+    """Calibration dataset sampling and shuffling seed."""
 
     dataset: str = "neuralmagic"
     """Calibration corpus name.
@@ -367,12 +370,12 @@ class ExperimentConfig(BaseConfig):
     """
 
     expert_parallel_solve: str = "false"
-    """Shard RTN/ReQuant solve across torchrun ranks by expert id.
+    """Shard quantization solve across torchrun ranks by expert id.
 
     * ``false`` — every rank solves every linear (legacy).
     * ``true`` / ``auto`` — when ``world_size > 1``, rank ``e % world`` owns
       ``experts.{e}.*``; other linears stay on rank 0; weights/quantizers are
-      broadcast after each solve phase.
+      broadcast after each RTN/ReQuant phase or GPTQ/GPTAQ sequential group.
     """
 
     disk_layerwise: bool = False
@@ -382,7 +385,7 @@ class ExperimentConfig(BaseConfig):
     safetensors right before quantization, saved to an incremental per-layer
     checkpoint right after, and released. The final HF checkpoint is assembled
     from those incremental checkpoints (CPU stays at a few GB regardless of
-    model size). Compatible with Hadamard rotation via streaming
+    model size). Compatible with QuaRot rotation via streaming
     rotate-on-hydrate.
     """
 

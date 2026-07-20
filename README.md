@@ -54,7 +54,24 @@ ReQuant reuses phase-1 scales/zero-points and only refines **integer weight code
 | `GPTAQConfig` | `False` | GPTAQ |
 | `GPTAQConfig` | `True` | GPTAQ + ReQuant |
 
-Set `rotation.enabled: true` (or `--rotate`) for QuaRot / SpinQuant before quantization.
+Set `rotation.enabled: true` (or `--rotate`) for rotation before quantization.
+Default `rotation.mode: quarot`. SpinQuant: `mode: spinquant` (R1/R2 offline,
+optional R3/R4 online; dense + homogeneous MoE full-attention; hybrid /
+disk-layerwise unsupported).
+
+Train learned R1/R2 (Meta-style Cayley) then quantize:
+
+```bash
+python scripts/optimize_spinquant_rotation.py \
+  --pretrained-model /path/to/dense-model \
+  --output-rotation-path outputs/R.bin --iters 200
+
+python scripts/run_quantization.py \
+  --pretrained-model /path/to/dense-model \
+  --quantized-model-dir outputs/spinquant-ptq \
+  --rotate --rotation-mode spinquant \
+  --optimized-rotation-path outputs/R.bin --online-compensation
+```
 
 ---
 
@@ -135,7 +152,7 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
   2>&1 | tee qwen35-35b.log
 ```
 
-Under `torchrun`, each rank uses `cuda:{LOCAL_RANK}`, shards calibration samples, and saves its own activation shard. Rank 0 writes layer checkpoints. With `expert_parallel_solve: auto` (Qwen3.5 configs), RTN/ReQuant solve is also sharded by expert id (`e % world_size`) and weights are broadcast so every rank stays in sync — see `docs/todo_expert_parallel_solve.md`.
+Under `torchrun`, each rank uses `cuda:{LOCAL_RANK}`, shards calibration samples, and saves its own activation shard. Rank 0 writes layer checkpoints. With `expert_parallel_solve: auto` (Qwen3.5 configs), RTN/ReQuant linears and GPTQ/GPTAQ sequential groups are sharded by expert id (`e % world_size`); weights and quantizer state are broadcast so every rank stays in sync — see `docs/todo_expert_parallel_solve.md`.
 
 ### Resume from checkpoint
 
@@ -281,7 +298,7 @@ disk_layerwise: true
 device_map: "0,1,2,3,4,5,6,7"
 acts_device: auto          # auto|cpu|cuda — where inps/fp_inps (+ FP cache) live
 hessian_device: auto       # auto|cpu|cuda — where H/dXXT + Cholesky/P live
-expert_parallel_solve: auto  # false|true|auto — shard RTN/ReQuant solve by expert under torchrun
+expert_parallel_solve: auto  # false|true|auto — shard quantization solve by expert under torchrun
 eval_ppl: true
 
 quant:
@@ -355,6 +372,9 @@ PYTHONPATH=$PWD python tests/test_hybrid_requant.py
 
 # QuaRot / Qwen3.5 rotation
 PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
+# Dense + MoE SpinQuant
+PYTHONPATH=$PWD python tests/test_spinquant_dense.py
+PYTHONPATH=$PWD python tests/test_spinquant_moe.py
 
 # RMSNorm fuse
 PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
@@ -364,12 +384,10 @@ PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 
 ## Limitations
 
-- SpinQuant trainable rotation is not implemented (Hadamard / QuaRot path only)
+- SpinQuant dense + MoE full-attention is wired (``mode=spinquant``); hybrid / disk-layerwise SpinQuant still unsupported
 - A16W4 fake-quant for accuracy; int4 pack is a separate export step
 - lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'``
-- SpinQuant training path: optional deps; not wired for disk-layerwise
 - Resume: requires identical DP world size and calibration settings
-- GPTQ / GPTAQ drivers: not supported on hybrid Qwen3.5 decoders (use RTN + ReQuant)
 
 ---
 

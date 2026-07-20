@@ -247,7 +247,7 @@ def test_qwen35_rotation_output_preserving():
     with torch.no_grad():
         ref = m(ids)
 
-    cfg = RotationConfig(enabled=True, mode="hadamard", online_compensation=True)
+    cfg = RotationConfig(enabled=True, mode="quarot", online_compensation=True)
     RotationTransform(cfg).apply(m, device="cpu")
 
     with torch.no_grad():
@@ -280,7 +280,7 @@ def test_qwen35_streaming_rotation_output_preserving():
 
     a = ModelAnalyzer(m)
     cfg = RotationConfig(
-        enabled=True, mode="hadamard", online_compensation=True, tie_gating=False
+        enabled=True, mode="quarot", online_compensation=True, tie_gating=False
     )
     stream = StreamingRotation(a, cfg, seed=0)
     stream.apply_non_block(torch.device("cpu"))

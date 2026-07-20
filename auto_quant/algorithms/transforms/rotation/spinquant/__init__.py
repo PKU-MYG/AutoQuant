@@ -17,6 +17,10 @@ from auto_quant.algorithms.transforms.rotation.spinquant.cayley_optimizer import
     AdamAndSGDG,
     SGDG,
 )
+from auto_quant.algorithms.transforms.rotation.spinquant.checkpoint import (
+    export_optimized_rotations,
+    restore_spinquant_hooks_for_inference,
+)
 from auto_quant.algorithms.transforms.rotation.spinquant.inplace.apply import (
     apply_spinquant_in_place,
     register_spinquant_hooks,
@@ -33,6 +37,8 @@ __all__ = [
     "apply_spinquant_in_place",
     "register_spinquant_hooks",
     "remove_spinquant_hooks",
+    "export_optimized_rotations",
+    "restore_spinquant_hooks_for_inference",
     "SGDG",
     "AdamAndSGDG",
 ]

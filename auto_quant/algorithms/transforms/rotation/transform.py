@@ -1,10 +1,12 @@
-"""Hadamard / SpinQuant rotation.
+"""QuaRot / SpinQuant rotation.
 
 Fuses RMSNorm scales into the following linears and rotates the weights of
 RMSNorm causal LMs (Llama / Qwen2 / Qwen3.5 / Gemma-family dense and MoE),
 followed by wrapping ``down_proj`` with a runtime online Hadamard. Applied to
 the FP model *before* quantization. The transform is output-preserving in full
 precision (all rotations cancel) and improves the quantizability of the weights.
+
+The default ``mode='quarot'`` is the in-tree QuaRot path.
 """
 
 from __future__ import annotations
@@ -560,19 +562,101 @@ class StreamingRotation:
         self._rotated_blocks.add(idx)
 
 
+def _assert_spinquant_supported(analyzer) -> None:
+    """SpinQuant supports dense and MoE full-attention stacks; rejects hybrid/SSM."""
+    if not analyzer.supports_rotation():
+        raise NotImplementedError(
+            "SpinQuant currently supports RMSNorm causal LMs with the Llama/Qwen "
+            "layout (dense or MoE). This model is not supported."
+        )
+    layers = analyzer.get_layers()
+    std_attrs = {None, "self_attn", "attn", "attention", "self_attention"}
+    attn_attrs = set()
+    for block in layers:
+        attr, _ = analyzer.get_attn_module(block)
+        attn_attrs.add(attr)
+    named = [a for a in attn_attrs if a is not None]
+    if len(named) > 1:
+        raise NotImplementedError(
+            "SpinQuant does not support hybrid attention "
+            f"({sorted(str(a) for a in named)}); use mode='quarot'."
+        )
+    non_std = [a for a in named if a not in std_attrs]
+    if non_std:
+        raise NotImplementedError(
+            f"SpinQuant does not support attention module '{non_std[0]}'; "
+            "use mode='quarot'."
+        )
+
+
+# Backward-compatible alias used by scripts/tests.
+_assert_dense_spinquant_supported = _assert_spinquant_supported
+
+
+def rotation_config_to_spinquant_config(config: RotationConfig, *, device=None):
+    """Map public :class:`RotationConfig` onto :class:`SpinQuantConfig`."""
+    from auto_quant.algorithms.transforms.rotation.spinquant.preprocessor import (
+        SpinQuantConfig,
+    )
+
+    enable_r4 = bool(config.spinquant_r4 or config.online_compensation)
+    return SpinQuantConfig(
+        r1=bool(config.spinquant_r1),
+        r2=bool(config.spinquant_r2),
+        r3=bool(config.spinquant_r3),
+        r4=enable_r4,
+        rotation_size=config.spinquant_rotation_size,
+        trainable_rotation=bool(config.spinquant_trainable),
+        online_r1_rotation=bool(config.spinquant_online_r1),
+        fuse_rmsnorm=bool(config.fuse_layer_norms),
+        untie_embeddings=not bool(config.tie_gating),
+        optimized_rotation_path=config.optimized_rotation_path,
+        iters=int(config.spinquant_train_iters),
+        lr=float(config.spinquant_train_lr),
+        device=None if device is None else str(device),
+    )
+
+
+def _calib_batches_to_dataloader(batches):
+    """Wrap token-id batches into a tiny iterable of HF-style dicts."""
+    import torch
+
+    class _Loader:
+        def __iter__(self):
+            for batch in batches:
+                if not torch.is_tensor(batch):
+                    batch = torch.as_tensor(batch, dtype=torch.long)
+                if batch.dim() == 1:
+                    batch = batch.unsqueeze(0)
+                yield {"input_ids": batch, "attention_mask": torch.ones_like(batch)}
+
+        def __len__(self):
+            return len(batches)
+
+    return _Loader()
+
+
 class RotationTransform:
     """Apply Hadamard rotation to an FP causal LM, in place."""
 
     def __init__(self, config: RotationConfig) -> None:
         self.config = config
 
-    def apply(self, model: "torch.nn.Module", device=None, compute_devices=None) -> "torch.nn.Module":
+    def apply(
+        self,
+        model: "torch.nn.Module",
+        device=None,
+        compute_devices=None,
+        calib_batches=None,
+    ) -> "torch.nn.Module":
         import torch
 
         from auto_quant.modeling.analyzer import ModelAnalyzer
 
         if self.config.mode == "spinquant":
-            return self._apply_spinquant(model, device)
+            return self._apply_spinquant(
+                model, device=device, calib_batches=calib_batches
+            )
 
         analyzer = ModelAnalyzer(model)
         if not analyzer.supports_rotation():
@@ -610,16 +694,74 @@ class RotationTransform:
                 if self.config.fuse_layer_norms:
                     _fuse_layer_norms(analyzer)
 
-            _rotate_model(analyzer, self.config, dev, skip_r1=tie_gated, compute_devices=compute_devices)
+            rng_state = torch.random.get_rng_state()
+            torch.manual_seed(self.config.seed)
+            try:
+                _rotate_model(
+                    analyzer,
+                    self.config,
+                    dev,
+                    skip_r1=tie_gated,
+                    compute_devices=compute_devices,
+                )
+            finally:
+                torch.random.set_rng_state(rng_state)
             n = _wrap_down_proj_online_hadamard(analyzer) if self.config.online_compensation else 0
         logger.info(
-            "Applied Hadamard rotation (mode=%s) + online Hadamard on %d down_proj layers.",
+            "Applied QuaRot rotation (mode=%s) + online Hadamard on %d down_proj layers.",
             self.config.mode, n,
         )
         return model
 
-    def _apply_spinquant(self, model: "torch.nn.Module", device=None) -> "torch.nn.Module":
-        raise NotImplementedError(
-            "SpinQuant rotation mode is not available in the standalone backend. "
-            "Use rotation mode='hadamard' (QuaRot) instead."
+    def _apply_spinquant(
+        self,
+        model: "torch.nn.Module",
+        device=None,
+        calib_batches=None,
+    ) -> "torch.nn.Module":
+        import torch
+
+        from auto_quant.algorithms.transforms.rotation.spinquant.preprocessor import (
+            SpinQuantPreprocessor,
         )
+        from auto_quant.modeling.analyzer import ModelAnalyzer
+
+        analyzer = ModelAnalyzer(model)
+        _assert_spinquant_supported(analyzer)
+
+        sq_cfg = rotation_config_to_spinquant_config(self.config, device=device)
+        logger.info(
+            "Applying SpinQuant rotation (R1=%s R2=%s R3=%s R4=%s online_r1=%s "
+            "trainable=%s optimized=%s).",
+            sq_cfg.r1,
+            sq_cfg.r2,
+            sq_cfg.r3,
+            sq_cfg.r4,
+            sq_cfg.online_r1_rotation,
+            sq_cfg.trainable_rotation,
+            bool(sq_cfg.optimized_rotation_path),
+        )
+
+        dataloader = None
+        if sq_cfg.trainable_rotation:
+            if not calib_batches:
+                raise ValueError(
+                    "spinquant_trainable=True requires calibration batches "
+                    "(pass calib data or use scripts/optimize_spinquant_rotation.py)."
+                )
+            dataloader = _calib_batches_to_dataloader(calib_batches)
+
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(self.config.seed)
+        try:
+            if sq_cfg.trainable_rotation:
+                with torch.enable_grad():
+                    SpinQuantPreprocessor(model, sq_cfg).preprocess(dataloader)
+            else:
+                with torch.no_grad():
+                    SpinQuantPreprocessor(model, sq_cfg).preprocess(None)
+        finally:
+            torch.random.set_rng_state(rng_state)
+
+        model._spinquant_config = sq_cfg
+        return model

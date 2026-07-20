@@ -127,6 +127,9 @@ class SpinQuantConfig(BaseRotationConfig):
     fuse_rmsnorm: bool = True
     untie_embeddings: bool = True
 
+    # Optional Meta / QuaRot R1–R2 checkpoint (``R1``, ``model.layers.{i}.self_attn.R2``).
+    optimized_rotation_path: Optional[str] = None
+
     # Numerics
     dtype: torch.dtype = torch.float32
     device: Optional[str] = None
@@ -283,6 +286,7 @@ class SpinQuantPreprocessor:
             )
             self.config.online_r1_rotation = False
         self._init_rotation_matrices()
+        self._load_optimized_rotations()
 
         # Step 5: train if requested
         if self.config.trainable_rotation or self.config.trainable_smooth:
@@ -555,6 +559,91 @@ class SpinQuantPreprocessor:
         if param.requires_grad:
             self.rotation_params.append(param)
 
+    def _load_optimized_rotations(self) -> None:
+        """Replace R1/R2 with a Meta / QuaRot optimized-rotation checkpoint."""
+        path = self.config.optimized_rotation_path
+        if not path:
+            return
+        if self.config.trainable_rotation:
+            logger.warning(
+                "[SpinQuant] Ignoring optimized_rotation_path=%s because "
+                "trainable_rotation=True.",
+                path,
+            )
+            return
+
+        logger.info("[SpinQuant] Loading optimized rotations from %s", path)
+        try:
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        except TypeError:
+            ckpt = torch.load(path, map_location="cpu")
+        if not isinstance(ckpt, dict):
+            raise ValueError(f"optimized_rotation_path must be a state dict, got {type(ckpt)}")
+
+        model_device = next(self.model.parameters()).device
+        dtype = self.config.dtype
+
+        if self.config.r1 and "R1" in ckpt:
+            R1 = ckpt["R1"].to(device=model_device, dtype=dtype)
+            if tuple(R1.shape) != (self.r1_rotation_size, self.r1_rotation_size):
+                raise ValueError(
+                    f"Checkpoint R1 shape {tuple(R1.shape)} != "
+                    f"({self.r1_rotation_size}, {self.r1_rotation_size})"
+                )
+            if hasattr(self.model, "spinquant_R1"):
+                self.model.spinquant_R1.data.copy_(R1)
+            else:
+                self._register_rotation(
+                    "spinquant_R1", nn.Parameter(R1, requires_grad=False)
+                )
+            logger.info("[SpinQuant] Loaded R1 from checkpoint")
+
+        if not self.config.r2 or self.head_dim <= 0:
+            return
+
+        layers = list(self._get_layers())
+        loaded_layers = 0
+        for idx, layer in enumerate(layers):
+            key = f"model.layers.{idx}.self_attn.R2"
+            if key not in ckpt or not hasattr(layer, "self_attn"):
+                continue
+            R2 = ckpt[key].to(device=model_device, dtype=dtype)
+            if tuple(R2.shape) != (self.head_dim, self.head_dim):
+                raise ValueError(
+                    f"Checkpoint {key} shape {tuple(R2.shape)} != "
+                    f"({self.head_dim}, {self.head_dim})"
+                )
+            layer.self_attn.register_buffer("spinquant_R2", R2)
+            loaded_layers += 1
+
+        if loaded_layers:
+            logger.info(
+                "[SpinQuant] Loaded per-layer R2 for %d/%d layers",
+                loaded_layers,
+                len(layers),
+            )
+            return
+
+        shared = ckpt.get("spinquant_R2_head", ckpt.get("R2"))
+        if shared is None:
+            logger.warning(
+                "[SpinQuant] Checkpoint has no R2 keys; keeping initialised R2."
+            )
+            return
+        R2 = shared.to(device=model_device, dtype=dtype)
+        if tuple(R2.shape) != (self.head_dim, self.head_dim):
+            raise ValueError(
+                f"Checkpoint R2 shape {tuple(R2.shape)} != "
+                f"({self.head_dim}, {self.head_dim})"
+            )
+        if hasattr(self.model, "spinquant_R2_head"):
+            self.model.spinquant_R2_head.data.copy_(R2)
+        else:
+            self._register_rotation(
+                "spinquant_R2_head", nn.Parameter(R2, requires_grad=False)
+            )
+        logger.info("[SpinQuant] Loaded shared R2 from checkpoint")
+
     # ------------------------------------------------------------------
     # Step 5: Training
     # ------------------------------------------------------------------
@@ -622,20 +711,14 @@ class SpinQuantPreprocessor:
         fuse_trainable_r1_wrappers(self.model)
         # Target linears already have R1 absorbed — skip re-fusing them in
         # _fuse_offline_rotations via the rotated_modules set.
-        for layer in self._get_layers():
-            attn = getattr(layer, "self_attn", None)
-            if attn is not None:
-                for name in ("q_proj", "k_proj", "v_proj"):
-                    mod = getattr(attn, name, None)
-                    if mod is not None:
-                        self._rotated_modules.add(mod)
-            mlp = getattr(layer, "mlp", None)
-            if mlp is not None:
-                for _, parent in mlp.named_modules():
-                    for name in ("gate_proj", "up_proj"):
-                        mod = getattr(parent, name, None)
-                        if isinstance(mod, nn.Linear):
-                            self._rotated_modules.add(mod)
+        analyzer = self._analyzer()
+        for layer in analyzer.get_layers():
+            for mod in analyzer.get_attn_readers(layer):
+                if isinstance(mod, nn.Linear):
+                    self._rotated_modules.add(mod)
+            for mod in analyzer._mlp_input_linears(layer):
+                if isinstance(mod, nn.Linear):
+                    self._rotated_modules.add(mod)
 
         del original_model
         if torch.cuda.is_available():
@@ -766,77 +849,76 @@ class SpinQuantPreprocessor:
 
         n_rotated = 0
         n_hooked = 0
+        analyzer = self._analyzer()
 
-        for layer in self._get_layers():
-            if not (hasattr(layer, "self_attn") and hasattr(layer, "mlp")):
+        # Online R1 targets: residual readers (attn q/k/v + every MoE/dense MLP input).
+        target_modules: list[nn.Linear] = []
+        for layer in analyzer.get_layers():
+            target_modules.extend(analyzer.get_attn_readers(layer))
+            target_modules.extend(analyzer._mlp_input_linears(layer))
+
+        for module in target_modules:
+            if not isinstance(module, nn.Linear):
                 continue
+            layer_device = module.weight.device
+            dtype = module.weight.data.dtype
+            in_features = module.weight.shape[-1]
 
-            layer_device = next(layer.parameters()).device
-
-            attn = layer.self_attn
-            mlp = layer.mlp
-
-            # Target modules: (parent_module, attr_name)
-            target_specs = []
-            for proj_name in ("q_proj", "k_proj", "v_proj"):
-                if hasattr(attn, proj_name):
-                    target_specs.append((attn, proj_name))
-            for proj_name in ("gate_proj", "up_proj"):
-                if hasattr(mlp, proj_name):
-                    target_specs.append((mlp, proj_name))
-
-            for parent, attr_name in target_specs:
-                module = getattr(parent, attr_name)
-                dtype = module.weight.data.dtype
-                in_features = module.weight.shape[-1]
-
-                if use_random:
-                    # Random R1: explicit matrix multiply
-                    R = R1_full.to(layer_device)
-                    if r1_size == in_features:
-                        W = module.weight.data.to(torch.float64)
-                        module.weight.data = (W @ R).to(dtype)
-                    elif in_features % r1_size == 0:
-                        # Block rotation must use W @ R (not W @ R.T) to stay
-                        # consistent with the online hook (x @ R). The random
-                        # Hadamard matrix is orthonormal but NOT symmetric, so
-                        # rotate_in_channels_ (which applies R.T) would break
-                        # equivalence. Pass R.T so it computes W @ (R.T).T = W @ R.
-                        rotate_in_channels_(module, R_in=R.T)
-                    else:
-                        raise ValueError(
-                            f"Online R1: in_features={in_features} not compatible " f"with r1_rotation_size={r1_size}"
-                        )
+            if use_random:
+                # Random R1: explicit matrix multiply
+                R = R1_full.to(layer_device)
+                if r1_size == in_features:
+                    W = module.weight.data.to(torch.float64)
+                    module.weight.data = (W @ R).to(dtype)
+                elif in_features % r1_size == 0:
+                    # Block rotation must use W @ R (not W @ R.T) to stay
+                    # consistent with the online hook (x @ R). The random
+                    # Hadamard matrix is orthonormal but NOT symmetric, so
+                    # rotate_in_channels_ (which applies R.T) would break
+                    # equivalence. Pass R.T so it computes W @ (R.T).T = W @ R.
+                    rotate_in_channels_(module, R_in=R.T)
                 else:
-                    # Deterministic Hadamard: butterfly algorithm
-                    had_K_local = hadamard_K.to(layer_device)
-                    if r1_size == in_features:
-                        module.weight.data = matmul_hadU(module.weight.data, hadamard_K=had_K_local, K=K).to(dtype)
-                    elif in_features % r1_size == 0:
-                        R_block = had_K_local.to(torch.float64)
-                        if R_block.shape[0] != r1_size:
-                            had_1, _ = get_hadamard_K(r1_size // K)
-                            R_block = torch.kron(
-                                had_K_local.to(device="cpu", dtype=torch.float64),
-                                had_1.to(device="cpu", dtype=torch.float64),
-                            )
-                        R_block = R_block / math.sqrt(r1_size)
-                        rotate_in_channels_(module, R_in=R_block)
-                    else:
-                        raise ValueError(
-                            f"Online R1: in_features={in_features} not compatible " f"with r1_rotation_size={r1_size}"
+                    raise ValueError(
+                        f"Online R1: in_features={in_features} not compatible "
+                        f"with r1_rotation_size={r1_size}"
+                    )
+            else:
+                # Deterministic Hadamard: butterfly algorithm
+                had_K_local = hadamard_K.to(layer_device)
+                if r1_size == in_features:
+                    module.weight.data = matmul_hadU(
+                        module.weight.data, hadamard_K=had_K_local, K=K
+                    ).to(dtype)
+                elif in_features % r1_size == 0:
+                    R_block = had_K_local.to(torch.float64)
+                    if R_block.shape[0] != r1_size:
+                        had_1, _ = get_hadamard_K(r1_size // K)
+                        R_block = torch.kron(
+                            had_K_local.to(device="cpu", dtype=torch.float64),
+                            had_1.to(device="cpu", dtype=torch.float64),
                         )
-                n_rotated += 1
-
-                # Register forward_pre_hook for online activation rotation
-                if use_random:
-                    hook = self._make_online_r1_hook_matrix(R1_full.to(layer_device), r1_size, in_features)
+                    R_block = R_block / math.sqrt(r1_size)
+                    rotate_in_channels_(module, R_in=R_block)
                 else:
-                    hook = self._make_online_r1_hook_butterfly(r1_size, in_features, hadamard_K.to(layer_device), K)
-                hook._spinquant_hook = True  # tag for selective removal
-                handle = module.register_forward_pre_hook(hook)
-                self._r1_hook_handles.append(handle)
-                n_hooked += 1
+                    raise ValueError(
+                        f"Online R1: in_features={in_features} not compatible "
+                        f"with r1_rotation_size={r1_size}"
+                    )
+            n_rotated += 1
+
+            # Register forward_pre_hook for online activation rotation
+            if use_random:
+                hook = self._make_online_r1_hook_matrix(
+                    R1_full.to(layer_device), r1_size, in_features
+                )
+            else:
+                hook = self._make_online_r1_hook_butterfly(
+                    r1_size, in_features, hadamard_K.to(layer_device), K
+                )
+            hook._spinquant_hook = True  # tag for selective removal
+            handle = module.register_forward_pre_hook(hook)
+            self._r1_hook_handles.append(handle)
+            n_hooked += 1
 
         mode_str = "random matrix (x @ R)" if use_random else "deterministic butterfly"
         logger.info(
@@ -908,7 +990,8 @@ class SpinQuantPreprocessor:
     # Step 6b: Fuse offline rotations
     # ------------------------------------------------------------------
     def _fuse_offline_rotations(self) -> None:
-        self._rotated_modules.clear()
+        # Do not clear ``_rotated_modules``: trainable R1 wrappers already fused
+        # reader weights and marked them here so we skip a second R1 apply.
 
         if not self.config.r1:
             # Even without R1, we may still need R2 and R4
@@ -921,6 +1004,7 @@ class SpinQuantPreprocessor:
             return
         R1_inv = R1.t()
         r1_size = R1.shape[0]
+        analyzer = self._analyzer()
 
         # Embed tokens (output rotation: W_embed @ R1)
         embed = self._get_embed_tokens()
@@ -938,40 +1022,54 @@ class SpinQuantPreprocessor:
                     raise ValueError(f"embed_tokens dim={W_f64.shape[-1]} not divisible by R1 size={r1_size}")
                 embed.weight.data = new_w.to(embed.weight.dtype)
 
-        # Transformer layers
+        # Transformer layers — ModelAnalyzer covers dense MLP and MoE experts/routers.
         n_layers = 0
-        for layer in self._get_layers():
-            if not (hasattr(layer, "self_attn") and hasattr(layer, "mlp")):
+        n_mlp_in = 0
+        n_downs = 0
+        n_routers = 0
+        for layer in analyzer.get_layers():
+            try:
+                layer_device = next(layer.parameters()).device
+            except StopIteration:
                 continue
-            attn = layer.self_attn
-            mlp = layer.mlp
-
-            # Ensure R1_inv is on the same device as layer weights
-            layer_device = next(layer.parameters()).device
             R1_inv_local = R1_inv.to(layer_device)
             R1_local = R1.to(layer_device)
 
-            # Attention: in-channel uses R1_inv (→ W @ R1), out-channel uses R1 (→ R1_inv @ W)
-            if hasattr(attn, "q_proj"):
-                rotate_in_channels_(attn.q_proj, R_in=R1_inv_local, rotated_modules=self._rotated_modules)
-            if hasattr(attn, "k_proj"):
-                rotate_in_channels_(attn.k_proj, R_in=R1_inv_local, rotated_modules=self._rotated_modules)
-            if hasattr(attn, "v_proj"):
-                rotate_in_channels_(attn.v_proj, R_in=R1_inv_local, rotated_modules=self._rotated_modules)
-            if hasattr(attn, "o_proj"):
-                rotate_out_channels_(attn.o_proj, R_out=R1_local, rotated_modules=self._rotated_modules)
-
-            # MLP: same convention
-            if hasattr(mlp, "gate_proj"):
-                rotate_in_channels_(mlp.gate_proj, R_in=R1_inv_local, rotated_modules=self._rotated_modules)
-            if hasattr(mlp, "up_proj"):
-                rotate_in_channels_(mlp.up_proj, R_in=R1_inv_local, rotated_modules=self._rotated_modules)
-            if hasattr(mlp, "down_proj"):
-                rotate_out_channels_(mlp.down_proj, R_out=R1_local, rotated_modules=self._rotated_modules)
+            for lin in analyzer.get_attn_readers(layer):
+                rotate_in_channels_(
+                    lin, R_in=R1_inv_local, rotated_modules=self._rotated_modules
+                )
+            for lin in analyzer.get_attn_writers(layer):
+                rotate_out_channels_(
+                    lin, R_out=R1_local, rotated_modules=self._rotated_modules
+                )
+            for lin in analyzer._mlp_input_linears(layer):
+                rotate_in_channels_(
+                    lin, R_in=R1_inv_local, rotated_modules=self._rotated_modules
+                )
+                n_mlp_in += 1
+            for param in analyzer.get_router_params(layer):
+                with torch.no_grad():
+                    param.data = (
+                        param.data.to(torch.float64) @ R1_local.to(torch.float64)
+                    ).to(param.dtype)
+                n_routers += 1
+            for down in analyzer.get_down_projs(layer):
+                if isinstance(down, nn.Linear):
+                    rotate_out_channels_(
+                        down, R_out=R1_local, rotated_modules=self._rotated_modules
+                    )
+                    n_downs += 1
             n_layers += 1
 
         logger.info(
-            f"[SpinQuant] R1 fused into {n_layers} layers (embed_tokens, q/k/v/o_proj, gate/up/down_proj, lm_head)"
+            "[SpinQuant] R1 fused into %d layers "
+            "(attn readers/writers, %d mlp/expert inputs, %d router params, "
+            "%d down_proj, embed, lm_head)",
+            n_layers,
+            n_mlp_in,
+            n_routers,
+            n_downs,
         )
 
         # LM head: in-channel uses R1_inv (→ W @ R1)
@@ -1001,17 +1099,20 @@ class SpinQuantPreprocessor:
             return
 
         R2_head = self._get_rotation_tensor("spinquant_R2_head")
-        if R2_head is None:
-            return
-
-        R2 = R2_head.data.to(torch.float64)
-        R2_T = R2.t()
 
         n_fused = 0
         for layer in self._get_layers():
             if not hasattr(layer, "self_attn"):
                 continue
             attn = layer.self_attn
+            R2_buf = getattr(attn, "spinquant_R2", None)
+            if R2_buf is not None:
+                R2 = R2_buf.data.to(torch.float64)
+            elif R2_head is not None:
+                R2 = R2_head.data.to(torch.float64)
+            else:
+                continue
+            R2_T = R2.t()
 
             # v_proj: W_new = R2^T @ W per head on output dimension
             if hasattr(attn, "v_proj"):
@@ -1063,38 +1164,40 @@ class SpinQuantPreprocessor:
             R4 = R4_matrix.to(torch.float64)
 
         n_fused = 0
-        for layer in self._get_layers():
-            if not hasattr(layer, "mlp"):
-                continue
-            mlp = layer.mlp
-            if hasattr(mlp, "down_proj"):
-                W = mlp.down_proj.weight.data
+        analyzer = self._analyzer()
+        for layer in analyzer.get_layers():
+            for down in analyzer.get_down_projs(layer):
+                if not isinstance(down, nn.Linear):
+                    continue
+                W = down.weight.data
                 dtype = W.dtype
+                if W.shape[1] % r4_size != 0:
+                    raise ValueError(
+                        f"R4 size {r4_size} does not divide down_proj "
+                        f"in_features={W.shape[1]}"
+                    )
 
                 if use_random:
                     # Random: explicit W @ R per block
-                    W = W.to(torch.float64)
-                    if r4_size == W.shape[1]:
-                        mlp.down_proj.weight.data = (W @ R4).to(dtype)
+                    W64 = W.to(torch.float64)
+                    if r4_size == W64.shape[1]:
+                        down.weight.data = (W64 @ R4).to(dtype)
                     else:
-                        out_feat, in_feat = W.shape
+                        out_feat, in_feat = W64.shape
                         n_blocks = in_feat // r4_size
-                        W_reshaped = W.reshape(out_feat, n_blocks, r4_size)
+                        W_reshaped = W64.reshape(out_feat, n_blocks, r4_size)
                         W_reshaped = torch.einsum("ijk,kl->ijl", W_reshaped, R4)
-                        mlp.down_proj.weight.data = W_reshaped.reshape(out_feat, in_feat).to(dtype)
+                        down.weight.data = W_reshaped.reshape(out_feat, in_feat).to(dtype)
                 else:
-                    # Deterministic: matmul_hadU (butterfly algorithm)
-                    # matmul_hadU operates on the last dimension — for weight
-                    # shape [out, in], last dim = in_features which is what
-                    # we want to rotate (input channels of down_proj).
+                    # Deterministic: matmul_hadU on input channels.
                     if r4_size == W.shape[1]:
-                        mlp.down_proj.weight.data = matmul_hadU(W).to(dtype)
+                        down.weight.data = matmul_hadU(W).to(dtype)
                     else:
                         out_feat, in_feat = W.shape
                         n_blocks = in_feat // r4_size
                         W_reshaped = W.reshape(out_feat, n_blocks, r4_size)
                         W_rotated = matmul_hadU(W_reshaped)
-                        mlp.down_proj.weight.data = W_rotated.reshape(out_feat, in_feat).to(dtype)
+                        down.weight.data = W_rotated.reshape(out_feat, in_feat).to(dtype)
                 n_fused += 1
 
         mode_str = "random x @ R" if use_random else "deterministic butterfly"

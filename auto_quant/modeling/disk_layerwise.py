@@ -119,6 +119,17 @@ def _set_buffer(root: nn.Module, dotted: str, tensor: torch.Tensor) -> None:
     owner._buffers[leaf] = tensor
 
 
+def _prepare_hydrated_tensor(
+    tensor: torch.Tensor,
+    device: torch.device | str,
+    dtype: Optional[torch.dtype],
+) -> torch.Tensor:
+    target_dtype = (
+        dtype if dtype is not None and tensor.is_floating_point() else tensor.dtype
+    )
+    return tensor.to(device=device, dtype=target_dtype)
+
+
 def _fused_expert_slice(
     loader: ShardedSafetensorsLoader,
     full_experts_prefix: str,
@@ -182,9 +193,7 @@ def hydrate_module_(
                 if param.is_meta:
                     raise KeyError(f"Cannot hydrate '{full}': key not found in checkpoint.")
                 continue  # already-real parameter with no checkpoint key: keep it
-        if dtype is not None and tensor.is_floating_point():
-            tensor = tensor.to(dtype)
-        _set_param(module, name, tensor.to(device))
+        _set_param(module, name, _prepare_hydrated_tensor(tensor, device, dtype))
     fused_cache.clear()
 
     for name, buf in list(module.named_buffers()):
@@ -215,9 +224,7 @@ def hydrate_non_block_modules_(
         if ckpt_key is None:
             continue  # e.g. tied lm_head -- handled by tie_weights below
         tensor = loader.load(ckpt_key, device=device)
-        if dtype is not None and tensor.is_floating_point():
-            tensor = tensor.to(dtype)
-        _set_param(model, name, tensor.to(device))
+        _set_param(model, name, _prepare_hydrated_tensor(tensor, device, dtype))
 
     for name, buf in list(model.named_buffers()):
         if name.startswith(block_prefix) or not buf.is_meta:
@@ -328,6 +335,10 @@ class DiskLayerwiseContext:
         self.rank = dp.get_rank()
         self.start_layer = 0
         self.streaming_rotation = streaming_rotation
+
+    def close(self) -> None:
+        """Release cached safetensor shard handles."""
+        self.loader.close()
 
     @staticmethod
     def _is_meta(module: nn.Module) -> bool:
@@ -589,22 +600,18 @@ def assemble_hf_checkpoint(
         non_block = torch.load(non_block_path, map_location="cpu", weights_only=False)["state_dict"]
         logger.info("Using rotated non-block tensors from %s (%d keys)", non_block_path, len(non_block))
 
+    resolved_non_block: dict[str, torch.Tensor] = {}
+    for key, tensor in non_block.items():
+        resolved_non_block.setdefault(loader.resolve(key) or key, tensor)
+    # Exact checkpoint keys take precedence over aliases that resolve to them.
+    resolved_non_block.update(non_block)
+
     for key in loader.weight_map:
         if key in emitted:
             continue
-        if key in non_block:
-            writer.add(key, non_block[key])
+        if key in resolved_non_block:
+            writer.add(key, resolved_non_block[key])
             emitted.add(key)
-            continue
-        # Also accept in-memory names that resolve to this checkpoint key.
-        matched = False
-        for nb_key, tensor in list(non_block.items()):
-            if loader.resolve(nb_key) == key or nb_key == key:
-                writer.add(key, tensor)
-                emitted.add(key)
-                matched = True
-                break
-        if matched:
             continue
         writer.add(key, loader.load(key, device="cpu"))
 
