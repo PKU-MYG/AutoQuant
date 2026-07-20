@@ -10,6 +10,13 @@ dataset_root: /home/mayongge/dataset
 output_dir: outputs/qwen35-35b-rtn-rot-rq
 backend: standalone
 device_map: "0,1,2,3,4,5,6,7"
+# Calibration activation residency (inps/fp_inps + FPInputsCache):
+#   auto | cpu | cuda | gpu | cuda:N
+acts_device: auto
+# Hessian H/dXXT + Cholesky/P residency: auto | cpu | cuda | gpu
+hessian_device: auto
+# Shard RTN/ReQuant solve across torchrun ranks by expert id (false|true|auto)
+expert_parallel_solve: auto
 disk_layerwise: true
 eval_ppl: true
 eval_seqlen: 2048
@@ -18,7 +25,7 @@ quant:
   algorithm: requant
   bits: 4
   group_size: -1
-  w_clip: true       # weight clip scale search (--w-clip)
+  clip_scale_search: true   # clip-based scale search (--clip-scale-search)
   use_requant: true
   requant:
     num_sweeps: 2

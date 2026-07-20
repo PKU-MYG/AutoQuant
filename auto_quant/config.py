@@ -232,11 +232,6 @@ class ReQuantHParams(BaseConfig):
 class QuantConfig(BaseConfig):
     """Top-level weight-quantization configuration."""
 
-    # Replaces BaseConfig._FIELD_ALIASES (not merged). Legacy YAML/CLI ``mse`` → ``w_clip``.
-    _FIELD_ALIASES: ClassVar[dict[str, str]] = {
-        "mse": "w_clip",
-    }
-
     bits: int = 4
     """Weight bit-width."""
 
@@ -258,17 +253,17 @@ class QuantConfig(BaseConfig):
     layer_config: dict[str, dict[str, Any]] = field(default_factory=dict)
     """Optional per-layer overrides keyed by module name."""
 
-    w_clip: bool = True
-    """Enable weight-clip scale search (CLI ``--w-clip``, YAML ``quant.w_clip``).
+    clip_scale_search: bool = True
+    """Enable clip-based per-channel scale search (CLI ``--clip-scale-search``).
 
     When True, phase-1 shrinks per-channel ``xmin``/``xmax`` on a grid and
-    keeps the reconstruction-error–optimal scale/zero. Legacy YAML key ``mse``
-    remaps here. Default matches the CLI (enabled when omitted).
+    keeps the reconstruction-error–optimal scale/zero. Clip is only the
+    search step; the quantity selected is the scale. Default matches the CLI
+    (enabled when omitted).
     """
 
     block_size: int = 128
     """GPTQ error-feedback column block size."""
-
     damp_percent: float = 0.01
     """Hessian damping as a fraction of ``mean(diag(H))``."""
 
@@ -351,6 +346,34 @@ class ExperimentConfig(BaseConfig):
 
     device: str | None = None
     """[standalone] single device override, e.g. ``cuda:0``."""
+
+    acts_device: str = "auto"
+    """Where layer-streamed calibration activations (``inps`` / ``fp_inps``) and
+    ``FPInputsCache`` shards live between / during block forwards.
+
+    * ``auto`` — single-GPU: compute device; multi-GPU / offload: CPU (legacy).
+    * ``cpu`` — force host RAM.
+    * ``cuda`` / ``gpu`` — force the primary CUDA device.
+    * ``cuda:N`` — explicit device string.
+    """
+
+    hessian_device: str = "auto"
+    """Where GPTQ/GPTAQ/ReQuant ``H`` / ``dXXT`` accumulate and where Cholesky
+    / GPTAQ ``P`` run.
+
+    * ``auto`` — size heuristic (+ ``GPTQ_HESSIAN_*`` env overrides).
+    * ``cpu`` — force CPU.
+    * ``cuda`` / ``gpu`` — force the layer compute GPU.
+    """
+
+    expert_parallel_solve: str = "false"
+    """Shard RTN/ReQuant solve across torchrun ranks by expert id.
+
+    * ``false`` — every rank solves every linear (legacy).
+    * ``true`` / ``auto`` — when ``world_size > 1``, rank ``e % world`` owns
+      ``experts.{e}.*``; other linears stay on rank 0; weights/quantizers are
+      broadcast after each solve phase.
+    """
 
     disk_layerwise: bool = False
     """Stream blocks from disk to keep host RAM bounded.

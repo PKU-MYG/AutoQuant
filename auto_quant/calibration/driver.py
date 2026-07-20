@@ -17,7 +17,7 @@ import torch.nn as nn
 
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
-from auto_quant.kernels.hessian import cleanup_memory
+from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
 from auto_quant.kernels.quant_primitives import WeightQuantizer
 from auto_quant.kernels.requant import FPInputsCache, GPTQReQuant, requant_layer
 from auto_quant.modeling.analyzer import ModelAnalyzer
@@ -87,22 +87,42 @@ class _Placement:
         self.mode = mode
 
 
-def _plan_placement(n_layers, device, device_map) -> _Placement:
+def _resolve_acts_device(pref, primary: torch.device, *, multi_or_offload: bool) -> torch.device:
+    """Resolve ``acts_device`` preference to a concrete ``torch.device``."""
+    p = "auto" if pref is None else str(pref).strip().lower()
+    if p in ("", "auto"):
+        return torch.device("cpu") if multi_or_offload else primary
+    if p == "cpu":
+        return torch.device("cpu")
+    if p in ("gpu", "cuda"):
+        if primary.type == "cuda":
+            return primary
+        if torch.cuda.is_available():
+            return torch.device("cuda:0")
+        raise ValueError("acts_device=cuda/gpu requested but CUDA is unavailable")
+    return torch.device(pref)
+
+
+def _plan_placement(n_layers, device, device_map, acts_device: str = "auto") -> _Placement:
     if not device_map:
         dev = _resolve_device(device)
-        return _Placement([dev] * n_layers, [dev] * n_layers, dev, dev, "single")
+        inps = _resolve_acts_device(acts_device, dev, multi_or_offload=False)
+        return _Placement([dev] * n_layers, [dev] * n_layers, dev, inps, "single")
 
     devices, offload = _parse_device_map(device_map)
     primary = devices[0]
     cpu = torch.device("cpu")
     if offload or primary.type == "cpu":
         gpu = next((d for d in devices if d.type != "cpu"), primary)
-        return _Placement([gpu] * n_layers, [cpu] * n_layers, gpu, cpu, "offload")
+        inps = _resolve_acts_device(acts_device, gpu, multi_or_offload=True)
+        return _Placement([gpu] * n_layers, [cpu] * n_layers, gpu, inps, "offload")
     if len(devices) == 1:
         dev = devices[0]
-        return _Placement([dev] * n_layers, [dev] * n_layers, dev, dev, "single")
+        inps = _resolve_acts_device(acts_device, dev, multi_or_offload=False)
+        return _Placement([dev] * n_layers, [dev] * n_layers, dev, inps, "single")
     home = [devices[i % len(devices)] for i in range(n_layers)]
-    return _Placement(list(home), list(home), primary, cpu, "spread")
+    inps = _resolve_acts_device(acts_device, primary, multi_or_offload=True)
+    return _Placement(list(home), list(home), primary, inps, "spread")
 
 
 def _to_dev(obj, dev):
@@ -432,7 +452,7 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
     """Build a per-channel :class:`WeightQuantizer` from ``config``.
 
     Args:
-        config: Quantization config (``bits``, ``sym``, ``w_clip``, …).
+        config: Quantization config (``bits``, ``sym``, ``clip_scale_search``, …).
         weight_groupsize: Group size for group-wise scale search; ``-1`` means
             per-channel (same as ``QuantConfig.group_size <= 0``).
 
@@ -444,7 +464,7 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
         config.bits,
         perchannel=True,
         sym=config.sym,
-        w_clip=bool(getattr(config, "w_clip", True)),
+        clip_scale_search=bool(getattr(config, "clip_scale_search", True)),
         weight_groupsize=weight_groupsize,
     )
     return q
@@ -542,12 +562,25 @@ def _restore_inps(disk_ctx, start_layer, inps, fp_inps, local_js) -> None:
 
 
 @torch.no_grad()
-def run_gptq_family(model, config, batches, *, device=None, seqlen=2048, device_map=None, disk_ctx=None):
+def run_gptq_family(
+    model,
+    config,
+    batches,
+    *,
+    device=None,
+    seqlen=2048,
+    device_map=None,
+    disk_ctx=None,
+    acts_device: str = "auto",
+    hessian_device: str = "auto",
+):
     """GPTQ / GPTAQ / GPTQ+ReQuant / GPTAQ+ReQuant block-wise driver.
 
     ``device_map`` enables multi-GPU / CPU-offload quantization (see
     :func:`_plan_placement`).  It only changes where blocks/activations live, not
     the per-block math, so results are identical to the single-GPU path.
+
+    ``acts_device`` / ``hessian_device``: ``auto`` | ``cpu`` | ``cuda`` (or ``gpu``).
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
@@ -555,10 +588,18 @@ def run_gptq_family(model, config, batches, *, device=None, seqlen=2048, device_
     per-layer checkpoint right after, and released again.
     """
     _assert_disk_ctx_supported(config, disk_ctx)
+    configure_hessian_device(hessian_device)
     analyzer = ModelAnalyzer(model)
     layers = analyzer.get_layers()
-    plan = _plan_placement(len(layers), device, device_map)
+    plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
     dev = plan.primary
+    if dp.is_main():
+        logger.info(
+            "Placement: mode=%s acts_device=%s hessian_device=%s",
+            plan.mode,
+            plan.inps_device,
+            hessian_device,
+        )
     if disk_ctx is None:
         _maybe_rotate(model, config, dev, device_map=device_map)
     else:
@@ -624,7 +665,7 @@ def run_gptq_family(model, config, batches, *, device=None, seqlen=2048, device_
 
         fp_cache = None
         if needs_fp:
-            fp_cache = FPInputsCache(sequential)
+            fp_cache = FPInputsCache(sequential, device=plan.inps_device)
             fp_cache.add_hook(full)
             for j in local_js:
                 fp_inps[j] = _run_block(layer, fp_inps[j], extra_args, kwargs, dev).to(fp_inps.device)
@@ -724,11 +765,27 @@ def run_gptq_family(model, config, batches, *, device=None, seqlen=2048, device_
 
 
 @torch.no_grad()
-def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map=None, disk_ctx=None):
+def run_rtn(
+    model,
+    config,
+    batches=None,
+    *,
+    device=None,
+    seqlen=2048,
+    device_map=None,
+    disk_ctx=None,
+    acts_device: str = "auto",
+    hessian_device: str = "auto",
+    expert_parallel_solve: str = "false",
+):
     """RTN / RTN+ReQuant block-wise driver.
 
     ``device_map`` enables multi-GPU / CPU-offload placement (see
     :func:`_plan_placement`); the per-layer quantization math is unchanged.
+
+    ``acts_device`` / ``hessian_device``: ``auto`` | ``cpu`` | ``cuda`` (or ``gpu``).
+    ``expert_parallel_solve``: ``false`` | ``true`` | ``auto`` — shard RTN/ReQuant
+    solve across torchrun ranks by expert id (scheme A).
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
@@ -736,10 +793,23 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
     per-layer checkpoint right after, and released again.
     """
     _assert_disk_ctx_supported(config, disk_ctx)
+    configure_hessian_device(hessian_device)
     analyzer = ModelAnalyzer(model)
     layers = analyzer.get_layers()
-    plan = _plan_placement(len(layers), device, device_map)
+    plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
     dev = plan.primary
+    dpc = dp.DPContext.current()
+    ep_solve = dp.expert_parallel_enabled(expert_parallel_solve, dpc.world_size)
+    if dp.is_main():
+        logger.info(
+            "Placement: mode=%s acts_device=%s hessian_device=%s "
+            "expert_parallel_solve=%s (enabled=%s)",
+            plan.mode,
+            plan.inps_device,
+            hessian_device,
+            expert_parallel_solve,
+            ep_solve,
+        )
     if disk_ctx is None:
         _maybe_rotate(model, config, dev, device_map=device_map)
     else:
@@ -750,7 +820,6 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
     if disk_ctx is None:
         _apply_placement(analyzer, plan, layers)
 
-    dpc = dp.DPContext.current()
     use_requant = bool(getattr(config, "use_requant", False)) and getattr(
         config.requant if hasattr(config, "requant") else config, "num_sweeps", 0
     ) > 0
@@ -758,6 +827,7 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
 
     inps = fp_inps = None
     ctx = None
+    local_js = None
     use_cache = getattr(model.config, "use_cache", None)
     if use_requant:
         # RTN itself needs no calibration, but ReQuant runs block forwards.
@@ -833,6 +903,7 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
     )
     for i in range(start_layer, n_layers):
         _t0 = time.time()
+        t_fp_fwd = t_rtn = t_rtn_sync = t_requant = t_inps_upd = t_save = 0.0
         dev = plan.compute[i]
         if disk_ctx is not None:
             layer = disk_ctx.load_block(layers, i, dev)
@@ -843,9 +914,11 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
 
         fp_cache = None
         fp_weights = None
+        block_kwargs = None
         if use_requant:
             block_kwargs = ctx.kwargs(i)
-            fp_cache = FPInputsCache(sequential)
+            _t = time.time()
+            fp_cache = FPInputsCache(sequential, device=plan.inps_device)
             fp_cache.add_hook(full)
             for j in local_js:
                 fp_inps[j] = _run_block(layer, fp_inps[j], ctx.extra_args, block_kwargs, dev).to(fp_inps.device)
@@ -855,22 +928,53 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
                 for name, mod in full.items()
                 if not _skip(name, config)
             }
+            t_fp_fwd = time.time() - _t
 
-        # Phase-1 RTN: fit scale/zero (optional w_clip grid), then overwrite
-        # weights with fake-quant. Phase-2 ReQuant (below) only moves integer
-        # codes and keeps these scales fixed.
+        # Phase-1 RTN: fit scale/zero (optional clip_scale_search grid), then
+        # overwrite weights with fake-quant. Phase-2 ReQuant (below) only moves
+        # integer codes and keeps these scales fixed.
         layer_dtype = next(iter(layer.parameters())).dtype
+        sync_names: list[str] = []
+        qkeys_by_name: dict[str, str] = {}
+        name_to_owner: dict[str, int] = {}
+        _t = time.time()
         for name, mod in full.items():
             if _skip(name, config):
                 continue
+            q_key = f"model.layers.{i}.{name}"
+            owner = dpc.owner_for_linear(name) if ep_solve else dpc.rank
+            sync_names.append(name)
+            qkeys_by_name[name] = q_key
+            name_to_owner[name] = owner
             quantizer = _make_quantizer(config, weight_groupsize=gs)
-            weight = mod.weight.data
-            quantizer.find_params(weight)
-            q_weight, _, _ = quantizer.fake_quantize(weight)
-            mod.weight.data = q_weight.to(layer_dtype)
-            quantizers[f"model.layers.{i}.{name}"] = quantizer.cpu()
+            if (not ep_solve) or owner == dpc.rank:
+                weight = mod.weight.data
+                quantizer.find_params(weight)
+                q_weight, _, _ = quantizer.fake_quantize(weight)
+                mod.weight.data = q_weight.to(layer_dtype)
+            quantizers[q_key] = quantizer
+        t_rtn = time.time() - _t
+
+        if ep_solve and sync_names:
+            _t = time.time()
+            dpc.sync_module_weights_(
+                full, sync_names, name_to_owner, device=dev
+            )
+            dpc.sync_quantizer_state_(
+                quantizers,
+                qkeys_by_name,
+                name_to_owner,
+                modules_by_name=full,
+                device=dev,
+            )
+            t_rtn_sync = time.time() - _t
+
+        for name in sync_names:
+            q_key = qkeys_by_name[name]
+            quantizers[q_key] = quantizers[q_key].cpu()
 
         if use_requant:
+            _t = time.time()
             dev_kwargs = _to_dev(block_kwargs, dev)
             requant_layer(
                 layer, full, sequential, i, quantizers, fp_weights,
@@ -879,25 +983,33 @@ def run_rtn(model, config, batches=None, *, device=None, seqlen=2048, device_map
                 input_indices=local_js,
                 group=dpc.group,
                 fp_inputs_cache=fp_cache.fp_cache,
+                expert_parallel_solve=ep_solve,
             )
             fp_cache.clear_cache()
+            t_requant = time.time() - _t
+            _t = time.time()
             for j in local_js:
                 inps[j] = _run_block(layer, inps[j], ctx.extra_args, block_kwargs, dev).to(inps.device)
+            t_inps_upd = time.time() - _t
 
+        _t = time.time()
         if disk_ctx is not None:
             disk_ctx.finalize_block(layers, i, layer, quantizers)
             if use_requant:
                 disk_ctx.save_activations(i, inps, fp_inps, local_js)
         else:
             layers[i] = layer.to(plan.home[i])
+        t_save = time.time() - _t
         del layer
         cleanup_memory()
         progress.advance(_task)
         if dpc.is_main:
             logger.info(
-                "RTN%s layer %d/%d done on %s (%d groups) in %.1fs",
+                "RTN%s layer %d/%d done on %s (%d groups) in %.1fs "
+                "(fp=%.1f rtn=%.1f rtn_sync=%.1f requant=%.1f inps=%.1f save=%.1f)",
                 "+requant" if use_requant else "", i + 1, n_layers, dev,
                 len(sequential), time.time() - _t0,
+                t_fp_fwd, t_rtn, t_rtn_sync, t_requant, t_inps_upd, t_save,
             )
     progress.stop()
 

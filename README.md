@@ -19,7 +19,7 @@ PTQ in AutoQuant is a **two-stage** pipeline when ReQuant is enabled:
 
 | Stage | What happens | Scale | Weights |
 | --- | --- | --- | --- |
-| **Phase-1** (RTN / GPTQ / GPTAQ) | Per-channel quant params + initial fake-quant | Weight-clip grid search when `--w-clip` / `quant.w_clip` (default on; [QuaRot](https://arxiv.org/abs/2404.00456)-style) | RTN: round-to-nearest; GPTQ-family: greedy column-wise |
+| **Phase-1** (RTN / GPTQ / GPTAQ) | Per-channel quant params + initial fake-quant | Clip-based scale search when `--clip-scale-search` / `quant.clip_scale_search` (default on; [QuaRot](https://arxiv.org/abs/2404.00456)-style) | RTN: round-to-nearest; GPTQ-family: greedy column-wise |
 | **Phase-2** (**ReQuant**, optional) | Coordinate descent on the **fixed** int grid | **Fixed** from phase-1 | Search integer codes `W_int` with Hessian (+ optional `dXXT`) |
 
 ReQuant reuses phase-1 scales/zero-points and only refines **integer weight codes** — it does not re-search scale. See the ReQuant repository for the full objective and acceptance rule.
@@ -36,7 +36,7 @@ ReQuant reuses phase-1 scales/zero-points and only refines **integer weight code
 | **Rotation** | QuaRot / SpinQuant-style Hadamard; **disk-layerwise uses streaming rotate-on-hydrate** |
 | **MoE** | Qwen3.5 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
 | **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 linear / full attention mix) |
-| **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce) |
+| **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards RTN/ReQuant by expert |
 | **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
 | **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
 | **Export** | HF safetensors + `quantizers.pt`; optional int4 pack |
@@ -135,7 +135,7 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
   2>&1 | tee qwen35-35b.log
 ```
 
-Under `torchrun`, each rank uses `cuda:{LOCAL_RANK}`, shards calibration samples, and saves its own activation shard. Rank 0 writes layer checkpoints.
+Under `torchrun`, each rank uses `cuda:{LOCAL_RANK}`, shards calibration samples, and saves its own activation shard. Rank 0 writes layer checkpoints. With `expert_parallel_solve: auto` (Qwen3.5 configs), RTN/ReQuant solve is also sharded by expert id (`e % world_size`) and weights are broadcast so every rank stays in sync — see `docs/todo_expert_parallel_solve.md`.
 
 ### Resume from checkpoint
 
@@ -239,7 +239,7 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--config` | — | YAML preset under `configs/` |
 | `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
 | `--requant` | off | Enable ReQuant phase-2 |
-| `--w-clip` / `--no-w-clip` | on | Weight-clip grid search for scale (phase-1; YAML: `quant.w_clip`) |
+| `--clip-scale-search` / `--no-clip-scale-search` | on | Clip-based per-channel scale search (phase-1; YAML: `quant.clip_scale_search`) |
 | `--bits` | 4 | Weight bit width |
 | `--group-size` | `-1` | `-1` = per-output-channel; `128` = group-wise |
 | `--n-samples` | 128 | Calibration windows (wikitext-2) |
@@ -279,6 +279,9 @@ pretrained_model: /path/to/Qwen3.5-35B-A3B
 output_dir: outputs/qwen35-35b-rtn-rq-norotate
 disk_layerwise: true
 device_map: "0,1,2,3,4,5,6,7"
+acts_device: auto          # auto|cpu|cuda — where inps/fp_inps (+ FP cache) live
+hessian_device: auto       # auto|cpu|cuda — where H/dXXT + Cholesky/P live
+expert_parallel_solve: auto  # false|true|auto — shard RTN/ReQuant solve by expert under torchrun
 eval_ppl: true
 
 quant:

@@ -21,12 +21,18 @@ class GPTQQuantizer(BaseQuantizer):
         seqlen: int = 2048,
         device_map=None,
         disk_ctx=None,
+        acts_device: str = "auto",
+        hessian_device: str = "auto",
+        expert_parallel_solve: str = "false",
     ) -> dict[str, Any]:
         from auto_quant.calibration.driver import run_gptq_family
 
         if calib_batches is None:
             raise ValueError(f"{self.config.algorithm} requires calibration batches.")
+        # expert_parallel_solve is RTN+ReQuant only (scheme A); ignored here.
+        _ = expert_parallel_solve
         return run_gptq_family(
             self.model, self.config, calib_batches, device=device, seqlen=seqlen,
             device_map=device_map, disk_ctx=disk_ctx,
+            acts_device=acts_device, hessian_device=hessian_device,
         )

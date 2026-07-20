@@ -106,10 +106,11 @@ def get_args() -> argparse.Namespace:
         help="Use GPTQ activation-order column sorting.",
     )
     parser.add_argument(
-        "--w-clip",
+        "--clip-scale-search",
         default=True,
         action=argparse.BooleanOptionalAction,
-        help="Use MSE clipping when finding weight scale/zp.",
+        help="Enable clip-based per-channel scale search when fitting "
+        "weight scale/zero-point (phase-1).",
     )
     parser.add_argument(
         "--n-samples",
@@ -156,6 +157,27 @@ def get_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="[standalone only] Single device, e.g. cuda:0.",
+    )
+    parser.add_argument(
+        "--acts-device",
+        type=str,
+        default="auto",
+        help="Device for streamed calibration activations (inps/fp_inps) and "
+        "FPInputsCache: auto|cpu|cuda|gpu|cuda:N. auto keeps multi-GPU on CPU.",
+    )
+    parser.add_argument(
+        "--hessian-device",
+        type=str,
+        default="auto",
+        help="Device for H/dXXT accumulation and Cholesky/P: auto|cpu|cuda|gpu. "
+        "auto uses the size heuristic (and GPTQ_HESSIAN_* env).",
+    )
+    parser.add_argument(
+        "--expert-parallel-solve",
+        type=str,
+        default="false",
+        help="Shard RTN/ReQuant solve across torchrun ranks by expert id: "
+        "false|true|auto. auto/true enable when world_size>1.",
     )
     parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
     parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
@@ -308,6 +330,9 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "backend": e.backend,
         "device_map": e.device_map,
         "device": e.device,
+        "acts_device": e.acts_device,
+        "hessian_device": e.hessian_device,
+        "expert_parallel_solve": e.expert_parallel_solve,
         "disk_layerwise": e.disk_layerwise,
         "eval_ppl": e.eval_ppl,
         "eval_seq_len": e.eval_seqlen,
@@ -318,7 +343,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "group_size": e.quant.group_size,
         "w_asym": not e.quant.sym,
         "act_order": e.quant.act_order,
-        "w_clip": e.quant.w_clip,
+        "clip_scale_search": e.quant.clip_scale_search,
         "requant": e.quant.use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
@@ -353,6 +378,9 @@ def _experiment_from_args(args: argparse.Namespace):
         backend=args.backend,
         device_map=args.device_map,
         device=args.device,
+        acts_device=getattr(args, "acts_device", "auto"),
+        hessian_device=getattr(args, "hessian_device", "auto"),
+        expert_parallel_solve=getattr(args, "expert_parallel_solve", "false"),
         disk_layerwise=args.disk_layerwise,
         eval_ppl=args.eval_ppl,
         eval_seqlen=getattr(args, "eval_seq_len", 2048),
@@ -364,7 +392,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "group_size": args.group_size,
             "sym": not args.w_asym,
             "act_order": args.act_order,
-            "w_clip": args.w_clip,
+            "clip_scale_search": args.clip_scale_search,
             "use_requant": args.requant,
             "requant": {
                 "num_sweeps": args.requant_sweeps,
@@ -411,7 +439,7 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         sym=not args.w_asym,
         group_size=args.group_size,
         act_order=args.act_order,
-        w_clip=args.w_clip,
+        clip_scale_search=args.clip_scale_search,
         use_requant=args.requant,
         requant=requant,
         rotation=rotation,
@@ -638,11 +666,21 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         aq_kwargs["device_map"] = device_map
     if disk_ctx is not None:
         aq_kwargs["disk_ctx"] = disk_ctx
+    aq_kwargs["acts_device"] = getattr(args, "acts_device", "auto")
+    aq_kwargs["hessian_device"] = getattr(args, "hessian_device", "auto")
+    aq_kwargs["expert_parallel_solve"] = getattr(
+        args, "expert_parallel_solve", "false"
+    )
 
     from auto_quant.utils import distributed as dp
 
     tick = time.time()
     quant = AutoQuant(model, **aq_kwargs)
+    print(
+        f"[Info] acts_device={aq_kwargs['acts_device']} "
+        f"hessian_device={aq_kwargs['hessian_device']} "
+        f"expert_parallel_solve={aq_kwargs['expert_parallel_solve']}"
+    )
     quantizers = quant.quantize()
     elapsed_min = (time.time() - tick) / 60.0
 
@@ -807,7 +845,7 @@ def main() -> None:
             "group_size": args.group_size,
             "w_asym": args.w_asym,
             "act_order": args.act_order,
-            "w_clip": args.w_clip,
+            "clip_scale_search": args.clip_scale_search,
             "rotate": args.rotate,
             "requant": args.requant,
             "n_samples": args.n_samples,

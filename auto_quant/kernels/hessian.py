@@ -1,8 +1,11 @@
 # Hessian utilities for GPTQ / GPTAQ block quantization.
 #
-# ``GPTQ_HESSIAN_USE_CPU`` (default ``auto``):
-#   * ``auto`` / ``1``: Cholesky + GPTAQ ``P`` on CPU when cols are wide.
-#   * ``0``: everything on GPU.
+# Device policy (highest priority first):
+#   1. ``configure_hessian_device(...)`` / ExperimentConfig ``hessian_device``
+#   2. env ``GPTQ_HESSIAN_USE_CPU`` when preference is ``auto``
+#      * ``0`` / ``false`` / ``off``: keep workspaces on the compute GPU
+#      * otherwise: CPU when cols are wide or the matrix exceeds a byte cap
+#   3. size heuristic (``GPTQ_HESSIAN_CPU_MIN_COLS``, ``GPTQ_HESSIAN_GPU_MAX_BYTES``)
 
 from __future__ import annotations
 
@@ -14,6 +17,9 @@ import torch
 
 _DEFAULT_HESSIAN_CPU_MIN_COLS = 16384
 
+# Run-level preference set by the calibration driver. ``auto`` defers to env + size.
+_hessian_device_pref: str = "auto"
+
 
 def cleanup_memory(verbos: bool = False) -> None:
     """Free Python and CUDA cached memory between blocks."""
@@ -22,16 +28,44 @@ def cleanup_memory(verbos: bool = False) -> None:
         torch.cuda.empty_cache()
 
 
-def _hessian_cpu_mode() -> str:
+def configure_hessian_device(pref: str | None = "auto") -> None:
+    """Set the process-wide Hessian storage / Cholesky device preference.
+
+    Accepted values: ``auto``, ``cpu``, ``gpu``, ``cuda`` (alias of ``gpu``).
+    """
+    global _hessian_device_pref
+    if pref is None or str(pref).strip() == "":
+        _hessian_device_pref = "auto"
+        return
+    p = str(pref).strip().lower()
+    if p == "cuda":
+        p = "gpu"
+    if p not in ("auto", "cpu", "gpu"):
+        raise ValueError(
+            f"hessian_device must be auto|cpu|gpu|cuda, got {pref!r}"
+        )
+    _hessian_device_pref = p
+
+
+def get_hessian_device_pref() -> str:
+    """Return the current Hessian device preference (``auto`` / ``cpu`` / ``gpu``)."""
+    return _hessian_device_pref
+
+
+def _hessian_env_force_gpu() -> bool:
     v = os.environ.get("GPTQ_HESSIAN_USE_CPU", "auto").strip().lower()
-    if v in ("0", "false", "no", "off"):
-        return "off"
-    return "on"
+    return v in ("0", "false", "no", "off")
 
 
 def hessian_workspace_on_cpu(cols: int, dev: torch.device, nbytes: int | None = None) -> bool:
     """Whether ``cols×cols`` Hessian workspaces should use CPU."""
-    if _hessian_cpu_mode() == "off":
+    pref = _hessian_device_pref
+    if pref == "cpu":
+        return True
+    if pref == "gpu":
+        return False
+    # auto
+    if _hessian_env_force_gpu():
         return False
     min_cols_cpu = int(
         os.environ.get("GPTQ_HESSIAN_CPU_MIN_COLS", str(_DEFAULT_HESSIAN_CPU_MIN_COLS))

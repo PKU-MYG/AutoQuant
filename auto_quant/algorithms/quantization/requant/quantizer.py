@@ -22,6 +22,9 @@ class ReQuantQuantizer(BaseQuantizer):
         seqlen: int = 2048,
         device_map=None,
         disk_ctx=None,
+        acts_device: str = "auto",
+        hessian_device: str = "auto",
+        expert_parallel_solve: str = "false",
     ) -> dict[str, Any]:
         from auto_quant.calibration.driver import run_rtn
 
@@ -30,4 +33,6 @@ class ReQuantQuantizer(BaseQuantizer):
         return run_rtn(
             self.model, self.config, calib_batches, device=device, seqlen=seqlen,
             device_map=device_map, disk_ctx=disk_ctx,
+            acts_device=acts_device, hessian_device=hessian_device,
+            expert_parallel_solve=expert_parallel_solve,
         )

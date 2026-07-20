@@ -27,6 +27,9 @@ class AutoQuant:
         device: Any | None = None,
         device_map: Any | None = None,
         disk_ctx: Any | None = None,
+        acts_device: str = "auto",
+        hessian_device: str = "auto",
+        expert_parallel_solve: str = "false",
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -42,6 +45,9 @@ class AutoQuant:
         # saved incrementally after quantization, and released again (the model
         # is a ``meta`` skeleton; see auto_quant.modeling.disk_layerwise).
         self.disk_ctx = disk_ctx
+        self.acts_device = acts_device
+        self.hessian_device = hessian_device
+        self.expert_parallel_solve = expert_parallel_solve
 
     def _build_calib_batches(self):
         """Return a list of token-id batches, or ``None`` if not needed/available."""
@@ -76,6 +82,9 @@ class AutoQuant:
             seqlen=self.calibration_config.seqlen,
             device_map=self.device_map,
             disk_ctx=self.disk_ctx,
+            acts_device=self.acts_device,
+            hessian_device=self.hessian_device,
+            expert_parallel_solve=self.expert_parallel_solve,
         )
 
     def export(self, output_dir: str, format: str = "auto_quant") -> None:

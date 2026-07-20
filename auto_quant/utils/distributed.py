@@ -14,10 +14,13 @@ path (rank 0, world size 1).
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import torch
+
+_EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
 
 
 def is_torchrun() -> bool:
@@ -128,6 +131,164 @@ def all_reduce_min_int(value: int) -> int:
     return int(buf.item())
 
 
+def parse_expert_id(name: str) -> Optional[int]:
+    """Return routed-expert index from a module name, or ``None`` if not routed.
+
+    Matches ``...experts.{id}...`` (e.g. ``mlp.experts.17.down_proj``).
+    Shared experts / routers do not match and return ``None``.
+    """
+    m = _EXPERT_ID_RE.search(name)
+    return int(m.group(1)) if m else None
+
+
+def owner_for_linear(name: str, world_size: int) -> int:
+    """Rank that owns RTN/ReQuant solve for ``name``.
+
+    Routed ``experts.{e}`` → ``e % world_size``; everything else → rank 0.
+    """
+    if world_size <= 1:
+        return 0
+    eid = parse_expert_id(name)
+    if eid is None:
+        return 0
+    return eid % world_size
+
+
+def expert_parallel_enabled(pref: Any, world_size: int) -> bool:
+    """Resolve ``expert_parallel_solve`` preference to a bool."""
+    if pref is True:
+        return world_size > 1
+    if pref is False or pref is None:
+        return False
+    p = str(pref).strip().lower()
+    if p in ("1", "true", "on", "yes", "expert"):
+        return world_size > 1
+    if p in ("0", "false", "off", "no", ""):
+        return False
+    if p == "auto":
+        return world_size > 1
+    raise ValueError(
+        f"expert_parallel_solve must be false|true|auto, got {pref!r}"
+    )
+
+
+def _comm_device(device: torch.device | None = None) -> torch.device:
+    if device is not None and torch.device(device).type == "cuda":
+        return torch.device(device)
+    if torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def broadcast_tensor_(
+    tensor: torch.Tensor,
+    src: int,
+    *,
+    group: Any = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """In-place broadcast ``tensor`` from ``src``. No-op when world size is 1.
+
+    For NCCL, temporarily moves the buffer to CUDA if needed, then copies back
+    to the original device/dtype storage.
+    """
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
+        return tensor
+
+    work = _comm_device(device)
+    orig_device = tensor.device
+    buf = tensor if tensor.device == work else tensor.to(work)
+    # Ensure contiguous for NCCL.
+    if not buf.is_contiguous():
+        buf = buf.contiguous()
+        if tensor.device == work:
+            tensor.copy_(buf)
+            buf = tensor
+    dist.broadcast(buf, src=src, group=group)
+    if buf.data_ptr() != tensor.data_ptr() or buf.device != orig_device:
+        tensor.copy_(buf.to(orig_device))
+    return tensor
+
+
+def sync_module_weights_(
+    modules_by_name: Mapping[str, torch.nn.Module],
+    names: Sequence[str],
+    name_to_owner: Mapping[str, int],
+    *,
+    group: Any = None,
+    device: torch.device | None = None,
+) -> None:
+    """Broadcast each module's ``weight`` from its owner rank (no-op if world=1)."""
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
+        return
+    for name in names:
+        mod = modules_by_name.get(name)
+        if mod is None:
+            continue
+        mod = getattr(mod, "module", mod)
+        if not hasattr(mod, "weight") or mod.weight is None:
+            continue
+        src = int(name_to_owner[name])
+        broadcast_tensor_(mod.weight.data, src, group=group, device=device)
+
+
+def ensure_quantizer_sync_buffers_(quantizer: Any, weight: torch.Tensor) -> None:
+    """Allocate ``scale``/``zero`` to match ``weight`` so a broadcast can land.
+
+    Non-owner ranks skip ``find_params``; their default ``scale`` is a scalar
+    zero buffer and cannot receive a per-channel broadcast. Layout mirrors
+    :meth:`WeightQuantizer.find_params` for per-channel weights.
+    """
+    if weight is None:
+        return
+    gs = int(getattr(quantizer, "weight_groupsize", -1) or -1)
+    if gs > 0:
+        quantizer.scale = torch.zeros_like(weight, dtype=torch.float32)
+        quantizer.zero = torch.zeros_like(quantizer.scale)
+        return
+    # per-channel: [out, 1, 1, ...] matching find_params reshape
+    tail = [1] * (weight.ndim - 1)
+    quantizer.scale = torch.zeros((weight.shape[0], *tail), dtype=torch.float32)
+    quantizer.zero = torch.zeros_like(quantizer.scale)
+
+
+def sync_quantizer_state_(
+    quantizers: Dict[str, Any],
+    qkeys_by_name: Mapping[str, str],
+    name_to_owner: Mapping[str, int],
+    modules_by_name: Mapping[str, torch.nn.Module] | None = None,
+    *,
+    group: Any = None,
+    device: torch.device | None = None,
+) -> None:
+    """Broadcast ``scale`` / ``zero`` / ``maxq`` for each named linear's quantizer."""
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
+        return
+    rank = dist.get_rank(group)
+    for name, qkey in qkeys_by_name.items():
+        q = quantizers.get(qkey)
+        if q is None:
+            continue
+        src = int(name_to_owner[name])
+        if rank != src and modules_by_name is not None:
+            mod = modules_by_name.get(name)
+            if mod is not None:
+                mod = getattr(mod, "module", mod)
+                if hasattr(mod, "weight") and mod.weight is not None:
+                    ensure_quantizer_sync_buffers_(q, mod.weight.data)
+        for attr in ("scale", "zero", "maxq"):
+            buf = getattr(q, attr, None)
+            if buf is None or not torch.is_tensor(buf):
+                continue
+            broadcast_tensor_(buf, src, group=group, device=device)
+
+
 def merge_hessian_(
     H: torch.Tensor,
     dXXT: Optional[torch.Tensor],
@@ -215,3 +376,40 @@ class DPContext:
         device: torch.device,
     ) -> float:
         return merge_hessian_(H, dXXT, n_local, device=device, group=self.group)
+
+    def owner_for_linear(self, name: str) -> int:
+        return owner_for_linear(name, self.world_size)
+
+    def sync_module_weights_(
+        self,
+        modules_by_name: Mapping[str, torch.nn.Module],
+        names: Sequence[str],
+        name_to_owner: Mapping[str, int],
+        *,
+        device: torch.device | None = None,
+    ) -> None:
+        sync_module_weights_(
+            modules_by_name,
+            names,
+            name_to_owner,
+            group=self.group,
+            device=device,
+        )
+
+    def sync_quantizer_state_(
+        self,
+        quantizers: Dict[str, Any],
+        qkeys_by_name: Mapping[str, str],
+        name_to_owner: Mapping[str, int],
+        modules_by_name: Mapping[str, torch.nn.Module] | None = None,
+        *,
+        device: torch.device | None = None,
+    ) -> None:
+        sync_quantizer_state_(
+            quantizers,
+            qkeys_by_name,
+            name_to_owner,
+            modules_by_name=modules_by_name,
+            group=self.group,
+            device=device,
+        )

@@ -30,21 +30,22 @@ from auto_quant.kernels.hessian import (
 #  FPInputsCache: store full-precision sub-layer inputs for dXXT
 
 class FPInputsCache:
-    def __init__(self, sequential):
+    def __init__(self, sequential, device=None):
         self.names = [n for names in sequential for n in names]
         self.fp_cache = {n: [] for n in self.names}
         self.handles = []
+        # Default CPU: unfused MoE has hundreds of linears; GPU cache can OOM.
+        # Override via ``acts_device`` (driver passes ``plan.inps_device``).
+        self.device = torch.device("cpu") if device is None else torch.device(device)
 
     def _cache(self, _m, inp, _out, name):
-        x = inp[0].detach().cpu()
+        x = inp[0].detach().to(self.device)
         if x.dim() == 3:
             x = x.reshape(-1, x.shape[-1])
         self.fp_cache[name].append(x.t())
 
     def _cache_pre(self, _m, inp, name):
-        # Keep FP activation shards on CPU: unfused MoE has hundreds of linears;
-        # caching them on GPU OOMs 24GB cards during ReQuant.
-        x = inp[0].detach().cpu()
+        x = inp[0].detach().to(self.device)
         if x.dim() == 3:
             x = x.reshape(-1, x.shape[-1])
         self.fp_cache[name].append(x.t())
@@ -583,12 +584,16 @@ def requant_layer(
     input_indices: Optional[Sequence[int]] = None,
     group: Optional[Any] = None,
     fp_inputs_cache: Optional[dict] = None,
+    expert_parallel_solve: bool = False,
 ):
     """Collect H/dXXT on a quantised block and run ``requant_from_config``.
 
     Used for AWQ / RTN where H is not accumulated at quant time. ``fp_weights``
     must contain the original full-precision weights keyed by either
     ``model.layers.{layer_idx}.{name}`` or ``name``.
+
+    When ``expert_parallel_solve`` is True under torchrun, only the owner rank
+    for each linear runs the ReQuant solve; weights are broadcast afterward.
     """
     sweeps = getattr(args, "requant_sweeps", 0)
     if sweeps <= 0:
@@ -635,10 +640,11 @@ def requant_layer(
         if ".experts." in names[0]:
             fp_cache = None
         use_dxxt = fp_cache is not None
+        hdev = hessian_storage_device(cols, torch.device(dev))
         state = {
             "names": names,
-            "H": torch.zeros(cols, cols, device=dev),
-            "dXXT": torch.zeros(cols, cols, device=dev) if use_dxxt else None,
+            "H": torch.zeros(cols, cols, device=hdev),
+            "dXXT": torch.zeros(cols, cols, device=hdev) if use_dxxt else None,
             "n_acc": 0,
             "cache_pos": 0,
             "use_dxxt": use_dxxt,
@@ -691,6 +697,11 @@ def requant_layer(
     for h in handles:
         h.remove()
 
+    world = distributed.get_world_size()
+    rank = distributed.get_rank()
+    sync_names: list[str] = []
+    name_to_owner: dict[str, int] = {}
+
     # -- Per-group ReQuant application ------------------------------------
     for state in group_states:
         if state is None:
@@ -726,6 +737,16 @@ def requant_layer(
             if mod is None:
                 continue
             mod = getattr(mod, "module", mod)
+
+            owner = (
+                distributed.owner_for_linear(name, world)
+                if expert_parallel_solve
+                else rank
+            )
+            sync_names.append(name)
+            name_to_owner[name] = owner
+            if expert_parallel_solve and owner != rank:
+                continue
 
             Q_w = mod.weight.data.float().clone()
             Q_w[:, dead] = 0
@@ -767,3 +788,15 @@ def requant_layer(
                 "requant_layer layers.%d.%s sweeps=%d beta=%.3f dXXT=%s updates=%d",
                 layer_idx, name, sweeps, cfg_rq.beta, use_dxxt, n_upd,
             )
+
+    if expert_parallel_solve and sync_names:
+        # Deduplicate while preserving order (a name appears once per group).
+        seen = set()
+        uniq_names = []
+        for n in sync_names:
+            if n not in seen:
+                seen.add(n)
+                uniq_names.append(n)
+        distributed.sync_module_weights_(
+            full, uniq_names, name_to_owner, group=group, device=dev
+        )

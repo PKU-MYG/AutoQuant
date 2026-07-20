@@ -56,6 +56,20 @@ def sym_quant_dequant(x, scale, maxq):
     return sym_dequant(*sym_quant(x, scale, maxq))
 
 
+def _coerce_clip_scale_search(obj) -> bool:
+    """
+    Read ``clip_scale_search`` from a quantizer, including older pickles.
+
+    Older ``quantizers.pt`` objects may only store ``w_clip`` or the historical
+    ``mse`` boolean; those map onto ``clip_scale_search``.
+    """
+    if hasattr(obj, "clip_scale_search"):
+        return bool(obj.clip_scale_search)
+    if hasattr(obj, "w_clip"):
+        return bool(obj.w_clip)
+    return bool(getattr(obj, "mse", False))
+
+
 class STEQuantize(torch.autograd.Function):
     """Symmetric fake-quant with a straight-through estimator backward."""
 
@@ -91,9 +105,9 @@ class WeightQuantizer(torch.nn.Module):
     Per-channel or group-wise weight fake-quantizer (GPTQ / QuaRot lineage).
 
     Call :meth:`configure`, then :meth:`find_params` on FP weights, then
-    :meth:`fake_quantize` / :meth:`quantize`. With ``w_clip=True``, scale/zero
-    are chosen by a shrink-grid search on ``xmin``/``xmax`` that minimizes
-    ``|q - x|**norm`` (default ``norm=2.4``, not pure MSE).
+    :meth:`fake_quantize` / :meth:`quantize`. With ``clip_scale_search=True``,
+    scale/zero are chosen by a shrink-grid search on ``xmin``/``xmax`` that
+    minimizes ``|q - x|**norm`` (default ``norm=2.4``, not pure MSE).
     """
 
     def __init__(self, shape: int = 1) -> None:
@@ -101,59 +115,37 @@ class WeightQuantizer(torch.nn.Module):
         self.register_buffer("maxq", torch.tensor(0))
         self.register_buffer("scale", torch.zeros(shape))
         self.register_buffer("zero", torch.zeros(shape))
-        self.w_clip = False
-        # Legacy alias of ``w_clip`` for older pickled ``quantizers.pt`` / readers.
-        self.mse = False
+        self.clip_scale_search = False
 
     def configure(
         self,
         bits,
         perchannel: bool = False,
         sym: bool = True,
-        w_clip: bool | None = None,
+        clip_scale_search: bool = False,
         norm: float = 2.4,
         grid: int = 50,
         maxshrink: float = 0.5,
         weight_groupsize: int = -1,
-        *,
-        mse: bool | None = None,
     ) -> None:
         """
-        Configure bit-width and optional weight-clip scale search.
+        Configure bit-width and optional clip-based scale search.
 
         Args:
             bits: Weight bit width.
             perchannel: If True, one scale (and zero) per output channel.
             sym: Symmetric vs asymmetric integer grid.
-            w_clip: Enable shrink-grid search for scale/zero. Defaults to False
-                when both ``w_clip`` and ``mse`` are omitted.
+            clip_scale_search: Enable shrink-grid search for scale/zero.
             norm: Error exponent used by the clip search (QuaRot default 2.4).
-            grid: Number of shrink steps along each of xmin/xmax when ``w_clip``.
+            grid: Number of shrink steps along each of xmin/xmax when searching.
             maxshrink: Fraction of the grid used (search depth = maxshrink * grid).
             weight_groupsize: Group size along the input dimension; ``-1`` disables
                 group-wise fitting.
-            mse: Deprecated alias of ``w_clip`` (same boolean flag).
-
-        Raises:
-            ValueError: If both ``w_clip`` and ``mse`` are set to conflicting values.
         """
-        if w_clip is None and mse is None:
-            enabled = False
-        elif w_clip is None:
-            enabled = bool(mse)
-        else:
-            enabled = bool(w_clip)
-            if mse is not None and bool(mse) != enabled:
-                raise ValueError(
-                    "configure(): pass only one of w_clip= or mse=, "
-                    "not conflicting values"
-                )
-
         self.bits = bits
         self.perchannel = perchannel
         self.sym = sym
-        self.w_clip = enabled
-        self.mse = enabled
+        self.clip_scale_search = bool(clip_scale_search)
         self.norm = norm
         self.grid = grid
         self.maxshrink = maxshrink
@@ -193,7 +185,7 @@ class WeightQuantizer(torch.nn.Module):
         self.scale = self.scale.repeat(1, 1, self.weight_groupsize)
         self.zero = self.zero.repeat(1, 1, self.weight_groupsize)
 
-        if self.w_clip:
+        if self.clip_scale_search:
             self._search_clip_scales_groupwise(x, xmin, xmax)
 
         self.scale = self.scale.reshape(init_shape)
@@ -240,9 +232,7 @@ class WeightQuantizer(torch.nn.Module):
             x: Weight values (typically ``[out_features, in_features]``).
                 No-op when ``bits == 16``.
         """
-        # Unpickled pre-rename quantizers only expose ``mse``.
-        if not hasattr(self, "w_clip"):
-            self.w_clip = bool(getattr(self, "mse", False))
+        self.clip_scale_search = _coerce_clip_scale_search(self)
         if self.bits == 16:
             return
         dev = x.device
@@ -274,7 +264,7 @@ class WeightQuantizer(torch.nn.Module):
             self.scale = (xmax - xmin).clamp(min=1e-5) / self.maxq
             self.zero = torch.round(-xmin / self.scale)
 
-        if self.w_clip:
+        if self.clip_scale_search:
             self._search_clip_scales(x, xmin, xmax)
 
         if not self.perchannel:
