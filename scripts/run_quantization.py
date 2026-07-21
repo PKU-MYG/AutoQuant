@@ -276,6 +276,20 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--requant-candidates", type=int, default=2)
     parser.add_argument("--requant-beta", type=float, default=0.25)
     parser.add_argument("--requant-min-gain-eps", type=float, default=0.2)
+    parser.add_argument(
+        "--solve-intra-parallel",
+        type=int,
+        default=1,
+        help="Within-rank concurrent solve workers for RTN/ReQuant/GPTQ/GPTAQ "
+        "(threads + CUDA streams). 1=serial, N>1=N workers, 0=auto "
+        "(min(8, n_jobs)). Composes with --expert-parallel-solve.",
+    )
+    parser.add_argument(
+        "--requant-intra-parallel",
+        type=int,
+        default=None,
+        help=argparse.SUPPRESS,  # deprecated alias of --solve-intra-parallel
+    )
     parser.add_argument("--eval-ppl", action="store_true", help="Run a wikitext-2 PPL subset after quant.")
     parser.add_argument(
         "--eval-seq-len",
@@ -354,6 +368,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "acts_device": e.acts_device,
         "hessian_device": e.hessian_device,
         "expert_parallel_solve": e.expert_parallel_solve,
+        "solve_intra_parallel": getattr(e, "solve_intra_parallel", 1),
         "disk_layerwise": e.disk_layerwise,
         "eval_ppl": e.eval_ppl,
         "eval_seq_len": e.eval_seqlen,
@@ -397,6 +412,14 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
             action.required = False
 
 
+def _resolve_solve_intra_parallel_arg(args: argparse.Namespace) -> int:
+    """Prefer ``--solve-intra-parallel``; accept deprecated requant alias."""
+    legacy = getattr(args, "requant_intra_parallel", None)
+    if legacy is not None:
+        return int(legacy)
+    return int(getattr(args, "solve_intra_parallel", 1))
+
+
 def _experiment_from_args(args: argparse.Namespace):
     """Reconstruct the resolved ExperimentConfig from parsed args (for saving)."""
     from auto_quant.config import ExperimentConfig
@@ -411,6 +434,7 @@ def _experiment_from_args(args: argparse.Namespace):
         acts_device=getattr(args, "acts_device", "auto"),
         hessian_device=getattr(args, "hessian_device", "auto"),
         expert_parallel_solve=getattr(args, "expert_parallel_solve", "false"),
+        solve_intra_parallel=_resolve_solve_intra_parallel_arg(args),
         disk_layerwise=args.disk_layerwise,
         seed=args.seed,
         eval_ppl=args.eval_ppl,
@@ -669,6 +693,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     aq_kwargs["expert_parallel_solve"] = getattr(
         args, "expert_parallel_solve", "false"
     )
+    aq_kwargs["solve_intra_parallel"] = _resolve_solve_intra_parallel_arg(args)
 
     from auto_quant.utils import distributed as dp
 
@@ -677,7 +702,8 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     print(
         f"[Info] acts_device={aq_kwargs['acts_device']} "
         f"hessian_device={aq_kwargs['hessian_device']} "
-        f"expert_parallel_solve={aq_kwargs['expert_parallel_solve']}"
+        f"expert_parallel_solve={aq_kwargs['expert_parallel_solve']} "
+        f"solve_intra_parallel={aq_kwargs['solve_intra_parallel']}"
     )
     try:
         quantizers = quant.quantize()

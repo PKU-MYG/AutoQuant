@@ -24,6 +24,7 @@ class RTNQuantizer(BaseQuantizer):
         acts_device: str = "auto",
         hessian_device: str = "auto",
         expert_parallel_solve: str = "false",
+        solve_intra_parallel: int = 1,
     ) -> dict[str, Any]:
         from auto_quant.calibration.driver import run_rtn
 
@@ -32,4 +33,5 @@ class RTNQuantizer(BaseQuantizer):
             device_map=device_map, disk_ctx=disk_ctx,
             acts_device=acts_device, hessian_device=hessian_device,
             expert_parallel_solve=expert_parallel_solve,
+            solve_intra_parallel=solve_intra_parallel,
         )

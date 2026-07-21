@@ -4,14 +4,16 @@
 #   * ``requant`` — same math, flat hyperparameters
 #   * ``GPTQReQuant`` / ``FPInputsCache`` — GPTAQ/GPTQ Phase-1 + Phase-2
 #   * ``requant_layer`` — block-wise H + ``requant`` after AWQ/RTN
+#   * intra-rank multi-expert parallel solve via threads + CUDA streams
 
 import copy
 import functools
 import logging
 import math
 import pprint
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -89,6 +91,109 @@ class ReQuantConfig:
     lambda_anchor: float = 0.0
     min_gain_eps: float = 0.0
     early_stop_consecutive_cols: int = 0
+    quiet: bool = False
+    """Suppress per-sweep INFO logs (used by intra-rank parallel workers)."""
+
+
+def resolve_requant_intra_parallel(pref: Any, n_jobs: int) -> int:
+    """Deprecated alias of :func:`distributed.resolve_solve_intra_parallel`."""
+    return distributed.resolve_solve_intra_parallel(pref, n_jobs)
+
+
+@dataclass
+class _RequantJob:
+    """One owned linear's ReQuant solve (inputs are private copies)."""
+
+    name: str
+    mod: nn.Module
+    W_orig: torch.Tensor
+    Q_w: torch.Tensor
+    W_int: torch.Tensor
+    scale: torch.Tensor
+    zero: torch.Tensor
+    H_orig: torch.Tensor
+    dXXT: Optional[torch.Tensor]
+    min_int: int
+    max_int: int
+    cfg: ReQuantConfig
+    weight_dtype: torch.dtype
+
+
+def _run_requant_job(job: _RequantJob) -> Tuple[str, int]:
+    Q_new, _, n_upd = requant_from_config(
+        job.W_orig,
+        job.Q_w,
+        job.W_int,
+        job.scale,
+        job.zero,
+        job.H_orig,
+        job.dXXT,
+        job.min_int,
+        job.max_int,
+        job.cfg,
+    )
+    job.mod.weight.data = Q_new.to(job.weight_dtype)
+    return job.name, int(n_upd)
+
+
+def _execute_requant_jobs(
+    jobs: Sequence[_RequantJob],
+    *,
+    workers: int,
+    device: torch.device,
+) -> List[Tuple[str, int]]:
+    """Run owned ReQuant jobs serially or with threads + CUDA streams."""
+    if not jobs:
+        return []
+    workers = distributed.resolve_solve_intra_parallel(workers, len(jobs))
+    if workers <= 1 or len(jobs) <= 1:
+        return [_run_requant_job(job) for job in jobs]
+
+    device = torch.device(device)
+    use_cuda = device.type == "cuda" and torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.synchronize(device)
+        streams = [torch.cuda.Stream(device=device) for _ in range(workers)]
+        current = torch.cuda.current_stream(device)
+        for stream in streams:
+            stream.wait_stream(current)
+    else:
+        streams = [None] * workers
+
+    def _worker(job: _RequantJob, stream: Optional[torch.cuda.Stream]) -> Tuple[str, int]:
+        if use_cuda:
+            with torch.cuda.device(device), torch.cuda.stream(stream), torch.no_grad():
+                return _run_requant_job(job)
+        with torch.no_grad():
+            return _run_requant_job(job)
+
+    logging.info(
+        "requant_layer intra-rank parallel: %d jobs with %d workers on %s",
+        len(jobs),
+        workers,
+        device,
+    )
+    by_name: dict[str, int] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_worker, job, streams[i % workers]): job
+            for i, job in enumerate(jobs)
+        }
+        for fut in as_completed(futures):
+            job = futures[fut]
+            try:
+                name, n_upd = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"requant intra-rank parallel failed for {job.name}: {exc}"
+                ) from exc
+            by_name[name] = n_upd
+
+    if use_cuda:
+        torch.cuda.synchronize(device)
+
+    # Preserve deterministic log order by original job order.
+    return [(job.name, by_name.get(job.name, 0)) for job in jobs]
 
 
 def requant_from_config(
@@ -209,10 +314,11 @@ def requant_from_config(
         if torch.is_tensor(sweep_improved):
             sweep_improved = int(sweep_improved.item())
         total_improved += sweep_improved
-        logging.info(
-            "  requant sweep %d/%d: %d updates",
-            sweep + 1, cfg.num_sweeps, sweep_improved,
-        )
+        if not cfg.quiet:
+            logging.info(
+                "  requant sweep %d/%d: %d updates",
+                sweep + 1, cfg.num_sweeps, sweep_improved,
+            )
         if sweep_improved == 0:
             break
 
@@ -740,8 +846,21 @@ def requant_layer(
     rank = distributed.get_rank()
     sync_names: list[str] = []
     name_to_owner: dict[str, int] = {}
+    jobs: list[_RequantJob] = []
+    # Prefer top-level solve_intra_parallel; fall back to legacy requant_* name.
+    intra_parallel = getattr(
+        args,
+        "solve_intra_parallel",
+        getattr(args, "requant_intra_parallel", 1),
+    )
+    early_stop_cols = int(
+        getattr(args, "requant_early_stop_consecutive_cols", 0) or 0
+    )
 
     # -- Per-group ReQuant application ------------------------------------
+    # Collect owned jobs first, then solve them (optionally with intra-rank
+    # thread/stream parallelism). H_orig/dXXT are read-only inside
+    # ``requant_from_config``, so sharing across concurrent jobs is safe.
     for state in group_states:
         if state is None:
             continue
@@ -820,17 +939,52 @@ def requant_layer(
                 beta=requant_beta,
                 lambda_anchor=0.0,
                 min_gain_eps=min_gain_eps,
-                early_stop_consecutive_cols=0,
+                early_stop_consecutive_cols=early_stop_cols,
+                quiet=False,
             )
-            Q_new, _, n_upd = requant_from_config(
-                W_orig, Q_w, W_int, scale, zero,
-                H_orig, dXXT if use_dxxt else None, min_int, max_int, cfg_rq,
+            jobs.append(
+                _RequantJob(
+                    name=name,
+                    mod=mod,
+                    W_orig=W_orig,
+                    Q_w=Q_w,
+                    W_int=W_int,
+                    scale=scale,
+                    zero=zero,
+                    H_orig=H_orig,
+                    dXXT=dXXT if use_dxxt else None,
+                    min_int=min_int,
+                    max_int=max_int,
+                    cfg=cfg_rq,
+                    weight_dtype=mod.weight.dtype,
+                )
             )
-            mod.weight.data = Q_new.to(mod.weight.dtype)
+
+    # Re-resolve quiet/workers with the final job count.
+    workers = distributed.resolve_solve_intra_parallel(intra_parallel, len(jobs))
+    if workers > 1:
+        for job in jobs:
+            job.cfg.quiet = True
+    results = _execute_requant_jobs(jobs, workers=workers, device=dev)
+    total_updates = 0
+    for name, n_upd in results:
+        total_updates += n_upd
+        if workers <= 1:
             logging.info(
-                "requant_layer layers.%d.%s sweeps=%d beta=%.3f dXXT=%s updates=%d",
-                layer_idx, name, sweeps, cfg_rq.beta, use_dxxt, n_upd,
+                "requant_layer layers.%d.%s sweeps=%d beta=%.3f updates=%d",
+                layer_idx, name, sweeps, requant_beta, n_upd,
             )
+    if workers > 1 and results:
+        logging.info(
+            "requant_layer layers.%d: %d linears, %d total updates "
+            "(sweeps=%d beta=%.3f workers=%d)",
+            layer_idx,
+            len(results),
+            total_updates,
+            sweeps,
+            requant_beta,
+            workers,
+        )
 
     if expert_parallel_solve and sync_names:
         # Deduplicate while preserving order (a name appears once per group).

@@ -378,6 +378,20 @@ class ExperimentConfig(BaseConfig):
       broadcast after each RTN/ReQuant phase or GPTQ/GPTAQ sequential group.
     """
 
+    solve_intra_parallel: int = 1
+    """Within-rank concurrent solve workers (threads + CUDA streams).
+
+    Algorithm-agnostic: applies to owned RTN / ReQuant linears and to owned
+    GPTQ/GPTAQ expert groups on this rank.
+
+    * ``1`` — serial (legacy).
+    * ``N > 1`` — up to ``N`` concurrent solves on this rank.
+    * ``0`` — auto (``min(8, n_jobs)``).
+
+    Composes with ``expert_parallel_solve`` (shard across GPUs, then parallelize
+    the owned shard on each GPU).
+    """
+
     disk_layerwise: bool = False
     """Stream blocks from disk to keep host RAM bounded.
 

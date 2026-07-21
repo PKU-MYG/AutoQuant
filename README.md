@@ -36,7 +36,7 @@ ReQuant reuses phase-1 scales/zero-points and only refines **integer weight code
 | **Rotation** | QuaRot / SpinQuant-style Hadamard; **disk-layerwise uses streaming rotate-on-hydrate** |
 | **MoE** | Qwen3.5 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
 | **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 linear / full attention mix) |
-| **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards RTN/ReQuant by expert |
+| **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards solves by expert; `solve_intra_parallel` runs owned experts concurrently per rank |
 | **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
 | **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
 | **Export** | HF safetensors + `quantizers.pt`; optional int4 pack |
@@ -299,6 +299,7 @@ device_map: "0,1,2,3,4,5,6,7"
 acts_device: auto          # auto|cpu|cuda — where inps/fp_inps (+ FP cache) live
 hessian_device: auto       # auto|cpu|cuda — where H/dXXT + Cholesky/P live
 expert_parallel_solve: auto  # false|true|auto — shard quantization solve by expert under torchrun
+solve_intra_parallel: 0     # 1=serial, N>1=N workers, 0=auto — within-rank concurrent owned solves (RTN/ReQuant/GPTQ/GPTAQ)
 eval_ppl: true
 
 quant:

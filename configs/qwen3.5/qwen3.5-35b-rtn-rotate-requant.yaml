@@ -15,8 +15,10 @@ device_map: "0,1,2,3,4,5,6,7"
 acts_device: auto
 # Hessian H/dXXT + Cholesky/P residency: auto | cpu | cuda | gpu
 hessian_device: auto
-# Shard RTN/ReQuant solve across torchrun ranks by expert id (false|true|auto)
+# Shard solve across torchrun ranks by expert id (false|true|auto)
 expert_parallel_solve: auto
+# Within-rank concurrent owned solves (RTN/ReQuant/GPTQ/GPTAQ). 0=auto (<=8).
+solve_intra_parallel: 0
 disk_layerwise: true
 eval_ppl: true
 eval_seqlen: 2048

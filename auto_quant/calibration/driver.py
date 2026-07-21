@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
 from typing import Optional, Sequence
 
@@ -675,6 +676,99 @@ def _fasterquant(wrapper, config):
         wrapper.fasterquant(**common)
 
 
+def _is_routed_expert_group(names: Sequence[str]) -> bool:
+    return any(".experts." in n for n in names)
+
+
+def _partition_sequential_groups(sequential: Sequence[Sequence[str]]):
+    """Yield ``('serial', [group])`` or ``('expert_batch', [group, ...])``.
+
+    Consecutive routed-expert groups are batched so their Hessians can be
+    collected in one forward and owned solves can run with
+    ``solve_intra_parallel``. Non-expert groups stay strictly serial.
+    """
+    batch: list[list[str]] = []
+    for names in sequential:
+        if _is_routed_expert_group(names):
+            batch.append(list(names))
+            continue
+        if batch:
+            yield "expert_batch", batch
+            batch = []
+        yield "serial", [list(names)]
+    if batch:
+        yield "expert_batch", batch
+
+
+def _run_owned_fasterquant_parallel(
+    owned_groups: Sequence[tuple[Sequence[str], dict]],
+    *,
+    config,
+    workers: int,
+    device: torch.device,
+) -> None:
+    """Solve owned GPTQ-family groups concurrently on this rank.
+
+    Each item is ``(names, wrappers_for_those_names)``. Names inside one group
+    still run serially (shared-H GPTAQ safety); different expert groups run in
+    parallel.
+    """
+    if not owned_groups:
+        return
+    workers = dp.resolve_solve_intra_parallel(workers, len(owned_groups))
+    device = torch.device(device)
+
+    def _solve_group(names, wrappers):
+        for name in names:
+            _fasterquant(wrappers[name], config)
+
+    if workers <= 1 or len(owned_groups) <= 1:
+        for names, wrappers in owned_groups:
+            _solve_group(names, wrappers)
+        return
+
+    use_cuda = device.type == "cuda" and torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.synchronize(device)
+        streams = [torch.cuda.Stream(device=device) for _ in range(workers)]
+        current = torch.cuda.current_stream(device)
+        for stream in streams:
+            stream.wait_stream(current)
+    else:
+        streams = [None] * workers
+
+    def _worker(item, stream):
+        names, wrappers = item
+        if use_cuda:
+            with torch.cuda.device(device), torch.cuda.stream(stream), torch.no_grad():
+                _solve_group(names, wrappers)
+        else:
+            with torch.no_grad():
+                _solve_group(names, wrappers)
+
+    logger.info(
+        "gptq-family intra-rank parallel: %d expert groups with %d workers on %s",
+        len(owned_groups),
+        workers,
+        device,
+    )
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_worker, owned_groups[i], streams[i % workers]): owned_groups[i][0]
+            for i in range(len(owned_groups))
+        }
+        for fut in as_completed(futures):
+            names = futures[fut]
+            try:
+                fut.result()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"solve_intra_parallel failed for group {list(names)}: {exc}"
+                ) from exc
+    if use_cuda:
+        torch.cuda.synchronize(device)
+
+
 def _assert_disk_ctx_supported(config, disk_ctx) -> None:
     if disk_ctx is None:
         return
@@ -753,6 +847,7 @@ def run_gptq_family(
     acts_device: str = "auto",
     hessian_device: str = "auto",
     expert_parallel_solve: str = "false",
+    solve_intra_parallel: int = 1,
 ):
     """GPTQ / GPTAQ / GPTQ+ReQuant / GPTAQ+ReQuant block-wise driver.
 
@@ -764,6 +859,9 @@ def run_gptq_family(
 
     ``expert_parallel_solve`` assigns each sequential group to one rank under
     torchrun and synchronizes its weights/quantizer state before the next group.
+
+    ``solve_intra_parallel`` runs owned expert-group solves concurrently on this
+    rank (threads + CUDA streams). Non-expert sequential groups stay serial.
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
@@ -784,12 +882,13 @@ def run_gptq_family(
     if dp.is_main():
         logger.info(
             "Placement: mode=%s acts_device=%s hessian_device=%s "
-            "expert_parallel_solve=%s (enabled=%s)",
+            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s",
             plan.mode,
             plan.inps_device,
             hessian_device,
             expert_parallel_solve,
             ep_solve,
+            solve_intra_parallel,
         )
     if disk_ctx is None:
         _maybe_rotate(
@@ -878,14 +977,15 @@ def run_gptq_family(
                 plan.inps_device,
             )
 
+        filtered_sequential = []
         for names in sequential:
             names = [n for n in names if not _skip(n, config) and full.get(n) is not None]
-            if not names:
-                continue
-            routed_expert = any(".experts." in n for n in names)
+            if names:
+                filtered_sequential.append(names)
+
+        def _make_group_wrappers(names, *, routed_expert: bool):
             name_collect_dxxt = collect_dxxt and not routed_expert
             name_phase1_dxxt = use_phase1_dxxt and not routed_expert
-
             wrappers = {}
             for name in names:
                 mod = full[name]
@@ -898,12 +998,13 @@ def run_gptq_family(
                 else:
                     wrappers[name] = GPTQ(mod)
                 wrappers[name].quantizer = _make_quantizer(config)
-
             first = names[0]
             shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant))
             if name_collect_dxxt and fp_cache is not None:
                 wrappers[first].fp_inp = fp_cache.fp_cache[first]
+            return wrappers, shared, name_collect_dxxt
 
+        def _attach_hooks(names, wrappers, shared):
             def _hook(name):
                 def tmp(_m, inp, out):
                     wrappers[name].add_batch(inp[0].data, out.data)
@@ -912,20 +1013,20 @@ def run_gptq_family(
 
             handles = []
             if shared:
-                handles.append(full[first].register_forward_hook(_hook(first)))
+                handles.append(full[names[0]].register_forward_hook(_hook(names[0])))
             else:
                 for name in names:
                     handles.append(full[name].register_forward_hook(_hook(name)))
+            return handles
 
-            _forward_calibration_batches(layer, inps, local_js, ctx, i, dev)
-            for h in handles:
-                h.remove()
-
+        def _merge_group_hessians(names, wrappers, shared, name_collect_dxxt):
+            first = names[0]
             if shared:
                 dpc.merge_hessian_(
                     wrappers[first].H,
                     getattr(wrappers[first], "dXXT", None) if name_collect_dxxt else None,
-                    wrappers[first].nsamples, device=dev,
+                    wrappers[first].nsamples,
+                    device=dev,
                 )
                 for name in names:
                     if name == first:
@@ -939,30 +1040,92 @@ def run_gptq_family(
                         wrappers[name].H, None, wrappers[name].nsamples, device=dev
                     )
 
-            group_owner = _solve_group_owner(names, dpc)
-            group_owners = {name: group_owner for name in names}
-            group_qkeys = {}
-            for name in names:
-                q_key = f"model.layers.{i}.{name}"
-                group_qkeys[name] = q_key
-                quantizers[q_key] = wrappers[name].quantizer
-                if not ep_solve or group_owner == dpc.rank:
-                    _fasterquant(wrappers[name], config)
-                wrappers[name].free()
+        for kind, groups in _partition_sequential_groups(filtered_sequential):
+            if kind == "serial":
+                names = groups[0]
+                routed_expert = _is_routed_expert_group(names)
+                wrappers, shared, name_collect_dxxt = _make_group_wrappers(
+                    names, routed_expert=routed_expert
+                )
+                handles = _attach_hooks(names, wrappers, shared)
+                _forward_calibration_batches(layer, inps, local_js, ctx, i, dev)
+                for h in handles:
+                    h.remove()
+                _merge_group_hessians(names, wrappers, shared, name_collect_dxxt)
 
-            if ep_solve:
-                # Synchronize before collecting the next group's Hessian: later
-                # forwards must observe the same already-quantized prefix.
+                group_owner = _solve_group_owner(names, dpc)
+                group_owners = {name: group_owner for name in names}
+                group_qkeys = {}
+                for name in names:
+                    q_key = f"model.layers.{i}.{name}"
+                    group_qkeys[name] = q_key
+                    quantizers[q_key] = wrappers[name].quantizer
+                    if not ep_solve or group_owner == dpc.rank:
+                        _fasterquant(wrappers[name], config)
+                    wrappers[name].free()
+
+                if ep_solve:
+                    dpc.sync_module_weights_(
+                        full, names, group_owners, device=dev
+                    )
+                    dpc.sync_quantizer_state_(
+                        quantizers,
+                        group_qkeys,
+                        group_owners,
+                        modules_by_name=full,
+                        device=dev,
+                    )
+                continue
+
+            # expert_batch: one forward collects H for every routed expert group,
+            # then owned groups are solved with solve_intra_parallel.
+            group_states = []
+            handles = []
+            for names in groups:
+                wrappers, shared, name_collect_dxxt = _make_group_wrappers(
+                    names, routed_expert=True
+                )
+                handles.extend(_attach_hooks(names, wrappers, shared))
+                group_states.append((names, wrappers, shared, name_collect_dxxt))
+
+            _forward_calibration_batches(layer, inps, local_js, ctx, i, dev)
+            for h in handles:
+                h.remove()
+
+            owned_solve_jobs = []
+            sync_names = []
+            sync_owners = {}
+            sync_qkeys = {}
+            for names, wrappers, shared, name_collect_dxxt in group_states:
+                _merge_group_hessians(names, wrappers, shared, name_collect_dxxt)
+                group_owner = _solve_group_owner(names, dpc)
+                for name in names:
+                    q_key = f"model.layers.{i}.{name}"
+                    sync_names.append(name)
+                    sync_owners[name] = group_owner
+                    sync_qkeys[name] = q_key
+                    quantizers[q_key] = wrappers[name].quantizer
+                if not ep_solve or group_owner == dpc.rank:
+                    owned_solve_jobs.append((names, wrappers))
+
+            _run_owned_fasterquant_parallel(
+                owned_solve_jobs,
+                config=config,
+                workers=solve_intra_parallel,
+                device=dev,
+            )
+            for _, wrappers, _, _ in group_states:
+                for wrapper in wrappers.values():
+                    wrapper.free()
+
+            if ep_solve and sync_names:
                 dpc.sync_module_weights_(
-                    full,
-                    names,
-                    group_owners,
-                    device=dev,
+                    full, sync_names, sync_owners, device=dev
                 )
                 dpc.sync_quantizer_state_(
                     quantizers,
-                    group_qkeys,
-                    group_owners,
+                    sync_qkeys,
+                    sync_owners,
                     modules_by_name=full,
                     device=dev,
                 )
@@ -1007,6 +1170,7 @@ def run_rtn(
     acts_device: str = "auto",
     hessian_device: str = "auto",
     expert_parallel_solve: str = "false",
+    solve_intra_parallel: int = 1,
 ):
     """RTN / RTN+ReQuant block-wise driver.
 
@@ -1016,6 +1180,8 @@ def run_rtn(
     ``acts_device`` / ``hessian_device``: ``auto`` | ``cpu`` | ``cuda`` (or ``gpu``).
     ``expert_parallel_solve``: ``false`` | ``true`` | ``auto`` — shard RTN/ReQuant
     solve across torchrun ranks by expert id (scheme A).
+    ``solve_intra_parallel``: within-rank concurrent owned solves (threads +
+    CUDA streams); ``0`` means auto.
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
@@ -1033,12 +1199,13 @@ def run_rtn(
     if dp.is_main():
         logger.info(
             "Placement: mode=%s acts_device=%s hessian_device=%s "
-            "expert_parallel_solve=%s (enabled=%s)",
+            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s",
             plan.mode,
             plan.inps_device,
             hessian_device,
             expert_parallel_solve,
             ep_solve,
+            solve_intra_parallel,
         )
     if disk_ctx is None:
         _maybe_rotate(
@@ -1098,6 +1265,10 @@ def run_rtn(
             requant_candidates=rq.num_candidates,
             requant_beta=rq.beta,
             requant_min_gain_eps=rq.min_gain_eps,
+            requant_early_stop_consecutive_cols=getattr(
+                rq, "early_stop_consecutive_cols", 0
+            ),
+            solve_intra_parallel=solve_intra_parallel,
             percdamp=getattr(config, "damp_percent", 0.01),
         )
 

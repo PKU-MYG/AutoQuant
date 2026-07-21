@@ -172,6 +172,43 @@ def expert_parallel_enabled(pref: Any, world_size: int) -> bool:
     )
 
 
+def resolve_solve_intra_parallel(pref: Any, n_jobs: int) -> int:
+    """Resolve within-rank concurrent solve workers.
+
+    Applies to any algorithm's owned linears/groups on this rank (RTN / ReQuant /
+    GPTQ / GPTAQ), independent of cross-rank ``expert_parallel_solve``.
+
+    * ``1`` / ``false`` / ``off`` — serial
+    * integer ``N > 1`` — up to ``N`` concurrent jobs
+    * ``0`` / ``auto`` / ``true`` — ``min(8, n_jobs)``
+    """
+    if n_jobs <= 1:
+        return 1
+    if pref is True:
+        return min(8, n_jobs)
+    if pref is False or pref is None:
+        return 1
+    if isinstance(pref, (int, float)):
+        n = int(pref)
+        if n <= 0:
+            return min(8, n_jobs)
+        return max(1, min(n, n_jobs))
+    p = str(pref).strip().lower()
+    if p in ("0", "auto", "on", "true", "yes"):
+        return min(8, n_jobs)
+    if p in ("1", "false", "off", "no", "serial", ""):
+        return 1
+    try:
+        n = int(p)
+    except ValueError as exc:
+        raise ValueError(
+            f"solve_intra_parallel must be int|auto|true|false, got {pref!r}"
+        ) from exc
+    if n <= 0:
+        return min(8, n_jobs)
+    return max(1, min(n, n_jobs))
+
+
 def _comm_device(device: torch.device | None = None) -> torch.device:
     if device is not None and torch.device(device).type == "cuda":
         return torch.device(device)

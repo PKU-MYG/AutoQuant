@@ -30,6 +30,7 @@ class AutoQuant:
         acts_device: str = "auto",
         hessian_device: str = "auto",
         expert_parallel_solve: str = "false",
+        solve_intra_parallel: int = 1,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -48,6 +49,7 @@ class AutoQuant:
         self.acts_device = acts_device
         self.hessian_device = hessian_device
         self.expert_parallel_solve = expert_parallel_solve
+        self.solve_intra_parallel = solve_intra_parallel
 
     def _build_calib_batches(self):
         """Return a list of token-id batches, or ``None`` if not needed/available."""
@@ -95,6 +97,7 @@ class AutoQuant:
             acts_device=self.acts_device,
             hessian_device=self.hessian_device,
             expert_parallel_solve=self.expert_parallel_solve,
+            solve_intra_parallel=self.solve_intra_parallel,
         )
 
     def export(self, output_dir: str, format: str = "auto_quant") -> None:
