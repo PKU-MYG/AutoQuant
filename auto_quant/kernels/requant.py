@@ -4,16 +4,17 @@
 #   * ``requant`` — same math, flat hyperparameters
 #   * ``GPTQReQuant`` / ``FPInputsCache`` — GPTAQ/GPTQ Phase-1 + Phase-2
 #   * ``requant_layer`` — block-wise H + ``requant`` after AWQ/RTN
-#   * intra-rank multi-expert parallel solve via threads + CUDA streams
+#   * intra-rank multi-expert parallel solve via shape-batched coordinate descent
+#     (same-shaped linears stacked on a batch dim; column loop unchanged)
 
 import copy
 import functools
 import logging
 import math
 import pprint
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -27,6 +28,8 @@ from auto_quant.kernels.hessian import (
     hessian_storage_device,
     hessian_workspace_on_cpu,
 )
+
+logger = logging.getLogger("auto_quant")
 
 
 #  FPInputsCache: store full-precision sub-layer inputs for dXXT
@@ -92,12 +95,12 @@ class ReQuantConfig:
     min_gain_eps: float = 0.0
     early_stop_consecutive_cols: int = 0
     quiet: bool = False
-    """Suppress per-sweep INFO logs (used by intra-rank parallel workers)."""
+    """Suppress per-sweep INFO logs (used by shape-batched / bulk solves)."""
 
 
 def resolve_requant_intra_parallel(pref: Any, n_jobs: int) -> int:
-    """Deprecated alias of :func:`distributed.resolve_solve_intra_parallel`."""
-    return distributed.resolve_solve_intra_parallel(pref, n_jobs)
+    """Deprecated alias: ReQuant auto = all same-shape jobs on this rank."""
+    return distributed.resolve_solve_intra_parallel(pref, n_jobs, cap=None)
 
 
 @dataclass
@@ -136,64 +139,118 @@ def _run_requant_job(job: _RequantJob) -> Tuple[str, int]:
     return job.name, int(n_upd)
 
 
+def _job_batch_key(job: _RequantJob) -> tuple:
+    """Group key for shape-batched ReQuant (independent linears, same geometry)."""
+    cfg = job.cfg
+    return (
+        tuple(job.Q_w.shape),
+        job.Q_w.dtype,
+        job.Q_w.device,
+        job.min_int,
+        job.max_int,
+        int(cfg.num_sweeps),
+        int(cfg.num_candidates),
+        float(cfg.beta),
+        float(cfg.lambda_anchor),
+        float(cfg.min_gain_eps),
+        int(cfg.early_stop_consecutive_cols),
+        job.dXXT is not None,
+    )
+
+
+def _run_requant_jobs_batched(jobs: Sequence[_RequantJob]) -> List[Tuple[str, int]]:
+    """Solve same-shape jobs with a batch dimension (algorithmically serial-equivalent)."""
+    if not jobs:
+        return []
+    if len(jobs) == 1:
+        return [_run_requant_job(jobs[0])]
+
+    cfg = jobs[0].cfg
+    # Early-stop is per-linear; keep serial for exact independent stopping.
+    if int(cfg.early_stop_consecutive_cols) > 0:
+        return [_run_requant_job(job) for job in jobs]
+
+    W_orig = torch.stack([j.W_orig for j in jobs], dim=0)
+    Q = torch.stack([j.Q_w for j in jobs], dim=0)
+    W_int = torch.stack([j.W_int for j in jobs], dim=0)
+    Scale = torch.stack([j.scale for j in jobs], dim=0)
+    W_zero = torch.stack([j.zero for j in jobs], dim=0)
+    H_orig = torch.stack([j.H_orig for j in jobs], dim=0)
+    if jobs[0].dXXT is not None:
+        dXXT = torch.stack([j.dXXT for j in jobs], dim=0)
+    else:
+        dXXT = None
+
+    Q_new, _, n_upds = requant_from_config_batched(
+        W_orig,
+        Q,
+        W_int,
+        Scale,
+        W_zero,
+        H_orig,
+        dXXT,
+        jobs[0].min_int,
+        jobs[0].max_int,
+        cfg,
+    )
+    out: List[Tuple[str, int]] = []
+    for b, job in enumerate(jobs):
+        job.mod.weight.data = Q_new[b].to(job.weight_dtype)
+        out.append((job.name, int(n_upds[b])))
+    return out
+
+
 def _execute_requant_jobs(
     jobs: Sequence[_RequantJob],
     *,
-    workers: int,
+    workers: Any,
     device: torch.device,
 ) -> List[Tuple[str, int]]:
-    """Run owned ReQuant jobs serially or with threads + CUDA streams."""
+    """Run owned ReQuant jobs serially or shape-batched on a batch dimension.
+
+    ``workers`` is the raw ``solve_intra_parallel`` preference (int / ``auto`` /
+    ``0`` / …). Same-shaped linears are stacked as ``[B, out, in]`` and share
+    one column-wise coordinate-descent loop. For ``auto``/``0``, ``B`` is all
+    jobs of that shape owned by this rank (no artificial cap). Equivalent to
+    solving each linear alone; the old ThreadPool + CUDA-stream path is gone.
+    """
     if not jobs:
         return []
-    workers = distributed.resolve_solve_intra_parallel(workers, len(jobs))
-    if workers <= 1 or len(jobs) <= 1:
+    # Probe with total job count only to decide serial vs batched.
+    probe = distributed.resolve_solve_intra_parallel(workers, len(jobs), cap=None)
+    if probe <= 1 or len(jobs) <= 1:
         return [_run_requant_job(job) for job in jobs]
 
+    groups: Dict[tuple, List[Tuple[int, _RequantJob]]] = defaultdict(list)
+    for idx, job in enumerate(jobs):
+        groups[_job_batch_key(job)].append((idx, job))
+
+    results: List[Tuple[str, int]] = [("", 0)] * len(jobs)
     device = torch.device(device)
-    use_cuda = device.type == "cuda" and torch.cuda.is_available()
-    if use_cuda:
-        torch.cuda.synchronize(device)
-        streams = [torch.cuda.Stream(device=device) for _ in range(workers)]
-        current = torch.cuda.current_stream(device)
-        for stream in streams:
-            stream.wait_stream(current)
-    else:
-        streams = [None] * workers
+    for key, items in groups.items():
+        idxs = [i for i, _ in items]
+        group_jobs = [j for _, j in items]
+        shape = key[0]
+        # Auto = all same-shaped experts on this rank (e.g. 128), not min(8).
+        batch_size = distributed.resolve_solve_intra_parallel(
+            workers, len(group_jobs), cap=None
+        )
+        logger.info(
+            "requant_layer shape-batched: %d jobs shape=%s on %s (batch_size=%d)",
+            len(group_jobs),
+            shape,
+            device,
+            batch_size,
+        )
+        for start in range(0, len(group_jobs), batch_size):
+            chunk_jobs = group_jobs[start : start + batch_size]
+            chunk_idxs = idxs[start : start + batch_size]
+            for local_i, (name, n_upd) in enumerate(
+                _run_requant_jobs_batched(chunk_jobs)
+            ):
+                results[chunk_idxs[local_i]] = (name, n_upd)
 
-    def _worker(job: _RequantJob, stream: Optional[torch.cuda.Stream]) -> Tuple[str, int]:
-        if use_cuda:
-            with torch.cuda.device(device), torch.cuda.stream(stream), torch.no_grad():
-                return _run_requant_job(job)
-        with torch.no_grad():
-            return _run_requant_job(job)
-
-    logging.info(
-        "requant_layer intra-rank parallel: %d jobs with %d workers on %s",
-        len(jobs),
-        workers,
-        device,
-    )
-    by_name: dict[str, int] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            pool.submit(_worker, job, streams[i % workers]): job
-            for i, job in enumerate(jobs)
-        }
-        for fut in as_completed(futures):
-            job = futures[fut]
-            try:
-                name, n_upd = fut.result()
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(
-                    f"requant intra-rank parallel failed for {job.name}: {exc}"
-                ) from exc
-            by_name[name] = n_upd
-
-    if use_cuda:
-        torch.cuda.synchronize(device)
-
-    # Preserve deterministic log order by original job order.
-    return [(job.name, by_name.get(job.name, 0)) for job in jobs]
+    return results
 
 
 def requant_from_config(
@@ -320,6 +377,126 @@ def requant_from_config(
                 sweep + 1, cfg.num_sweeps, sweep_improved,
             )
         if sweep_improved == 0:
+            break
+
+    return Q, W_int, total_improved
+
+
+def requant_from_config_batched(
+    W_orig: torch.Tensor,
+    Q: torch.Tensor,
+    W_int: torch.Tensor,
+    Scale: torch.Tensor,
+    W_zero: torch.Tensor,
+    H_orig: torch.Tensor,
+    dXXT: Optional[torch.Tensor],
+    min_int: int,
+    max_int: int,
+    cfg: ReQuantConfig,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Batch-dim ReQuant for independent same-shaped linears.
+
+    Tensors are shaped ``[B, out_features, in_features]`` (``H`` / ``dXXT`` are
+    ``[B, in, in]``). Column-wise coordinate descent matches
+    :func:`requant_from_config` applied to each batch element separately: the
+    batch dimension has no cross-linear coupling through ``H``.
+
+    Returns ``(Q, W_int, n_updates)`` where ``n_updates`` is ``int64[B]``.
+    """
+    if W_orig.dim() != 3:
+        raise ValueError(
+            f"requant_from_config_batched expects [B,n,d] tensors, got {tuple(W_orig.shape)}"
+        )
+    if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
+        B = W_orig.shape[0]
+        return Q, W_int, torch.zeros(B, dtype=torch.int64, device=Q.device)
+    if int(cfg.early_stop_consecutive_cols) > 0:
+        raise ValueError(
+            "requant_from_config_batched does not support early_stop_consecutive_cols; "
+            "use per-linear requant_from_config instead."
+        )
+
+    B, n, d = Q.shape
+    dev, rdtype = Q.device, Q.dtype
+    beta = float(cfg.beta)
+
+    E = W_orig - Q
+    # Match serial ``E @ H`` per batch item (batched bmm can differ in fp roundoff
+    # enough to flip accept/reject on rare columns).
+    G = torch.stack([E[b] @ H_orig[b] for b in range(B)], dim=0)
+    L_row = (G * E).sum(dim=2)
+    if dXXT is not None and beta != 0.0:
+        WB = torch.stack([W_orig[b] @ dXXT[b] for b in range(B)], dim=0)
+        G.add_(beta * WB)
+        L_row.add_(2.0 * beta * (E * WB).sum(dim=2))
+        del WB
+    L_row.clamp_min_(1e-12)
+
+    H_diag = H_orig.diagonal(dim1=-2, dim2=-1)  # [B, d]
+    ks_list = [k for k in range(-cfg.num_candidates, cfg.num_candidates + 1) if k != 0]
+    if not ks_list:
+        return Q, W_int, torch.zeros(B, dtype=torch.int64, device=dev)
+    K = len(ks_list)
+    ks = torch.tensor(ks_list, device=dev, dtype=rdtype).view(K, 1, 1)
+    pos_inf = torch.tensor(float("inf"), device=dev, dtype=rdtype)
+    min_gain_eps = torch.tensor(float(cfg.min_gain_eps), device=dev, dtype=rdtype)
+
+    lam = float(cfg.lambda_anchor)
+    Q_anchor = Q.clone() if lam > 0 else None
+    total_improved = torch.zeros(B, dtype=torch.int64, device=dev)
+
+    for sweep in range(cfg.num_sweeps):
+        sweep_improved = torch.zeros(B, dtype=torch.int64, device=dev)
+        for j in range(d):
+            s_j = Scale[:, :, j]  # [B, n]
+            g_j = G[:, :, j]
+            h_jj = H_diag[:, j]  # [B]
+
+            if lam > 0 and Q_anchor is not None:
+                g_eff = g_j - lam * (Q[:, :, j] - Q_anchor[:, :, j])
+                h_eff = h_jj.unsqueeze(1) + lam
+            else:
+                g_eff = g_j
+                h_eff = h_jj.unsqueeze(1)
+
+            dq = ks * s_j.unsqueeze(0)  # [K, B, n]
+            delta_L = -2.0 * dq * g_eff.unsqueeze(0) + (dq * dq) * h_eff.unsqueeze(0)
+            z_new = W_int[:, :, j].unsqueeze(0) + ks
+            delta_L = torch.where(
+                (z_new >= min_int) & (z_new <= max_int), delta_L, pos_inf
+            )
+
+            best_gain, best_idx = delta_L.min(dim=0)  # [B, n]
+            eps_row = min_gain_eps * (L_row / d)
+            improve = best_gain < -eps_row
+            sweep_improved += improve.sum(dim=1).to(torch.int64)
+
+            # Match serial: ks[best_idx, 0].to(W_int.dtype) * improve
+            ks_vals = torch.tensor(ks_list, device=dev, dtype=rdtype)
+            int_step = ks_vals[best_idx].to(W_int.dtype) * improve.to(W_int.dtype)
+            W_int[:, :, j] += int_step
+            Q[:, :, j] = (
+                W_int[:, :, j].to(s_j.dtype) - W_zero[:, :, j].to(s_j.dtype)
+            ) * s_j
+            # G[b] -= outer(dq_b, H[b,j,:]) — broadcast form of torch.outer
+            dq_rows = int_step.to(s_j.dtype) * s_j  # [B, n]
+            G.sub_(dq_rows.unsqueeze(-1) * H_orig[:, j, :].unsqueeze(1))
+            accepted_gain = torch.where(
+                improve, best_gain, torch.zeros_like(best_gain)
+            )
+            L_row.add_(accepted_gain).clamp_min_(1e-12)
+
+        total_improved += sweep_improved
+        n_sweep = int(sweep_improved.sum().item())
+        if not cfg.quiet:
+            logger.info(
+                "  requant batched sweep %d/%d: %d updates across %d linears",
+                sweep + 1,
+                cfg.num_sweeps,
+                n_sweep,
+                B,
+            )
+        if n_sweep == 0:
             break
 
     return Q, W_int, total_improved
@@ -858,9 +1035,8 @@ def requant_layer(
     )
 
     # -- Per-group ReQuant application ------------------------------------
-    # Collect owned jobs first, then solve them (optionally with intra-rank
-    # thread/stream parallelism). H_orig/dXXT are read-only inside
-    # ``requant_from_config``, so sharing across concurrent jobs is safe.
+    # Collect owned jobs first, then solve with shape-batched ReQuant when
+    # ``solve_intra_parallel > 1``. H_orig/dXXT are read-only inside the solve.
     for state in group_states:
         if state is None:
             continue
@@ -960,30 +1136,32 @@ def requant_layer(
                 )
             )
 
-    # Re-resolve quiet/workers with the final job count.
-    workers = distributed.resolve_solve_intra_parallel(intra_parallel, len(jobs))
-    if workers > 1:
+    # ReQuant auto = all owned same-shape jobs (cap=None); GPTQ path keeps min(8).
+    batch_width = distributed.resolve_solve_intra_parallel(
+        intra_parallel, len(jobs), cap=None
+    )
+    if batch_width > 1:
         for job in jobs:
             job.cfg.quiet = True
-    results = _execute_requant_jobs(jobs, workers=workers, device=dev)
+    results = _execute_requant_jobs(jobs, workers=intra_parallel, device=dev)
     total_updates = 0
     for name, n_upd in results:
         total_updates += n_upd
-        if workers <= 1:
+        if batch_width <= 1:
             logging.info(
                 "requant_layer layers.%d.%s sweeps=%d beta=%.3f updates=%d",
                 layer_idx, name, sweeps, requant_beta, n_upd,
             )
-    if workers > 1 and results:
-        logging.info(
+    if batch_width > 1 and results:
+        logger.info(
             "requant_layer layers.%d: %d linears, %d total updates "
-            "(sweeps=%d beta=%.3f workers=%d)",
+            "(sweeps=%d beta=%.3f shape_batched max_batch=%d)",
             layer_idx,
             len(results),
             total_updates,
             sweeps,
             requant_beta,
-            workers,
+            batch_width,
         )
 
     if expert_parallel_solve and sync_names:

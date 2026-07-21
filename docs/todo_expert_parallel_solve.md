@@ -242,7 +242,7 @@ solve_parallel: auto | off | expert
 - [ ] 只同步 dirty 参数名列表
 - [ ] Qwen3.5-35B 短跑对比墙钟与 PPL
 - [ ] 文档：与 `acts_device` / sample DP 的关系说明
-- [x] 单卡 intra-rank 多 expert 并行求解（顶层 `solve_intra_parallel` / `--solve-intra-parallel`：threads + CUDA streams；RTN/ReQuant/GPTQ/GPTAQ；与跨卡 `expert_parallel_solve` 可叠加）
+- [x] 单卡 intra-rank 多 expert 并行求解（顶层 `solve_intra_parallel` / `--solve-intra-parallel`：ReQuant 为同 shape batch 维拼接，`0/auto`=本卡该 shape 全量；已移除 ThreadPool；GPTQ/GPTAQ 仍为 threads+streams 且 auto 封顶 8；与跨卡 `expert_parallel_solve` 可叠加）
 
 ### Phase 4 — 可选扩展
 

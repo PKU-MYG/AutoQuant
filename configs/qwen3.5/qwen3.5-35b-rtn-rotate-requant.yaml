@@ -12,12 +12,14 @@ backend: standalone
 device_map: "0,1,2,3,4,5,6,7"
 # Calibration activation residency (inps/fp_inps + FPInputsCache):
 #   auto | cpu | cuda | gpu | cuda:N
-acts_device: auto
+acts_device: cuda
 # Hessian H/dXXT + Cholesky/P residency: auto | cpu | cuda | gpu
 hessian_device: auto
 # Shard solve across torchrun ranks by expert id (false|true|auto)
 expert_parallel_solve: auto
-# Within-rank concurrent owned solves (RTN/ReQuant/GPTQ/GPTAQ). 0=auto (<=8).
+# Within-rank ReQuant: shape-batch N same-shaped owned linears (not ThreadPool).
+# 0=auto (<=8). Composes with expert_parallel_solve across GPUs.
+# 0=auto: ReQuant batches all same-shaped experts owned by this rank.
 solve_intra_parallel: 0
 disk_layerwise: true
 eval_ppl: true

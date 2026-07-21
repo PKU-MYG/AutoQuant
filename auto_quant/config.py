@@ -379,14 +379,16 @@ class ExperimentConfig(BaseConfig):
     """
 
     solve_intra_parallel: int = 1
-    """Within-rank concurrent solve workers (threads + CUDA streams).
+    """Within-rank parallel solve width for owned experts / linears.
 
-    Algorithm-agnostic: applies to owned RTN / ReQuant linears and to owned
-    GPTQ/GPTAQ expert groups on this rank.
+    * ReQuant: shape-batched coordinate descent — same-shaped linears are
+      stacked on a batch dim with chunk size ``N`` (not ThreadPool).
+      ``0`` / auto = all same-shaped jobs owned by this rank (no cap).
+    * GPTQ/GPTAQ: threads + CUDA streams; ``0`` / auto = ``min(8, n_jobs)``.
 
     * ``1`` — serial (legacy).
-    * ``N > 1`` — up to ``N`` concurrent solves on this rank.
-    * ``0`` — auto (``min(8, n_jobs)``).
+    * ``N > 1`` — parallelize with width / batch size ``N`` on this rank.
+    * ``0`` — auto (algorithm-specific; see above).
 
     Composes with ``expert_parallel_solve`` (shard across GPUs, then parallelize
     the owned shard on each GPU).

@@ -13,7 +13,8 @@ acts_device: cuda
 hessian_device: auto
 # Shard solve across torchrun ranks by expert id (false|true|auto)
 expert_parallel_solve: auto
-# Within-rank concurrent owned solves (RTN/ReQuant/GPTQ/GPTAQ). 0=auto (<=8).
+# Within-rank ReQuant shape-batch size (0=auto<=8). Prefer 4 for Qwen3.5 MoE.
+# 0=auto: ReQuant batches all same-shaped experts owned by this rank.
 solve_intra_parallel: 0
 # Stream blocks from disk: no full CPU replica per rank (~few GB instead of
 # ~63 GB); each quantized block is saved to layers/layer_XXXX.pt immediately

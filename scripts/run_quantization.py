@@ -280,9 +280,11 @@ def get_args() -> argparse.Namespace:
         "--solve-intra-parallel",
         type=int,
         default=1,
-        help="Within-rank concurrent solve workers for RTN/ReQuant/GPTQ/GPTAQ "
-        "(threads + CUDA streams). 1=serial, N>1=N workers, 0=auto "
-        "(min(8, n_jobs)). Composes with --expert-parallel-solve.",
+        help="Within-rank parallel width for owned experts. ReQuant uses "
+        "shape-batched solves with batch size N (0=auto: all same-shaped "
+        "jobs on this rank); GPTQ/GPTAQ still use threads+streams "
+        "(0=auto: min(8, n_jobs)). 1=serial, N>1=width. Composes with "
+        "--expert-parallel-solve.",
     )
     parser.add_argument(
         "--requant-intra-parallel",

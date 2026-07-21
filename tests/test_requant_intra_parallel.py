@@ -21,13 +21,18 @@ def test_resolve_solve_intra_parallel():
     assert resolve_solve_intra_parallel(1, 16) == 1
     assert resolve_solve_intra_parallel(4, 16) == 4
     assert resolve_solve_intra_parallel(32, 16) == 16
+    # Default cap=8 for GPTQ/GPTAQ thread pools.
     assert resolve_solve_intra_parallel(0, 16) == 8
     assert resolve_solve_intra_parallel("auto", 3) == 3
     assert resolve_solve_intra_parallel(True, 16) == 8
     assert resolve_solve_intra_parallel(False, 16) == 1
     assert resolve_solve_intra_parallel(4, 1) == 1
-    # Deprecated ReQuant-scoped alias still works.
-    assert resolve_requant_intra_parallel(0, 16) == 8
+    # ReQuant shape-batch auto = all jobs on this rank (cap=None).
+    assert resolve_solve_intra_parallel(0, 128, cap=None) == 128
+    assert resolve_solve_intra_parallel("auto", 64, cap=None) == 64
+    assert resolve_solve_intra_parallel("all", 32, cap=None) == 32
+    # Deprecated ReQuant-scoped alias uses uncapped auto.
+    assert resolve_requant_intra_parallel(0, 16) == 16
 
 
 def _make_jobs(n: int = 6, rows: int = 32, cols: int = 64, seed: int = 0, device="cpu"):

@@ -172,30 +172,41 @@ def expert_parallel_enabled(pref: Any, world_size: int) -> bool:
     )
 
 
-def resolve_solve_intra_parallel(pref: Any, n_jobs: int) -> int:
-    """Resolve within-rank concurrent solve workers.
+def resolve_solve_intra_parallel(
+    pref: Any, n_jobs: int, *, cap: int | None = 8
+) -> int:
+    """Resolve within-rank concurrent solve width / ReQuant batch size.
 
     Applies to any algorithm's owned linears/groups on this rank (RTN / ReQuant /
     GPTQ / GPTAQ), independent of cross-rank ``expert_parallel_solve``.
 
     * ``1`` / ``false`` / ``off`` — serial
-    * integer ``N > 1`` — up to ``N`` concurrent jobs
-    * ``0`` / ``auto`` / ``true`` — ``min(8, n_jobs)``
+    * integer ``N > 1`` — up to ``N`` concurrent jobs (or batch chunk size)
+    * ``0`` / ``auto`` / ``true`` — ``min(cap, n_jobs)`` when ``cap`` is set
+      (default ``8``, used by GPTQ/GPTAQ thread pools); when ``cap is None``
+      (ReQuant shape-batching), use all ``n_jobs`` on this rank
     """
+    def _auto() -> int:
+        if n_jobs <= 1:
+            return 1
+        if cap is None:
+            return n_jobs
+        return min(max(1, int(cap)), n_jobs)
+
     if n_jobs <= 1:
         return 1
     if pref is True:
-        return min(8, n_jobs)
+        return _auto()
     if pref is False or pref is None:
         return 1
     if isinstance(pref, (int, float)):
         n = int(pref)
         if n <= 0:
-            return min(8, n_jobs)
+            return _auto()
         return max(1, min(n, n_jobs))
     p = str(pref).strip().lower()
-    if p in ("0", "auto", "on", "true", "yes"):
-        return min(8, n_jobs)
+    if p in ("0", "auto", "on", "true", "yes", "all"):
+        return _auto()
     if p in ("1", "false", "off", "no", "serial", ""):
         return 1
     try:
@@ -205,7 +216,7 @@ def resolve_solve_intra_parallel(pref: Any, n_jobs: int) -> int:
             f"solve_intra_parallel must be int|auto|true|false, got {pref!r}"
         ) from exc
     if n <= 0:
-        return min(8, n_jobs)
+        return _auto()
     return max(1, min(n, n_jobs))
 
 

@@ -299,7 +299,7 @@ device_map: "0,1,2,3,4,5,6,7"
 acts_device: auto          # auto|cpu|cuda — where inps/fp_inps (+ FP cache) live
 hessian_device: auto       # auto|cpu|cuda — where H/dXXT + Cholesky/P live
 expert_parallel_solve: auto  # false|true|auto — shard quantization solve by expert under torchrun
-solve_intra_parallel: 0     # 1=serial, N>1=N workers, 0=auto — within-rank concurrent owned solves (RTN/ReQuant/GPTQ/GPTAQ)
+solve_intra_parallel: 0     # 1=serial, N>1=width; 0=auto — ReQuant: all same-shape jobs on rank; GPTQ/GPTAQ: min(8, n_jobs)
 eval_ppl: true
 
 quant:
