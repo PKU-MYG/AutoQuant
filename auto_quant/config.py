@@ -259,7 +259,7 @@ class QuantConfig(BaseConfig):
     When True, phase-1 shrinks per-channel ``xmin``/``xmax`` on a grid and
     keeps the reconstruction-error–optimal scale/zero. Clip is only the
     search step; the quantity selected is the scale. Default matches the CLI
-    (enabled when omitted).
+    (enabled when omitted). Aligns with ReQuant ``W_CLIP=1``.
     """
 
     clip_scale_search_chunk: int = 16
@@ -275,6 +275,25 @@ class QuantConfig(BaseConfig):
 
     static_groups: bool = False
     """Precompute group quant params before the GPTQ loop."""
+
+    a_bits: int = 16
+    """Activation bit-width. ``>=16`` disables activation quantization (W4A16)."""
+
+    a_asym: bool = False
+    """Asymmetric per-token activation quantization when ``a_bits < 16``."""
+
+    a_clip_ratio: float = 1.0
+    """Shrink activation xmin/xmax by this ratio before scale search (QuaRot)."""
+
+    a_groupsize: int = -1
+    """Per-token group size for activations; ``-1`` means full hidden dim."""
+
+    enable_aq_calibration: bool = True
+    """Configure act quantizers before weight PTQ so calibration sees A4.
+
+    When False and ``a_bits < 16``, wrappers are installed but bits are set
+    only after weight quantization (ReQuant ``--no-enable_aq_calibration``).
+    """
 
     use_requant: bool = False
     """Enable the phase-2 ReQuant refinement."""

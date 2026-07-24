@@ -109,10 +109,24 @@ class ModelAnalyzer:
         return pre
 
     @staticmethod
-    def find_block_linears(block: nn.Module) -> dict[str, nn.Linear]:
-        out: dict[str, nn.Linear] = {}
+    def find_block_linears(block: nn.Module) -> dict[str, nn.Module]:
+        """Map logical proj names to Linear or runtime wrappers.
+
+        Prefers :class:`OnlineHadamardLinear` / :class:`ActQuantWrapper` at the
+        public name (e.g. ``mlp.down_proj``) and skips nested ``*.module``
+        children so GPTQ/RTN keys stay stable under W4A4 + QuaRot.
+        """
+        from auto_quant.algorithms.quantization.act.wrapper import ActQuantWrapper
+        from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+            OnlineHadamardLinear,
+        )
+
+        out: dict[str, nn.Module] = {}
         for name, module in block.named_modules():
-            if isinstance(module, nn.Linear):
+            # Skip nested ``.module`` children of OnlineHadamard / ActQuant wrappers.
+            if name.endswith(".module"):
+                continue
+            if isinstance(module, (OnlineHadamardLinear, ActQuantWrapper, nn.Linear)):
                 out[name] = module
         return out
 

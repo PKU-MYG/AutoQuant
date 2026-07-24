@@ -19,6 +19,28 @@ from eval.qa import DEFAULT_QA_TASKS, run_qa_eval
 logger = logging.getLogger("auto_quant.eval")
 
 
+def _load_act_quant_config(path: str):
+    """Best-effort load of ``a_*`` fields from ``quant_config.json`` beside the ckpt."""
+    cfg_path = Path(path) / "quant_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if int(data.get("a_bits", 16)) >= 16:
+        return None
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        a_bits=int(data.get("a_bits", 16)),
+        a_asym=bool(data.get("a_asym", False)),
+        a_clip_ratio=float(data.get("a_clip_ratio", 1.0)),
+        a_groupsize=int(data.get("a_groupsize", -1)),
+        enable_aq_calibration=True,
+    )
+
+
 def _load_model(path: str, dtype=torch.bfloat16, *, rotate: bool = False):
     model = AutoModelForCausalLM.from_pretrained(
         path,
@@ -40,6 +62,17 @@ def _load_model(path: str, dtype=torch.bfloat16, *, rotate: bool = False):
 
         n = wrap_online_hadamard_for_inference(model)
         logger.info("Restored OnlineHadamard on %d down_proj layers", n)
+    aq_cfg = _load_act_quant_config(path)
+    if aq_cfg is not None:
+        from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+
+        n_aq = wrap_actquant_for_inference(model, aq_cfg)
+        logger.info(
+            "Restored ActQuant on %d linears (a_bits=%s a_asym=%s)",
+            n_aq,
+            aq_cfg.a_bits,
+            aq_cfg.a_asym,
+        )
     return model
 
 

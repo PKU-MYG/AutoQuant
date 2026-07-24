@@ -469,12 +469,22 @@ def _capture_fp_block_inputs(
     compute_device: torch.device,
     cache_device: torch.device,
 ) -> FPInputsCache:
-    """Advance FP activations while caching inputs consumed by dXXT."""
+    """Advance FP activations while caching inputs consumed by dXXT.
+
+    Temporarily disables activation fake-quant (ReQuant / GPTAQ) so FP input
+    hooks see A16 activations; Hessian / update forwards restore A4 afterward.
+    """
+    from auto_quant.algorithms.quantization.act import (
+        disable_act_quant,
+        enable_act_quant,
+    )
+
     cache = FPInputsCache(
         sequential,
         device=cache_device,
         names=_fp_cache_names(sequential),
     )
+    bits_config = disable_act_quant(layer)
     cache.add_hook(linears)
     try:
         _forward_calibration_batches(
@@ -488,7 +498,34 @@ def _capture_fp_block_inputs(
         )
     finally:
         cache.clear_hook()
+        enable_act_quant(layer, bits_config)
     return cache
+
+
+def _maybe_install_actquant(root, config, *, configure_now=None) -> int:
+    """Install ActQuantWrapper under ``root`` when ``a_bits < 16``."""
+    from auto_quant.algorithms.quantization.act import (
+        install_actquant_for_config,
+        needs_act_quant,
+    )
+
+    if not needs_act_quant(config):
+        return 0
+    return install_actquant_for_config(root, config, configure_now=configure_now)
+
+
+def _maybe_configure_actquant_deferred(root, config) -> None:
+    """Configure act quant after weight PTQ when ``enable_aq_calibration`` is False."""
+    from auto_quant.algorithms.quantization.act import (
+        configure_actquant_from_config,
+        needs_act_quant,
+    )
+
+    if not needs_act_quant(config):
+        return
+    if bool(getattr(config, "enable_aq_calibration", True)):
+        return
+    configure_actquant_from_config(root, config)
 
 
 def _clone_requant_fp_weights(
@@ -895,6 +932,9 @@ def run_gptq_family(
         _maybe_rotate(
             model, config, dev, device_map=device_map, calib_batches=batches
         )
+        n_aq = _maybe_install_actquant(model, config)
+        if n_aq and dp.is_main():
+            logger.info("Installed ActQuantWrapper on %d linears (a_bits=%s)", n_aq, getattr(config, "a_bits", 16))
     else:
         _setup_streaming_rotation(model, config, dev, disk_ctx)
     analyzer = ModelAnalyzer(model)
@@ -958,6 +998,7 @@ def run_gptq_family(
         dev = plan.compute[i]
         if disk_ctx is not None:
             layer = disk_ctx.load_block(layers, i, dev)
+            _maybe_install_actquant(layer, config)
         else:
             layer = layers[i].to(dev)
         full = analyzer.find_block_linears(layer)
@@ -1153,6 +1194,8 @@ def run_gptq_family(
             )
     progress.stop()
 
+    _maybe_configure_actquant_deferred(model, config)
+
     if use_cache is not None:
         model.config.use_cache = use_cache
     return quantizers
@@ -1212,6 +1255,13 @@ def run_rtn(
         _maybe_rotate(
             model, config, dev, device_map=device_map, calib_batches=batches
         )
+        n_aq = _maybe_install_actquant(model, config)
+        if n_aq and dp.is_main():
+            logger.info(
+                "Installed ActQuantWrapper on %d linears (a_bits=%s)",
+                n_aq,
+                getattr(config, "a_bits", 16),
+            )
     else:
         _setup_streaming_rotation(model, config, dev, disk_ctx)
     analyzer = ModelAnalyzer(model)
@@ -1295,6 +1345,7 @@ def run_rtn(
         dev = plan.compute[i]
         if disk_ctx is not None:
             layer = disk_ctx.load_block(layers, i, dev)
+            _maybe_install_actquant(layer, config)
         else:
             layer = layers[i].to(dev)
         full = analyzer.find_block_linears(layer)
@@ -1414,6 +1465,8 @@ def run_rtn(
                 t_fp_fwd, t_rtn, t_rtn_sync, t_requant, t_inps_upd, t_save,
             )
     progress.stop()
+
+    _maybe_configure_actquant_deferred(model, config)
 
     if use_requant and use_cache is not None:
         model.config.use_cache = use_cache

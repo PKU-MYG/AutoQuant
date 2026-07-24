@@ -121,6 +121,38 @@ def get_args() -> argparse.Namespace:
         "with serial nested search.",
     )
     parser.add_argument(
+        "--a-bits",
+        type=int,
+        default=16,
+        help="Activation bit-width. >=16 disables act quant (W4A16). "
+        "Use 4 for W4A4 (ReQuant / QuaRot style per-token fake-quant).",
+    )
+    parser.add_argument(
+        "--a-asym",
+        action="store_true",
+        help="Asymmetric per-token activation quantization.",
+    )
+    parser.add_argument(
+        "--a-clip-ratio",
+        type=float,
+        default=1.0,
+        help="Activation xmin/xmax clip ratio before scale (default 1.0; "
+        "ReQuant W4A4 uses 0.9).",
+    )
+    parser.add_argument(
+        "--a-groupsize",
+        type=int,
+        default=-1,
+        help="Per-token activation group size; -1 = full hidden dim.",
+    )
+    parser.add_argument(
+        "--enable-aq-calibration",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Configure act quantizers before weight PTQ so calibration "
+        "forwards include fake activation quantization.",
+    )
+    parser.add_argument(
         "--n-samples",
         type=int,
         default=128,
@@ -392,6 +424,11 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "act_order": e.quant.act_order,
         "clip_scale_search": e.quant.clip_scale_search,
         "clip_scale_search_chunk": getattr(e.quant, "clip_scale_search_chunk", 16),
+        "a_bits": getattr(e.quant, "a_bits", 16),
+        "a_asym": getattr(e.quant, "a_asym", False),
+        "a_clip_ratio": getattr(e.quant, "a_clip_ratio", 1.0),
+        "a_groupsize": getattr(e.quant, "a_groupsize", -1),
+        "enable_aq_calibration": getattr(e.quant, "enable_aq_calibration", True),
         "requant": e.quant.use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
@@ -442,6 +479,13 @@ def _experiment_from_args(args: argparse.Namespace):
         "sym": not args.w_asym,
         "act_order": args.act_order,
         "clip_scale_search": args.clip_scale_search,
+        "a_bits": getattr(args, "a_bits", 16),
+        "a_asym": bool(getattr(args, "a_asym", False)),
+        "a_clip_ratio": float(getattr(args, "a_clip_ratio", 1.0)),
+        "a_groupsize": int(getattr(args, "a_groupsize", -1)),
+        "enable_aq_calibration": bool(
+            getattr(args, "enable_aq_calibration", True)
+        ),
         "use_requant": args.requant,
         "requant": {
             "num_sweeps": args.requant_sweeps,
@@ -529,6 +573,13 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         group_size=args.group_size,
         act_order=args.act_order,
         clip_scale_search=args.clip_scale_search,
+        a_bits=getattr(args, "a_bits", 16),
+        a_asym=bool(getattr(args, "a_asym", False)),
+        a_clip_ratio=float(getattr(args, "a_clip_ratio", 1.0)),
+        a_groupsize=int(getattr(args, "a_groupsize", -1)),
+        enable_aq_calibration=bool(
+            getattr(args, "enable_aq_calibration", True)
+        ),
         use_requant=args.requant,
         requant=requant,
         rotation=rotation,
@@ -817,6 +868,16 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
             n = wrap_online_hadamard_for_inference(model)
             print(f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval")
+
+        if int(getattr(args, "a_bits", 16)) < 16:
+            from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+
+            n_aq = wrap_actquant_for_inference(model, quant_config)
+            print(
+                f"[Info] restored ActQuant on {n_aq} linears for PPL "
+                f"(a_bits={args.a_bits}, a_asym={int(bool(args.a_asym))}, "
+                f"a_clip_ratio={args.a_clip_ratio})"
+            )
 
         eval_seqlen = int(getattr(args, "eval_seq_len", 2048) or 2048)
         ppl = eval_wikitext2_ppl(

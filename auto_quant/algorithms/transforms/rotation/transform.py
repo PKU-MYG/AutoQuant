@@ -371,13 +371,16 @@ def wrap_online_hadamard_for_inference(model: "torch.nn.Module") -> int:
 
 
 def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
-    """Replace ``OnlineHadamardLinear`` wrappers with the inner ``nn.Linear``.
+    """Replace ``OnlineHadamardLinear`` wrappers with the inner module.
 
     HF ``save_pretrained`` otherwise writes ``down_proj.module.weight``, which
     fails to reload as a plain ``down_proj.weight``. Callers that still need
     FP-equivalent forward after export should re-wrap with
     :func:`wrap_online_hadamard_for_inference`.
+
+    Also peels nested :class:`ActQuantWrapper` so checkpoints stay plain Linear.
     """
+    from auto_quant.algorithms.quantization.act import unwrap_actquant_for_export
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
@@ -388,6 +391,7 @@ def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
             if isinstance(child, OnlineHadamardLinear):
                 setattr(module, name, child.module)
                 count += 1
+    count += unwrap_actquant_for_export(model)
     return count
 
 

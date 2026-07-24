@@ -16,6 +16,9 @@ output_dir: outputs/llama2-7b-gptq-requant-wikitext2-s512
 backend: standalone
 # Under torchrun each rank uses cuda:{LOCAL_RANK}; device_map is relative to that.
 device_map: "0"
+# Acts on CPU so Hessian + clip-scale search (chunk=16) can stay on GPU without OOM.
+acts_device: cpu
+hessian_device: cuda
 eval_ppl: true
 eval_seqlen: 2048
 eval_max_batches: 16
@@ -25,7 +28,7 @@ quant:
   algorithm: gptq
   bits: 4
   group_size: -1            # per-channel
-  sym: true
+  sym: false                 # asymmetric weight quantization
   act_order: true
   clip_scale_search: true
   clip_scale_search_chunk: 16

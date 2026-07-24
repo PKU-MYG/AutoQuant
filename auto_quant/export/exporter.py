@@ -12,9 +12,9 @@ if TYPE_CHECKING:
 def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_config: QuantConfig) -> None:
     """Save a quantized HF model with standard Linear weight keys.
 
-    Unwraps any :class:`OnlineHadamardLinear` wrappers first so checkpoints use
-    ``down_proj.weight`` (not ``down_proj.module.weight``). Reloading for
-    rotated models must call ``wrap_online_hadamard_for_inference``.
+    Unwraps :class:`OnlineHadamardLinear` / :class:`ActQuantWrapper` so
+    checkpoints use ``down_proj.weight`` (not nested ``.module.weight``).
+    Reloading rotated / W4A4 models must re-wrap for inference.
     """
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -28,7 +28,8 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
         import logging
 
         logging.getLogger("auto_quant").info(
-            "Unwrapped %d OnlineHadamardLinear modules before export.", n_unwrapped
+            "Unwrapped %d runtime wrappers (OnlineHadamard/ActQuant) before export.",
+            n_unwrapped,
         )
 
     if hasattr(model, "save_pretrained"):
@@ -51,6 +52,10 @@ def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
         "group_size": quant_config.group_size,
         "sym": quant_config.sym,
         "algorithm": quant_config.algorithm,
+        "a_bits": getattr(quant_config, "a_bits", 16),
+        "a_asym": getattr(quant_config, "a_asym", False),
+        "a_clip_ratio": getattr(quant_config, "a_clip_ratio", 1.0),
+        "a_groupsize": getattr(quant_config, "a_groupsize", -1),
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 

@@ -1,0 +1,46 @@
+# Llama-2-7B W4A4: RTN + QuaRot
+# Matches ReQuant scripts/run_w4a4_ablation.sh defaults:
+#   N=512, seq=2048, A_BITS=4, A_ASYM=1, A_CLIP_RATIO=0.9, W_CLIP=1, ROTATE=1
+#
+# Launch:
+#   CONFIG=configs/llama2/llama2-7b-rtn-rotate-w4a4.yaml \
+#     bash scripts/run_llama2_7b_wikitext2.sh
+
+run_name: llama2-7b-rtn-rotate-w4a4-s512
+pretrained_model: /root/autodl-tmp/models/Llama-2-7b
+dataset_root: /root/autodl-tmp/dataset
+output_dir: outputs/llama2-7b-rtn-rotate-w4a4-s512
+backend: standalone
+disk_layerwise: true
+device_map: "0"
+acts_device: cpu
+hessian_device: cuda
+eval_ppl: true
+eval_seqlen: 2048
+eval_max_batches: 16
+seed: 0
+
+quant:
+  algorithm: rtn
+  bits: 4
+  group_size: -1
+  sym: false
+  clip_scale_search: true
+  clip_scale_search_chunk: 16
+  a_bits: 4
+  a_asym: true
+  a_clip_ratio: 0.9
+  a_groupsize: -1
+  enable_aq_calibration: true
+  use_requant: false
+  rotation:
+    enabled: true
+    mode: quarot
+    online_compensation: true
+    tie_gating: false
+
+calibration:
+  dataset: wikitext2
+  nsamples: 512
+  seqlen: 2048
+  batch_size: 1
