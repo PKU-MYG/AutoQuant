@@ -25,7 +25,8 @@ logger = logging.getLogger("auto_quant")
 
 # local dirname under datasets_root -> (hub_id, hub_config_or_None)
 _DATASET_SPECS = {
-    "wikitext2": ("wikitext", "wikitext", "wikitext-2-raw-v1"),
+    # Bare ``wikitext`` is rejected by huggingface_hub (needs namespace/name).
+    "wikitext2": ("wikitext", "Salesforce/wikitext", "wikitext-2-raw-v1"),
     "neuralmagic": ("LLM_compression_calibration", "neuralmagic/LLM_compression_calibration", None),
     "ultrachat_2k": ("ultrachat_2k", "HuggingFaceH4/ultrachat_200k", None),
     "numinamath": ("NuminaMath-1.5", "AI-MO/NuminaMath-1.5", None),

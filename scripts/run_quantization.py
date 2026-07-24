@@ -558,11 +558,15 @@ def eval_wikitext2_ppl(
     model.eval()
     data_root = resolve_data_root(dataset_root)
     datasets_dir = resolve_datasets_dir(data_root)
+    # Prefer a local mirror; otherwise use the namespaced Hub id (newer
+    # huggingface_hub rejects the legacy bare ``wikitext`` dataset id).
     wiki_local = datasets_dir / "wikitext" if datasets_dir is not None else None
     if wiki_local is not None and wiki_local.is_dir():
         data = load_dataset(str(wiki_local), "wikitext-2-raw-v1", split="test")
     else:
-        data = load_dataset("wikitext", "wikitext-2-raw-v1", split="test")
+        data = load_dataset(
+            "Salesforce/wikitext", "wikitext-2-raw-v1", split="test"
+        )
     text = "\n\n".join(data["text"])
     enc = tokenizer(text, return_tensors="pt")
     input_ids = enc.input_ids.to(device)

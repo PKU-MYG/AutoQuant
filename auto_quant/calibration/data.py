@@ -214,7 +214,7 @@ def get_wikitext2_calibration(
             data = load_dataset(str(path), "wikitext-2-raw-v1", split=split)
             break
     if data is None:
-        data = load_dataset("wikitext", "wikitext-2-raw-v1", split=split)
+        data = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=split)
 
     enc = tokenizer("\n\n".join(data["text"]), return_tensors="pt")
     input_ids = enc.input_ids

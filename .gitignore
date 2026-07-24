@@ -84,3 +84,6 @@ datasets/*
 
 # torchrun per-rank logs
 /tmp/autoquant_rank*.log
+
+# Required QuaRot/Hadamard asset for non-power-of-2 MLP dims (e.g. Llama-2-7B).
+!auto_quant/algorithms/transforms/rotation/had_mat.pt
