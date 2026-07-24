@@ -109,8 +109,9 @@ class WeightQuantizer(torch.nn.Module):
     scale/zero are chosen by a shrink-grid search on ``xmin``/``xmax`` that
     minimizes ``|q - x|**norm`` (default ``norm=2.4``, not pure MSE).
 
-    Clip search uses the legacy nested ``(i, j)`` loops in the weight's native
-    dtype so results stay bit-exact with the original AutoQuant / QuaRot path.
+    Clip search runs in the weight's native dtype (no FP32 upcast). Candidates
+    may be evaluated in chunks of ``clip_scale_search_chunk`` while staying
+    bit-exact with the serial nested ``(i, j)`` order.
     """
 
     def __init__(self, shape: int = 1) -> None:
@@ -145,8 +146,9 @@ class WeightQuantizer(torch.nn.Module):
             maxshrink: Fraction of the grid used (search depth = maxshrink * grid).
             weight_groupsize: Group size along the input dimension; ``-1`` disables
                 group-wise fitting.
-            clip_scale_search_chunk: Accepted for config/CLI compatibility; ignored.
-                Search always uses the bit-exact nested-loop path.
+            clip_scale_search_chunk: Number of ``(i, j)`` clip candidates evaluated
+                together. Arithmetic stays in the weight dtype (no FP32 upcast);
+                results are bit-exact with the serial nested loops.
         """
         self.bits = bits
         self.perchannel = perchannel
@@ -199,37 +201,63 @@ class WeightQuantizer(torch.nn.Module):
         self.zero = self.zero.reshape(init_shape)
 
     def _search_clip_scales_groupwise(self, x, xmin, xmax) -> None:
-        """Shrink xmin/xmax on a grid; keep the lowest ``|q-x|**norm`` scales."""
+        """Shrink xmin/xmax on a grid; keep the lowest ``|q-x|**norm`` scales.
+
+        Chunked over ``(i, j)`` in native dtype; bit-exact with nested loops.
+        """
+        t = int(self.maxshrink * self.grid)
+        if t <= 0:
+            return
+        chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
         best = torch.full(
             [x.shape[0], x.shape[1]], float("inf"), device=x.device
         ).type_as(x)
-        for i in range(int(self.maxshrink * self.grid)):
-            for j in range(int(self.maxshrink * self.grid)):
-                xmin1 = (1 - i / self.grid) * xmin
-                xmax1 = (1 - j / self.grid) * xmax
+        # Match nested: factor is Python float ``1 - i/grid``, then * tensor.
+        fac = [1.0 - i / self.grid for i in range(t)]
+        pairs = [(i, j) for i in range(t) for j in range(t)]
+        n_out, n_grp = x.shape[0], x.shape[1]
+        out_idx = torch.arange(n_out, device=x.device)
+        grp_idx = torch.arange(n_grp, device=x.device)
+        oo = out_idx.view(-1, 1).expand(n_out, n_grp)
+        gg = grp_idx.view(1, -1).expand(n_out, n_grp)
 
-                if self.sym:
-                    scale1 = torch.maximum(torch.abs(xmin1), xmax1).clamp(min=1e-5) / self.maxq
-                    zero1 = torch.zeros_like(scale1)
-                    scale1 = scale1.repeat(1, 1, self.weight_groupsize)
-                    zero1 = zero1.repeat(1, 1, self.weight_groupsize)
-                    q = sym_quant_dequant(x, scale1, self.maxq)
-                else:
-                    scale1 = (xmax1 - xmin1) / self.maxq
-                    zero1 = torch.round(-xmin1 / scale1)
-                    scale1 = scale1.repeat(1, 1, self.weight_groupsize)
-                    zero1 = zero1.repeat(1, 1, self.weight_groupsize)
-                    q = asym_quant_dequant(x, scale1, zero1, self.maxq)
+        for start in range(0, len(pairs), chunk):
+            batch = pairs[start : start + chunk]
+            n = len(batch)
+            xmin1 = torch.stack([fac[i] * xmin for i, j in batch], dim=0)
+            xmax1 = torch.stack([fac[j] * xmax for i, j in batch], dim=0)
 
-                q -= x
-                q.abs_()
-                q.pow_(self.norm)
-                err = torch.sum(q, -1)
-                improved = err < best
-                if torch.any(improved):
-                    best[improved] = err[improved]
-                    self.scale[improved] = scale1[improved]
-                    self.zero[improved] = zero1[improved]
+            if self.sym:
+                scale1 = (
+                    torch.maximum(torch.abs(xmin1), xmax1).clamp(min=1e-5) / self.maxq
+                )
+                zero1 = torch.zeros_like(scale1)
+            else:
+                scale1 = (xmax1 - xmin1) / self.maxq
+                zero1 = torch.round(-xmin1 / scale1)
+
+            scale_full = scale1.repeat(1, 1, 1, self.weight_groupsize)
+            zero_full = zero1.repeat(1, 1, 1, self.weight_groupsize)
+            # x: [O, G, g], scales: [N, O, G, g]
+            x_b = x.unsqueeze(0)
+            if self.sym:
+                q = sym_quant_dequant(x_b, scale_full, self.maxq)
+            else:
+                q = asym_quant_dequant(x_b, scale_full, zero_full, self.maxq)
+
+            q = q - x_b
+            q.abs_()
+            q.pow_(self.norm)
+            err = torch.sum(q, -1)  # [N, O, G]
+            chunk_best, chunk_idx = err.min(dim=0)  # [O, G]
+            improved = chunk_best < best
+            if torch.any(improved):
+                best[improved] = chunk_best[improved]
+                pick = chunk_idx[improved]
+                oi = oo[improved]
+                gi = gg[improved]
+                self.scale[improved] = scale_full[pick, oi, gi]
+                self.zero[improved] = zero_full[pick, oi, gi]
 
     def find_params(self, x) -> None:
         """
@@ -284,33 +312,55 @@ class WeightQuantizer(torch.nn.Module):
         self.zero = self.zero.reshape(shape)
 
     def _search_clip_scales(self, x, xmin, xmax) -> None:
-        """Shrink xmin/xmax on a grid; keep the lowest ``|q-x|**norm`` scales."""
+        """Shrink xmin/xmax on a grid; keep the lowest ``|q-x|**norm`` scales.
+
+        Chunked over ``(i, j)`` in native dtype; bit-exact with nested loops.
+        """
+        t = int(self.maxshrink * self.grid)
+        if t <= 0:
+            return
+        chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
+        # Match nested: ``best`` is fp32 ``inf`` (default dtype of ``torch.full``).
         best = torch.full([x.shape[0]], float("inf"), device=x.device)
-        for i in range(int(self.maxshrink * self.grid)):
-            for j in range(int(self.maxshrink * self.grid)):
-                xmin1 = (1 - i / self.grid) * xmin
-                xmax1 = (1 - j / self.grid) * xmax
+        fac = [1.0 - i / self.grid for i in range(t)]
+        pairs = [(i, j) for i in range(t) for j in range(t)]
+        n_out = x.shape[0]
+        out_idx = torch.arange(n_out, device=x.device)
 
-                if self.sym:
-                    scale1 = torch.maximum(torch.abs(xmin1), xmax1).clamp(min=1e-5) / self.maxq
-                    zero1 = torch.zeros_like(scale1)
-                    q = sym_quant_dequant(x, scale1.unsqueeze(1), self.maxq)
-                else:
-                    scale1 = (xmax1 - xmin1) / self.maxq
-                    zero1 = torch.round(-xmin1 / scale1)
-                    q = asym_quant_dequant(
-                        x, scale1.unsqueeze(1), zero1.unsqueeze(1), self.maxq
-                    )
+        for start in range(0, len(pairs), chunk):
+            batch = pairs[start : start + chunk]
+            xmin1 = torch.stack([fac[i] * xmin for i, j in batch], dim=0)
+            xmax1 = torch.stack([fac[j] * xmax for i, j in batch], dim=0)
 
-                q -= x
-                q.abs_()
-                q.pow_(self.norm)
-                err = torch.sum(q, 1)
-                improved = err < best
-                if torch.any(improved):
-                    best[improved] = err[improved]
-                    self.scale[improved] = scale1[improved]
-                    self.zero[improved] = zero1[improved]
+            if self.sym:
+                scale1 = (
+                    torch.maximum(torch.abs(xmin1), xmax1).clamp(min=1e-5) / self.maxq
+                )
+                zero1 = torch.zeros_like(scale1)
+                q = sym_quant_dequant(x.unsqueeze(0), scale1.unsqueeze(-1), self.maxq)
+            else:
+                scale1 = (xmax1 - xmin1) / self.maxq
+                zero1 = torch.round(-xmin1 / scale1)
+                q = asym_quant_dequant(
+                    x.unsqueeze(0),
+                    scale1.unsqueeze(-1),
+                    zero1.unsqueeze(-1),
+                    self.maxq,
+                )
+
+            # Same reduction as nested in-place abs/pow/sum over the in-dim.
+            q = q - x.unsqueeze(0)
+            q.abs_()
+            q.pow_(self.norm)
+            err = torch.sum(q, -1)  # [N, O]
+            chunk_best, chunk_idx = err.min(dim=0)
+            improved = chunk_best < best
+            if torch.any(improved):
+                best[improved] = chunk_best[improved]
+                pick = chunk_idx[improved]
+                oi = out_idx[improved]
+                self.scale[improved] = scale1[pick, oi]
+                self.zero[improved] = zero1[pick, oi]
 
     def quantize(self, x):
         """

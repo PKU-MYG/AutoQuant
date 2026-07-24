@@ -113,6 +113,14 @@ def get_args() -> argparse.Namespace:
         "weight scale/zero-point (phase-1).",
     )
     parser.add_argument(
+        "--clip-scale-search-chunk",
+        type=int,
+        default=None,
+        help="Candidates per batched clip-grid step (YAML: "
+        "quant.clip_scale_search_chunk; default 16). Native dtype; bit-exact "
+        "with serial nested search.",
+    )
+    parser.add_argument(
         "--n-samples",
         type=int,
         default=128,
@@ -383,6 +391,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "w_asym": not e.quant.sym,
         "act_order": e.quant.act_order,
         "clip_scale_search": e.quant.clip_scale_search,
+        "clip_scale_search_chunk": getattr(e.quant, "clip_scale_search_chunk", 16),
         "requant": e.quant.use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
@@ -426,6 +435,40 @@ def _experiment_from_args(args: argparse.Namespace):
     """Reconstruct the resolved ExperimentConfig from parsed args (for saving)."""
     from auto_quant.config import ExperimentConfig
 
+    quant = {
+        "algorithm": args.algorithm,
+        "bits": args.bits,
+        "group_size": args.group_size,
+        "sym": not args.w_asym,
+        "act_order": args.act_order,
+        "clip_scale_search": args.clip_scale_search,
+        "use_requant": args.requant,
+        "requant": {
+            "num_sweeps": args.requant_sweeps,
+            "num_candidates": args.requant_candidates,
+            "beta": args.requant_beta,
+            "min_gain_eps": args.requant_min_gain_eps,
+        },
+        "rotation": {
+            "enabled": args.rotate,
+            "seed": args.seed,
+            "mode": args.rotation_mode,
+            "online_compensation": args.online_compensation,
+            "optimized_rotation_path": args.optimized_rotation_path,
+            "tie_gating": not getattr(args, "no_tie_gating", False),
+            "spinquant_r1": getattr(args, "spinquant_r1", True),
+            "spinquant_r2": getattr(args, "spinquant_r2", True),
+            "spinquant_r3": getattr(args, "spinquant_r3", False),
+            "spinquant_r4": getattr(args, "spinquant_r4", False),
+            "spinquant_online_r1": getattr(args, "spinquant_online_r1", False),
+            "spinquant_trainable": getattr(args, "spinquant_train", False),
+            "spinquant_train_iters": getattr(args, "spinquant_train_iters", 200),
+            "spinquant_train_lr": getattr(args, "spinquant_train_lr", 1e-4),
+        },
+    }
+    if getattr(args, "clip_scale_search_chunk", None) is not None:
+        quant["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
+
     return ExperimentConfig.new(
         run_name=Path(args.quantized_model_dir).name,
         pretrained_model=args.pretrained_model,
@@ -443,37 +486,7 @@ def _experiment_from_args(args: argparse.Namespace):
         eval_seqlen=getattr(args, "eval_seq_len", 2048),
         eval_max_batches=args.eval_max_batches,
         dataset_root=getattr(args, "dataset_root", None),
-        quant={
-            "algorithm": args.algorithm,
-            "bits": args.bits,
-            "group_size": args.group_size,
-            "sym": not args.w_asym,
-            "act_order": args.act_order,
-            "clip_scale_search": args.clip_scale_search,
-            "use_requant": args.requant,
-            "requant": {
-                "num_sweeps": args.requant_sweeps,
-                "num_candidates": args.requant_candidates,
-                "beta": args.requant_beta,
-                "min_gain_eps": args.requant_min_gain_eps,
-            },
-            "rotation": {
-                "enabled": args.rotate,
-                "seed": args.seed,
-                "mode": args.rotation_mode,
-                "online_compensation": args.online_compensation,
-                "optimized_rotation_path": args.optimized_rotation_path,
-                "tie_gating": not getattr(args, "no_tie_gating", False),
-                "spinquant_r1": getattr(args, "spinquant_r1", True),
-                "spinquant_r2": getattr(args, "spinquant_r2", True),
-                "spinquant_r3": getattr(args, "spinquant_r3", False),
-                "spinquant_r4": getattr(args, "spinquant_r4", False),
-                "spinquant_online_r1": getattr(args, "spinquant_online_r1", False),
-                "spinquant_trainable": getattr(args, "spinquant_train", False),
-                "spinquant_train_iters": getattr(args, "spinquant_train_iters", 200),
-                "spinquant_train_lr": getattr(args, "spinquant_train_lr", 1e-4),
-            },
-        },
+        quant=quant,
         calibration={
             "nsamples": args.n_samples,
             "seqlen": args.seq_len,
@@ -520,6 +533,8 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         requant=requant,
         rotation=rotation,
     )
+    if getattr(args, "clip_scale_search_chunk", None) is not None:
+        common["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
     if args.algorithm == "rtn":
         return RTNConfig(**common)
     if args.algorithm == "gptaq":

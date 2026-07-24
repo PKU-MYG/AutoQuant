@@ -30,6 +30,8 @@ quant:
   bits: 4
   group_size: -1
   clip_scale_search: true   # clip-based scale search (--clip-scale-search)
+  # Native-dtype batched clip grid; bit-exact with nested loops (chunk=1).
+  clip_scale_search_chunk: 16
   use_requant: true
   requant:
     num_sweeps: 2

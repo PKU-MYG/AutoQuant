@@ -262,6 +262,9 @@ class QuantConfig(BaseConfig):
     (enabled when omitted).
     """
 
+    clip_scale_search_chunk: int = 16
+    """``(i, j)`` candidates per batched clip-grid step (native dtype; bit-exact)."""
+
     block_size: int = 128
     """GPTQ error-feedback column block size."""
     damp_percent: float = 0.01

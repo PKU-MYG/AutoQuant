@@ -646,6 +646,7 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
         sym=config.sym,
         clip_scale_search=bool(getattr(config, "clip_scale_search", True)),
         weight_groupsize=weight_groupsize,
+        clip_scale_search_chunk=int(getattr(config, "clip_scale_search_chunk", 16)),
     )
     return q
 
