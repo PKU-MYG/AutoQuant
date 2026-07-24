@@ -108,6 +108,9 @@ class WeightQuantizer(torch.nn.Module):
     :meth:`fake_quantize` / :meth:`quantize`. With ``clip_scale_search=True``,
     scale/zero are chosen by a shrink-grid search on ``xmin``/``xmax`` that
     minimizes ``|q - x|**norm`` (default ``norm=2.4``, not pure MSE).
+
+    Clip search uses the legacy nested ``(i, j)`` loops in the weight's native
+    dtype so results stay bit-exact with the original AutoQuant / QuaRot path.
     """
 
     def __init__(self, shape: int = 1) -> None:
@@ -127,6 +130,7 @@ class WeightQuantizer(torch.nn.Module):
         grid: int = 50,
         maxshrink: float = 0.5,
         weight_groupsize: int = -1,
+        clip_scale_search_chunk: int = 16,
     ) -> None:
         """
         Configure bit-width and optional clip-based scale search.
@@ -141,6 +145,8 @@ class WeightQuantizer(torch.nn.Module):
             maxshrink: Fraction of the grid used (search depth = maxshrink * grid).
             weight_groupsize: Group size along the input dimension; ``-1`` disables
                 group-wise fitting.
+            clip_scale_search_chunk: Accepted for config/CLI compatibility; ignored.
+                Search always uses the bit-exact nested-loop path.
         """
         self.bits = bits
         self.perchannel = perchannel
@@ -150,6 +156,7 @@ class WeightQuantizer(torch.nn.Module):
         self.grid = grid
         self.maxshrink = maxshrink
         self.weight_groupsize = weight_groupsize
+        self.clip_scale_search_chunk = max(1, int(clip_scale_search_chunk))
         if sym:
             self.maxq = torch.tensor(2 ** (bits - 1) - 1)
         else:
