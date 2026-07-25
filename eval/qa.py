@@ -47,32 +47,42 @@ def run_qa_eval(
 ) -> OrderedDict[str, float]:
     """Run lm-eval accuracy tasks; returns per-task acc (%) plus ``acc_avg``."""
     try:
-        import lm_eval
+        # lm-eval>=0.4.9 lazy-exports only evaluate/simple_evaluate on the
+        # top-level package; import tasks/evaluator modules explicitly.
         from lm_eval import utils as lm_eval_utils
+        from lm_eval.evaluator import simple_evaluate
         from lm_eval.models.huggingface import HFLM
-        from lm_eval.models.huggingface import eval_logger
+        from lm_eval.tasks import TaskManager
     except ImportError as exc:
         raise ImportError(
-            "lm-eval is required for QA eval. Install with: pip install 'auto-quant-moe[eval]'"
+            "lm-eval is required for QA eval. Install with: pip install 'lm-eval>=0.4.4'"
         ) from exc
 
     import torch
 
-    eval_logger.setLevel(logging.ERROR)
+    try:
+        from lm_eval.models.huggingface import eval_logger
+
+        eval_logger.setLevel(logging.ERROR)
+    except Exception:
+        pass
+    os.environ.setdefault("HF_DATASETS_TRUST_REMOTE_CODE", "1")
+    os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     os.environ.setdefault("TQDM_DISABLE", "1")
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     for name in ("lm_eval", "datasets", "huggingface_hub", "transformers"):
         logging.getLogger(name).setLevel(logging.ERROR)
 
     hflm = HFLM(pretrained=model, tokenizer=tokenizer, batch_size=batch_size)
-    hflm.pretrained = getattr(model.config, "_name_or_path", "local-model")
+    # Avoid lm-eval trying to resolve a Hub SHA for a local path.
+    hflm.pretrained = "local-autoquant"
 
     tm_kwargs: dict = {"include_defaults": True}
     custom = _resolve_custom_task_dir(dataset_root)
     if custom is not None:
         tm_kwargs["include_path"] = custom
         logger.info("lm-eval custom tasks from %s", custom)
-    task_manager = lm_eval.tasks.TaskManager(**tm_kwargs)
+    task_manager = TaskManager(**tm_kwargs)
     task_names = lm_eval_utils.pattern_match(list(tasks), task_manager.all_tasks)
     if not task_names:
         logger.warning("No lm-eval tasks matched %s", list(tasks))
@@ -86,7 +96,7 @@ def run_qa_eval(
         while True:
             hflm.batch_size_per_gpu = current_bs
             try:
-                out = lm_eval.simple_evaluate(
+                out = simple_evaluate(
                     hflm, tasks=[task_name], task_manager=task_manager
                 )["results"][task_name]
                 break
