@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""CLI for AutoQuant-MoE evaluation (PPL / KL / lm-eval QA).
+"""CLI for AutoQuant evaluation (PPL / KL / lm-eval QA).
 
 Examples::
 
-    # Quant-only wikitext PPL
+    # Quant-only wikitext PPL (default; does NOT load FP)
     python -m eval \\
-        --quant-model outputs/qwen35-35b-rtn-rq-norotate \\
-        --dataset-root /home/mayongge/dataset \\
-        --eval-mode ppl --eval-datasets wikitext2 \\
-        --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
+        --quant-model outputs/llama2-7b-gptq-requant-rotate-wikitext2-s512 \\
+        --output-dir outputs/llama2-7b-gptq-requant-rotate-wikitext2-s512/eval
 
-    # FP vs quant PPL+KL + QA
+    # Optional FP vs quant KL (only when --fp-model is given explicitly)
     python -m eval \\
-        --fp-model /home/mayongge/models/Qwen3.5-35B-A3B \\
-        --quant-model outputs/qwen35-35b-rtn-rq-norotate \\
-        --dataset-root /home/mayongge/dataset \\
-        --eval-mode both \\
-        --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
+        --quant-model outputs/llama2-7b-gptq-requant-rotate-wikitext2-s512 \\
+        --fp-model /root/autodl-tmp/models/Llama-2-7b \\
+        --eval-mode ppl \\
+        --output-dir outputs/llama2-7b-gptq-requant-rotate-wikitext2-s512/eval
+
+    # Shell wrapper
+    bash scripts/eval_quant_model.sh outputs/llama2-7b-gptq-requant-rotate-wikitext2-s512
 """
 
 from __future__ import annotations
@@ -34,22 +34,47 @@ if str(_ROOT) not in sys.path:
 
 def _parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--fp-model", default=None, help="Full-precision HF model path")
+    p.add_argument(
+        "--fp-model",
+        default=None,
+        help="FP teacher for top-20 KL (ReQuant-style). Builds/loads ref hidden "
+        "caches then is freed; does NOT report FP PPL unless --eval-fp.",
+    )
+    p.add_argument(
+        "--eval-fp",
+        action="store_true",
+        help="Also measure FP baseline PPL/QA (not needed for ReQuant-style quant eval).",
+    )
     p.add_argument("--quant-model", default=None, help="Quantized HF checkpoint path")
-    p.add_argument("--dataset-root", default=None, help="Offline dataset mirrors (default: ~/dataset)")
+    p.add_argument(
+        "--dataset-root",
+        default=None,
+        help="Offline dataset root (default: AUTOQUANT_DATA_ROOT / ~/dataset). "
+        "Mirrors live under {root}/datasets/ — see scripts/cache_eval_datasets.sh",
+    )
     p.add_argument("--output-dir", required=True)
-    p.add_argument("--eval-mode", default="both", choices=("ppl", "qa", "both"))
+    p.add_argument("--eval-mode", default="ppl", choices=("ppl", "qa", "both"))
     p.add_argument(
         "--eval-datasets",
-        default="wikitext2,ultrachat_2k,numinamath",
-        help="Comma-separated corpora for PPL/KL",
+        default="wikitext2",
+        help="Comma-separated corpora for PPL/KL (default: wikitext2)",
     )
     p.add_argument("--eval-seq-len", type=int, default=2048)
     p.add_argument(
         "--max-batches",
         type=int,
         default=None,
-        help="Limit number of seq_len windows (None = full test set)",
+        help="Limit number of seq_len windows (<=0 or omit = full test set)",
+    )
+    p.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Skip eval datasets that have no local mirror under datasets/",
+    )
+    p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable local caches for tokenized encodings and FP ref hidden",
     )
     p.add_argument(
         "--tasks",
@@ -58,12 +83,24 @@ def _parse_args():
     )
     p.add_argument("--lm-eval-batch-size", type=int, default=4)
     p.add_argument("--placement", default="auto", choices=("auto", "single", "dispatch"))
-    p.add_argument("--skip-fp", action="store_true")
+    p.add_argument(
+        "--skip-fp",
+        action="store_true",
+        help="Deprecated no-op when --fp-model is omitted (quant-only is default).",
+    )
     p.add_argument("--skip-quant", action="store_true")
     p.add_argument(
         "--rotate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Restore QuaRot/SpinQuant inference wrappers after load. "
+        "Default: auto-detect from quant checkpoint config.yaml.",
+    )
+    p.add_argument(
+        "--no-auto-config",
         action="store_true",
-        help="Quant checkpoint used online Hadamard; restore wrappers after load.",
+        help="Disable reading pretrained_model / rotate / dataset_root from "
+        "the quant model's config.yaml.",
     )
     return p.parse_args()
 
@@ -101,6 +138,10 @@ def main() -> None:
         skip_fp=args.skip_fp,
         skip_quant=args.skip_quant,
         rotate=args.rotate,
+        auto_config=not args.no_auto_config,
+        allow_hub_fallback=not args.local_only,
+        use_cache=not args.no_cache,
+        eval_fp=args.eval_fp,
     )
 
 

@@ -30,9 +30,13 @@ def distribute_model(model) -> None:
 
 
 def place_model(model, placement: str = "auto"):
-    """Move ``model`` for eval: ``auto`` / ``dispatch`` / ``single``."""
+    """Move ``model`` for QA only (full residency).
+
+    PPL/KL must NOT use this — they are layer-wise (ReQuant ``_get_logits``).
+    """
     if not torch.cuda.is_available():
         return model
+    cleanup_memory()
     n_gpu = torch.cuda.device_count()
     use_dispatch = placement == "dispatch" or (placement == "auto" and n_gpu > 1)
     if use_dispatch:
@@ -44,8 +48,13 @@ def place_model(model, placement: str = "auto"):
 
 
 def cleanup_memory() -> None:
+    """Match ReQuant ``memory_utils.cleanup_memory`` (light version)."""
     import gc
 
     gc.collect()
     if torch.cuda.is_available():
+        try:
+            torch.cuda.synchronize()
+        except Exception:  # noqa: BLE001
+            pass
         torch.cuda.empty_cache()

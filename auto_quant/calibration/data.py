@@ -118,14 +118,29 @@ def resolve_data_root(dataset_root: str | Path | None = None) -> Path | None:
 
 
 def resolve_datasets_dir(data_root: Path | None) -> Path | None:
-    """Return the directory that directly contains dataset mirrors."""
+    """Return the directory that directly contains dataset mirrors.
+
+    Supports both layouts::
+
+        {data_root}/wikitext            # flat (legacy)
+        {data_root}/datasets/wikitext   # nested (``cache_eval_datasets.sh``)
+
+    Prefer the nested ``datasets/`` tree when it already holds mirrors, so
+    ``AUTOQUANT_DATA_ROOT=/.../dataset`` resolves to ``.../dataset/datasets``
+    instead of the empty parent that only contains ``cache/``.
+    """
     if data_root is None:
         return None
-    if _looks_like_datasets_dir(data_root) or data_root.name in ("dataset", "datasets"):
-        return data_root
-    candidate = data_root / "datasets"
-    if _looks_like_datasets_dir(candidate) or candidate.is_dir():
-        return candidate
+    nested = data_root / "datasets"
+    if _looks_like_datasets_dir(nested):
+        return nested.resolve()
+    if _looks_like_datasets_dir(data_root):
+        return data_root.resolve()
+    # Preferred target for ``scripts/cache_eval_datasets.sh``.
+    if nested.is_dir() or data_root.name in ("dataset", "datasets"):
+        return nested.resolve()
+    if data_root.is_dir():
+        return data_root.resolve()
     return None
 
 

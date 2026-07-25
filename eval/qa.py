@@ -94,18 +94,42 @@ def run_qa_eval(
                 is_oom = isinstance(e, torch.OutOfMemoryError) or (
                     "out of memory" in str(e).lower()
                 )
-                if not is_oom:
-                    logger.warning("Skipping task %s: %s", task_name, e)
+                if is_oom:
+                    if current_bs <= 1:
+                        logger.warning("OOM on %s even at batch_size=1; skipping", task_name)
+                        out = None
+                        break
+                    current_bs = max(1, current_bs // 2)
+                    logger.warning("OOM on %s; retry batch_size=%d", task_name, current_bs)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    continue
+                # Match ReQuant: skip tasks that fail on dataset/network issues.
+                skip_types = ()
+                try:
+                    from datasets.exceptions import DatasetNotFoundError
+
+                    skip_types = (
+                        ConnectionError,
+                        DatasetNotFoundError,
+                        FileNotFoundError,
+                        OSError,
+                    )
+                except ImportError:
+                    skip_types = (ConnectionError, FileNotFoundError, OSError)
+                try:
+                    from requests.exceptions import ConnectionError as RequestsConnectionError
+
+                    skip_types = skip_types + (RequestsConnectionError,)
+                except ImportError:
+                    pass
+                if isinstance(e, skip_types):
+                    logger.warning("Skipping task %s due to dataset/load issue: %s", task_name, e)
                     out = None
                     break
-                if current_bs <= 1:
-                    logger.warning("OOM on %s even at batch_size=1; skipping", task_name)
-                    out = None
-                    break
-                current_bs = max(1, current_bs // 2)
-                logger.warning("OOM on %s; retry batch_size=%d", task_name, current_bs)
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                logger.warning("Skipping task %s: %s", task_name, e)
+                out = None
+                break
         if out is None:
             continue
         if "acc_norm,none" in out or "acc,none" in out:
