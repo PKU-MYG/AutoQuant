@@ -21,10 +21,22 @@ _DEFAULT_HESSIAN_CPU_MIN_COLS = 16384
 _hessian_device_pref: str = "auto"
 
 
-def cleanup_memory(verbos: bool = False) -> None:
-    """Free Python and CUDA cached memory between blocks."""
-    gc.collect()
-    if torch.cuda.is_available():
+def cleanup_memory(
+    verbos: bool = False,
+    *,
+    collect: bool = True,
+    empty_cache: bool = True,
+) -> None:
+    """Optionally free Python / CUDA cached memory.
+
+    Prefer dropping tensor references on hot paths (per-linear ``free``).
+    Reserve ``collect`` / ``empty_cache`` for phase boundaries (disk resume,
+    end of capture, etc.) — both are expensive and hurt MoE expert-parallel
+    ranks that finish early and wait on NCCL.
+    """
+    if collect:
+        gc.collect()
+    if empty_cache and torch.cuda.is_available():
         torch.cuda.empty_cache()
 
 

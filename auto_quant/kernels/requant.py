@@ -22,12 +22,12 @@ import torch.nn as nn
 from auto_quant.utils import distributed
 from auto_quant.kernels.hessian import (
     cholesky_inverse_hessian,
-    cleanup_memory,
     gptaq_build_correction_P,
     hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
 )
+from auto_quant.kernels.quant_primitives import asym_dequant, sym_dequant
 
 logger = logging.getLogger("auto_quant")
 
@@ -120,9 +120,25 @@ class _RequantJob:
     max_int: int
     cfg: ReQuantConfig
     weight_dtype: torch.dtype
+    invperm: Optional[torch.Tensor] = None
 
 
-def _run_requant_job(job: _RequantJob) -> Tuple[str, int]:
+def _materialize_job_tensors(job: _RequantJob, device: torch.device) -> None:
+    """Move parked CPU job tensors onto ``device`` before the solve."""
+    device = torch.device(device)
+    for attr in ("W_orig", "Q_w", "W_int", "scale", "zero", "H_orig", "dXXT"):
+        tensor = getattr(job, attr, None)
+        if tensor is not None and torch.is_tensor(tensor) and tensor.device != device:
+            setattr(job, attr, tensor.to(device=device, non_blocking=device.type == "cuda"))
+
+
+def _run_requant_job(
+    job: _RequantJob, *, device: Optional[torch.device] = None
+) -> Tuple[str, int]:
+    if device is not None:
+        _materialize_job_tensors(job, device)
+    elif job.mod.weight is not None:
+        _materialize_job_tensors(job, job.mod.weight.device)
     Q_new, _, n_upd = requant_from_config(
         job.W_orig,
         job.Q_w,
@@ -135,6 +151,8 @@ def _run_requant_job(job: _RequantJob) -> Tuple[str, int]:
         job.max_int,
         job.cfg,
     )
+    if job.invperm is not None:
+        Q_new = Q_new[:, job.invperm]
     job.mod.weight.data = Q_new.to(job.weight_dtype)
     return job.name, int(n_upd)
 
@@ -158,16 +176,25 @@ def _job_batch_key(job: _RequantJob) -> tuple:
     )
 
 
-def _run_requant_jobs_batched(jobs: Sequence[_RequantJob]) -> List[Tuple[str, int]]:
+def _run_requant_jobs_batched(
+    jobs: Sequence[_RequantJob], *, device: Optional[torch.device] = None
+) -> List[Tuple[str, int]]:
     """Solve same-shape jobs with a batch dimension (algorithmically serial-equivalent)."""
     if not jobs:
         return []
+    if device is None and jobs[0].mod.weight is not None:
+        device = jobs[0].mod.weight.device
+    if device is not None:
+        for job in jobs:
+            _materialize_job_tensors(job, device)
     if len(jobs) == 1:
         return [_run_requant_job(jobs[0])]
 
     cfg = jobs[0].cfg
-    # Early-stop is per-linear; keep serial for exact independent stopping.
-    if int(cfg.early_stop_consecutive_cols) > 0:
+    # Early-stop / act-order invperm are per-linear; keep serial for bit-exactness.
+    if int(cfg.early_stop_consecutive_cols) > 0 or any(
+        job.invperm is not None for job in jobs
+    ):
         return [_run_requant_job(job) for job in jobs]
 
     W_orig = torch.stack([j.W_orig for j in jobs], dim=0)
@@ -195,7 +222,10 @@ def _run_requant_jobs_batched(jobs: Sequence[_RequantJob]) -> List[Tuple[str, in
     )
     out: List[Tuple[str, int]] = []
     for b, job in enumerate(jobs):
-        job.mod.weight.data = Q_new[b].to(job.weight_dtype)
+        qb = Q_new[b]
+        if job.invperm is not None:
+            qb = qb[:, job.invperm]
+        job.mod.weight.data = qb.to(job.weight_dtype)
         out.append((job.name, int(n_upds[b])))
     return out
 
@@ -216,17 +246,21 @@ def _execute_requant_jobs(
     """
     if not jobs:
         return []
+    device = torch.device(device)
     # Probe with total job count only to decide serial vs batched.
     probe = distributed.resolve_solve_intra_parallel(workers, len(jobs), cap=None)
     if probe <= 1 or len(jobs) <= 1:
-        return [_run_requant_job(job) for job in jobs]
+        return [_run_requant_job(job, device=device) for job in jobs]
+
+    # Materialize before grouping so batch keys see the compute device.
+    for job in jobs:
+        _materialize_job_tensors(job, device)
 
     groups: Dict[tuple, List[Tuple[int, _RequantJob]]] = defaultdict(list)
     for idx, job in enumerate(jobs):
         groups[_job_batch_key(job)].append((idx, job))
 
     results: List[Tuple[str, int]] = [("", 0)] * len(jobs)
-    device = torch.device(device)
     for key, items in groups.items():
         idxs = [i for i, _ in items]
         group_jobs = [j for _, j in items]
@@ -235,7 +269,7 @@ def _execute_requant_jobs(
         batch_size = distributed.resolve_solve_intra_parallel(
             workers, len(group_jobs), cap=None
         )
-        logger.info(
+        logger.debug(
             "requant_layer shape-batched: %d jobs shape=%s on %s (batch_size=%d)",
             len(group_jobs),
             shape,
@@ -246,7 +280,7 @@ def _execute_requant_jobs(
             chunk_jobs = group_jobs[start : start + batch_size]
             chunk_idxs = idxs[start : start + batch_size]
             for local_i, (name, n_upd) in enumerate(
-                _run_requant_jobs_batched(chunk_jobs)
+                _run_requant_jobs_batched(chunk_jobs, device=device)
             ):
                 results[chunk_idxs[local_i]] = (name, n_upd)
 
@@ -280,6 +314,12 @@ def requant_from_config(
 
     _, d = Q.shape
     dev, rdtype = Q.device, Q.dtype
+    if H_orig.device != dev or H_orig.dtype != rdtype:
+        H_orig = H_orig.to(device=dev, dtype=rdtype)
+    if dXXT is not None and (dXXT.device != dev or dXXT.dtype != rdtype):
+        dXXT = dXXT.to(device=dev, dtype=rdtype)
+    if W_orig.device != dev or W_orig.dtype != rdtype:
+        W_orig = W_orig.to(device=dev, dtype=rdtype)
     beta = float(cfg.beta)
 
     E = W_orig - Q
@@ -349,7 +389,7 @@ def requant_from_config(
                     streak += 1
                     if early_stop_cols <= streak:
                         total_improved += sweep_improved
-                        logging.info("  requant early stop at col-streak=%d", streak)
+                        logging.debug("  requant early stop at col-streak=%d", streak)
                         return Q, W_int, total_improved
                     continue
                 sweep_improved += n
@@ -372,7 +412,7 @@ def requant_from_config(
             sweep_improved = int(sweep_improved.item())
         total_improved += sweep_improved
         if not cfg.quiet:
-            logging.info(
+            logging.debug(
                 "  requant sweep %d/%d: %d updates",
                 sweep + 1, cfg.num_sweeps, sweep_improved,
             )
@@ -418,6 +458,12 @@ def requant_from_config_batched(
 
     B, n, d = Q.shape
     dev, rdtype = Q.device, Q.dtype
+    if H_orig.device != dev or H_orig.dtype != rdtype:
+        H_orig = H_orig.to(device=dev, dtype=rdtype)
+    if dXXT is not None and (dXXT.device != dev or dXXT.dtype != rdtype):
+        dXXT = dXXT.to(device=dev, dtype=rdtype)
+    if W_orig.device != dev or W_orig.dtype != rdtype:
+        W_orig = W_orig.to(device=dev, dtype=rdtype)
     beta = float(cfg.beta)
 
     E = W_orig - Q
@@ -489,7 +535,7 @@ def requant_from_config_batched(
         total_improved += sweep_improved
         n_sweep = int(sweep_improved.sum().item())
         if not cfg.quiet:
-            logger.info(
+            logger.debug(
                 "  requant batched sweep %d/%d: %d updates across %d linears",
                 sweep + 1,
                 cfg.num_sweeps,
@@ -533,6 +579,346 @@ def requant(
     )
 
 
+#  GPTQ Phase-1 shape-batched (multi-expert, same geometry)
+
+def gptq_phase1_supports_shape_batch(
+    wrapper: "GPTQReQuant",
+    *,
+    groupsize: int = -1,
+    actorder: bool = False,
+    static_groups: bool = False,
+) -> bool:
+    """Whether ``wrapper`` can join a ``[B, out, in]`` Phase-1 batch.
+
+    Requires per-channel ``groupsize=-1``, no act-order, and no GPTAQ Phase-1
+    ``P`` correction (routed MoE experts already disable ``dXXT`` / Phase-1 P).
+    """
+    if not isinstance(wrapper, GPTQReQuant):
+        return False
+    if groupsize != -1 or actorder or static_groups:
+        return False
+    if getattr(wrapper, "use_phase1_dxxt", False):
+        return False
+    if wrapper.H is None:
+        return False
+    return True
+
+
+@torch.no_grad()
+def gptq_phase1_shape_batched(
+    items: Sequence[Tuple[str, "GPTQReQuant"]],
+    *,
+    blocksize: int = 128,
+    percdamp: float = 0.01,
+    groupsize: int = -1,
+    actorder: bool = False,
+    static_groups: bool = False,
+    defer_requant: bool = True,
+    requant_sweeps: int = 0,
+    requant_candidates: int = 2,
+    requant_anchor_lambda: float = 0.0,
+    requant_beta: float = 0.3,
+    requant_min_gain_eps: float = 0.2,
+    requant_early_stop_consecutive_cols: int = 0,
+    device: Optional[torch.device] = None,
+) -> None:
+    """GPTQ Phase-1 for independent same-shaped linears on a batch dim.
+
+    Stacks ``W`` / ``Hinv`` as ``[B, out, in]`` / ``[B, in, in]`` and runs the
+    column-wise GPTQ update with broadcast outer products — same structure as
+    :func:`requant_from_config_batched`. Each batch item matches serial
+    :meth:`GPTQReQuant.fasterquant` for ``groupsize=-1``, ``actorder=False``,
+    and ``use_phase1_dxxt=False`` (Cholesky/damp still per-item for bit-exact
+    retry behaviour).
+    """
+    if not items:
+        return
+    if groupsize != -1 or actorder or static_groups:
+        raise ValueError(
+            "gptq_phase1_shape_batched requires groupsize=-1, actorder=0, "
+            "static_groups=0"
+        )
+    for name, wr in items:
+        if not gptq_phase1_supports_shape_batch(
+            wr, groupsize=groupsize, actorder=actorder, static_groups=static_groups
+        ):
+            raise ValueError(f"linear {name!r} cannot join GPTQ Phase-1 shape batch")
+
+    B = len(items)
+    wr0 = items[0][1]
+    rows, cols = wr0.rows, wr0.columns
+    dev = torch.device(device) if device is not None else wr0.dev
+    need_requant = int(requant_sweeps) > 0
+    defer_requant = bool(defer_requant and need_requant)
+
+    W_list: List[torch.Tensor] = []
+    H_list: List[torch.Tensor] = []
+    for name, wr in items:
+        W = wr.layer.weight.data.to(device=dev, dtype=torch.float32).clone()
+        if not wr.quantizer.ready():
+            wr.quantizer.find_params(W)
+        H = wr.H
+        if H.device != dev or H.dtype != torch.float32:
+            H = H.to(device=dev, dtype=torch.float32)
+        else:
+            H = H.clone()
+        wr.H = None
+        if wr.dXXT is not None:
+            wr.dXXT = None
+        if (H == 0).all():
+            H = torch.eye(cols, device=dev, dtype=torch.float32)
+        dead = torch.diag(H) == 0
+        H[dead, dead] = 1
+        W[:, dead] = 0
+        if W.shape != (rows, cols):
+            raise ValueError(
+                f"shape mismatch in Phase-1 batch: {name} has {tuple(W.shape)}, "
+                f"expected {(rows, cols)}"
+            )
+        W_list.append(W)
+        H_list.append(H)
+
+    W = torch.stack(W_list, dim=0)  # [B, n, d]
+    H_stack = torch.stack(H_list, dim=0)  # [B, d, d]
+    del W_list, H_list
+
+    H_undamped = H_stack.clone() if need_requant else None
+    W_orig = W.clone() if need_requant else None
+
+    # Per-item damp + Cholesky so retry behaviour matches serial fasterquant.
+    Hinv_list: List[torch.Tensor] = []
+    for b in range(B):
+        Hb = H_stack[b].clone()
+        damp_percent = float(percdamp)
+        Hinv_b = None
+        while 1 > damp_percent > 0:
+            try:
+                damp = damp_percent * torch.mean(torch.diag(Hb))
+                diag = torch.arange(cols, device=Hb.device)
+                Hb[diag, diag] += damp
+                Hinv_b = cholesky_inverse_hessian(Hb, dev=dev)
+                break
+            except torch._C._LinAlgError:
+                logging.warning("damp_percent=%.5f too low; +0.0015", damp_percent)
+                damp_percent += 0.0015
+                Hb = H_stack[b].clone()
+        if Hinv_b is None or not (0 < damp_percent < 1):
+            raise ValueError(f"damp_percent must be in (0,1); got {damp_percent}")
+        Hinv_list.append(Hinv_b)
+    del H_stack
+    Hinv = torch.stack(Hinv_list, dim=0)  # [B, d, d]
+    del Hinv_list
+
+    Q = torch.zeros_like(W)
+    # Stack per-channel scales once so the column loop stays on-GPU (no Python
+    # per-expert quantizer.quantize). Matches STEQuantize / fake_quantize.
+    scale_bn = torch.stack(
+        [
+            wr.quantizer.scale.to(device=dev, dtype=torch.float32).reshape(rows)
+            for _n, wr in items
+        ],
+        dim=0,
+    )  # [B, n]
+    zero_bn = torch.stack(
+        [
+            wr.quantizer.zero.to(device=dev, dtype=torch.float32).reshape(rows)
+            for _n, wr in items
+        ],
+        dim=0,
+    )
+    maxq = items[0][1].quantizer.maxq.to(device=dev, dtype=torch.float32)
+    sym0 = bool(items[0][1].quantizer.sym)
+    if need_requant:
+        W_int = torch.zeros_like(W)
+        Scale = torch.zeros_like(W)
+        Zero = torch.zeros_like(W)
+        maxq_i = int(maxq.item())
+        if sym0:
+            min_int, max_int = -(maxq_i + 1), maxq_i
+        else:
+            min_int, max_int = 0, maxq_i
+    else:
+        W_int = Scale = Zero = None
+        min_int = max_int = 0
+
+    for i1 in range(0, cols, blocksize):
+        i2 = min(i1 + blocksize, cols)
+        count = i2 - i1
+        W1 = W[:, :, i1:i2].clone()
+        Q1 = torch.zeros_like(W1)
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = Hinv[:, i1:i2, i1:i2].to(device=dev)
+        if need_requant:
+            W_int1 = torch.zeros_like(W1)
+            Scale1 = torch.zeros_like(W1)
+            Zero1 = torch.zeros_like(W1)
+
+        for i in range(count):
+            w = W1[:, :, i]  # [B, n]
+            d_diag = Hinv1[:, i, i]  # [B]
+
+            if sym0:
+                qint = torch.clamp(torch.round(w / scale_bn), -(maxq + 1), maxq)
+                q = sym_dequant(qint, scale_bn)
+            else:
+                qint = torch.clamp(torch.round(w / scale_bn) + zero_bn, 0, maxq)
+                q = asym_dequant(qint, scale_bn, zero_bn)
+            Q1[:, :, i] = q
+
+            err1 = (w - q) / d_diag.unsqueeze(1)  # [B, n]
+            # Batched outer: W1[:,:,i:] -= err1[:, :, None] * Hinv1[:, i, i:][:, None, :]
+            Hrow = Hinv1[:, i, i:]  # [B, remaining]
+            W1[:, :, i:] -= err1.unsqueeze(2) * Hrow.unsqueeze(1)
+            Err1[:, :, i] = err1
+
+            if need_requant:
+                W_int1[:, :, i] = qint
+                Scale1[:, :, i] = scale_bn
+                Zero1[:, :, i] = zero_bn
+
+        Q[:, :, i1:i2] = Q1
+        tail = torch.bmm(Err1, Hinv[:, i1:i2, i2:].to(device=dev))
+        W[:, :, i2:] -= tail
+        if need_requant:
+            W_int[:, :, i1:i2] = W_int1
+            Scale[:, :, i1:i2] = Scale1
+            Zero[:, :, i1:i2] = Zero1
+
+    if need_requant:
+        rq_cfg = ReQuantConfig(
+            num_sweeps=requant_sweeps,
+            num_candidates=requant_candidates,
+            beta=requant_beta,
+            lambda_anchor=requant_anchor_lambda,
+            min_gain_eps=requant_min_gain_eps,
+            early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
+        )
+        for b, (name, wr) in enumerate(items):
+            assert H_undamped is not None and W_orig is not None
+            assert W_int is not None and Scale is not None and Zero is not None
+            H_orig = H_undamped[b].detach().to("cpu").contiguous()
+            if defer_requant:
+                wr._pending_requant = _RequantJob(
+                    name=name or "linear",
+                    mod=wr.layer,
+                    W_orig=W_orig[b].detach().to("cpu").contiguous(),
+                    Q_w=Q[b].detach().to("cpu").contiguous(),
+                    W_int=W_int[b].detach().to("cpu").contiguous(),
+                    scale=Scale[b].detach().to("cpu").contiguous(),
+                    zero=Zero[b].detach().to("cpu").contiguous(),
+                    H_orig=H_orig,
+                    dXXT=None,
+                    min_int=min_int,
+                    max_int=max_int,
+                    cfg=rq_cfg,
+                    weight_dtype=wr.layer.weight.data.dtype,
+                    invperm=None,
+                )
+                wr.layer.weight.data = Q[b].to(wr.layer.weight.data.dtype)
+            else:
+                Q_b, _, n_improved = requant_from_config(
+                    W_orig[b],
+                    Q[b],
+                    W_int[b],
+                    Scale[b],
+                    Zero[b],
+                    H_orig.to(dev),
+                    None,
+                    min_int,
+                    max_int,
+                    rq_cfg,
+                )
+                logging.debug(
+                    "Phase-2 requant (batched-P1 inline) %s: %d updates",
+                    name,
+                    n_improved,
+                )
+                wr.layer.weight.data = Q_b.to(wr.layer.weight.data.dtype)
+    else:
+        for b, (_name, wr) in enumerate(items):
+            wr.layer.weight.data = Q[b].to(wr.layer.weight.data.dtype)
+
+    for _name, wr in items:
+        if torch.any(torch.isnan(wr.layer.weight.data)):
+            raise ValueError(f"NaN in weights after batched GPTQ Phase-1 ({_name})")
+
+
+def _execute_gptq_phase1_shape_batched(
+    items: Sequence[Tuple[str, "GPTQReQuant"]],
+    *,
+    config,
+    defer_requant: bool,
+    workers: Any,
+    device: torch.device,
+) -> bool:
+    """Group owned GPTQReQuant linears by shape and run Phase-1 batched.
+
+    Returns ``False`` when the set cannot be shape-batched (caller should fall
+    back to ThreadPool / serial). ``workers`` is the raw ``solve_intra_parallel``
+    preference; ``0``/``auto`` = all same-shaped jobs on this rank.
+    """
+    if not items:
+        return True
+    groupsize = int(getattr(config, "group_size", -1))
+    actorder = bool(getattr(config, "act_order", False))
+    static_groups = bool(getattr(config, "static_groups", False))
+    for name, wr in items:
+        if not gptq_phase1_supports_shape_batch(
+            wr,
+            groupsize=groupsize,
+            actorder=actorder,
+            static_groups=static_groups,
+        ):
+            return False
+
+    probe = distributed.resolve_solve_intra_parallel(
+        workers, len(items), cap=None
+    )
+    if probe <= 1:
+        return False
+
+    groups: Dict[Tuple[int, int], list] = defaultdict(list)
+    for name, wr in items:
+        groups[(wr.rows, wr.columns)].append((name, wr))
+
+    rq = getattr(config, "requant", None)
+    common = dict(
+        blocksize=getattr(config, "block_size", 128),
+        percdamp=getattr(config, "damp_percent", 0.01),
+        groupsize=groupsize,
+        actorder=actorder,
+        static_groups=static_groups,
+        defer_requant=defer_requant,
+        requant_sweeps=getattr(rq, "num_sweeps", 0) if rq is not None else 0,
+        requant_candidates=getattr(rq, "num_candidates", 2) if rq is not None else 2,
+        requant_anchor_lambda=getattr(rq, "lambda_anchor", 0.0) if rq is not None else 0.0,
+        requant_beta=getattr(rq, "beta", 0.3) if rq is not None else 0.3,
+        requant_min_gain_eps=getattr(rq, "min_gain_eps", 0.2) if rq is not None else 0.2,
+        requant_early_stop_consecutive_cols=(
+            getattr(rq, "early_stop_consecutive_cols", 0) if rq is not None else 0
+        ),
+        device=device,
+    )
+
+    for (rows, cols), group_items in groups.items():
+        batch_size = distributed.resolve_solve_intra_parallel(
+            workers, len(group_items), cap=None
+        )
+        logger.info(
+            "gptq Phase-1 shape-batched: %d linears shape=(%d, %d) on %s "
+            "(batch_size=%d)",
+            len(group_items),
+            rows,
+            cols,
+            device,
+            batch_size,
+        )
+        for start in range(0, len(group_items), batch_size):
+            chunk = group_items[start : start + batch_size]
+            gptq_phase1_shape_batched(chunk, **common)
+    return True
+
+
 #  GPTQReQuant: Phase-1 quantisation + Phase-2 ``requant_from_config``
 
 class GPTQReQuant:
@@ -565,6 +951,7 @@ class GPTQReQuant:
         )
         self.nsamples = 0
         self.fp_inp = []
+        self._pending_requant: Optional[_RequantJob] = None
 
     def add_batch(self, inp, _out):
         if inp.dim() == 2:
@@ -603,20 +990,24 @@ class GPTQReQuant:
         requant_beta=0.3,
         requant_min_gain_eps=0.2,
         requant_early_stop_consecutive_cols=0,
+        defer_requant: bool = False,
+        linear_name: str = "",
         **extra_kwargs,
     ):
         if extra_kwargs:
             raise TypeError(f"unexpected fasterquant kwargs: {sorted(extra_kwargs)}")
 
         need_requant = requant_sweeps > 0
+        # Defer Phase-2 so EP can sync Phase-1 weights/quantizers first, then run
+        # ReQuant outside any GPTQ thread pool (bit-exact with inline requant).
+        defer_requant = bool(defer_requant and need_requant and not export_to_et)
+        self._pending_requant = None
         W = self.layer.weight.data.clone().float()
         if not self.quantizer.ready():
             self.quantizer.find_params(W)
 
         H = self.H.clone()
         del self.H
-        if self.dev.type == "cuda":
-            torch.cuda.empty_cache()
         if (H == 0).all():
             H = torch.eye(self.columns, device=H.device, dtype=H.dtype)
         dead = torch.diag(H) == 0
@@ -632,6 +1023,7 @@ class GPTQReQuant:
                 q.find_params(W[:, i:(i + groupsize)])
                 groups.append(q)
 
+        invperm = None
         if actorder:
             perm = torch.argsort(torch.diag(H), descending=True)
             W = W[:, perm]
@@ -640,7 +1032,8 @@ class GPTQReQuant:
                 self.dXXT = self.dXXT[perm][:, perm]
             invperm = torch.argsort(perm)
 
-        H_orig = H.clone() if need_requant else None
+        # Undamped H / FP W for Phase-2 (same basis as Phase-1, before damp).
+        H_undamped = H.clone() if need_requant else None
         W_orig = W.clone() if need_requant else None
 
         Q = torch.zeros_like(W)
@@ -665,7 +1058,6 @@ class GPTQReQuant:
                 dXXT = self.dXXT
                 if hessian_workspace_on_cpu(self.columns, self.dev) and dXXT.is_cuda:
                     dXXT = dXXT.cpu()
-                    torch.cuda.empty_cache()
                 P = gptaq_build_correction_P(
                     dXXT, Hinv, alpha, dev=self.dev, cols=self.columns
                 )
@@ -759,17 +1151,15 @@ class GPTQReQuant:
                 Scale[:, i1:i2] = Scale1
                 Zero[:, i1:i2] = Zero1
 
+        del P
+
         if need_requant:
+            # Park Phase-2 Hessians on CPU between Phase-1 sync and ReQuant.
+            H_orig = H_undamped.detach().to("cpu").contiguous()
+            del H_undamped
+            if dXXT_saved is not None:
+                dXXT_saved = dXXT_saved.detach().to("cpu").contiguous()
             dXXT_refine = dXXT_saved if has_dXXT_correction else None
-            eps_mean = (
-                float(requant_min_gain_eps)
-                * float(
-                    (
-                        torch.diag(H_orig).float().view(1, -1)
-                        * (W_orig - Q).float().pow(2)
-                    ).mean().item()
-                )
-            )
             rq_cfg = ReQuantConfig(
                 num_sweeps=requant_sweeps,
                 num_candidates=requant_candidates,
@@ -778,32 +1168,64 @@ class GPTQReQuant:
                 min_gain_eps=requant_min_gain_eps,
                 early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
             )
-            logging.info(
-                "Phase-2 requant: mode=%s sweeps=%d cand=%d alpha=%.3f beta=%.3f "
-                "anchor=%.4g eps_raw=%.4g eps_lrow_mean=%.4g early=%d dXXT=%s",
-                "gptaq" if self.use_phase1_dxxt else "gptq",
-                requant_sweeps, requant_candidates, alpha, rq_cfg.beta,
-                requant_anchor_lambda, requant_min_gain_eps, eps_mean,
-                requant_early_stop_consecutive_cols, has_dXXT_correction,
-            )
-            Q, W_int, n_improved = requant_from_config(
-                W_orig, Q, W_int, Scale, Zero, H_orig, dXXT_refine,
-                min_int, max_int, rq_cfg,
-            )
-            logging.info("Phase-2 requant done: %d updates", n_improved)
-
-        del P
-        if need_requant:
-            del H_orig, W_orig
-            if dXXT_saved is not None:
-                del dXXT_saved
-
-        if actorder:
+            job_invperm = invperm.detach().cpu() if actorder else None
+            if defer_requant:
+                # Park Phase-2 workspaces on CPU until shape-batched execute.
+                self._pending_requant = _RequantJob(
+                    name=linear_name or "linear",
+                    mod=self.layer,
+                    W_orig=W_orig.detach().to("cpu").contiguous(),
+                    Q_w=Q.detach().to("cpu").contiguous(),
+                    W_int=W_int.detach().to("cpu").contiguous(),
+                    scale=Scale.detach().to("cpu").contiguous(),
+                    zero=Zero.detach().to("cpu").contiguous(),
+                    H_orig=H_orig,
+                    dXXT=dXXT_refine,
+                    min_int=min_int,
+                    max_int=max_int,
+                    cfg=rq_cfg,
+                    weight_dtype=self.layer.weight.data.dtype,
+                    invperm=job_invperm,
+                )
+                # Publish Phase-1 weights for EP sync; Phase-2 overwrites later.
+                if actorder:
+                    Q = Q[:, invperm]
+                del W_orig, W_int, Scale, Zero, H_orig
+                if dXXT_saved is not None:
+                    del dXXT_saved
+            else:
+                eps_mean = (
+                    float(requant_min_gain_eps)
+                    * float(
+                        (
+                            torch.diag(H_orig).float().view(1, -1)
+                            * (W_orig.cpu() - Q.cpu()).float().pow(2)
+                        ).mean().item()
+                    )
+                )
+                logging.debug(
+                    "Phase-2 requant: mode=%s sweeps=%d cand=%d alpha=%.3f beta=%.3f "
+                    "anchor=%.4g eps_raw=%.4g eps_lrow_mean=%.4g early=%d dXXT=%s",
+                    "gptaq" if self.use_phase1_dxxt else "gptq",
+                    requant_sweeps, requant_candidates, alpha, rq_cfg.beta,
+                    requant_anchor_lambda, requant_min_gain_eps, eps_mean,
+                    requant_early_stop_consecutive_cols, has_dXXT_correction,
+                )
+                Q, W_int, n_improved = requant_from_config(
+                    W_orig, Q, W_int, Scale, Zero, H_orig, dXXT_refine,
+                    min_int, max_int, rq_cfg,
+                )
+                logging.debug("Phase-2 requant done: %d updates", n_improved)
+                if actorder:
+                    Q = Q[:, invperm]
+                    W_int = W_int[:, invperm]
+                    Scale = Scale[:, invperm]
+                    Zero = Zero[:, invperm]
+                del W_orig, H_orig
+                if dXXT_saved is not None:
+                    del dXXT_saved
+        elif actorder:
             Q = Q[:, invperm]
-            if need_requant:
-                W_int = W_int[:, invperm]
-                Scale = Scale[:, invperm]
-                Zero = Zero[:, invperm]
 
         if export_to_et:
             if not need_requant:
@@ -840,12 +1262,23 @@ class GPTQReQuant:
             })
             raise ValueError("NaN in weights")
 
-    def free(self):
+    def take_pending_requant_job(self) -> Optional[_RequantJob]:
+        job = self._pending_requant
+        self._pending_requant = None
+        return job
+
+    def drop_solve_buffers(self) -> None:
+        """Drop Hessian accumulators after merge when this rank will not solve."""
         self.H = None
         self.dXXT = None
-        if torch.cuda.is_available():
+        self._pending_requant = None
+        self.fp_inp = []
+
+    def free(self, *, empty_cache: bool = False):
+        # Drop refs by default; optional empty_cache for explicit stage boundaries.
+        self.drop_solve_buffers()
+        if empty_cache and torch.cuda.is_available():
             torch.cuda.empty_cache()
-        cleanup_memory(verbos=False)
 
 
 #  requant_layer: AWQ / RTN post-processing; collect H and optional dXXT
@@ -1034,24 +1467,32 @@ def requant_layer(
         getattr(args, "requant_early_stop_consecutive_cols", 0) or 0
     )
 
-    # -- Per-group ReQuant application ------------------------------------
-    # Collect owned jobs first, then solve with shape-batched ReQuant when
-    # ``solve_intra_parallel > 1``. H_orig/dXXT are read-only inside the solve.
+    # Packed DP merge: one all_reduce per Hessian shape (not per expert group).
+    merge_entries = []
+    merge_states = []
     for state in group_states:
         if state is None:
             continue
+        merge_entries.append(
+            (
+                state["H"],
+                state["dXXT"] if state["use_dxxt"] else None,
+                float(state["n_acc"]),
+            )
+        )
+        merge_states.append(state)
+    distributed.merge_hessians_batched_(
+        merge_entries, device=dev, group=group
+    )
+
+    # -- Per-group ReQuant application ------------------------------------
+    # Collect owned jobs first, then solve with shape-batched ReQuant when
+    # ``solve_intra_parallel > 1``. H_orig/dXXT are read-only inside the solve.
+    for state in merge_states:
         names = state["names"]
         H = state["H"]
         dXXT = state["dXXT"]
         use_dxxt = state["use_dxxt"]
-        n_acc = state["n_acc"]
-
-        # Merge the per-rank Hessians (no-op single-GPU). Reconstructs the global
-        # statistics so ReQuant matches a single-GPU run; tolerates routed experts
-        # that saw zero tokens across all ranks.
-        distributed.merge_hessian_(
-            H, dXXT if use_dxxt else None, n_acc, device=dev, group=group
-        )
 
         dead = torch.diag(H) == 0
         H[dead, dead] = 1
@@ -1148,12 +1589,12 @@ def requant_layer(
     for name, n_upd in results:
         total_updates += n_upd
         if batch_width <= 1:
-            logging.info(
+            logging.debug(
                 "requant_layer layers.%d.%s sweeps=%d beta=%.3f updates=%d",
                 layer_idx, name, sweeps, requant_beta, n_upd,
             )
     if batch_width > 1 and results:
-        logger.info(
+        logger.debug(
             "requant_layer layers.%d: %d linears, %d total updates "
             "(sweeps=%d beta=%.3f shape_batched max_batch=%d)",
             layer_idx,

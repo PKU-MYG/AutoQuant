@@ -10,7 +10,6 @@ import torch
 
 from auto_quant.kernels.hessian import (
     cholesky_inverse_hessian,
-    cleanup_memory,
     gptaq_build_correction_P,
     hessian_block_on_dev,
     hessian_storage_device,
@@ -69,8 +68,6 @@ class GPTAQ:
         # Clone to keep each module's damping/dead-fix local.
         H = self.H.clone()
         del self.H
-        if self.dev.type == "cuda":
-            torch.cuda.empty_cache()
         if (H == 0).all():  # Fall back to RTN if no calibration data is provided
             H = torch.eye(self.columns, device=H.device, dtype=H.dtype)
         dead = torch.diag(H) == 0
@@ -120,7 +117,6 @@ class GPTAQ:
         del self.dXXT
         if hessian_workspace_on_cpu(self.columns, self.dev) and dXXT.is_cuda:
             dXXT = dXXT.cpu()
-            torch.cuda.empty_cache()
         P = gptaq_build_correction_P(dXXT, Hinv, alpha, dev=self.dev, cols=self.columns)
         del dXXT
 
@@ -185,8 +181,6 @@ class GPTAQ:
             raise ValueError("NaN in weights")
 
     def free(self):
+        # Drop refs only; gc / empty_cache belong at layer or stage boundaries.
         self.H = None
         self.dXXT = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-        cleanup_memory(verbos=False)

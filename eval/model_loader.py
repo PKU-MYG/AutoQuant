@@ -1,0 +1,116 @@
+"""Load HF checkpoints for eval with rotation / act-quant wrappers restored."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+from transformers import AutoModelForCausalLM
+
+from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config
+
+logger = logging.getLogger("auto_quant.eval")
+
+
+def _load_act_quant_config(path: str | Path) -> SimpleNamespace | None:
+    cfg_path = Path(path) / "quant_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if int(data.get("a_bits", 16)) >= 16:
+        return None
+    return SimpleNamespace(
+        a_bits=int(data.get("a_bits", 16)),
+        a_asym=bool(data.get("a_asym", False)),
+        a_clip_ratio=float(data.get("a_clip_ratio", 1.0)),
+        a_groupsize=int(data.get("a_groupsize", -1)),
+        enable_aq_calibration=True,
+    )
+
+
+def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig) -> None:
+    if not ckpt_cfg.rotate:
+        return
+    try:
+        from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
+
+        prepare_fused_moe_after_load(model, False)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("MoE unfuse skipped: %s", exc)
+
+    if ckpt_cfg.rotation_mode == "spinquant":
+        try:
+            from auto_quant.algorithms.transforms.rotation.spinquant import (
+                restore_spinquant_hooks_for_inference,
+            )
+        except ImportError as exc:
+            logger.warning("SpinQuant restore unavailable: %s", exc)
+            return
+        n = restore_spinquant_hooks_for_inference(model)
+        if n:
+            logger.info("Restored SpinQuant online hooks (%d)", n)
+        return
+
+    if ckpt_cfg.online_compensation:
+        from auto_quant.algorithms.transforms.rotation.transform import (
+            wrap_online_hadamard_for_inference,
+        )
+
+        n = wrap_online_hadamard_for_inference(model)
+        logger.info("Restored OnlineHadamard on %d down_proj layers", n)
+
+
+def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
+    aq_cfg = ckpt_cfg.act_quant_config or _load_act_quant_config(path)
+    if aq_cfg is None:
+        return
+    try:
+        from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+    except ImportError:
+        logger.warning(
+            "Checkpoint requests a_bits=%s but AutoQuant-MoE has no act-quant "
+            "module; skipping ActQuant restore.",
+            aq_cfg.a_bits,
+        )
+        return
+
+    n_aq = wrap_actquant_for_inference(model, aq_cfg)
+    logger.info(
+        "Restored ActQuant on %d linears (a_bits=%s a_asym=%s a_clip_ratio=%s)",
+        n_aq,
+        aq_cfg.a_bits,
+        aq_cfg.a_asym,
+        aq_cfg.a_clip_ratio,
+    )
+
+
+def load_eval_model(
+    path: str | Path,
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    ckpt_cfg: EvalCheckpointConfig | None = None,
+    rotate: bool | None = None,
+) -> tuple[Any, EvalCheckpointConfig]:
+    """Load a causal LM and restore inference wrappers required by AutoQuant PTQ."""
+    root = Path(path).resolve()
+    ckpt_cfg = ckpt_cfg or load_eval_checkpoint_config(root)
+    if rotate is not None:
+        ckpt_cfg.rotate = bool(rotate)
+
+    model = AutoModelForCausalLM.from_pretrained(
+        str(root),
+        dtype=dtype,
+        device_map="cpu",
+        trust_remote_code=True,
+    )
+    model.eval()
+    _restore_rotation_wrappers(model, ckpt_cfg)
+    _restore_act_quant(model, ckpt_cfg, root)
+    return model, ckpt_cfg

@@ -13,14 +13,18 @@ path (rank 0, world size 1).
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import time
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import torch
 
 _EXPERT_ID_RE = re.compile(r"\.experts\.(\d+)\.")
+logger = logging.getLogger("auto_quant")
 
 
 def is_torchrun() -> bool:
@@ -265,30 +269,6 @@ def broadcast_tensor_(
     return tensor
 
 
-def sync_module_weights_(
-    modules_by_name: Mapping[str, torch.nn.Module],
-    names: Sequence[str],
-    name_to_owner: Mapping[str, int],
-    *,
-    group: Any = None,
-    device: torch.device | None = None,
-) -> None:
-    """Broadcast each module's ``weight`` from its owner rank (no-op if world=1)."""
-    import torch.distributed as dist
-
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
-        return
-    for name in names:
-        mod = modules_by_name.get(name)
-        if mod is None:
-            continue
-        mod = getattr(mod, "module", mod)
-        if not hasattr(mod, "weight") or mod.weight is None:
-            continue
-        src = int(name_to_owner[name])
-        broadcast_tensor_(mod.weight.data, src, group=group, device=device)
-
-
 def ensure_quantizer_sync_buffers_(quantizer: Any, weight: torch.Tensor) -> None:
     """Allocate ``scale``/``zero`` to match ``weight`` so a broadcast can land.
 
@@ -309,6 +289,304 @@ def ensure_quantizer_sync_buffers_(quantizer: Any, weight: torch.Tensor) -> None
     quantizer.zero = torch.zeros_like(quantizer.scale)
 
 
+def _module_weight(modules_by_name: Mapping[str, torch.nn.Module], name: str):
+    mod = modules_by_name.get(name)
+    if mod is None:
+        return None, None
+    mod = getattr(mod, "module", mod)
+    if not hasattr(mod, "weight") or mod.weight is None:
+        return mod, None
+    return mod, mod.weight.data
+
+
+def _dirty_sync_names(
+    modules_by_name: Mapping[str, torch.nn.Module],
+    names: Sequence[str],
+) -> List[str]:
+    """Keep names that exist and have a weight (skip holes / skipped linears)."""
+    out: List[str] = []
+    seen = set()
+    for name in names:
+        if name in seen:
+            continue
+        _, weight = _module_weight(modules_by_name, name)
+        if weight is None:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
+def _canonical_scale_zero_shape(weight: torch.Tensor, quantizer: Any) -> torch.Size:
+    gs = int(getattr(quantizer, "weight_groupsize", -1) or -1)
+    if gs > 0:
+        return torch.Size(weight.shape)
+    tail = [1] * (weight.ndim - 1)
+    return torch.Size((weight.shape[0], *tail))
+
+
+def _quantizer_plan_entries(
+    name: str,
+    quantizer: Any,
+    weight: torch.Tensor,
+    *,
+    allocate: bool,
+) -> List[Tuple[str, str, torch.Size, torch.dtype]]:
+    """Canonical ``(name, attr, shape, dtype)`` so every rank builds the same plan."""
+    if quantizer is None:
+        return []
+    if allocate:
+        ensure_quantizer_sync_buffers_(quantizer, weight)
+    entries: List[Tuple[str, str, torch.Size, torch.dtype]] = []
+    scale_shape = _canonical_scale_zero_shape(weight, quantizer)
+    entries.append((name, "scale", scale_shape, torch.float32))
+    entries.append((name, "zero", scale_shape, torch.float32))
+    maxq = getattr(quantizer, "maxq", None)
+    if maxq is None or not torch.is_tensor(maxq):
+        quantizer.maxq = torch.tensor(0.0)
+    elif maxq.numel() != 1:
+        raise RuntimeError(
+            f"quantizer.maxq must be scalar, got shape {tuple(maxq.shape)}"
+        )
+    entries.append((name, "maxq", torch.Size(()), torch.float32))
+    return entries
+
+
+def _build_owner_pack_plan(
+    owned_names: Sequence[str],
+    modules_by_name: Mapping[str, torch.nn.Module],
+    *,
+    quantizers: Dict[str, Any] | None,
+    qkeys_by_name: Mapping[str, str] | None,
+    include_weight: bool,
+    include_quantizer: bool,
+    allocate_quantizer: bool,
+) -> List[Tuple[str, str, torch.Size, torch.dtype, int]]:
+    """Plan ``(name, attr, shape, dtype, numel)`` for one owner's packed payload."""
+    plan: List[Tuple[str, str, torch.Size, torch.dtype, int]] = []
+    for name in owned_names:
+        _, weight = _module_weight(modules_by_name, name)
+        if weight is None:
+            continue
+        if include_weight:
+            plan.append(
+                (
+                    name,
+                    "weight",
+                    torch.Size(weight.shape),
+                    weight.dtype,
+                    int(weight.numel()),
+                )
+            )
+        if not include_quantizer or quantizers is None or qkeys_by_name is None:
+            continue
+        qkey = qkeys_by_name.get(name)
+        if qkey is None:
+            continue
+        q = quantizers.get(qkey)
+        for name_i, attr, shape, dtype in _quantizer_plan_entries(
+            name, q, weight, allocate=allocate_quantizer
+        ):
+            plan.append((name_i, attr, shape, dtype, int(shape.numel())))
+    return plan
+
+
+def _tensor_for_plan_entry(
+    name: str,
+    attr: str,
+    shape: torch.Size,
+    modules_by_name: Mapping[str, torch.nn.Module],
+    quantizers: Dict[str, Any] | None,
+    qkeys_by_name: Mapping[str, str] | None,
+) -> torch.Tensor:
+    if attr == "weight":
+        _, weight = _module_weight(modules_by_name, name)
+        assert weight is not None
+        return weight
+    assert quantizers is not None and qkeys_by_name is not None
+    q = quantizers[qkeys_by_name[name]]
+    buf = getattr(q, attr)
+    if attr in ("scale", "zero") and tuple(buf.shape) != tuple(shape):
+        out = torch.empty(shape, dtype=torch.float32, device=buf.device)
+        out.copy_(buf.to(dtype=torch.float32).expand(shape))
+        return out
+    return buf
+
+
+def _pack_owner_payload(
+    plan: Sequence[Tuple[str, str, torch.Size, torch.dtype, int]],
+    modules_by_name: Mapping[str, torch.nn.Module],
+    quantizers: Dict[str, Any] | None,
+    qkeys_by_name: Mapping[str, str] | None,
+    work: torch.device,
+) -> torch.Tensor:
+    total = sum(numel for *_, numel in plan)
+    buf = torch.empty(total, dtype=torch.float32, device=work)
+    offset = 0
+    for name, attr, shape, _dtype, numel in plan:
+        src_t = _tensor_for_plan_entry(
+            name, attr, shape, modules_by_name, quantizers, qkeys_by_name
+        )
+        flat = src_t.detach().to(device=work, dtype=torch.float32).reshape(-1)
+        if flat.numel() != numel:
+            raise RuntimeError(
+                f"pack size mismatch for {name}.{attr}: "
+                f"got {flat.numel()}, expect {numel}"
+            )
+        buf[offset : offset + numel].copy_(flat)
+        offset += numel
+    return buf
+
+
+def _unpack_owner_payload(
+    buf: torch.Tensor,
+    plan: Sequence[Tuple[str, str, torch.Size, torch.dtype, int]],
+    modules_by_name: Mapping[str, torch.nn.Module],
+    quantizers: Dict[str, Any] | None,
+    qkeys_by_name: Mapping[str, str] | None,
+) -> None:
+    offset = 0
+    for name, attr, shape, dtype, numel in plan:
+        chunk = buf[offset : offset + numel].reshape(shape).to(dtype=dtype)
+        offset += numel
+        if attr == "weight":
+            _mod, weight = _module_weight(modules_by_name, name)
+            assert weight is not None
+            weight.copy_(chunk.to(device=weight.device))
+            continue
+        assert quantizers is not None and qkeys_by_name is not None
+        q = quantizers[qkeys_by_name[name]]
+        cur = getattr(q, attr, None)
+        if cur is None or not torch.is_tensor(cur) or tuple(cur.shape) != tuple(shape):
+            setattr(q, attr, chunk.detach().clone())
+        else:
+            cur.copy_(chunk.to(device=cur.device))
+
+
+def sync_solved_state_(
+    modules_by_name: Mapping[str, torch.nn.Module],
+    names: Sequence[str],
+    name_to_owner: Mapping[str, int],
+    *,
+    quantizers: Dict[str, Any] | None = None,
+    qkeys_by_name: Mapping[str, str] | None = None,
+    include_weight: bool = True,
+    include_quantizer: bool = True,
+    group: Any = None,
+    device: torch.device | None = None,
+    label: str | None = None,
+) -> None:
+    """Packed per-owner broadcast of dirty weights (+ optional quantizer state).
+
+    All ranks must call with the same ordered ``names`` / ownership map. Each
+    owner packs its dirty tensors into one float32 buffer and broadcasts once,
+    cutting hundreds of NCCL launches down to ``#owners`` (typically
+    ``world_size``). No-op when ``world_size == 1``.
+    """
+    import torch.distributed as dist
+
+    if not (
+        dist.is_available()
+        and dist.is_initialized()
+        and dist.get_world_size(group) > 1
+    ):
+        return
+
+    dirty = _dirty_sync_names(modules_by_name, names)
+    if not dirty:
+        return
+
+    include_w = bool(include_weight)
+    include_q = bool(
+        include_quantizer and quantizers is not None and qkeys_by_name is not None
+    )
+    if not include_w and not include_q:
+        return
+
+    work = _comm_device(device)
+    if work.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(work)
+
+    rank = dist.get_rank(group)
+    by_owner: Dict[int, List[str]] = defaultdict(list)
+    for name in dirty:
+        by_owner[int(name_to_owner[name])].append(name)
+
+    tag = label or "ep-sync"
+    t0 = time.time()
+    nbytes = 0
+    logger.debug(
+        "%s: begin rank=%d dirty=%d owners=%d weight=%s quantizer=%s",
+        tag,
+        rank,
+        len(dirty),
+        len(by_owner),
+        include_w,
+        include_q,
+    )
+
+    for src in sorted(by_owner.keys()):
+        owned_names = by_owner[src]
+        plan = _build_owner_pack_plan(
+            owned_names,
+            modules_by_name,
+            quantizers=quantizers,
+            qkeys_by_name=qkeys_by_name,
+            include_weight=include_w,
+            include_quantizer=include_q,
+            allocate_quantizer=(rank != src),
+        )
+        if not plan:
+            continue
+        total = sum(numel for *_, numel in plan)
+        nbytes += total * 4
+        if rank == src:
+            buf = _pack_owner_payload(
+                plan, modules_by_name, quantizers, qkeys_by_name, work
+            )
+        else:
+            buf = torch.empty(total, dtype=torch.float32, device=work)
+        dist.broadcast(buf, src=src, group=group)
+        if rank != src:
+            _unpack_owner_payload(
+                buf, plan, modules_by_name, quantizers, qkeys_by_name
+            )
+        del buf
+
+    if work.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.synchronize(work)
+    logger.debug(
+        "%s: done rank=%d dirty=%d owners=%d ~%.1fMiB in %.2fs",
+        tag,
+        rank,
+        len(dirty),
+        len(by_owner),
+        nbytes / (1024 * 1024),
+        time.time() - t0,
+    )
+
+
+def sync_module_weights_(
+    modules_by_name: Mapping[str, torch.nn.Module],
+    names: Sequence[str],
+    name_to_owner: Mapping[str, int],
+    *,
+    group: Any = None,
+    device: torch.device | None = None,
+) -> None:
+    """Broadcast dirty module weights (packed per owner)."""
+    sync_solved_state_(
+        modules_by_name,
+        names,
+        name_to_owner,
+        include_weight=True,
+        include_quantizer=False,
+        group=group,
+        device=device,
+        label="ep-sync-weights",
+    )
+
+
 def sync_quantizer_state_(
     quantizers: Dict[str, Any],
     qkeys_by_name: Mapping[str, str],
@@ -318,28 +596,40 @@ def sync_quantizer_state_(
     group: Any = None,
     device: torch.device | None = None,
 ) -> None:
-    """Broadcast ``scale`` / ``zero`` / ``maxq`` for each named linear's quantizer."""
-    import torch.distributed as dist
+    """Broadcast dirty quantizer state (packed per owner; needs modules for shapes)."""
+    if modules_by_name is None:
+        import torch.distributed as dist
 
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size(group) > 1):
-        return
-    rank = dist.get_rank(group)
-    for name, qkey in qkeys_by_name.items():
-        q = quantizers.get(qkey)
-        if q is None:
-            continue
-        src = int(name_to_owner[name])
-        if rank != src and modules_by_name is not None:
-            mod = modules_by_name.get(name)
-            if mod is not None:
-                mod = getattr(mod, "module", mod)
-                if hasattr(mod, "weight") and mod.weight is not None:
-                    ensure_quantizer_sync_buffers_(q, mod.weight.data)
-        for attr in ("scale", "zero", "maxq"):
-            buf = getattr(q, attr, None)
-            if buf is None or not torch.is_tensor(buf):
+        if not (
+            dist.is_available()
+            and dist.is_initialized()
+            and dist.get_world_size(group) > 1
+        ):
+            return
+        for name, qkey in qkeys_by_name.items():
+            q = quantizers.get(qkey)
+            if q is None:
                 continue
-            broadcast_tensor_(buf, src, group=group, device=device)
+            src = int(name_to_owner[name])
+            for attr in ("scale", "zero", "maxq"):
+                buf = getattr(q, attr, None)
+                if buf is None or not torch.is_tensor(buf):
+                    continue
+                broadcast_tensor_(buf, src, group=group, device=device)
+        return
+
+    sync_solved_state_(
+        modules_by_name,
+        list(qkeys_by_name.keys()),
+        name_to_owner,
+        quantizers=quantizers,
+        qkeys_by_name=qkeys_by_name,
+        include_weight=False,
+        include_quantizer=True,
+        group=group,
+        device=device,
+        label="ep-sync-quantizers",
+    )
 
 
 def merge_hessian_(
@@ -413,6 +703,132 @@ def merge_hessian_(
     return n_total
 
 
+def _hessian_stack_chunk_size(H: torch.Tensor) -> int:
+    """How many Hessians to ``torch.stack`` at once for a batched all_reduce.
+
+    Stacking every expert Hessian in one go (e.g. 256×2048²×4B = 4 GiB) peaks
+    far above the already-resident per-expert ``H`` buffers and OOMs on 24 GB
+    cards after a prior layer has fragmented the allocator. Cap the temporary
+    stack; each chunk still reduces elementwise, so results match a full stack.
+    """
+    max_bytes = int(
+        os.environ.get(
+            "AUTOQUANT_HESSIAN_STACK_MAX_BYTES", str(512 * 1024 * 1024)
+        )
+    )
+    per = max(int(H.numel()) * int(H.element_size()), 1)
+    return max(1, max_bytes // per)
+
+
+def merge_hessians_batched_(
+    entries: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor], float]],
+    *,
+    device: torch.device,
+    group: Any = None,
+) -> List[float]:
+    """Batched :func:`merge_hessian_` for many same-pass Hessians.
+
+    Used after a MoE ``expert_batch`` forward where hundreds of expert groups
+    each need an independent DP merge. Same-shaped ``H`` (and optional ``dXXT``)
+    are stacked and reduced in chunked NCCL calls per shape bucket — bit-identical
+    to calling :func:`merge_hessian_` per entry (elements reduce independently).
+
+    Each entry is ``(H, dXXT|None, n_local)``; ``H`` / ``dXXT`` are updated
+    in place. Returns the list of global token counts.
+    """
+    import torch.distributed as dist
+
+    if not entries:
+        return []
+    if not (
+        dist.is_available()
+        and dist.is_initialized()
+        and dist.get_world_size(group) > 1
+    ):
+        return [float(n) for _H, _D, n in entries]
+    if len(entries) == 1:
+        H, dXXT, n_local = entries[0]
+        return [merge_hessian_(H, dXXT, n_local, device=device, group=group)]
+
+    backend = dist.get_backend(group)
+    reduce_device = _comm_device(device) if backend == "nccl" else entries[0][0].device
+
+    buckets: Dict[
+        Tuple[Tuple[int, ...], torch.dtype, bool],
+        List[int],
+    ] = defaultdict(list)
+    for idx, (H, dXXT, _n) in enumerate(entries):
+        buckets[(tuple(H.shape), H.dtype, dXXT is not None)].append(idx)
+
+    n_totals = [0.0] * len(entries)
+    for (_shape, _dtype, has_dxxt), idxs in buckets.items():
+        if len(idxs) == 1:
+            i = idxs[0]
+            H, dXXT, n_local = entries[i]
+            n_totals[i] = merge_hessian_(
+                H, dXXT, n_local, device=device, group=group
+            )
+            continue
+
+        chunk_size = _hessian_stack_chunk_size(entries[idxs[0]][0])
+        for off in range(0, len(idxs), chunk_size):
+            batch = idxs[off : off + chunk_size]
+            Hs = [entries[i][0] for i in batch]
+            ns = [float(entries[i][2]) for i in batch]
+            n_local = torch.tensor(ns, device=reduce_device, dtype=torch.float64)
+            scale = n_local.to(dtype=Hs[0].dtype).view(-1, *([1] * Hs[0].ndim))
+
+            H_stack = torch.stack(
+                [
+                    H if H.device == reduce_device else H.to(reduce_device)
+                    for H in Hs
+                ],
+                dim=0,
+            )
+            H_stack.mul_(scale)
+
+            dXXT_stack = None
+            if has_dxxt:
+                dXXTs = [entries[i][1] for i in batch]
+                dXXT_stack = torch.stack(
+                    [
+                        d if d.device == reduce_device else d.to(reduce_device)
+                        for d in dXXTs
+                    ],
+                    dim=0,
+                )
+                dXXT_stack.mul_(
+                    n_local.to(dtype=dXXT_stack.dtype).view(
+                        -1, *([1] * dXXTs[0].ndim)
+                    )
+                )
+
+            dist.all_reduce(n_local, op=dist.ReduceOp.SUM, group=group)
+            dist.all_reduce(H_stack, op=dist.ReduceOp.SUM, group=group)
+            if dXXT_stack is not None:
+                dist.all_reduce(dXXT_stack, op=dist.ReduceOp.SUM, group=group)
+
+            for bi, i in enumerate(batch):
+                n_total = float(n_local[bi].item())
+                n_totals[i] = n_total
+                H = entries[i][0]
+                chunk = H_stack[bi]
+                if n_total > 0:
+                    chunk = chunk / n_total
+                H.copy_(chunk.to(device=H.device, dtype=H.dtype))
+                if has_dxxt:
+                    dXXT = entries[i][1]
+                    assert dXXT is not None and dXXT_stack is not None
+                    dchunk = dXXT_stack[bi]
+                    if n_total > 0:
+                        dchunk = dchunk / n_total
+                    dXXT.copy_(dchunk.to(device=dXXT.device, dtype=dXXT.dtype))
+
+            del H_stack, dXXT_stack, n_local, scale
+
+    return n_totals
+
+
 @dataclass
 class DPContext:
     """Data-parallel view shared by the block-wise drivers.
@@ -453,6 +869,16 @@ class DPContext:
     ) -> float:
         return merge_hessian_(H, dXXT, n_local, device=device, group=self.group)
 
+    def merge_hessians_batched_(
+        self,
+        entries: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor], float]],
+        *,
+        device: torch.device,
+    ) -> List[float]:
+        return merge_hessians_batched_(
+            entries, device=device, group=self.group
+        )
+
     def owner_for_linear(self, name: str) -> int:
         return owner_for_linear(name, self.world_size)
 
@@ -488,4 +914,30 @@ class DPContext:
             modules_by_name=modules_by_name,
             group=self.group,
             device=device,
+        )
+
+    def sync_solved_state_(
+        self,
+        modules_by_name: Mapping[str, torch.nn.Module],
+        names: Sequence[str],
+        name_to_owner: Mapping[str, int],
+        *,
+        quantizers: Dict[str, Any] | None = None,
+        qkeys_by_name: Mapping[str, str] | None = None,
+        include_weight: bool = True,
+        include_quantizer: bool = True,
+        device: torch.device | None = None,
+        label: str | None = None,
+    ) -> None:
+        sync_solved_state_(
+            modules_by_name,
+            names,
+            name_to_owner,
+            quantizers=quantizers,
+            qkeys_by_name=qkeys_by_name,
+            include_weight=include_weight,
+            include_quantizer=include_quantizer,
+            group=self.group,
+            device=device,
+            label=label,
         )

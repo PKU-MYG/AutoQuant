@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import OrderedDict
 from pathlib import Path
 from typing import Sequence
@@ -10,8 +11,10 @@ from typing import Sequence
 import torch
 from tqdm import tqdm
 
+from auto_quant.modeling.analyzer import ModelAnalyzer
 from eval.data import chunk_input_ids, get_test_encoding
 from eval.distribute import cleanup_memory
+from eval.layerwise import get_hidden_states, ppl_from_hidden
 
 logger = logging.getLogger("auto_quant.eval")
 
@@ -19,7 +22,6 @@ logger = logging.getLogger("auto_quant.eval")
 def _resolve_input_device(model) -> torch.device:
     """Device that should receive ``input_ids`` for this model."""
     if hasattr(model, "hf_device_map") and model.hf_device_map:
-        # Prefer the embed device when sharded.
         try:
             emb = model.get_input_embeddings()
             return next(emb.parameters()).device
@@ -31,6 +33,40 @@ def _resolve_input_device(model) -> torch.device:
         return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _resolve_compute_device() -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _maybe_save_ref_cache(
+    model,
+    hidden: torch.Tensor,
+    *,
+    dataset: str,
+    seq_len: int,
+    max_batches: int | None,
+    dataset_root: str | Path | None,
+) -> None:
+    """Persist FP hidden states so a later KL run can reuse them."""
+    try:
+        from eval.kl import resolve_ref_hidden_cache_path
+    except Exception:
+        return
+    name = getattr(getattr(model, "config", None), "_name_or_path", None) or "fp"
+    model_name = re.sub(r"[^\w.\-]+", "_", Path(str(name)).name)[:80] or "fp"
+    path = resolve_ref_hidden_cache_path(
+        model_name=model_name,
+        dataset=dataset,
+        seq_len=seq_len,
+        max_batches=max_batches,
+        dataset_root=dataset_root,
+    )
+    if path.is_file():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(hidden.cpu(), path)
+    logger.info("Cached FP hidden for KL reuse: %s", path)
+
+
 @torch.no_grad()
 def eval_wikitext2_ppl(
     model,
@@ -39,10 +75,58 @@ def eval_wikitext2_ppl(
     seqlen: int = 2048,
     max_batches: int | None = 16,
     dataset_root: str | Path | None = None,
+    layerwise: bool = True,
 ) -> float:
-    """Sliding-window wikitext-2 test PPL via ``model(..., labels=...)``."""
+    """Wikitext-2 test PPL (layer-wise by default to avoid full-model VRAM)."""
     input_ids = get_test_encoding(tokenizer, "wikitext2", dataset_root=dataset_root)
+    if layerwise:
+        return _ppl_layerwise(
+            model,
+            input_ids,
+            seq_len=seqlen,
+            max_batches=max_batches,
+            dataset="wikitext2",
+            dataset_root=dataset_root,
+            save_ref_cache=True,
+        )
     return _ppl_from_windows(model, input_ids, seqlen=seqlen, max_batches=max_batches)
+
+
+@torch.no_grad()
+def _ppl_layerwise(
+    model,
+    input_ids: torch.Tensor,
+    *,
+    seq_len: int,
+    max_batches: int | None = None,
+    chunk_size: int = 16,
+    dataset: str | None = None,
+    dataset_root: str | Path | None = None,
+    save_ref_cache: bool = False,
+) -> float:
+    device = _resolve_compute_device()
+    hidden, windows = get_hidden_states(
+        model,
+        input_ids,
+        seq_len=seq_len,
+        max_batches=max_batches,
+        device=device,
+    )
+    if save_ref_cache and dataset is not None:
+        _maybe_save_ref_cache(
+            model,
+            hidden,
+            dataset=dataset,
+            seq_len=seq_len,
+            max_batches=max_batches,
+            dataset_root=dataset_root,
+        )
+    lm_head = ModelAnalyzer(model).get_lm_head()
+    if lm_head is None:
+        raise RuntimeError("Could not locate lm_head for layer-wise PPL")
+    return ppl_from_hidden(
+        hidden, windows, lm_head, device=device, chunk_size=chunk_size
+    )
 
 
 @torch.no_grad()
@@ -54,23 +138,21 @@ def _ppl_from_windows(
     max_batches: int | None = None,
     chunk_size: int = 16,
 ) -> float:
+    """Legacy full-model forward PPL (requires model already on device)."""
     model.eval()
     windows = chunk_input_ids(input_ids, seqlen)
     if max_batches is not None and max_batches > 0:
         windows = windows[:max_batches]
 
     device = _resolve_input_device(model)
-    # Prefer computing NLL via labels= when the model fits; fall back to chunked CE.
     nlls: list[torch.Tensor] = []
     for i in tqdm(range(windows.shape[0]), desc="PPL windows", ncols=80):
         chunk = windows[i : i + 1].to(device)
         out = model(chunk, labels=chunk)
-        # HF loss is mean over non-ignored tokens (seqlen-1).
         nlls.append(out.loss.detach().float().reshape(1) * (seqlen - 1))
         del out
         cleanup_memory()
 
-    # Reconstruct mean NLL: each window contributes loss*(seqlen-1) over (seqlen-1) tokens.
     total = torch.stack(nlls).sum()
     ppl = torch.exp(total / (len(nlls) * (seqlen - 1)))
     return float(ppl.item())
@@ -85,13 +167,31 @@ def eval_ppl_datasets(
     seq_len: int = 2048,
     max_batches: int | None = None,
     dataset_root: str | Path | None = None,
+    layerwise: bool = True,
+    save_ref_cache: bool = False,
+    use_cache: bool = True,
 ) -> OrderedDict[str, float]:
     """Evaluate PPL on each named corpus; returns ``OrderedDict`` of ``PPL-<name>``."""
     metrics: OrderedDict[str, float] = OrderedDict()
     for name in datasets:
-        logger.info("Evaluating PPL on %s", name)
-        ids = get_test_encoding(tokenizer, name, dataset_root=dataset_root)
-        ppl = _ppl_from_windows(model, ids, seqlen=seq_len, max_batches=max_batches)
+        logger.info("Evaluating PPL on %s (layerwise=%s)", name, layerwise)
+        ids = get_test_encoding(
+            tokenizer, name, dataset_root=dataset_root, use_cache=use_cache
+        )
+        if layerwise:
+            ppl = _ppl_layerwise(
+                model,
+                ids,
+                seq_len=seq_len,
+                max_batches=max_batches,
+                dataset=name,
+                dataset_root=dataset_root,
+                save_ref_cache=save_ref_cache,
+            )
+        else:
+            ppl = _ppl_from_windows(
+                model, ids, seqlen=seq_len, max_batches=max_batches
+            )
         metrics[f"PPL-{name}"] = ppl
         logger.info("PPL-%s = %.4f", name, ppl)
         cleanup_memory()

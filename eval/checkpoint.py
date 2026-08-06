@@ -1,0 +1,115 @@
+"""Resolve eval settings from an AutoQuant output directory."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+logger = logging.getLogger("auto_quant.eval")
+
+
+@dataclass
+class EvalCheckpointConfig:
+    """Inference/eval settings inferred from a quantized run directory."""
+
+    quant_model: str
+    pretrained_model: str | None = None
+    dataset_root: str | None = None
+    rotate: bool = False
+    rotation_mode: str = "quarot"
+    online_compensation: bool = False
+    a_bits: int = 16
+    a_asym: bool = False
+    a_clip_ratio: float = 1.0
+    a_groupsize: int = -1
+    eval_seq_len: int = 2048
+    eval_max_batches: int | None = 16
+    eval_datasets: tuple[str, ...] = ("wikitext2", "ultrachat_2k", "numinamath")
+
+    @property
+    def act_quant_config(self) -> SimpleNamespace | None:
+        if int(self.a_bits) >= 16:
+            return None
+        return SimpleNamespace(
+            a_bits=int(self.a_bits),
+            a_asym=bool(self.a_asym),
+            a_clip_ratio=float(self.a_clip_ratio),
+            a_groupsize=int(self.a_groupsize),
+            enable_aq_calibration=True,
+        )
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _load_yaml_dict(path: Path) -> dict[str, Any]:
+    try:
+        import yaml
+
+        with open(path, encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to read %s: %s", path, exc)
+        return {}
+
+
+def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig:
+    """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON."""
+    root = Path(quant_model).resolve()
+    cfg = EvalCheckpointConfig(quant_model=str(root))
+
+    yaml_path = root / "config.yaml"
+    if yaml_path.is_file():
+        raw = _load_yaml_dict(yaml_path)
+        if raw:
+            cfg.pretrained_model = raw.get("pretrained_model") or cfg.pretrained_model
+            cfg.dataset_root = raw.get("dataset_root") or cfg.dataset_root
+            cfg.eval_seq_len = int(raw.get("eval_seqlen", cfg.eval_seq_len) or cfg.eval_seq_len)
+            cfg.eval_max_batches = int(
+                raw.get("eval_max_batches", cfg.eval_max_batches) or cfg.eval_max_batches
+            )
+            quant = raw.get("quant") or {}
+            rot = quant.get("rotation") or {}
+            cfg.rotate = bool(rot.get("enabled", cfg.rotate))
+            cfg.rotation_mode = str(rot.get("mode", cfg.rotation_mode))
+            cfg.online_compensation = bool(
+                rot.get("online_compensation", cfg.online_compensation)
+            )
+            cfg.a_bits = int(quant.get("a_bits", cfg.a_bits))
+            cfg.a_asym = bool(quant.get("a_asym", cfg.a_asym))
+            cfg.a_clip_ratio = float(quant.get("a_clip_ratio", cfg.a_clip_ratio))
+            cfg.a_groupsize = int(quant.get("a_groupsize", cfg.a_groupsize))
+            logger.info("Loaded eval settings from %s", yaml_path)
+            return cfg
+
+    summary = _read_json(root / "run_summary.json")
+    if summary:
+        cfg.pretrained_model = summary.get("pretrained_model") or cfg.pretrained_model
+        cfg.dataset_root = summary.get("dataset_root") or cfg.dataset_root
+        cfg.rotate = bool(summary.get("rotate", cfg.rotate))
+        cfg.eval_seq_len = int(summary.get("seq_len", cfg.eval_seq_len))
+        logger.info("Loaded partial eval settings from run_summary.json")
+
+    qcfg = _read_json(root / "quant_config.json")
+    if qcfg:
+        cfg.a_bits = int(qcfg.get("a_bits", cfg.a_bits))
+        cfg.a_asym = bool(qcfg.get("a_asym", cfg.a_asym))
+        cfg.a_clip_ratio = float(qcfg.get("a_clip_ratio", cfg.a_clip_ratio))
+        cfg.a_groupsize = int(qcfg.get("a_groupsize", cfg.a_groupsize))
+        logger.info("Loaded act-quant settings from quant_config.json")
+
+    spin = _read_json(root / "spinquant_config.json")
+    if spin:
+        cfg.rotate = True
+        cfg.rotation_mode = "spinquant"
+        logger.info("Detected spinquant_config.json -> rotation_mode=spinquant")
+
+    return cfg

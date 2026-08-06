@@ -20,7 +20,13 @@ from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
 from auto_quant.kernels.quant_primitives import WeightQuantizer
-from auto_quant.kernels.requant import FPInputsCache, GPTQReQuant, requant_layer
+from auto_quant.kernels.requant import (
+    FPInputsCache,
+    GPTQReQuant,
+    _execute_gptq_phase1_shape_batched,
+    _execute_requant_jobs,
+    requant_layer,
+)
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.utils import distributed as dp
 from auto_quant.utils.logging import get_progress_bar
@@ -651,7 +657,13 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
     return q
 
 
-def _fasterquant(wrapper, config):
+def _fasterquant(
+    wrapper,
+    config,
+    *,
+    defer_requant: bool = False,
+    linear_name: str = "",
+):
     common = dict(
         blocksize=getattr(config, "block_size", 128),
         percdamp=getattr(config, "damp_percent", 0.01),
@@ -670,6 +682,8 @@ def _fasterquant(wrapper, config):
             requant_beta=rq.beta,
             requant_min_gain_eps=rq.min_gain_eps,
             requant_early_stop_consecutive_cols=rq.early_stop_consecutive_cols,
+            defer_requant=defer_requant,
+            linear_name=linear_name,
         )
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
@@ -707,23 +721,46 @@ def _run_owned_fasterquant_parallel(
     config,
     workers: int,
     device: torch.device,
+    defer_requant: bool = False,
 ) -> None:
-    """Solve owned GPTQ-family groups concurrently on this rank.
+    """Solve owned GPTQ-family groups on this rank.
 
-    Each item is ``(names, wrappers_for_those_names)``. Names inside one group
-    still run serially (shared-H GPTAQ safety); different expert groups run in
-    parallel.
+    Preferred path for MoE experts: shape-batched Phase-1 (stack same-shaped
+    linears on a batch dim, like ReQuant Phase-2). Falls back to ThreadPool +
+    CUDA streams when shape-batching is unsupported (act-order / GPTAQ P / …).
     """
     if not owned_groups:
         return
-    workers = dp.resolve_solve_intra_parallel(workers, len(owned_groups))
     device = torch.device(device)
+    flat: list[tuple[str, object]] = []
+    for names, wrappers in owned_groups:
+        for name in names:
+            flat.append((name, wrappers[name]))
+
+    # Shape-batched GPTQ Phase-1 (matrix parallel / batch-dim), same idea as
+    # ReQuant's ``requant_from_config_batched``.
+    if all(isinstance(wr, GPTQReQuant) for _n, wr in flat):
+        if _execute_gptq_phase1_shape_batched(
+            flat,  # type: ignore[arg-type]
+            config=config,
+            defer_requant=defer_requant,
+            workers=workers,
+            device=device,
+        ):
+            return
+
+    resolved = dp.resolve_solve_intra_parallel(workers, len(owned_groups), cap=16)
 
     def _solve_group(names, wrappers):
         for name in names:
-            _fasterquant(wrappers[name], config)
+            _fasterquant(
+                wrappers[name],
+                config,
+                defer_requant=defer_requant,
+                linear_name=name,
+            )
 
-    if workers <= 1 or len(owned_groups) <= 1:
+    if resolved <= 1 or len(owned_groups) <= 1:
         for names, wrappers in owned_groups:
             _solve_group(names, wrappers)
         return
@@ -731,12 +768,12 @@ def _run_owned_fasterquant_parallel(
     use_cuda = device.type == "cuda" and torch.cuda.is_available()
     if use_cuda:
         torch.cuda.synchronize(device)
-        streams = [torch.cuda.Stream(device=device) for _ in range(workers)]
+        streams = [torch.cuda.Stream(device=device) for _ in range(resolved)]
         current = torch.cuda.current_stream(device)
         for stream in streams:
             stream.wait_stream(current)
     else:
-        streams = [None] * workers
+        streams = [None] * resolved
 
     def _worker(item, stream):
         names, wrappers = item
@@ -748,14 +785,15 @@ def _run_owned_fasterquant_parallel(
                 _solve_group(names, wrappers)
 
     logger.info(
-        "gptq-family intra-rank parallel: %d expert groups with %d workers on %s",
+        "gptq Phase-1 intra-rank parallel (fallback): %d expert groups, "
+        "%d workers on %s",
         len(owned_groups),
-        workers,
+        resolved,
         device,
     )
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with ThreadPoolExecutor(max_workers=resolved) as pool:
         futures = {
-            pool.submit(_worker, owned_groups[i], streams[i % workers]): owned_groups[i][0]
+            pool.submit(_worker, owned_groups[i], streams[i % resolved]): owned_groups[i][0]
             for i in range(len(owned_groups))
         }
         for fut in as_completed(futures):
@@ -768,6 +806,37 @@ def _run_owned_fasterquant_parallel(
                 ) from exc
     if use_cuda:
         torch.cuda.synchronize(device)
+
+
+def _collect_pending_requant_jobs(
+    owned_groups: Sequence[tuple[Sequence[str], dict]],
+) -> list:
+    jobs = []
+    for names, wrappers in owned_groups:
+        for name in names:
+            wrapper = wrappers.get(name)
+            if wrapper is None or not isinstance(wrapper, GPTQReQuant):
+                continue
+            job = wrapper.take_pending_requant_job()
+            if job is not None:
+                if not job.name:
+                    job.name = name
+                jobs.append(job)
+    return jobs
+
+
+def _free_group_wrappers(wrappers: dict, *, empty_cache: bool = False) -> None:
+    for wrapper in wrappers.values():
+        if isinstance(wrapper, GPTQReQuant):
+            wrapper.free(empty_cache=False)
+        elif hasattr(wrapper, "free"):
+            wrapper.free()
+        else:
+            wrapper.H = None
+            if hasattr(wrapper, "dXXT"):
+                wrapper.dXXT = None
+    if empty_cache and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _assert_disk_ctx_supported(config, disk_ctx) -> None:
@@ -880,16 +949,32 @@ def run_gptq_family(
         expert_parallel_solve,
         dpc.world_size,
     )
+    # Phase-1: owned expert groups are independent and run between Hessian merge
+    # and weight sync (no NCCL inside the solve), so intra-rank streams are safe
+    # under EP. Forcing serial left each 4090 solving ~32 experts one-by-one and
+    # sat at ~15% util. Phase-2 stays shape-batched (bit-exact, no ThreadPool).
+    gptq_intra_workers = solve_intra_parallel
+    gptq_requant_workers = solve_intra_parallel
+    # Shape-batched Phase-1/2: auto = all same-shaped owned linears on this rank.
+    phase1_auto = dp.resolve_solve_intra_parallel(
+        gptq_intra_workers, 64, cap=None
+    )
+    phase2_auto = dp.resolve_solve_intra_parallel(
+        gptq_requant_workers, 64, cap=None
+    )
     if dp.is_main():
         logger.info(
             "Placement: mode=%s acts_device=%s hessian_device=%s "
-            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s",
+            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s "
+            "(gptq_phase1_shape_batch_auto=%s gptq_phase2_shape_batch_auto=%s)",
             plan.mode,
             plan.inps_device,
             hessian_device,
             expert_parallel_solve,
             ep_solve,
             solve_intra_parallel,
+            phase1_auto,
+            phase2_auto,
         )
     if disk_ctx is None:
         _maybe_rotate(
@@ -1057,29 +1142,63 @@ def run_gptq_family(
                 group_owner = _solve_group_owner(names, dpc)
                 group_owners = {name: group_owner for name in names}
                 group_qkeys = {}
+                owned = (not ep_solve) or group_owner == dpc.rank
                 for name in names:
                     q_key = f"model.layers.{i}.{name}"
                     group_qkeys[name] = q_key
                     quantizers[q_key] = wrappers[name].quantizer
-                    if not ep_solve or group_owner == dpc.rank:
-                        _fasterquant(wrappers[name], config)
-                    wrappers[name].free()
+                    if owned:
+                        _fasterquant(
+                            wrappers[name],
+                            config,
+                            defer_requant=use_requant,
+                            linear_name=name,
+                        )
+                    else:
+                        if isinstance(wrappers[name], GPTQReQuant):
+                            wrappers[name].drop_solve_buffers()
+                        else:
+                            wrappers[name].H = None
+                            if hasattr(wrappers[name], "dXXT"):
+                                wrappers[name].dXXT = None
 
                 if ep_solve:
-                    dpc.sync_module_weights_(
-                        full, names, group_owners, device=dev
-                    )
-                    dpc.sync_quantizer_state_(
-                        quantizers,
-                        group_qkeys,
+                    # With ReQuant, skip Phase-1 weight traffic (Phase-2 overwrites);
+                    # still sync quantizer. Without ReQuant, sync both once.
+                    dpc.sync_solved_state_(
+                        full,
+                        names,
                         group_owners,
-                        modules_by_name=full,
+                        quantizers=quantizers,
+                        qkeys_by_name=group_qkeys,
+                        include_weight=not use_requant,
+                        include_quantizer=True,
                         device=dev,
+                        label=f"layer{i}.gptq-p1",
                     )
+
+                if use_requant and owned:
+                    jobs = _collect_pending_requant_jobs([(names, wrappers)])
+                    if jobs:
+                        _execute_requant_jobs(
+                            jobs, workers=gptq_requant_workers, device=dev
+                        )
+                if use_requant and ep_solve:
+                    dpc.sync_solved_state_(
+                        full,
+                        names,
+                        group_owners,
+                        include_weight=True,
+                        include_quantizer=False,
+                        device=dev,
+                        label=f"layer{i}.gptq-p2",
+                    )
+
+                _free_group_wrappers(wrappers, empty_cache=False)
                 continue
 
             # expert_batch: one forward collects H for every routed expert group,
-            # then owned groups are solved with solve_intra_parallel.
+            # then owned groups run Phase-1 (intra-rank parallel) + deferred Phase-2.
             group_states = []
             handles = []
             for names in groups:
@@ -1093,12 +1212,54 @@ def run_gptq_family(
             for h in handles:
                 h.remove()
 
+            # One packed all_reduce per Hessian shape instead of per-expert NCCL.
+            # Flush cached blocks first: after layer N-1 the allocator is often
+            # fragmented, and a full expert stack (256×2048²×4B) needs a large
+            # contiguous slab even though chunked merge caps the temp peak.
+            merge_entries = []
+            for names, wrappers, shared, name_collect_dxxt in group_states:
+                if shared:
+                    first = names[0]
+                    dXXT = (
+                        getattr(wrappers[first], "dXXT", None)
+                        if name_collect_dxxt
+                        else None
+                    )
+                    merge_entries.append(
+                        (
+                            wrappers[first].H,
+                            dXXT,
+                            float(wrappers[first].nsamples),
+                        )
+                    )
+                else:
+                    for name in names:
+                        merge_entries.append(
+                            (
+                                wrappers[name].H,
+                                None,
+                                float(wrappers[name].nsamples),
+                            )
+                        )
+            if len(merge_entries) > 1:
+                cleanup_memory(collect=False, empty_cache=True)
+            dpc.merge_hessians_batched_(merge_entries, device=dev)
+            for names, wrappers, shared, name_collect_dxxt in group_states:
+                if not shared:
+                    continue
+                first = names[0]
+                for name in names[1:]:
+                    wrappers[name].H = wrappers[first].H
+                    if hasattr(wrappers[name], "dXXT"):
+                        wrappers[name].dXXT = getattr(
+                            wrappers[first], "dXXT", None
+                        )
+
             owned_solve_jobs = []
             sync_names = []
             sync_owners = {}
             sync_qkeys = {}
             for names, wrappers, shared, name_collect_dxxt in group_states:
-                _merge_group_hessians(names, wrappers, shared, name_collect_dxxt)
                 group_owner = _solve_group_owner(names, dpc)
                 for name in names:
                     q_key = f"model.layers.{i}.{name}"
@@ -1108,28 +1269,62 @@ def run_gptq_family(
                     quantizers[q_key] = wrappers[name].quantizer
                 if not ep_solve or group_owner == dpc.rank:
                     owned_solve_jobs.append((names, wrappers))
+                else:
+                    for wrapper in wrappers.values():
+                        if isinstance(wrapper, GPTQReQuant):
+                            wrapper.drop_solve_buffers()
+                        else:
+                            wrapper.H = None
+                            if hasattr(wrapper, "dXXT"):
+                                wrapper.dXXT = None
 
             _run_owned_fasterquant_parallel(
                 owned_solve_jobs,
                 config=config,
-                workers=solve_intra_parallel,
+                workers=gptq_intra_workers,
                 device=dev,
+                defer_requant=use_requant,
             )
-            for _, wrappers, _, _ in group_states:
-                for wrapper in wrappers.values():
-                    wrapper.free()
 
             if ep_solve and sync_names:
-                dpc.sync_module_weights_(
-                    full, sync_names, sync_owners, device=dev
-                )
-                dpc.sync_quantizer_state_(
-                    quantizers,
-                    sync_qkeys,
+                dpc.sync_solved_state_(
+                    full,
+                    sync_names,
                     sync_owners,
-                    modules_by_name=full,
+                    quantizers=quantizers,
+                    qkeys_by_name=sync_qkeys,
+                    include_weight=not use_requant,
+                    include_quantizer=True,
                     device=dev,
+                    label=f"layer{i}.gptq-p1",
                 )
+
+            if use_requant:
+                jobs = _collect_pending_requant_jobs(owned_solve_jobs)
+                if jobs:
+                    logger.debug(
+                        "gptq Phase-2 shape-batched ReQuant: %d jobs on rank %d "
+                        "(workers=%s)",
+                        len(jobs),
+                        dpc.rank,
+                        gptq_requant_workers,
+                    )
+                    _execute_requant_jobs(
+                        jobs, workers=gptq_requant_workers, device=dev
+                    )
+                if ep_solve and sync_names:
+                    dpc.sync_solved_state_(
+                        full,
+                        sync_names,
+                        sync_owners,
+                        include_weight=True,
+                        include_quantizer=False,
+                        device=dev,
+                        label=f"layer{i}.gptq-p2",
+                    )
+
+            for _, wrappers, _, _ in group_states:
+                _free_group_wrappers(wrappers, empty_cache=False)
 
         _forward_calibration_batches(
             layer, inps, local_js, ctx, i, dev, update=True
@@ -1143,7 +1338,19 @@ def run_gptq_family(
         else:
             layers[i] = layer.to(plan.home[i])
         del layer
-        cleanup_memory()
+        # Drop finished-layer quantizer tensors off GPU so they do not pile up
+        # across the 40-block pass (RTN path already does this).
+        layer_prefix = f"model.layers.{i}."
+        for q_key, q in list(quantizers.items()):
+            if q_key.startswith(layer_prefix) and hasattr(q, "cpu"):
+                try:
+                    quantizers[q_key] = q.cpu()
+                except Exception:  # noqa: BLE001
+                    pass
+        # Chunked Hessian merge no longer needs a 4 GiB slab; avoid empty_cache
+        # every layer (stalls early EP ranks). Flush every 4 layers / last.
+        if (not ep_solve) or ((i - start_layer + 1) % 4 == 0) or (i + 1 == n_layers):
+            cleanup_memory(collect=False, empty_cache=True)
         progress.advance(_task)
         if dpc.is_main:
             logger.info(
@@ -1403,7 +1610,7 @@ def run_rtn(
             layers[i] = layer.to(plan.home[i])
         t_save = time.time() - _t
         del layer
-        cleanup_memory()
+        cleanup_memory(collect=False, empty_cache=True)
         progress.advance(_task)
         if dpc.is_main:
             logger.info(
