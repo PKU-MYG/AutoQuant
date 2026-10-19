@@ -9,7 +9,13 @@
 #   EVAL_MODE=both LM_EVAL_BATCH_SIZE=8 bash scripts/eval_quant_model.sh outputs/... 0,1
 #
 # Optional env:
-#   EVAL_MODE=ppl|qa|both          (default: ppl; quant-only, no FP load)
+#   EVAL_MODE=ppl|qa|speed|both|all or a comma list such as ppl,speed
+#                                  (default: ppl; quant-only, no FP load)
+#   FLA=1                          use fla Triton GatedDeltaNet kernels (third_party/bench_deps)
+#   W4A16_MODEL=/path              int4 export for speed (default <quant>-w4a16, exported if missing)
+#   SPEED_MODES=w4a16_graph,w4a16_hf   add bf16_hf for the original-model bf16 baseline
+#                                  (FP_MODEL, else pretrained_model from config.yaml; ~65 GiB)
+#   SPEED_BATCH_SIZES=1  SPEED_PROMPT_LENS=128,1024  SPEED_GEN_TOKENS=64
 #   EVAL_DATASETS=wikitext2        (default: wikitext2)
 #   LM_EVAL_BATCH_SIZE=4
 #   MAX_BATCHES=16                 (PPL window limit; <=0 = full test set)
@@ -73,6 +79,16 @@ fi
 if [[ "${LOCAL_ONLY}" == "1" ]]; then
   EXTRA+=(--local-only)
 fi
+if [[ "${FLA:-0}" == "1" ]]; then
+  EXTRA+=(--fla)
+fi
+if [[ -n "${W4A16_MODEL:-}" ]]; then
+  EXTRA+=(--w4a16-model "${W4A16_MODEL}")
+fi
+[[ -n "${SPEED_MODES:-}" ]] && EXTRA+=(--speed-modes "${SPEED_MODES}")
+[[ -n "${SPEED_BATCH_SIZES:-}" ]] && EXTRA+=(--speed-batch-sizes "${SPEED_BATCH_SIZES}")
+[[ -n "${SPEED_PROMPT_LENS:-}" ]] && EXTRA+=(--speed-prompt-lens "${SPEED_PROMPT_LENS}")
+[[ -n "${SPEED_GEN_TOKENS:-}" ]] && EXTRA+=(--speed-gen-tokens "${SPEED_GEN_TOKENS}")
 
 echo "[eval] quant_model=${QUANT_MODEL}"
 echo "[eval] output_dir=${OUT_DIR}"
@@ -82,6 +98,7 @@ echo "[eval] fp_model=${FP_MODEL:-<none; quant-only>}"
 echo "[eval] CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES} placement=${PLACEMENT}"
 echo "[eval] log=${LOG}"
 
+rc=0
 PYTHONPATH="${ROOT}" python -m eval \
   --quant-model "${QUANT_MODEL}" \
   --dataset-root "${DATASET_ROOT}" \
@@ -92,7 +109,7 @@ PYTHONPATH="${ROOT}" python -m eval \
   --lm-eval-batch-size "${LM_EVAL_BATCH_SIZE}" \
   --placement "${PLACEMENT}" \
   "${EXTRA[@]}" \
-  2>&1 | tee "${LOG}"
+  2>&1 | tee "${LOG}" || rc=$?
 
 echo "[eval] summary -> ${OUT_DIR}/summary.json"
 if [[ -f "${OUT_DIR}/quant_results.json" ]]; then
@@ -113,3 +130,25 @@ if isinstance(qa, dict) and qa.get("acc_avg") is not None:
     print(f"[eval] QA acc_avg={qa['acc_avg']}%")
 PY
 fi
+if [[ -f "${OUT_DIR}/speed_results.json" ]]; then
+  python - <<PY
+import json
+from pathlib import Path
+s = json.loads((Path("${OUT_DIR}") / "speed_results.json").read_text())
+print("[eval] speed:")
+print("| mode | B | prompt | ttft_ms | tps | decode_tok_s | latency_ms | memory_gb |")
+print("| --- | --- | --- | --- | --- | --- | --- | --- |")
+for r in s["results"]:
+    print(f"| {r['mode']} | {r['batch_size']} | {r['prompt_len']} | {r['ttft_ms']:.1f} | {r['tps']:.1f} "
+          f"| {r['decode_tok_s']:.1f} | {r['latency_ms']:.1f} | {r['memory_gb']:.2f} |")
+for x in s.get("speedup_vs_bf16", []):
+    print(f"[eval] {x['mode']} B={x['batch_size']} S={x['prompt_len']} vs bf16_hf: "
+          f"tps x{x['tps_x']:.2f}  decode x{x['decode_x']:.2f}  ttft x{x['ttft_x']:.2f}  memory x{x['memory_x']:.2f}")
+if s.get("bf16_hf_skipped"):
+    print(f"[eval] bf16_hf skipped: {s['bf16_hf_skipped']}")
+for name, c in s["checks"].items():
+    print(f"[eval] check {name}: {'PASS' if c['passed'] else 'FAIL'}")
+print(f"[eval] speed {'PASSED' if s['passed'] else 'FAILED'}")
+PY
+fi
+exit "${rc}"
