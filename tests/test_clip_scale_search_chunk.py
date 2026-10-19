@@ -18,6 +18,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 from auto_quant.kernels.quant_primitives import (
@@ -25,6 +26,7 @@ from auto_quant.kernels.quant_primitives import (
     asym_quant_dequant,
     sym_quant_dequant,
 )
+from _hardware import requires_cuda
 
 _ORIG_QP = Path("/home/mayongge/AutoQuant-main-orig/auto_quant/kernels/quant_primitives.py")
 
@@ -243,10 +245,18 @@ def test_groupwise_matches_nested_reference():
     w = torch.randn(16, 64, dtype=torch.bfloat16)
     q = _fit(w, chunk=16, groupsize=gs)
     q_ref = _ref_from_nested(w, groupsize=gs)
-    _assert_equal(q.scale, q_ref.scale, "scale vs nested ref (groupwise)")
-    _assert_equal(q.zero, q_ref.zero, "zero vs nested ref (groupwise)")
+    # Group-wise quantizers store one (scale, zero) per group; the per-column
+    # expansion is bit-exact with the historical per-element reference.
+    assert tuple(q.scale.shape) == (w.shape[0], w.shape[1] // gs)
+    scale, zero = q.expanded_params(w.shape[-1])
+    _assert_equal(scale, q_ref.scale, "scale vs nested ref (groupwise)")
+    _assert_equal(zero, q_ref.zero, "zero vs nested ref (groupwise)")
+    fq, _, _ = q.fake_quantize(w)
+    fq_ref, _, _ = q_ref.fake_quantize(w)
+    _assert_equal(fq, fq_ref, "fake_quant vs nested ref (groupwise)")
 
 
+@pytest.mark.skipif(not _ORIG_QP.is_file(), reason=f"historical checkout {_ORIG_QP} not present")
 @torch.no_grad()
 def test_matches_autoquant_main_orig_if_present():
     """Bit-exact against the historical nested implementation in AutoQuant-main-orig."""
@@ -287,10 +297,12 @@ def test_matches_autoquant_main_orig_if_present():
             )
         q_old.find_params(w)
         tag = f"sym={sym} gs={gs} dtype={w.dtype}"
-        _assert_equal(q_new.scale, q_old.scale, f"scale vs AutoQuant-main-orig ({tag})")
-        _assert_equal(q_new.zero, q_old.zero, f"zero vs AutoQuant-main-orig ({tag})")
+        scale, zero = q_new.expanded_params(w.shape[-1])
+        _assert_equal(scale, q_old.scale, f"scale vs AutoQuant-main-orig ({tag})")
+        _assert_equal(zero, q_old.zero, f"zero vs AutoQuant-main-orig ({tag})")
 
 
+@requires_cuda
 @torch.no_grad()
 def test_cuda_bf16_chunk_vs_nested():
     if not torch.cuda.is_available():

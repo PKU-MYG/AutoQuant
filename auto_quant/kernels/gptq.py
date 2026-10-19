@@ -3,15 +3,19 @@
 
 import copy
 import logging
-import math
 import pprint
 
 import torch
 
 from auto_quant.kernels.hessian import (
+    accumulate_hessian_,
     cholesky_inverse_hessian,
     hessian_block_on_dev,
     hessian_storage_device,
+)
+from auto_quant.kernels.quant_primitives import (
+    act_order_group_index,
+    group_param_quantizer,
 )
 
 
@@ -27,18 +31,8 @@ class GPTQ:
         self.nsamples = 0
 
     def add_batch(self, inp, out):
-        if len(inp.shape) == 2:
-            inp = inp.unsqueeze(0)
-        # Normalize by tokens so batched and one-window-at-a-time collection
-        # produce the same Hessian, including uneven final batches.
-        tmp = inp.shape[0] * inp.shape[1]
-        inp = inp.reshape((-1, inp.shape[-1]))
-        inp = inp.t()
-        hdev = self.H.device
-        self.H *= self.nsamples / (self.nsamples + tmp)
-        self.nsamples += tmp
-        inp = math.sqrt(2 / self.nsamples) * inp.float().to(hdev)
-        self.H += inp.matmul(inp.t())
+        # Token-normalized, accumulated on the Hessian storage device.
+        self.nsamples = accumulate_hessian_(self.H, self.nsamples, inp)
 
     def fasterquant(
         self,
@@ -55,6 +49,8 @@ class GPTQ:
         Scale = Scale.float()
         W_int = self.layer.weight.data.clone()
         W_int = W_int.float()
+        # Grouped solves refit the quantizer per group; keep every group's zero.
+        Zero = torch.zeros_like(Scale) if groupsize != -1 else None
 
         if not self.quantizer.ready():
             self.quantizer.find_params(W)
@@ -113,6 +109,7 @@ class GPTQ:
             Q1 = torch.zeros_like(W1)
             W_int1 = torch.zeros_like(W1)
             Scale1 = torch.zeros_like(W1).to(Scale.dtype)
+            Zero1 = torch.zeros_like(Scale1) if Zero is not None else None
             Err1 = torch.zeros_like(W1)
             Losses1 = torch.zeros_like(W1)
             Hinv1 = hessian_block_on_dev(Hinv[i1:i2, i1:i2], self.dev)
@@ -138,6 +135,8 @@ class GPTQ:
                 q = q.flatten()
                 W_int1[:, i] = int_weight.flatten()
                 Scale1[:, i] = scale.flatten()
+                if Zero1 is not None:
+                    Zero1[:, i] = self.quantizer.zero.to(scale).expand_as(scale).flatten()
 
                 Losses1[:, i] = (w - q) ** 2 / d**2
 
@@ -148,6 +147,8 @@ class GPTQ:
             Q[:, i1:i2] = Q1
             W_int[:, i1:i2] = W_int1
             Scale[:, i1:i2] = Scale1
+            if Zero is not None:
+                Zero[:, i1:i2] = Zero1
             Losses[:, i1:i2] = Losses1 / 2
 
             W[:, i2:] -= Err1.matmul(hessian_block_on_dev(Hinv[i1:i2, i2:], self.dev))
@@ -157,6 +158,21 @@ class GPTQ:
 
         if actorder:
             Q = Q[:, invperm]
+
+        if groupsize != -1:
+            group_scale, group_zero = Scale, Zero
+            if actorder:
+                group_scale = group_scale[:, invperm]
+                group_zero = group_zero[:, invperm]
+            self.quantizer = group_param_quantizer(
+                self.quantizer,
+                group_scale,
+                group_zero,
+                groupsize,
+                g_idx=act_order_group_index(
+                    invperm if actorder else None, groupsize, actorder, static_groups
+                ),
+            )
 
         if export_to_et:
             self.layer.register_buffer("int_weight", W_int.reshape(self.layer.weight.shape))

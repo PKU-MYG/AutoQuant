@@ -1,107 +1,107 @@
-# TODO: Expert 并行求解（方案 A）
+# TODO: Expert Parallel Solves (Plan A)
 
-目标：在现有 **样本 DP**（`torchrun` 分 sample、all-reduce \(H\)）之上，把 **RTN / ReQuant 的求解**按 expert（及可分片 Linear）分到各 rank，砍掉「每卡重复解同一套权重」的冗余；**不**拆权重放置（不做 AutoRound 式 expert 分卡驻留）。
+Objective: build on the existing **sample data parallelism** (`torchrun` shards samples and all-reduces \(H\)) by distributing **RTN / ReQuant solves** across ranks by expert (and shardable Linear modules), eliminating redundant solves of the same weights on every GPU. Weight placement is **not** sharded: this plan does not use AutoRound-style placement of experts on separate GPUs.
 
-状态：**Phases 0–2 已实现**（RTN+ReQuant）；GPTQ/GPTAQ / 打包 broadcast 仍为后续。  
-相关代码：`auto_quant/calibration/driver.py`（`run_rtn`）、`auto_quant/kernels/requant.py`（`requant_layer`）、`auto_quant/utils/distributed.py`。
+Status: **Phases 0–2 implemented** (RTN+ReQuant); GPTQ/GPTAQ and packed broadcasts remain future work.\
+Related code: `auto_quant/calibration/driver.py` (`run_rtn`), `auto_quant/kernels/requant.py` (`requant_layer`), and `auto_quant/utils/distributed.py`.
 
 ---
 
-## 1. 问题与收益预期
+## 1. Problem and Expected Benefits
 
-### 现状（`torchrun` + RTN+ReQuant）
+### Current Behavior (`torchrun` + RTN+ReQuant)
 
-| 阶段 | 是否已并行 | 说明 |
+| Stage | Already Parallel? | Details |
 |------|------------|------|
-| Block forward / 攒 \(H\) | ✅ 样本 DP | `local_js` 分片 + `merge_hessian_` |
-| RTN `find_params` + fake-quant | ❌ 每卡全做 | 256 expert × 3 Linear × 40 层重复 × world |
-| ReQuant `requant_from_config` | ❌ 每卡全做 | 同上，通常更重 |
-| 更新 `inps` / 落盘 | 各卡各自 | 权重必须一致 |
+| Block forward / accumulate \(H\) | ✅ Sample data parallelism | Shard `local_js` + `merge_hessian_` |
+| RTN `find_params` + fake-quant | ❌ Repeated on every GPU | 256 experts × 3 Linear modules × 40 layers × world size |
+| ReQuant `requant_from_config` | ❌ Repeated on every GPU | Same redundancy, usually more expensive |
+| Update `inps` / save to disk | Independently on each GPU | Weights must match across ranks |
 
-### 方案 A 改什么
+### What Plan A Changes
 
 ```text
-保持：每人整层权重 + sample DP 攒 H + merge H
-改成：求解阶段 rank r 只解 expert 集合 S_r，再同步权重
+Keep: full layer weights on every rank + sample-parallel H accumulation + H merging
+Change: during the solve stage, rank r solves only expert subset S_r, then synchronizes weights
 ```
 
-对 Qwen3.5-35B-A3B：一层 ~1.5 GiB，单 Linear 的 \(H\) 很小 → **显存基本不增加**；墙钟主要砍在 RTN+ReQuant 求解段（整 job 不是严格 ÷8，因 forward/merge/I/O 仍在）。
+For Qwen3.5-35B-A3B, one layer is ~1.5 GiB and each Linear module's \(H\) is small, so **GPU memory usage remains essentially unchanged**. Wall-clock savings mainly come from the RTN+ReQuant solve stage; the whole job will not become exactly 8× faster because forward passes, merging, and I/O remain.
 
 ---
 
-## 2. 总体流程（每层）
+## 2. Overall Flow (Per Layer)
 
 ```text
-1. hydrate block（disk-layerwise，与现网一致）
-2. [全 rank] FP forward（local samples）→ FPInputsCache / fp_weights
-3. [全 rank] 样本 DP forward → 攒各组 H（现有 single-pass hooks）
-4. [全 rank] merge_hessian_ 得到全局 H
-5. ─── Expert 并行求解边界 ───
-6. 划分 work units：每个 quantizable Linear（或 sequential group）一个任务
-7. rank r 只对 assigned 子集：
-     - RTN: find_params + fake_quantize + 写 mod.weight
-     - ReQuant: requant_from_config + 写 mod.weight
-8. 同步：把本 rank 更新过的 weight（+ 对应 quantizer 状态）广播/allgather 到所有 rank
-9. ─── 边界结束 ───
-10. [全 rank] 用一致权重再 forward，更新 inps[local_js]
-11. finalize_block / save_activations（与现网一致；见 §5 落盘约定）
+1. Hydrate the block (disk-layerwise, as in the current implementation)
+2. [All ranks] FP forward (local samples) → FPInputsCache / fp_weights
+3. [All ranks] Sample-parallel forward → accumulate each group's H (existing single-pass hooks)
+4. [All ranks] merge_hessian_ produces global H
+5. ─── Begin expert-parallel solve stage ───
+6. Partition work units: one task per quantizable Linear module (or sequential group)
+7. Rank r processes only its assigned subset:
+     - RTN: find_params + fake_quantize + write mod.weight
+     - ReQuant: requant_from_config + write mod.weight
+8. Synchronize: broadcast/allgather weights updated by each rank (+ corresponding quantizer state) to all ranks
+9. ─── End expert-parallel solve stage ───
+10. [All ranks] Forward again with matching weights; update inps[local_js]
+11. finalize_block / save_activations (as in the current implementation; see §5 for disk-write conventions)
 ```
 
-**不变量**：步骤 10 之前，所有 rank 上该层每个 Linear 的 `weight`（及 phase-1 scale/zero）必须 bit-identical（允许浮点归约顺序误差则需固定策略，见 §6）。
+**Invariant**: before step 10, every Linear module's `weight` (and phase-1 scale/zero) in the layer must be bit-identical across all ranks. If floating-point reduction-order differences are allowed, define a consistent policy; see §6.
 
 ---
 
-## 3. Work 划分策略
+## 3. Work Partitioning Strategy
 
-### 3.1 任务粒度（推荐）
+### 3.1 Task Granularity (Recommended)
 
-以 **单个 Linear 全名** 为任务（例如 `mlp.experts.17.down_proj`），而不是整个 expert MLP 绑死：
+Use each **fully qualified Linear module name** as a task (for example, `mlp.experts.17.down_proj`), rather than treating an entire expert MLP as an indivisible unit:
 
-- gate / up / down 可分给不同 rank（\(H\) 已按 group 备好；同 group 共享 \(H\) 时，持有该 \(H\) 的 rank 都可解组内任意成员，或规定「组的 owner = 组内 first 名的 hash」）。
-- 现有 `sequential` group 若共享 \(H\)：merge 后每个 group 一份 \(H\)；组内多个 name 可仍由 **同一 rank** 串行解（实现简单），或拆开（需每 rank 都有该 \(H\) 副本——merge 后本来就有）。
+- gate / up / down can be assigned to different ranks. \(H\) is already prepared by group; when a group shares \(H\), any rank holding it can solve any member. Alternatively, define the group owner as the hash of the first name in the group.
+- If an existing `sequential` group shares \(H\), merging produces one \(H\) per group. Its modules can still be solved serially by **one rank** for simplicity, or split across ranks, provided each rank has a copy of \(H\), as it already does after merging.
 
-**推荐 v1**：merge 后 **每个 rank 保留全部 group 的 \(H\)**（现状如此），按 Linear 名 round-robin / hash 分配求解；同 group 内多个 Linear 允许落在不同 rank。
+**Recommended for v1**: after merging, **every rank retains \(H\) for all groups**, as in the current implementation. Assign solves by Linear module name using round-robin or hashing; modules in the same group may belong to different ranks.
 
-### 3.2 分配函数
+### 3.2 Assignment Function
 
 ```text
 owner(name) = hash(name) % world_size
-# 或：按 experts.{id} 解析 id，owner = id % world_size
-# attn / shared / router：可用 rank0 独占，或一并 hash
+# Or: parse id from experts.{id}, then owner = id % world_size
+# attn / shared / router: assign exclusively to rank 0 or hash these as well
 ```
 
-MoE 建议 **按 expert id**：
+For MoE, **assignment by expert id** is recommended:
 
 ```text
 mlp.experts.{e}.*  →  owner = e % world_size
-其余（attn、shared_expert、gate/router）→ owner = 0   # 或单独 round-robin
+Other modules (attn, shared_expert, gate/router) → owner = 0   # or a separate round-robin assignment
 ```
 
-负载：256 expert 在 8 卡上约 32 expert/卡；attn/shared 很少，rank0 略重可接受。v2 再做按 `in_features` 或历史耗时的负载均衡。
+Load: 256 experts across 8 GPUs gives roughly 32 experts per GPU. The attention/shared modules are few, so a slightly heavier load on rank 0 is acceptable. v2 can add load balancing based on `in_features` or historical solve times.
 
-### 3.3 单卡 / world=1
+### 3.3 Single GPU / world=1
 
-`owner ≡ 0`，行为与现网完全一致（无同步）。
+`owner ≡ 0`; behavior is identical to the current implementation, with no synchronization.
 
 ---
 
-## 4. 实现切入点（建议补丁位置）
+## 4. Implementation Entry Points (Suggested Patch Locations)
 
-### 4.1 `requant_layer`（优先）
+### 4.1 `requant_layer` (First Priority)
 
-文件：`auto_quant/kernels/requant.py`
+File: `auto_quant/kernels/requant.py`
 
-当前：
+Current:
 
 ```python
 for state in group_states:
     merge_hessian_(...)
     for name in names:
-        requant_from_config(...)  # 每卡全跑
+        requant_from_config(...)  # Every rank runs every solve
         mod.weight.data = Q_new
 ```
 
-改为：
+Change to:
 
 ```python
 for state in group_states:
@@ -111,156 +111,156 @@ for state in group_states:
             continue
         ... requant_from_config ...
         mod.weight.data = Q_new
-sync_expert_weights_(full, assigned_names, group)  # 新增
+sync_expert_weights_(full, assigned_names, group)  # New
 ```
 
-### 4.2 RTN phase-1（同层、同划分）
+### 4.2 RTN Phase 1 (Same Layer, Same Partition)
 
-文件：`auto_quant/calibration/driver.py` → `run_rtn`
+File: `auto_quant/calibration/driver.py` → `run_rtn`
 
-当前对 `full.items()` 全员 `find_params` + `fake_quantize`。应与 ReQuant **使用同一 `owner(name)`**：
+Currently, every rank runs `find_params` + `fake_quantize` over `full.items()`. RTN should **use the same `owner(name)` as ReQuant**:
 
-- 非 owner：跳过本地 RTN（权重稍后 sync）
-- 注意：`fp_weights` 必须在 RTN **之前** 已 clone（现网已是）；ReQuant 用 FP 锚点，不受「谁做 RTN」影响
-- 非 owner 的 `quantizers[key]`：sync 时一并收到 scale/zero，或 owner 算完后 broadcast quantizer buffers
+- Non-owner ranks skip local RTN; weights are synchronized later.
+- `fp_weights` must be cloned **before** RTN, as they already are. ReQuant uses the FP anchor regardless of which rank runs RTN.
+- Non-owner ranks receive scale/zero for `quantizers[key]` during synchronization, or the owner broadcasts quantizer buffers after computing them.
 
-顺序建议固定为：
+Use the following fixed ordering:
 
 ```text
 fp_weights clone
-→ 并行 RTN（按 owner）→ sync weights + quantizers
-→ 并行 ReQuant（按 owner，H 已 merge）→ sync weights
-→ 更新 inps
+→ Parallel RTN (by owner) → synchronize weights + quantizers
+→ Parallel ReQuant (by owner, with H already merged) → synchronize weights
+→ Update inps
 ```
 
-若 ReQuant 只改 int grid、scale 固定：第二次 sync 只需 weight；quantizer 在 RTN sync 后已一致。
+If ReQuant only changes integer codes on a fixed grid and leaves scales unchanged, the second synchronization only needs weights. Quantizers already match after RTN synchronization.
 
-### 4.3 GPTQ / GPTAQ 路径（后续）
+### 4.3 GPTQ / GPTAQ Paths (Future Work)
 
-`run_gptq_family` 里 `fasterquant` 同样每卡全跑。方案 A 同样适用，但：
+`fasterquant` in `run_gptq_family` also runs on every GPU. Plan A applies here too, but:
 
-- GPTAQ 组内共享 \(H\)/\(dXXT\)，且列更新写同一 `mod.weight`；**同一 sequential group 必须同一 owner**，不能把 q/k/v 拆开并行（若它们共享输入且共用 wrapper 状态）。
-- v1 可只做 **RTN+ReQuant**；GPTQ-family 列为 v2。
+- GPTAQ shares \(H\)/\(dXXT\) within a group, and column updates write to the same `mod.weight`. **Each sequential group must have a single owner**; q/k/v cannot be split for parallel solves if they share inputs and wrapper state.
+- v1 can cover **RTN+ReQuant** only, with the GPTQ family deferred to v2.
 
-### 4.4 新增分布式原语
+### 4.4 New Distributed Primitives
 
-文件：`auto_quant/utils/distributed.py`（建议）
+File: `auto_quant/utils/distributed.py` (suggested)
 
 ```text
 [ ] owner_for_linear(name, world, policy="expert_id") -> int
 [ ] sync_module_weights_(modules_by_name, name_to_owner, group)
-      # 对每个 name: owner broadcast weight tensor（NCCL）
+      # For each name: the owner broadcasts the weight tensor (NCCL)
 [ ] sync_quantizer_state_(quantizers, name_to_owner, group)
-      # scale / zero / bits 等小缓冲
+      # Small buffers such as scale / zero / bits
 ```
 
-实现要点：
+Implementation notes:
 
-- `broadcast` 从 `owner` 发出；非 owner `mod.weight.copy_(buf)`
-- dtype 与现网一致（bf16 权重可先 fp32 算再写回）
-- expert 数为几百时，逐个 broadcast 可能启动开销大 → v1 可接受；v1.1 打成 `torch.cat` 扁平缓冲一次 broadcast（按 owner 打包）
-
----
-
-## 5. Disk-layerwise / 落盘
-
-- 现网：各 rank 都 `finalize_block` 写 `layers/layer_XXXX.pt`（或仅 main？需核对 `is_main`）
-- 方案 A 在 sync **之后** 落盘 → 任一 rank 写出的层文件应一致
-- 约定：**仅 rank0 写** `layers/` 与 `quantizers` 增量，避免多 rank 抢写；或各 rank 写后做校验 hash（更贵）
-- `activations/` 仍按 rank 分 shard（不变）
-
-TODO：读 `DiskLayerwiseContext.finalize_block` 是否已有 `is_main` 守卫；若无，一并修。
+- `broadcast` sends from `owner`; non-owner ranks use `mod.weight.copy_(buf)`.
+- Preserve the existing dtype behavior: bf16 weights can be computed in fp32 before being written back.
+- With hundreds of experts, individual broadcasts may incur substantial launch overhead. This is acceptable for v1; v1.1 can pack tensors by owner into a flat `torch.cat` buffer and broadcast once.
 
 ---
 
-## 6. 正确性与测试
+## 5. Disk-Layerwise Execution / Disk Writes
 
-### 6.1 正确性条件
+- Current implementation: each rank calls `finalize_block` to write `layers/layer_XXXX.pt`, or possibly only the main rank does; check `is_main`.
+- Plan A writes to disk **after** synchronization, so layer files written by any rank should match.
+- Convention: **only rank 0 writes** incremental `layers/` and `quantizers` data to avoid concurrent writes. Alternatively, let each rank write and verify hashes afterward, at greater cost.
+- `activations/` remains sharded by rank.
 
-- merge 后的 \(H\)/\(dXXT\) 与单卡一致（已有）
-- owner 上的 RTN/ReQuant 数值路径与「该卡独自解该层」相同
-- sync 后所有 rank `weight` 一致 → 下一步 `inps` 更新一致（各卡 sample 分片不同，但所用权重相同）
+TODO: check whether `DiskLayerwiseContext.finalize_block` already has an `is_main` guard; add one if needed.
 
-### 6.2 测试计划
+---
 
-| 优先级 | 测试 | 期望 |
+## 6. Correctness and Testing
+
+### 6.1 Correctness Conditions
+
+- Merged \(H\)/\(dXXT\) matches single-GPU execution, as already supported.
+- The owner's RTN/ReQuant numerical path matches solving the layer independently on that GPU.
+- After synchronization, `weight` matches across all ranks, ensuring consistent subsequent `inps` updates. Sample shards differ across GPUs, but the weights they use are identical.
+
+### 6.2 Test Plan
+
+| Priority | Test | Expected Result |
 |--------|------|------|
-| P0 | world=1，开关 on/off | bit-identical 或严格对齐现网 |
-| P0 | 单层 toy MoE，world=2，对比 world=1 权重 | max abs diff &lt; 容差（理想 0） |
-| P1 | Qwen3.5 抽 1 层，8 卡 vs 1 卡 | 该层 state_dict 对齐 |
-| P1 | 端到端短校准 PPL smoke | 不崩溃、PPL 同量级 |
-| P2 | resume + disk-layerwise | 中断后续跑权重仍一致 |
+| P0 | world=1, toggle on/off | Bit-identical results or strict agreement with the current implementation |
+| P0 | Single-layer toy MoE, world=2 versus world=1 weights | Maximum absolute difference &lt; tolerance, ideally 0 |
+| P1 | One Qwen3.5 layer, 8 GPUs versus 1 GPU | Matching layer state_dict |
+| P1 | Short end-to-end calibration / PPL smoke test | No crashes; PPL of the same order of magnitude |
+| P2 | Resume + disk-layerwise | Matching weights after interruption and resumption |
 
-### 6.3 配置开关
+### 6.3 Configuration Toggle
 
 ```yaml
 # ExperimentConfig / CLI
-expert_parallel_solve: false   # 默认关，保持现网
-# 或
+expert_parallel_solve: false   # Off by default; preserve existing behavior
+# Or
 solve_parallel: auto | off | expert
 ```
 
-`auto`：`world>1` 且检测到 MoE experts 时开启。
+`auto`: enable when `world>1` and MoE experts are detected.
 
 ---
 
-## 7. 显存与性能注意
+## 7. GPU Memory and Performance Considerations
 
-| 项目 | 结论 |
+| Item | Conclusion |
 |------|------|
-| 每卡仍 hydrate 整层 | 显存 ≈ 现网，不额外涨 |
-| 每卡仍持有全部 \(H\)（merge 后） | 小；若以后只广播 assigned 的 \(H\) 可再省，非必须 |
-| Sync 通信量 | 每层约 1.5 GiB 量级权重 allgather/broadcast（仅变更的 expert 子集可只传 subset，更好） |
-| 优化 | **只 broadcast 本层被改写的参数**（owner 集合），attn 若 rank0-only 则只从 0 发出一次 |
-| 风险 | 逐 tensor broadcast 延迟；应用打包；NCCL + disk I/O 交错时注意勿在 sync 中点落盘 |
+| Every GPU still hydrates the full layer | GPU memory usage ≈ current implementation, with no extra increase |
+| Every GPU still holds all \(H\) matrices after merging | Small footprint; broadcasting only assigned \(H\) matrices could save more later, but is optional |
+| Synchronization traffic | Roughly 1.5 GiB of weight allgather/broadcast per layer; transmitting only the modified expert subset would improve this |
+| Optimization | **Broadcast only parameters modified in this layer** (the owners' subsets); if attention is assigned only to rank 0, broadcast it once from rank 0 |
+| Risks | Per-tensor broadcast latency calls for packing; when overlapping NCCL with disk I/O, avoid writing halfway through synchronization |
 
 ---
 
-## 8. 分阶段 TODO 清单
+## 8. Phased TODO Checklist
 
-### Phase 0 — 度量（先做，指导是否值得）
+### Phase 0 — Measurement (First, to Assess the Benefit)
 
-- [x] 在 `run_rtn` 一层内打日志：`t_fp_fwd` / `t_rtn` / `t_rtn_sync` / `t_requant` / `t_inps_upd` / `t_save`
-- [ ] 用现网 8 卡跑 1～2 层，确认 `t_rtn + t_requant` 占比（若 &lt;20%，方案 A 收益有限，需重估）
+- [x] Log per-layer timings in `run_rtn`: `t_fp_fwd` / `t_rtn` / `t_rtn_sync` / `t_requant` / `t_inps_upd` / `t_save`
+- [ ] Run 1–2 layers on the existing 8-GPU setup and measure the fraction spent in `t_rtn + t_requant`; if &lt;20%, Plan A offers limited benefit and should be reassessed.
 
-### Phase 1 — 基础设施
+### Phase 1 — Infrastructure
 
-- [x] `owner_for_linear` + 单测（expert id / 非 expert → 0）
-- [x] `broadcast_tensor_` / `sync_module_weights_`（world=1 no-op 单测；多卡用 torchrun 手测）
-- [x] 配置项 `expert_parallel_solve` + CLI + 写入 `config.yaml`
+- [x] `owner_for_linear` + unit tests (expert id / non-expert → 0)
+- [x] `broadcast_tensor_` / `sync_module_weights_` (world=1 no-op unit tests; manual multi-GPU tests with torchrun)
+- [x] `expert_parallel_solve` configuration + CLI + persistence in `config.yaml`
 
-### Phase 2 — RTN+ReQuant 接入
+### Phase 2 — RTN+ReQuant Integration
 
-- [x] `run_rtn`：按 owner 做 RTN；sync weight + quantizer
-- [x] `requant_layer`：按 owner 做 ReQuant；sync weight
-- [x] disk-layerwise：仅 main 写层文件（已有 `dp.is_main()`）
-- [x] world=1 单测；world=2 对齐留给手测
+- [x] `run_rtn`: run RTN by owner; synchronize weights + quantizers
+- [x] `requant_layer`: run ReQuant by owner; synchronize weights
+- [x] Disk-layerwise: only the main rank writes layer files (already guarded by `dp.is_main()`)
+- [x] world=1 unit tests; world=2 alignment left for manual testing
 
-### Phase 3 — 硬化
+### Phase 3 — Hardening
 
-- [ ] 打包 broadcast，降低几百次 NCCL 启动开销
-- [ ] 只同步 dirty 参数名列表
-- [ ] Qwen3.5-35B 短跑对比墙钟与 PPL
-- [ ] 文档：与 `acts_device` / sample DP 的关系说明
-- [x] 单卡 intra-rank 多 expert 并行求解（顶层 `solve_intra_parallel` / `--solve-intra-parallel`：ReQuant 为同 shape batch 维拼接，`0/auto`=本卡该 shape 全量；已移除 ThreadPool；GPTQ/GPTAQ 仍为 threads+streams 且 auto 封顶 8；与跨卡 `expert_parallel_solve` 可叠加）
+- [ ] Pack broadcasts to reduce hundreds of NCCL launches.
+- [ ] Synchronize only the list of dirty parameter names.
+- [ ] Compare wall-clock time and PPL in short Qwen3.5-35B runs.
+- [ ] Document the relationship with `acts_device` / sample data parallelism.
+- [x] Parallel solves for multiple experts within a rank on one GPU (top-level `solve_intra_parallel` / `--solve-intra-parallel`: ReQuant stacks jobs of the same shape along a batch dimension; `0/auto` includes all jobs of that shape owned by the rank. ThreadPool has been removed for ReQuant. GPTQ/GPTAQ still use threads + streams, with auto capped at 8. This composes with cross-rank `expert_parallel_solve`.)
 
-### Phase 4 — 可选扩展
+### Phase 4 — Optional Extensions
 
-- [ ] GPTQ/GPTAQ：按 **sequential group** 为 owner 粒度接入
-- [ ] 负载均衡（按耗时或 `numel`）
-- [ ] 非 MoE 大模型：按 Linear `numel` 分片求解（同一套 sync）
-
----
-
-## 9. 明确不做（本方案范围外）
-
-- ❌ AutoRound 式：把 expert 权重常驻拆到不同 GPU（省大模型显存）
-- ❌ 按 expert 拆 block forward / 拆路由（样本 DP 已覆盖 forward 并行）
-- ❌ 为加速而把 `FPInputsCache` 强行全上 GPU（独立议题，见 `acts_device`）
-- ❌ 改变 ReQuant / GPTAQ 数值公式
+- [ ] GPTQ/GPTAQ: integrate ownership at the **sequential group** level.
+- [ ] Load balancing by elapsed time or `numel`.
+- [ ] Large non-MoE models: shard solves by Linear module `numel`, using the same synchronization.
 
 ---
 
-## 10. 建议落地顺序（一句话）
+## 9. Out of Scope
 
-**先 Phase 0 打点确认求解段占比 → Phase 1 同步原语 → Phase 2 只接 RTN+ReQuant → 用 1 层对齐测过再开全模。**
+- ❌ AutoRound-style permanent placement of expert weights on separate GPUs to reduce memory usage for large models
+- ❌ Splitting block forwards / routing by expert; sample data parallelism already covers forward parallelism
+- ❌ Forcing all `FPInputsCache` data onto GPUs for speed; this is a separate issue, covered by `acts_device`
+- ❌ Changing the ReQuant / GPTAQ numerical formulas
+
+---
+
+## 10. Suggested Implementation Order
+
+**Phase 0: instrument and measure the solve-stage fraction → Phase 1: add synchronization primitives → Phase 2: integrate RTN+ReQuant only → verify alignment on one layer before running the full model.**

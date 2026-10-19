@@ -5,6 +5,12 @@ source safetensors checkpoint just before quantization, saved as an incremental
 ``layers/layer_XXXX.pt`` checkpoint, then released back to ``meta``. The final
 HF checkpoint is assembled by streaming those per-layer checkpoints together
 with untouched non-block tensors from the source checkpoint.
+
+Resume points are committed generations recorded in
+``checkpoint_manifest.json`` next to ``layers/`` and ``activations/`` (see
+:mod:`auto_quant.modeling.resume_checkpoints`); activation banks are streamed
+to ``activations/layer_XXXX_acts_rank{r}.bin`` through a bounded staging
+buffer.
 """
 
 from __future__ import annotations
@@ -14,13 +20,32 @@ import logging
 import os
 import re
 import shutil
+import time
+import uuid
 from pathlib import Path
 from typing import Optional
 
 import torch
 import torch.nn as nn
 
+from auto_quant.modeling.resume_checkpoints import (
+    MANIFEST_NAME,
+    STATUS_FATAL,
+    STATUS_OK,
+    ActivationCheckpoint,
+    Generation,
+    Manifest,
+    ManifestError,
+    Problem,
+    identity_changes,
+    read_layer_attempt,
+    read_manifest,
+    worst_status,
+    write_manifest,
+)
 from auto_quant.utils import distributed as dp
+from auto_quant.utils.atomic_io import atomic_torch_save, checkpoint_fsync_enabled
+from auto_quant.utils.tensor_stream import write_tensor_file
 
 logger = logging.getLogger("auto_quant")
 
@@ -254,10 +279,17 @@ def save_quantized_layer(
     save_dir: str | Path,
     layer_idx: int,
     layer: nn.Module,
-    quantizers: dict,
+    quantizers,
     block_prefix: str = "model.layers",
+    *,
+    attempt: str | None = None,
+    durable: bool = False,
 ) -> Path:
-    """Persist one quantized block (state dict + its weight quantizers) to disk."""
+    """Persist one quantized block (state dict + its weight quantizers) to disk.
+
+    ``attempt`` tags the file with the run attempt that wrote it, so resume
+    can tell it apart from a file another attempt left at the same path.
+    """
     save_dir = Path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     # OnlineHadamardLinear nests weights under ``.module``; flatten so refuse /
@@ -272,47 +304,66 @@ def save_quantized_layer(
         state[flat] = v.detach().to("cpu").contiguous()
     layer_prefix = f"model.layers.{layer_idx}."
     layer_quantizers = {}
-    for key, q in quantizers.items():
+    for key in list(quantizers.keys()):
         if not key.startswith(layer_prefix):
             continue
+        q = quantizers[key]
         flat_key = key.replace(".module.", ".")
-        try:
-            q = q.cpu()
-        except Exception:  # noqa: BLE001
-            pass
-        layer_quantizers[flat_key] = q
+        layer_quantizers[flat_key] = q.cpu() if hasattr(q, "cpu") else q
     path = save_dir / f"layer_{layer_idx:04d}.pt"
-    tmp = save_dir / f".layer_{layer_idx:04d}.pt.tmp"
-    torch.save(
-        {
-            "layer_index": layer_idx,
-            "block_prefix": block_prefix,
-            "state_dict": state,
-            "quantizers": layer_quantizers,
-        },
-        tmp,
-    )
-    os.replace(tmp, path)
-    return path
+    payload = {
+        "layer_index": layer_idx,
+        "block_prefix": block_prefix,
+        "state_dict": state,
+        "quantizers": layer_quantizers,
+    }
+    if attempt is not None:
+        payload["attempt"] = attempt
+    return atomic_torch_save(payload, path, durable=durable)
+
+
+def _activation_policy_value(value, env: str, default: int, label: str) -> int:
+    if value is None:
+        value = os.environ.get(env, "").strip() or default
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"disk-layerwise {label} must be a positive integer, got {value!r}") from None
+    if value < 1:
+        raise ValueError(
+            f"disk-layerwise {label} must be >= 1 (got {value}); activation "
+            "checkpoints cannot be disabled while resume is supported."
+        )
+    return value
+
+
+_ACT_FILE_RE = r"^layer_(\d+)_(?:acts_rank{rank}\.bin|inps_rank{rank}\.pt)$"
 
 
 class DiskLayerwiseContext:
-    """Hooks the block-wise driver into disk streaming.
+    """Hooks the block-wise driver into disk streaming and resumable checkpoints.
 
     * :meth:`load_block` -- hydrate block ``i`` from the source checkpoint onto
       the compute device (no-op ``.to(dev)`` if already hydrated).
     * :meth:`finalize_block` -- save the quantized block to the incremental
       checkpoint (rank 0 only under data-parallel) and release it to ``meta``.
-    * :meth:`save_activations` / :meth:`load_activations` -- persist each rank's
-      shard of the block-input activations so a crashed run can restart at the
-      next layer instead of re-capturing from block 0.
-    * :meth:`plan_resume` -- pick the layer to restart from (agreed across ranks).
-    """
+    * :meth:`checkpoint_boundary` -- make the boundary after block ``i`` a
+      committed resume point: each rank streams its shard of the block-input
+      activations to disk, then rank 0 records the generation in the manifest
+      (see :mod:`auto_quant.modeling.resume_checkpoints`).
+    * :meth:`plan_resume` -- agree across ranks on the newest committed
+      boundary that validates everywhere and restart after it.
 
-    #: Keep at most this many activation checkpoints per rank (latest boundaries)
-    #: so resuming does not accumulate unbounded intermediate tensors on disk.
-    #: Overridable via ``AUTOQUANT_ACT_KEEP`` (e.g. to retain every boundary).
-    _ACT_KEEP = int(os.environ.get("AUTOQUANT_ACT_KEEP", "2"))
+    Activation retention: ``act_keep`` (env ``AUTOQUANT_ACT_KEEP``, default 2)
+    is the number of committed generations kept, and ``act_every`` (env
+    ``AUTOQUANT_ACT_EVERY``, default 1) the cadence: boundaries after layers
+    ``k * act_every - 1`` (and the last layer) are committed. Files are pruned
+    only after a commit or an agreed resume, and only when no retained
+    generation references them; under data parallelism at least two
+    generations are kept. ``stage_bytes`` (env ``AUTOQUANT_ACT_STAGE_BYTES``,
+    default 64 MiB) bounds the host staging buffer used to write and restore
+    activation banks (at least one calibration window).
+    """
 
     def __init__(
         self,
@@ -322,6 +373,9 @@ class DiskLayerwiseContext:
         dtype: torch.dtype = torch.bfloat16,
         resume: bool = False,
         streaming_rotation=None,
+        act_keep: int | None = None,
+        act_every: int | None = None,
+        stage_bytes: int | None = None,
     ):
         from auto_quant.modeling.analyzer import ModelAnalyzer
 
@@ -333,8 +387,35 @@ class DiskLayerwiseContext:
         self.dtype = dtype
         self.resume = bool(resume)
         self.rank = dp.get_rank()
+        self.world_size = dp.get_world_size()
         self.start_layer = 0
         self.streaming_rotation = streaming_rotation
+        self.act_keep = _activation_policy_value(act_keep, "AUTOQUANT_ACT_KEEP", 2, "act_keep")
+        self.act_every = _activation_policy_value(act_every, "AUTOQUANT_ACT_EVERY", 1, "act_every")
+        self.stage_bytes = _activation_policy_value(
+            stage_bytes, "AUTOQUANT_ACT_STAGE_BYTES", 64 * 2**20, "stage_bytes"
+        )
+        if self.world_size > 1 and self.act_keep < 2:
+            logger.warning(
+                "disk-layerwise: act_keep=%d would let data-parallel ranks prune "
+                "their only common resume boundary; keeping 2.",
+                self.act_keep,
+            )
+            self.act_keep = 2
+        self.durable = checkpoint_fsync_enabled()
+        #: Identity of the run (set by the driver before :meth:`plan_resume`;
+        #: stored in the manifest and every activation file, checked on resume).
+        self.run_identity = None
+        #: Token of this attempt (rank 0's, shared in :meth:`plan_resume`).
+        self.attempt = uuid.uuid4().hex
+        self.needs_activations = True
+        #: This rank's copy of the committed generations.
+        self.manifest: Manifest | None = None
+        #: Activation checkpoint validated for the agreed resume boundary.
+        self.resume_checkpoint: ActivationCheckpoint | None = None
+        self._layer_records: dict[int, dict] = {}
+        self.act_bytes_written = 0
+        self.act_seconds = 0.0
 
     def close(self) -> None:
         """Release cached safetensor shard handles."""
@@ -343,6 +424,10 @@ class DiskLayerwiseContext:
     @staticmethod
     def _is_meta(module: nn.Module) -> bool:
         return any(p.is_meta for p in module.parameters())
+
+    @property
+    def manifest_path(self) -> Path | None:
+        return self.save_dir.parent / MANIFEST_NAME if self.save_dir is not None else None
 
     def load_block(self, layers, i: int, dev) -> nn.Module:
         layer = layers[i]
@@ -356,17 +441,221 @@ class DiskLayerwiseContext:
         layers[i] = layer
         return layer
 
-    def finalize_block(self, layers, i: int, layer: nn.Module, quantizers: dict) -> None:
+    def finalize_block(self, layers, i: int, layer: nn.Module, quantizers) -> None:
         if self.save_dir is not None and dp.is_main():
-            save_quantized_layer(self.save_dir, i, layer, quantizers, block_prefix=self.block_prefix)
+            path = save_quantized_layer(
+                self.save_dir,
+                i,
+                layer,
+                quantizers,
+                block_prefix=self.block_prefix,
+                attempt=self.attempt,
+                durable=self.durable,
+            )
+            self._layer_records[i] = {
+                "file": path.name,
+                "bytes": path.stat().st_size,
+                "attempt": self.attempt,
+            }
         release_module_(layer)
         layers[i] = layer
+
+    def layer_path(self, i: int) -> Path:
+        return self._layer_file(i)
 
     def _layer_file(self, i: int) -> Path:
         return self.save_dir / f"layer_{i:04d}.pt"
 
     def _act_file(self, i: int) -> Path:
+        return self.act_dir / f"layer_{i:04d}_acts_rank{self.rank}.bin"
+
+    def _legacy_act_file(self, i: int) -> Path:
         return self.act_dir / f"layer_{i:04d}_inps_rank{self.rank}.pt"
+
+    def activation_path(self, i: int) -> Path:
+        """This rank's activation checkpoint for the boundary after block ``i``.
+
+        Prefers the streamed file; falls back to a legacy ``torch.save`` file
+        when only that exists.
+        """
+        path = self._act_file(i)
+        if not path.exists() and self._legacy_act_file(i).exists():
+            return self._legacy_act_file(i)
+        return path
+
+    def load_activation_checkpoint(self, i: int) -> ActivationCheckpoint:
+        """Open this rank's activation checkpoint saved after block ``i`` (header only)."""
+        return ActivationCheckpoint.open(self.activation_path(i))
+
+    def load_activations(self, i: int):
+        """Load this rank's activation shard saved after block ``i``.
+
+        Returns ``(inps_shard, fp_inps_shard, indices)``; either tensor may be
+        ``None`` when the algorithm did not use it.
+        """
+        ckpt = self.load_activation_checkpoint(i)
+        return ckpt.read("inps"), ckpt.read("fp_inps"), ckpt.get("indices")
+
+    # -- commit ---------------------------------------------------------------
+
+    def _write_activations(self, i: int, inps, fp_inps, sample_ids) -> dict:
+        """Stream this rank's banks for the boundary after block ``i`` to disk."""
+        path = self._act_file(i)
+        header = {
+            "kind": "activations",
+            "layer_index": i,
+            "rank": self.rank,
+            "indices": [int(j) for j in sample_ids],
+            "run_identity": self.run_identity,
+            "attempt": self.attempt,
+        }
+        t0 = time.time()
+        meta = write_tensor_file(
+            path,
+            header,
+            {"inps": inps, "fp_inps": fp_inps},
+            chunk_bytes=self.stage_bytes,
+            durable=self.durable,
+        )
+        elapsed = time.time() - t0
+        nbytes = meta["data_bytes"]
+        self.act_bytes_written += nbytes
+        self.act_seconds += elapsed
+        logger.debug(
+            "disk-layerwise: saved activations after block %d (rank %d): %.1f MiB in %.2fs "
+            "(run total %.1f MiB, %.1fs)",
+            i,
+            self.rank,
+            nbytes / 2**20,
+            elapsed,
+            self.act_bytes_written / 2**20,
+            self.act_seconds,
+        )
+        return {"rank": self.rank, "file": path.name, "bytes": path.stat().st_size}
+
+    def _ensure_manifest(self) -> Manifest:
+        """Rank 0's manifest; adopted from disk only if it belongs to this run."""
+        if self.manifest is None:
+            existing = None
+            try:
+                existing = read_manifest(self.manifest_path)
+            except ManifestError:
+                existing = None
+            if (
+                existing is not None
+                and existing.world_size == self.world_size
+                and existing.run_identity == self.run_identity
+            ):
+                self.manifest = existing
+            else:
+                self.manifest = Manifest(self.run_identity, self.world_size, self.needs_activations)
+        return self.manifest
+
+    def checkpoint_boundary(self, i: int, inps=None, fp_inps=None, sample_ids=None, *, final: bool = False):
+        """Commit the boundary after block ``i`` as a resume point (collective under DP).
+
+        Off-cadence boundaries are skipped unless ``final``. With activations,
+        every rank first publishes its file; rank 0 then commits the
+        generation only if all ranks succeeded, and files outside the
+        retained generations are pruned only after that commit. The final
+        boundary records completion without activations (no block consumes
+        them). Returns the committed :class:`Generation` (``None`` if skipped).
+        """
+        if self.save_dir is None:
+            return None
+        with_activations = self.needs_activations and not final
+        if with_activations and ((i + 1) % self.act_every or inps is None):
+            return None
+        # Runs with activation files commit collectively so every rank prunes
+        # against the same generations; layers-only runs are rank 0's alone.
+        collective = self.needs_activations and self.world_size > 1
+        if not collective and not dp.is_main():
+            return None
+
+        entries = None
+        if with_activations:
+            error = None
+            entry = None
+            try:
+                entry = self._write_activations(i, inps, fp_inps, sample_ids)
+            except Exception as exc:  # noqa: BLE001 - re-raised after the collective
+                error = exc
+            gathered = dp.all_gather_objects(
+                {"rank": self.rank, "entry": entry, "error": repr(error) if error else None}
+            )
+            if error is not None:
+                raise error
+            failed = [g["rank"] for g in gathered if g["error"]]
+            if failed:
+                raise RuntimeError(
+                    f"disk-layerwise: rank(s) {failed} failed to save activations after "
+                    f"block {i}; the boundary was not committed."
+                )
+            entries = sorted((g["entry"] for g in gathered), key=lambda e: e["rank"])
+
+        outcome = None
+        if dp.is_main():
+            try:
+                manifest = self._ensure_manifest()
+                manifest.layers.update({str(k): v for k, v in self._layer_records.items()})
+                keep = self.act_keep if self.needs_activations else 1
+                manifest.commit(Generation(i, self.attempt, entries, final), keep)
+                write_manifest(self.manifest_path, manifest, durable=self.durable)
+                outcome = manifest.to_json()
+            except Exception as exc:  # noqa: BLE001 - reported to every rank
+                if not collective:
+                    raise
+                outcome = repr(exc)
+        if collective:
+            outcome = dp.broadcast_object(outcome)
+        if isinstance(outcome, str):
+            raise RuntimeError(
+                f"disk-layerwise: rank 0 could not commit the boundary after block {i}: {outcome}"
+            )
+        self.manifest = Manifest.from_json(outcome)
+        self._prune_activation_files(self.manifest.generations)
+        return self.manifest.generation(i)
+
+    def save_activations(self, i: int, inps, fp_inps, sample_ids):
+        """Save and commit this boundary's activations (see :meth:`checkpoint_boundary`)."""
+        return self.checkpoint_boundary(i, inps, fp_inps, sample_ids)
+
+    def _prune_activation_files(self, generations) -> list[Path]:
+        """Delete this rank's activation files no retained generation references.
+
+        Also removes this rank's leftover temporary files. Other ranks' and
+        unrelated files are never touched. Returns the removed paths.
+        """
+        if self.act_dir is None or not self.act_dir.is_dir():
+            return []
+        referenced = set()
+        for gen in generations:
+            entry = gen.entry_for(self.rank)
+            if entry is not None:
+                referenced.add(entry["file"])
+        pattern = re.compile(_ACT_FILE_RE.format(rank=self.rank))
+        temp_markers = (f"_acts_rank{self.rank}.bin.", f"_inps_rank{self.rank}.pt.")
+        removed: list[Path] = []
+        for entry in self.act_dir.iterdir():
+            if not entry.is_file():
+                continue
+            if pattern.match(entry.name):
+                if entry.name not in referenced:
+                    removed.append(entry)
+            elif (
+                entry.name.startswith(".layer_")
+                and entry.name.endswith(".tmp")
+                and any(marker in entry.name for marker in temp_markers)
+            ):
+                removed.append(entry)
+        for path in removed:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        return removed
+
+    # -- resume ---------------------------------------------------------------
 
     def _contiguous_layer_prefix(self, n_layers: int) -> int:
         """Number of leading blocks 0..k-1 that already have a layer checkpoint."""
@@ -375,56 +664,231 @@ class DiskLayerwiseContext:
             k += 1
         return k
 
-    def plan_resume(self, n_layers: int, needs_activations: bool) -> int:
+    def _validate_layers(self, boundary: int, manifest: Manifest | None) -> list[Problem]:
+        problems = []
+        for k in range(boundary + 1):
+            path = self._layer_file(k)
+            if not path.is_file():
+                problems.append(Problem(f"layer checkpoint {path.name} is missing"))
+                continue
+            if manifest is None:
+                continue
+            record = manifest.layers.get(str(k))
+            if record is None:
+                problems.append(Problem(f"layer {k} was never recorded as committed"))
+            elif path.stat().st_size != record.get("bytes"):
+                problems.append(Problem(f"layer checkpoint {path.name} changed size since its commit"))
+            else:
+                try:
+                    attempt = read_layer_attempt(path)
+                except Exception as exc:  # noqa: BLE001 - unreadable file: older boundary
+                    problems.append(Problem(f"layer checkpoint {path.name} is unreadable ({exc})"))
+                    continue
+                if attempt != record.get("attempt"):
+                    problems.append(
+                        Problem(f"layer checkpoint {path.name} was rewritten by another attempt")
+                    )
+        return problems
+
+    def _validate_activations(
+        self, boundary: int, gen: Generation | None, validate
+    ) -> tuple[list[Problem], ActivationCheckpoint | None]:
+        if gen is not None:
+            entry = gen.entry_for(self.rank)
+            if entry is None:
+                return [Problem(f"rank {self.rank} has no activation file in the generation")], None
+            path = self.act_dir / entry["file"]
+        else:
+            path = self.activation_path(boundary)
+        if not path.is_file():
+            return [Problem(f"activation checkpoint {path.name} is missing")], None
+        if gen is not None and path.stat().st_size != entry.get("bytes"):
+            return [Problem(f"activation checkpoint {path.name} changed size since its commit")], None
+        try:
+            ckpt = ActivationCheckpoint.open(path)
+            if gen is not None and ckpt.get("attempt") != gen.attempt:
+                return [Problem(f"activation checkpoint {path.name} was written by another attempt")], None
+            ckpt.verify(chunk_bytes=self.stage_bytes)
+        except Exception as exc:  # noqa: BLE001 - incomplete / corrupt file: older boundary
+            return [Problem(f"activation checkpoint {path.name} is unreadable ({exc})")], None
+        problems = list(validate(boundary, ckpt)) if validate is not None else []
+        return problems, ckpt
+
+    def _validate_boundary(self, boundary: int, manifest: Manifest | None, validate):
+        gen = manifest.generation(boundary) if manifest is not None else None
+        problems = self._validate_layers(boundary, manifest) if dp.is_main() else []
+        ckpt = None
+        if self.needs_activations and not (gen is not None and gen.final):
+            act_problems, ckpt = self._validate_activations(boundary, gen, validate)
+            problems += act_problems
+        return problems, ckpt
+
+    def _check_manifest(self, manifest: Manifest) -> None:
+        changed = identity_changes(manifest.run_identity, self.run_identity)
+        if manifest.world_size != self.world_size:
+            changed = sorted(set(changed) | {"world_size"})
+        if changed:
+            raise RuntimeError(
+                f"disk-layerwise resume: {self.manifest_path} was produced by a different run "
+                f"(changed: {changed}). Resume requires the same world size, calibration set "
+                "and settings; remove the checkpoints to restart."
+            )
+        if manifest.run_identity is None and self.run_identity is not None:
+            logger.warning(
+                "disk-layerwise resume: %s has no run identity; resuming without "
+                "checking calibration tokens / settings.",
+                self.manifest_path,
+            )
+
+    def _legacy_candidates(self, n_layers: int) -> list[int]:
+        prefix = self._contiguous_layer_prefix(n_layers)
+        if not self.needs_activations:
+            return [prefix - 1] if prefix else []
+        return list(range(prefix - 1, -1, -1))
+
+    def _adopt(self, manifest: Manifest | None, boundary: int) -> Manifest:
+        """Make ``boundary`` (``-1``: none) the newest generation on every rank."""
+        legacy = []
+        if manifest is None and self.needs_activations and boundary >= 0:
+            # Legacy directories: every rank lists its retained legacy files.
+            for b in range(boundary, -1, -1):
+                path = self.activation_path(b)
+                if path.is_file():
+                    legacy.append({"boundary": b, "rank": self.rank, "file": path.name, "bytes": path.stat().st_size})
+            legacy = dp.all_gather_objects(legacy)
+        outcome = None
+        if dp.is_main():
+            try:
+                if manifest is None:
+                    manifest = Manifest(self.run_identity, self.world_size, self.needs_activations)
+                    for k in range(boundary + 1):
+                        path = self._layer_file(k)
+                        manifest.layers[str(k)] = {
+                            "file": path.name,
+                            "bytes": path.stat().st_size,
+                            "attempt": read_layer_attempt(path),
+                        }
+                    if self.needs_activations and boundary >= 0:
+                        common = None
+                        for files in legacy:
+                            bounds = {e["boundary"] for e in files}
+                            common = bounds if common is None else common & bounds
+                        for b in sorted(common or ()):
+                            entries = sorted(
+                                (e for files in legacy for e in files if e["boundary"] == b),
+                                key=lambda e: e["rank"],
+                            )
+                            manifest.generations.append(
+                                Generation(b, "legacy", [{k: e[k] for k in ("rank", "file", "bytes")} for e in entries])
+                            )
+                    elif boundary >= 0:
+                        manifest.generations.append(Generation(boundary, "legacy"))
+                manifest.run_identity = self.run_identity
+                manifest.needs_activations = self.needs_activations
+                manifest.truncate(boundary, self.act_keep if self.needs_activations else 1)
+                write_manifest(self.manifest_path, manifest, durable=self.durable)
+                outcome = manifest.to_json()
+            except Exception as exc:  # noqa: BLE001 - reported to every rank
+                outcome = repr(exc)
+        outcome = dp.broadcast_object(outcome)
+        if isinstance(outcome, str):
+            raise RuntimeError(f"disk-layerwise resume: rank 0 could not record the resume state: {outcome}")
+        adopted = Manifest.from_json(outcome)
+        self._layer_records = {int(k): v for k, v in adopted.layers.items()} if dp.is_main() else {}
+        return adopted
+
+    def plan_resume(self, n_layers: int, needs_activations: bool, validate=None) -> int:
         """Return the block index to (re)start quantization from.
 
-        Restarts after the largest contiguous prefix of saved layer checkpoints,
-        but only as far as the matching input-activation checkpoint exists (when
-        the algorithm consumes activations). Under data-parallel every rank must
-        agree, so the earliest safe start across ranks wins.
+        Without ``resume`` a fresh manifest is started (no generation). With
+        ``resume``, committed generations are tried from the newest; a
+        boundary is used only when it validates on every rank: layer files
+        (rank 0), this rank's activation file (presence, size, attempt,
+        checksums) and ``validate(boundary, checkpoint)``, the driver's
+        shape / sample / run-identity checks returning :class:`Problem`
+        items. Incomplete boundaries fall back to an older one; an
+        incompatible run raises on every rank. Directories from before
+        manifests are scanned by filename like earlier releases. Files are
+        pruned only after the agreement.
         """
-        if not self.resume or self.save_dir is None:
+        self.needs_activations = bool(needs_activations)
+        self.attempt = dp.broadcast_object(self.attempt)
+        self.resume_checkpoint = None
+        if self.save_dir is None:
             self.start_layer = 0
             return 0
-        start = self._contiguous_layer_prefix(n_layers)
-        if needs_activations:
-            while start > 0 and not self._act_file(start - 1).exists():
-                start -= 1
-        start = dp.all_reduce_min_int(start)
-        self.start_layer = start
-        if start > 0:
-            logger.info("disk-layerwise resume: skipping blocks 0..%d, restarting at block %d.", start - 1, start)
-        return start
+        if not self.resume:
+            outcome = None
+            if dp.is_main():
+                self.manifest = Manifest(self.run_identity, self.world_size, self.needs_activations)
+                write_manifest(self.manifest_path, self.manifest, durable=self.durable)
+                outcome = self.manifest.to_json()
+            self.manifest = Manifest.from_json(dp.broadcast_object(outcome))
+            self._layer_records = {}
+            self.start_layer = 0
+            return 0
 
-    def save_activations(self, i: int, inps, fp_inps, indices) -> None:
-        """Persist this rank's activation shard that feeds block ``i + 1``."""
-        if self.act_dir is None or inps is None:
-            return
-        self.act_dir.mkdir(parents=True, exist_ok=True)
-        idx = list(indices)
-        payload = {
-            "layer_index": i,
-            "rank": self.rank,
-            "indices": idx,
-            "inps": inps[idx].detach().to("cpu").contiguous(),
-            "fp_inps": fp_inps[idx].detach().to("cpu").contiguous() if fp_inps is not None else None,
-        }
-        path = self._act_file(i)
-        tmp = path.with_name(f".{path.name}.tmp")
-        torch.save(payload, tmp)
-        os.replace(tmp, path)
-        stale = self._act_file(i - self._ACT_KEEP)
-        if stale.exists():
-            stale.unlink()
+        outcome = None
+        if dp.is_main():
+            try:
+                manifest = read_manifest(self.manifest_path)
+                outcome = {
+                    "manifest": manifest.to_json() if manifest is not None else None,
+                    "legacy": self._legacy_candidates(n_layers) if manifest is None else None,
+                }
+            except ManifestError as exc:
+                outcome = repr(exc)
+        outcome = dp.broadcast_object(outcome)
+        if isinstance(outcome, str):
+            raise RuntimeError(f"disk-layerwise resume: unusable manifest {self.manifest_path}: {outcome}")
+        manifest = Manifest.from_json(outcome["manifest"]) if outcome["manifest"] else None
+        if manifest is not None:
+            self._check_manifest(manifest)
+            candidates = [g.boundary for g in reversed(manifest.generations)]
+        else:
+            if outcome["legacy"]:
+                logger.warning(
+                    "disk-layerwise resume: %s has no checkpoint manifest; validating "
+                    "files found by name (written before committed generations).",
+                    self.save_dir.parent,
+                )
+            candidates = outcome["legacy"]
 
-    def load_activations(self, i: int):
-        """Load this rank's activation shard saved after block ``i``.
+        chosen, chosen_ckpt = -1, None
+        for boundary in candidates:
+            problems, ckpt = self._validate_boundary(boundary, manifest, validate)
+            status = dp.all_reduce_min_int(worst_status(problems))
+            if status == STATUS_OK:
+                chosen, chosen_ckpt = boundary, ckpt
+                break
+            reasons = "; ".join(p.message for p in problems) or "another rank rejected it"
+            if status == STATUS_FATAL:
+                raise RuntimeError(
+                    f"disk-layerwise resume: the checkpoint after block {boundary} (rank {self.rank}) "
+                    f"cannot seed block {boundary + 1}: {reasons}. Resume requires the same "
+                    "world size, calibration set and settings; remove the activation / layer "
+                    "checkpoints to restart."
+                )
+            logger.warning(
+                "disk-layerwise resume: skipping the boundary after block %d: %s",
+                boundary,
+                reasons,
+            )
+        if candidates and chosen < 0:
+            logger.warning("disk-layerwise resume: no complete committed boundary; restarting from block 0.")
 
-        Returns ``(inps_shard, fp_inps_shard, indices)``; either tensor may be
-        ``None`` when the algorithm did not use it.
-        """
-        blob = torch.load(self._act_file(i), map_location="cpu", weights_only=False)
-        return blob["inps"], blob["fp_inps"], blob["indices"]
+        self.manifest = self._adopt(manifest, chosen)
+        if self.needs_activations:
+            self._prune_activation_files(self.manifest.generations)
+        self.resume_checkpoint = chosen_ckpt
+        self.start_layer = chosen + 1
+        if self.start_layer > 0:
+            logger.info(
+                "disk-layerwise resume: skipping blocks 0..%d, restarting at block %d.",
+                self.start_layer - 1,
+                self.start_layer,
+            )
+        return self.start_layer
 
     def release_hydrated_below(self, layers, start: int) -> None:
         """Release any block below ``start`` that was hydrated for kwarg capture."""
@@ -577,6 +1041,18 @@ def assemble_hf_checkpoint(
     layer_files = sorted(layers_dir.glob("layer_*.pt"))
     if not layer_files:
         raise FileNotFoundError(f"No incremental layer checkpoints under {layers_dir}.")
+    try:
+        manifest = read_manifest(layers_dir.parent / MANIFEST_NAME)
+    except ManifestError as exc:
+        logger.warning("Ignoring unreadable checkpoint manifest: %s", exc)
+        manifest = None
+    if manifest is not None and not (manifest.generations and manifest.generations[-1].final):
+        logger.warning(
+            "Assembling from %s although its manifest records no completed run "
+            "(newest committed boundary: %s); later layer files may be uncommitted.",
+            layers_dir,
+            manifest.generations[-1].boundary if manifest.generations else None,
+        )
     logger.info("Assembling HF checkpoint from %d layer checkpoint(s) -> %s", len(layer_files), out_dir)
 
     writer = _ShardWriter(out_dir, max_shard_bytes=max_shard_bytes)
@@ -630,7 +1106,8 @@ def assemble_hf_checkpoint(
     loader.close()
 
     if quantizers:
-        torch.save(quantizers, out_dir / "quantizers.pt")
+        # One merged dict (compact group metadata); per-layer copies stay in layers/.
+        atomic_torch_save(quantizers, out_dir / "quantizers.pt")
 
     for item in model_path.iterdir():
         if not item.is_file():

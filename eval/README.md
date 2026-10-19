@@ -41,6 +41,43 @@ ${AUTOQUANT_DATA_ROOT}/
   cache/ref_logits/
 ```
 
+Both caches hold versioned entries published atomically through a unique
+temporary file, so readers never see a partial file. A missing, unreadable,
+legacy or mismatched entry is rebuilt with a warning. Builders of one entry
+are serialized by an advisory `flock` on `.<entry>.lock` beside it: concurrent
+evaluations compute an entry once and the others load it (the lock dies with
+its holder; where `flock` is unavailable builders proceed unlocked and the
+last complete write wins).
+
+`eval_encodings/` entries are keyed and validated by the tokenizer content
+fingerprint (vocabulary, added / special tokens, chat template, encoding
+settings, fast-backend serialization, probe encodings) and the dataset source:
+a local mirror's file manifest, or the hub id / config plus the **commit** the
+requested revision resolves to. Hub texts are loaded at that commit. Pin a
+revision per corpus with `AUTOQUANT_DATASET_REVISIONS="wikitext2=<rev>,..."`
+(branch, tag or commit; default `main`); a moved branch rebuilds the entry.
+When no commit can be resolved (offline without a cached ref), the texts are
+loaded on every call and the entry is validated by their content. Identical
+tokenizer copies share entries.
+
+`ref_logits/` entries (FP hidden states and the `lm_head` copy) are keyed and
+validated by the FP checkpoint identity (resolved path, hub revision, file
+manifest, parameter digest and the identity contract); hidden states
+additionally by the tokenizer fingerprint, the evaluated token windows,
+`seq_len` and the window count. How the teacher's weights are identified is
+explicit:
+
+| `--ref-cache-identity` | Contract |
+| --- | --- |
+| `strict` | Full content hash of every weight (once per run); correct for any teacher |
+| `sampled` | Checkpoint files / revision plus strided weight samples: the teacher is unmodified since it was loaded |
+| `generation` | `--fp-model-generation LABEL` identifies the teacher's state (bump it when the teacher changes) |
+| `auto` (default) | `python -m eval` loads the teacher itself, unmodified: `sampled` (or `generation` with a label) |
+
+Through the Python API (`run_kl_ppl`, `get_or_build_ref_cache`,
+`checkpoint_identity`), `auto` never assumes an unmodified teacher: it means
+`strict` unless a generation label is given.
+
 ## Commands
 
 ```bash

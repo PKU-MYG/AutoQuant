@@ -7,15 +7,21 @@ per-block math architecture-generic (dense + MoE).
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Optional, Sequence
+from typing import Sequence
 
 import torch
 import torch.nn as nn
 
+from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
@@ -25,9 +31,27 @@ from auto_quant.kernels.requant import (
     GPTQReQuant,
     _execute_gptq_phase1_shape_batched,
     _execute_requant_jobs,
+    _share_group_statistics,
     requant_layer,
 )
 from auto_quant.modeling.analyzer import ModelAnalyzer
+# Block capture / replay lives in a shared module (evaluation uses it too);
+# the private aliases keep existing imports from this module working.
+from auto_quant.modeling.block_replay import (
+    BlockContext as _BlockContext,
+    ModulePlacement,
+    StopForward as _StopForward,
+    block_layer_types as _block_layer_types,
+    capture_per_type_kwargs as _capture_per_type_kwargs,
+    hybrid_reason as _hybrid_reason,
+    run_block as _run_block,
+    to_device as _to_dev,
+)
+from auto_quant.modeling.resume_checkpoints import (
+    ActivationCheckpoint,
+    Problem,
+    identity_changes,
+)
 from auto_quant.utils import distributed as dp
 from auto_quant.utils.logging import get_progress_bar
 
@@ -132,23 +156,6 @@ def _plan_placement(n_layers, device, device_map, acts_device: str = "auto") -> 
     return _Placement(list(home), list(home), primary, inps, "spread")
 
 
-def _to_dev(obj, dev):
-    """Move tensors (recursively through tuples/lists/dicts) to ``dev``; pass through the rest.
-
-    ``.to(same_device)`` returns the identical tensor (no copy), so the single-device
-    path is unaffected.
-    """
-    if isinstance(obj, torch.Tensor):
-        return obj.to(dev)
-    if isinstance(obj, tuple):
-        return tuple(_to_dev(o, dev) for o in obj)
-    if isinstance(obj, list):
-        return [_to_dev(o, dev) for o in obj]
-    if isinstance(obj, dict):
-        return {k: _to_dev(v, dev) for k, v in obj.items()}
-    return obj
-
-
 def _apply_placement(analyzer, plan: _Placement, layers) -> None:
     """Move pre-block modules to ``primary`` and each block to its ``home`` device."""
     for module in analyzer.get_pre_block_modules():
@@ -194,183 +201,6 @@ def _maybe_rotate(model, config, device, device_map=None, calib_batches=None) ->
     )
 
 
-_STANDARD_ATTN_ATTRS = {None, "self_attn", "attn", "attention", "self_attention"}
-
-
-def _hybrid_reason(analyzer) -> Optional[str]:
-    """Return a human-readable reason if the decoder is hybrid / non-standard-attn.
-
-    A homogeneous full-attention stack returns ``None`` (block-0 forward kwargs can
-    be replayed for every block). Hybrid decoders (Qwen3.5-MoE: interleaved
-    linear/SSM GatedDeltaNet + full attention) return a description of *why* they
-    need per-layer-type forward kwargs.
-    """
-    import torch.nn as _nn
-
-    layers = analyzer.get_layers()
-    if not layers:
-        return None
-    attn_attrs = set()
-    has_conv = False
-    for block in layers:
-        attr, mod = analyzer.get_attn_module(block)
-        attn_attrs.add(attr)
-        if mod is not None and any(isinstance(m, _nn.Conv1d) for m in mod.modules()):
-            has_conv = True
-
-    if len([a for a in attn_attrs if a is not None]) > 1:
-        return f"heterogeneous attention modules across blocks ({sorted(str(a) for a in attn_attrs)})"
-    non_std = [a for a in attn_attrs if a not in _STANDARD_ATTN_ATTRS]
-    if non_std:
-        return f"non-standard attention module '{non_std[0]}' (linear/SSM attention)"
-    if has_conv:
-        return "convolutional SSM / linear-attention layers present"
-    layer_types = getattr(analyzer.text_config, "layer_types", None)
-    if layer_types and len(set(layer_types)) > 1:
-        return f"mixed config.layer_types ({sorted(set(layer_types))})"
-    return None
-
-
-def _block_layer_types(analyzer) -> list[str]:
-    """Per-block layer-type key (e.g. ``'linear_attention'`` / ``'full_attention'``).
-
-    Prefers the block's own ``layer_type`` attr (Qwen3.5-MoE), then
-    ``config.layer_types[i]``, then the attention module attr name.
-    """
-    layers = analyzer.get_layers()
-    cfg_types = getattr(analyzer.text_config, "layer_types", None)
-    types: list[str] = []
-    for i, block in enumerate(layers):
-        t = getattr(block, "layer_type", None)
-        if t is None and cfg_types is not None and i < len(cfg_types):
-            t = cfg_types[i]
-        if t is None:
-            attr, _ = analyzer.get_attn_module(block)
-            t = str(attr)
-        types.append(str(t))
-    return types
-
-
-@torch.no_grad()
-def _capture_per_type_kwargs(model, analyzer, batch, dev, layer_types):
-    """Capture the per-layer-type ``attention_mask`` (+ shared forward kwargs).
-
-    Runs ONE forward on a single calibration sample with ``use_cache=False``,
-    hooking the first block of each distinct layer type. All full-attention blocks
-    share one causal mask and all linear/SSM blocks share one mask (``None`` for
-    unpadded calibration), so capturing one block per type is sufficient. The
-    forward stops at the last needed block, so only that prefix is materialized on
-    ``dev`` (e.g. blocks 0..3 for Qwen3.5-MoE with ``full_attention_interval=4``).
-
-    Returns ``(per_type_mask, shared_kwargs, extra_args)`` where ``shared_kwargs``
-    excludes ``attention_mask`` (swapped in per block).
-    """
-    layers = analyzer.get_layers()
-    first_of_type: dict[str, int] = {}
-    for i, t in enumerate(layer_types):
-        first_of_type.setdefault(t, i)
-    last = max(first_of_type.values())
-
-    orig_device = next(model.parameters()).device
-    for module in analyzer.get_pre_block_modules():
-        module.to(dev)
-    for i in range(last + 1):
-        layers[i] = layers[i].to(dev)
-
-    per_type: dict[str, object] = {}
-    shared: dict[str, object] = {}
-    box: dict[str, tuple] = {}
-
-    def _make(idx, t):
-        def _pre(_mod, args, kwargs):
-            per_type[t] = kwargs.get("attention_mask")
-            if not shared:
-                shared.update({k: v for k, v in kwargs.items() if k != "attention_mask"})
-                box["extra"] = tuple(args[1:])
-            if idx == last:
-                raise _StopForward
-            return None
-
-        return _pre
-
-    handles = [layers[i].register_forward_pre_hook(_make(i, t), with_kwargs=True)
-               for t, i in first_of_type.items()]
-    try:
-        model(batch.to(dev), use_cache=False)
-    except _StopForward:
-        pass
-    finally:
-        for h in handles:
-            h.remove()
-        for i in range(last + 1):
-            layers[i] = layers[i].to(orig_device)
-        for module in analyzer.get_pre_block_modules():
-            module.to(orig_device)
-        cleanup_memory()
-    return per_type, shared, box.get("extra", ())
-
-
-def _resize_batch_context(value, source_batch_size: int, batch_size: int):
-    """Slice captured per-batch forward context for a smaller final batch."""
-    if torch.is_tensor(value):
-        if value.ndim > 0 and value.shape[0] == source_batch_size:
-            return value[:batch_size]
-        return value
-    if isinstance(value, tuple):
-        return tuple(
-            _resize_batch_context(item, source_batch_size, batch_size) for item in value
-        )
-    if isinstance(value, list):
-        return [
-            _resize_batch_context(item, source_batch_size, batch_size) for item in value
-        ]
-    if isinstance(value, dict):
-        return {
-            key: _resize_batch_context(item, source_batch_size, batch_size)
-            for key, item in value.items()
-        }
-    return value
-
-
-class _BlockContext:
-    """Per-block forward kwargs for the calibration re-forwards.
-
-    * Homogeneous full-attention: a single shared block-0 context, returned
-      unchanged (bit-identical to the legacy path).
-    * Hybrid decoder: swaps the per-layer-type ``attention_mask`` (full-attention
-      causal mask vs linear/SSM mask) while keeping ``position_embeddings`` /
-      ``position_ids`` shared.
-    """
-
-    def __init__(
-        self,
-        extra_args,
-        kwargs,
-        per_type=None,
-        layer_types=None,
-        batch_size=1,
-    ):
-        self.extra_args = extra_args
-        self._kwargs = kwargs
-        self.batch_size = batch_size
-        self._per_type = per_type
-        self._layer_types = layer_types
-        self.hybrid = per_type is not None
-
-    def kwargs(self, i):
-        if not self.hybrid:
-            return self._kwargs
-        kw = dict(self._kwargs)
-        kw["attention_mask"] = self._per_type.get(self._layer_types[i])
-        return kw
-
-    def resized(self, i, batch_size):
-        return (
-            _resize_batch_context(self.extra_args, self.batch_size, batch_size),
-            _resize_batch_context(self.kwargs(i), self.batch_size, batch_size),
-        )
-
-
 def _build_block_context(
     model,
     analyzer,
@@ -378,23 +208,20 @@ def _build_block_context(
     device,
     extra_args,
     kwargs,
-    disk_ctx=None,
 ) -> _BlockContext:
-    """Build shared or per-layer-type kwargs for calibration re-forwards."""
+    """Build shared or per-layer-type kwargs for calibration re-forwards.
+
+    Per-type kwargs are recorded by stand-in blocks (see
+    :func:`~auto_quant.modeling.block_replay.capture_per_type_kwargs`), so no
+    decoder block is hydrated or moved for context discovery, including
+    streamed ``meta`` blocks under disk-layerwise.
+    """
     reason = _hybrid_reason(analyzer)
     batch_size = batches[0].shape[0]
     if reason is None:
         return _BlockContext(extra_args, kwargs, batch_size=batch_size)
 
     layer_types = _block_layer_types(analyzer)
-    if disk_ctx is not None:
-        first_of_type: dict[str, int] = {}
-        for layer_idx, layer_type in enumerate(layer_types):
-            first_of_type.setdefault(layer_type, layer_idx)
-        layers = analyzer.get_layers()
-        for layer_idx in range(max(first_of_type.values()) + 1):
-            disk_ctx.load_block(layers, layer_idx, device)
-
     per_type, shared_kwargs, captured_args = _capture_per_type_kwargs(
         model,
         analyzer,
@@ -415,6 +242,7 @@ def _build_block_context(
         layer_types,
         batch_size=batch_size,
     )
+
 
 
 def _warn_fused_experts(analyzer) -> None:
@@ -452,15 +280,18 @@ def _skip(name: str, config) -> bool:
 def _fp_cache_names(sequential: Sequence[Sequence[str]]) -> list[str]:
     """Linears whose full-precision inputs are consumed by dXXT.
 
-    Routed experts deliberately use H-only ReQuant/GPTQ because FP and quantized
+    Members of a sequential group share one input, and every consumer (the
+    shared GPTAQ / GPTQ+ReQuant wrapper, ``requant_layer``'s statistics hook)
+    reads it from the group's first linear, so only that one is cached; pass
+    the groups as their consumers see them (after skip filtering). Routed
+    experts deliberately use H-only ReQuant/GPTQ because FP and quantized
     routing may select different token subsets, so caching their FP inputs is
     both unused and expensive.
     """
     return [
-        name
+        group[0]
         for group in sequential
-        for name in group
-        if ".experts." not in name
+        if group and ".experts." not in group[0]
     ]
 
 
@@ -504,7 +335,12 @@ def _clone_requant_fp_weights(
     dpc: dp.DPContext,
     expert_parallel_solve: bool,
 ) -> dict[str, torch.Tensor]:
-    """Clone only weights this rank will use as ReQuant FP anchors."""
+    """Clone only weights this rank will use as ReQuant FP anchors.
+
+    Clones keep the weight dtype (half the residency of fp32 for bf16 / fp16
+    models); ``requant_layer`` upcasts them to fp32 exactly when it builds a
+    job.
+    """
     fp_weights = {}
     for name, module in full.items():
         if _skip(name, config):
@@ -512,7 +348,7 @@ def _clone_requant_fp_weights(
         if expert_parallel_solve and dpc.owner_for_linear(name) != dpc.rank:
             continue
         key = f"model.layers.{layer_idx}.{name}"
-        fp_weights[key] = module.weight.data.to(dtype=torch.float32, copy=True)
+        fp_weights[key] = module.weight.data.clone()
     return fp_weights
 
 
@@ -523,7 +359,12 @@ def _solve_group_owner(names: Sequence[str], dpc: dp.DPContext) -> int:
 
 
 class _Catcher(nn.Module):
-    """Captures the input (and forward kwargs) of the first decoder block."""
+    """Captures the inputs (and forward kwargs) of the first decoder block.
+
+    ``store["rows"]`` is ``(batch_rows, bank_rows)`` slices for the windows of
+    the current batch that this rank keeps, or ``None`` when the batch only
+    runs to capture the forward context.
+    """
 
     def __init__(self, module, store):
         super().__init__()
@@ -539,10 +380,10 @@ class _Catcher(nn.Module):
         else:
             hidden = kwargs.pop("hidden_states")
             rest = ()
-        idx = self._store["i"]
-        next_idx = idx + hidden.shape[0]
-        self._store["inps"][idx:next_idx] = hidden.to(self._store["dst"])
-        self._store["i"] = next_idx
+        rows = self._store["rows"]
+        if rows is not None:
+            batch_rows, bank_rows = rows
+            self._store["inps"][bank_rows] = hidden[batch_rows].to(self._store["dst"])
         if not self._store["context_captured"]:
             self._store["args"] = rest
             self._store["kwargs"] = kwargs
@@ -550,35 +391,44 @@ class _Catcher(nn.Module):
         raise _StopForward
 
 
-class _StopForward(Exception):
-    pass
+def _contiguous_range(sample_ids: Sequence[int]) -> tuple[int, int]:
+    ids = list(sample_ids)
+    start = ids[0] if ids else 0
+    if ids != list(range(start, start + len(ids))):
+        raise ValueError("calibration sample ids must be a contiguous ascending range")
+    return start, start + len(ids)
 
 
 @torch.no_grad()
-def _capture_block_inputs(model, analyzer, batches, seqlen, dev, inps_device=None):
+def _capture_block_inputs(
+    model, analyzer, batches, seqlen, dev, inps_device=None, sample_ids=None
+):
     """Capture block-0 inputs (+ forward kwargs) on ``dev``.
 
     ``inps_device`` is where the captured activations are stored (defaults to
     ``dev``; the multi-GPU / offload paths stage them on CPU). The forward kwargs
     (position_ids, position_embeddings, attention_mask, ...) are kept on ``dev``
     as captured and re-homed per block later by :func:`_run_block`.
+
+    ``sample_ids`` is the contiguous range of global window ids this rank owns
+    (default: every window). The bank holds only those rows, in order, so a
+    data-parallel rank never allocates the global bank. Batches without owned
+    windows are skipped, except the first batch, which always runs so every
+    rank captures the same forward context. The capture wrapper and every
+    module's placement are restored even when a forward fails.
     """
     if inps_device is None:
         inps_device = dev
-    layers = analyzer.get_layers()
-    orig_device = next(model.parameters()).device
-    for module in analyzer.get_pre_block_modules():
-        module.to(dev)
-    layers[0] = layers[0].to(dev)
-
-    dtype = next(iter(model.parameters())).dtype
     nsamples = sum(batch.shape[0] for batch in batches)
+    if sample_ids is None:
+        sample_ids = range(nsamples)
+    lo, hi = _contiguous_range(sample_ids)
+    layers = analyzer.get_layers()
+    dtype = next(iter(model.parameters())).dtype
     hidden_size = analyzer.hidden_size
-    inps = torch.zeros(
-        (nsamples, seqlen, hidden_size), dtype=dtype, device=inps_device
-    )
+    inps = torch.zeros((hi - lo, seqlen, hidden_size), dtype=dtype, device=inps_device)
     store = {
-        "i": 0,
+        "rows": None,
         "inps": inps,
         "args": (),
         "kwargs": {},
@@ -586,28 +436,33 @@ def _capture_block_inputs(model, analyzer, batches, seqlen, dev, inps_device=Non
         "context_captured": False,
     }
 
-    layers[0] = _Catcher(layers[0], store)
-    for batch in batches:
-        try:
-            model(batch.to(dev))
-        except _StopForward:
-            pass
-    layers[0] = layers[0].module
-    layers[0] = layers[0].to(orig_device)
-    for module in analyzer.get_pre_block_modules():
-        module.to(orig_device)
-    cleanup_memory()
+    block0 = layers[0]
+    placement = ModulePlacement([*analyzer.get_pre_block_modules(), block0])
+    try:
+        placement.move(dev)
+        layers[0] = _Catcher(block0, store)
+        start = 0
+        for batch in batches:
+            stop = start + batch.shape[0]
+            first, last = max(start, lo), min(stop, hi)
+            owned = first < last
+            if owned or not store["context_captured"]:
+                store["rows"] = (
+                    (slice(first - start, last - start), slice(first - lo, last - lo))
+                    if owned
+                    else None
+                )
+                try:
+                    model(batch.to(dev))
+                except _StopForward:
+                    pass
+            start = stop
+    finally:
+        layers[0] = block0
+        placement.restore()
+        cleanup_memory()
     return inps, store["args"], store["kwargs"]
 
-
-def _run_block(layer, hidden, extra_args, kwargs, dev):
-    # Re-home the captured forward context onto this block's device (needed when
-    # blocks are spread across GPUs; a no-op copy-free move on the single-GPU path).
-    extra_args = _to_dev(extra_args, dev)
-    kwargs = _to_dev(kwargs, dev)
-    if hidden.dim() == 2:
-        hidden = hidden.unsqueeze(0)
-    return layer(hidden.to(dev), *extra_args, **kwargs)[0]
 
 
 def _iter_index_batches(indices: Sequence[int], batch_size: int):
@@ -691,16 +546,74 @@ def _fasterquant(
         wrapper.fasterquant(**common)
 
 
+def _solved_quantizer(wrapper, config, *, owned: bool):
+    """Quantizer to record (and EP-sync) for ``wrapper`` after its solve.
+
+    Grouped solves (``group_size > 0``, including static groups) replace
+    ``wrapper.quantizer`` with one carrying every group's parameters (compact
+    ``[out, n_groups]``, plus ``g_idx`` for dynamic act-order groups), so the
+    reference must be read after the solve. Non-owner ranks never solve; they
+    get an empty receiver with the owner's layout so every rank builds the
+    same packed-broadcast plan.
+    """
+    groupsize = _group_size(config)
+    if groupsize <= 0:
+        return wrapper.quantizer
+    if not owned:
+        receiver = _make_quantizer(config, weight_groupsize=groupsize)
+        dynamic_act_order = getattr(config, "act_order", False) and not getattr(
+            config, "static_groups", False
+        )
+        if dynamic_act_order:
+            receiver.g_idx = torch.zeros(wrapper.columns, dtype=torch.long)
+        return receiver
+    # Park the solved group parameters on CPU like ReQuant jobs.
+    return wrapper.quantizer.cpu()
+
+
 def _is_routed_expert_group(names: Sequence[str]) -> bool:
     return any(".experts." in n for n in names)
+
+
+_ROUTED_EXPERT_PREFIX_RE = re.compile(r"^(.*\.experts\.\d+)\.")
+
+
+def _routed_expert_key(names: Sequence[str]) -> str:
+    """Module prefix identifying the routed expert a sequential group belongs to."""
+    name = next(n for n in names if ".experts." in n)
+    match = _ROUTED_EXPERT_PREFIX_RE.match(name)
+    return match.group(1) if match else name.rsplit(".", 1)[0]
+
+
+def _expert_dependency_stages(groups: Sequence[list[str]]) -> list[list[list[str]]]:
+    """Split a run of routed-expert groups into dependency stages.
+
+    Stage ``k`` holds the ``k``-th group of every expert in the run (e.g. all
+    gate/up projections, then all down projections). Experts do not feed each
+    other, so the groups of one stage are independent, while stage ``k + 1``
+    reads the outputs of stage ``k``.
+    """
+    depth: dict[str, int] = {}
+    stages: list[list[list[str]]] = []
+    for names in groups:
+        expert = _routed_expert_key(names)
+        stage = depth.get(expert, 0)
+        depth[expert] = stage + 1
+        if stage == len(stages):
+            stages.append([])
+        stages[stage].append(names)
+    return stages
 
 
 def _partition_sequential_groups(sequential: Sequence[Sequence[str]]):
     """Yield ``('serial', [group])`` or ``('expert_batch', [group, ...])``.
 
-    Consecutive routed-expert groups are batched so their Hessians can be
-    collected in one forward and owned solves can run with
-    ``solve_intra_parallel``. Non-expert groups stay strictly serial.
+    Consecutive routed-expert groups are batched per dependency stage (see
+    :func:`_expert_dependency_stages`): one forward collects the Hessians of a
+    stage and owned solves can run with ``solve_intra_parallel``. Each stage's
+    forward runs after the previous stage is solved and synchronized, so a
+    down projection sees its quantized gate/up inputs exactly as in strictly
+    sequential calibration. Non-expert groups stay strictly serial.
     """
     batch: list[list[str]] = []
     for names in sequential:
@@ -708,11 +621,13 @@ def _partition_sequential_groups(sequential: Sequence[Sequence[str]]):
             batch.append(list(names))
             continue
         if batch:
-            yield "expert_batch", batch
+            for stage in _expert_dependency_stages(batch):
+                yield "expert_batch", stage
             batch = []
         yield "serial", [list(names)]
     if batch:
-        yield "expert_batch", batch
+        for stage in _expert_dependency_stages(batch):
+            yield "expert_batch", stage
 
 
 def _run_owned_fasterquant_parallel(
@@ -811,8 +726,10 @@ def _run_owned_fasterquant_parallel(
 def _collect_pending_requant_jobs(
     owned_groups: Sequence[tuple[Sequence[str], dict]],
 ) -> list:
+    """Deferred Phase-2 jobs of the owned groups (members share equal statistics)."""
     jobs = []
     for names, wrappers in owned_groups:
+        group_jobs = []
         for name in names:
             wrapper = wrappers.get(name)
             if wrapper is None or not isinstance(wrapper, GPTQReQuant):
@@ -821,7 +738,9 @@ def _collect_pending_requant_jobs(
             if job is not None:
                 if not job.name:
                     job.name = name
-                jobs.append(job)
+                group_jobs.append(job)
+        _share_group_statistics(group_jobs)
+        jobs.extend(group_jobs)
     return jobs
 
 
@@ -883,25 +802,685 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     logger.info("disk-layerwise: streaming QuaRot rotation enabled (rotate-on-hydrate).")
 
 
-def _restore_inps(disk_ctx, start_layer, inps, fp_inps, local_js) -> None:
-    """Overwrite this rank's activation shard from the saved resume checkpoint.
+# Bump when the checkpoint run identity gains or changes fields.
+_RUN_IDENTITY_VERSION = 1
+
+
+def _config_fingerprint(config) -> str:
+    if dataclasses.is_dataclass(config):
+        payload = dataclasses.asdict(config)
+    else:
+        payload = dict(vars(config))
+    blob = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _checkpoint_run_identity(model, config, batches, seqlen, world_size) -> dict:
+    """What a resume checkpoint depends on besides its layer index.
+
+    Resuming from layers / activations produced with other calibration
+    tokens, model source, quantization / rotation settings, ``seqlen`` or
+    world size would silently continue a different computation, so the
+    identity is stored in the generation manifest and every activation
+    checkpoint and compared on resume. ``batches`` is ``None`` for runs that
+    consume no calibration data.
+    """
+    tokens = hashlib.sha256()
+    for batch in batches or ():
+        tokens.update(batch.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes())
+    model_config = getattr(model, "config", None)
+    return {
+        "version": _RUN_IDENTITY_VERSION,
+        "model": str(getattr(model_config, "_name_or_path", "") or ""),
+        "revision": str(getattr(model_config, "_commit_hash", "") or ""),
+        "config": _config_fingerprint(config),
+        "seqlen": int(seqlen),
+        "world_size": int(world_size),
+        "nsamples": int(sum(batch.shape[0] for batch in batches or ())),
+        "calibration_tokens": tokens.hexdigest(),
+    }
+
+
+def _describe_ids(ids: Sequence[int]) -> str:
+    ids = list(ids)
+    if not ids:
+        return "[]"
+    if ids == list(range(ids[0], ids[0] + len(ids))):
+        return f"[{ids[0]}..{ids[-1]}] ({len(ids)} samples)"
+    return f"{ids[:4]}... ({len(ids)} samples)"
+
+
+def _activation_checkpoint_problems(
+    checkpoint, boundary, rank, inps, fp_inps, sample_ids, run_identity=None
+) -> list[Problem]:
+    """Why ``checkpoint`` cannot seed block ``boundary + 1`` on this rank.
+
+    Checks the boundary, rank, exact sample ids, every tensor this run needs
+    (quantized activations always; FP activations whenever this run keeps an
+    FP bank) with matching shapes, and the run identity. Different sample
+    ids or run identity mean an incompatible run (fatal); the rest marks the
+    checkpoint incomplete, so resume may fall back to an older boundary.
+    """
+    problems = []
+    saved_layer = checkpoint.get("layer_index", boundary)
+    if saved_layer != boundary:
+        problems.append(Problem(f"it was saved after layer {saved_layer}, expected {boundary}"))
+    saved_rank = checkpoint.get("rank", rank)
+    if saved_rank != rank:
+        problems.append(Problem(f"it belongs to rank {saved_rank}"))
+    saved_ids = list(checkpoint.get("indices") or [])
+    if saved_ids != list(sample_ids):
+        problems.append(
+            Problem(
+                f"it covers calibration windows {_describe_ids(saved_ids)} but this run "
+                f"owns {_describe_ids(sample_ids)}",
+                fatal=True,
+            )
+        )
+    for key, bank, label in (("inps", inps, "quantized"), ("fp_inps", fp_inps, "FP")):
+        if bank is None:
+            continue
+        info = checkpoint.tensor_info(key)
+        if info is None:
+            problems.append(Problem(f"the required {label} activations are missing"))
+        elif info[1] is None or not info[1].is_floating_point:
+            problems.append(Problem(f"the {label} activations are not a floating-point tensor"))
+        elif tuple(info[0]) != tuple(bank.shape):
+            problems.append(
+                Problem(
+                    f"the {label} activations are shaped {tuple(info[0])}, "
+                    f"expected {tuple(bank.shape)}"
+                )
+            )
+    changed = identity_changes(checkpoint.get("run_identity"), run_identity)
+    if changed:
+        problems.append(Problem(f"it was produced by a different run (changed: {changed})", fatal=True))
+    return problems
+
+
+def _restore_inps(
+    disk_ctx, start_layer, inps, fp_inps, sample_ids, run_identity=None
+) -> None:
+    """Overwrite this rank's activation banks from the agreed resume checkpoint.
 
     The block-0 capture already populated ``inps`` for kwargs; here we replace
-    this rank's samples with the activations that fed block ``start_layer`` on
-    the interrupted run so quantization continues bit-for-bit from there.
+    the banks with the activations that fed block ``start_layer`` on the
+    interrupted run so quantization continues bit-for-bit from there. Bank row
+    ``r`` holds global calibration window ``sample_ids[r]``.
+
+    The checkpoint (normally the one :meth:`plan_resume` validated) is checked
+    again with :func:`_activation_checkpoint_problems` before either bank
+    changes, and copied through a bounded staging buffer. An FP tensor in the
+    checkpoint is ignored when this run has no FP bank. Checkpoints written
+    before run identities existed are accepted with a warning.
     """
-    saved_inps, saved_fp, saved_idx = disk_ctx.load_activations(start_layer - 1)
-    if list(saved_idx) != list(local_js):
-        raise RuntimeError(
-            "disk-layerwise resume: saved activation shard (rank %d) covers %d "
-            "samples but this run expects %d; resume requires the same "
-            "world size and calibration set."
-            % (disk_ctx.rank, len(saved_idx), len(local_js))
+    boundary = start_layer - 1
+    checkpoint = getattr(disk_ctx, "resume_checkpoint", None)
+    if checkpoint is None or checkpoint.get("layer_index", boundary) != boundary:
+        checkpoint = disk_ctx.load_activation_checkpoint(boundary)
+    if isinstance(checkpoint, dict):
+        checkpoint = ActivationCheckpoint.from_payload(checkpoint, disk_ctx.activation_path(boundary))
+    where = f"{checkpoint.path or disk_ctx.activation_path(boundary)} (rank {disk_ctx.rank})"
+    problems = _activation_checkpoint_problems(
+        checkpoint, boundary, disk_ctx.rank, inps, fp_inps, sample_ids, run_identity
+    )
+    if run_identity is not None and checkpoint.get("run_identity") is None:
+        logger.warning(
+            "disk-layerwise resume: %s predates run identities; resuming "
+            "without checking calibration tokens / settings.",
+            where,
         )
-    if saved_inps is not None:
-        inps[local_js] = saved_inps.to(inps.dtype).to(inps.device)
-    if fp_inps is not None and saved_fp is not None:
-        fp_inps[local_js] = saved_fp.to(fp_inps.dtype).to(fp_inps.device)
+    if problems:
+        raise RuntimeError(
+            "disk-layerwise resume: activation checkpoint %s cannot seed block %d: "
+            "%s. Resume requires the same world size, calibration set and "
+            "settings; remove the activation / layer checkpoints to restart."
+            % (where, start_layer, "; ".join(p.message for p in problems))
+        )
+    chunk_bytes = getattr(disk_ctx, "stage_bytes", 64 * 2**20)
+    checkpoint.copy_into_("inps", inps, chunk_bytes=chunk_bytes)
+    if fp_inps is not None:
+        checkpoint.copy_into_("fp_inps", fp_inps, chunk_bytes=chunk_bytes)
+
+
+@contextmanager
+def _removing_hooks(handles: list):
+    """Remove every hook handle in ``handles`` (appended while active) on exit."""
+    try:
+        yield handles
+    finally:
+        for handle in handles:
+            handle.remove()
+        handles.clear()
+
+
+@contextmanager
+def _calibration_session(model):
+    """Own the temporary state of one calibration run.
+
+    Disables ``config.use_cache`` for the block forwards and yields the run's
+    progress bar; on every exit (including exceptions) the progress bar is
+    stopped and ``use_cache`` restored. Weights are not rolled back: a failure
+    mid-layer can leave that block partly quantized, so a retry must start
+    from a reloaded model or a committed disk-layerwise boundary.
+    """
+    config = getattr(model, "config", None)
+    saved = getattr(config, "use_cache", None)
+    progress = get_progress_bar()
+    try:
+        if saved is not None:
+            config.use_cache = False
+        yield progress
+    finally:
+        progress.stop()
+        if saved is not None:
+            config.use_cache = saved
+
+
+# -- Run lifecycle shared by the drivers ---------------------------------------
+#
+# A run is: open the session (placement, rotation, device policy), capture
+# block-0 calibration inputs, resume from a committed boundary, then for each
+# block: open it, quantize it, persist it. Each stage owns the references it
+# creates; a block's wrappers, caches and solve jobs end with its stage.
+
+
+@dataclasses.dataclass
+class _Session:
+    """State shared by every block of one calibration run."""
+
+    model: nn.Module
+    config: object
+    analyzer: ModelAnalyzer
+    layers: nn.ModuleList
+    plan: _Placement
+    dpc: dp.DPContext
+    ep_solve: bool
+    disk_ctx: object
+    quantizers: QuantizerStore
+    # Calibration state; ``None`` when the algorithm runs no block forwards.
+    inps: torch.Tensor | None = None
+    fp_inps: torch.Tensor | None = None
+    ctx: _BlockContext | None = None
+    #: Global calibration window ids held by this rank's banks (row r -> local_js[r]).
+    local_js: list | None = None
+    #: Bank rows iterated by block forwards.
+    local_rows: list | None = None
+    start_layer: int = 0
+
+    @property
+    def n_layers(self) -> int:
+        return len(self.layers)
+
+
+@dataclasses.dataclass
+class _Block:
+    """One decoder block while it is quantized (dropped after :func:`_persist_block`)."""
+
+    index: int
+    dev: torch.device
+    layer: nn.Module
+    linears: dict
+    sequential: list
+    #: ``sequential`` without skipped / missing linears (what the GPTQ wrappers consume).
+    groups: list
+    #: Quantizer keys recorded for this block.
+    qkeys: list = dataclasses.field(default_factory=list)
+    fp_cache: FPInputsCache | None = None
+
+
+def _quantizer_key(layer_idx: int, name: str) -> str:
+    return f"model.layers.{layer_idx}.{name}"
+
+
+def _open_session(
+    model,
+    config,
+    batches,
+    *,
+    device,
+    device_map,
+    disk_ctx,
+    acts_device,
+    hessian_device,
+    expert_parallel_solve,
+    solve_intra_parallel,
+    log_details: str = "",
+    log_args: tuple = (),
+) -> _Session:
+    """Placement, device policy and rotation (before any block forward)."""
+    _assert_disk_ctx_supported(config, disk_ctx)
+    configure_hessian_device(hessian_device)
+    analyzer = ModelAnalyzer(model)
+    layers = analyzer.get_layers()
+    plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
+    dpc = dp.DPContext.current()
+    ep_solve = dp.expert_parallel_enabled(expert_parallel_solve, dpc.world_size)
+    if dp.is_main():
+        logger.info(
+            "Placement: mode=%s acts_device=%s hessian_device=%s "
+            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s" + log_details,
+            plan.mode,
+            plan.inps_device,
+            hessian_device,
+            expert_parallel_solve,
+            ep_solve,
+            solve_intra_parallel,
+            *log_args,
+        )
+    if disk_ctx is None:
+        _maybe_rotate(model, config, plan.primary, device_map=device_map, calib_batches=batches)
+    else:
+        _setup_streaming_rotation(model, config, plan.primary, disk_ctx)
+    analyzer = ModelAnalyzer(model)
+    _warn_fused_experts(analyzer)
+    layers = analyzer.get_layers()
+    if disk_ctx is None:
+        _apply_placement(analyzer, plan, layers)
+    return _Session(
+        model=model,
+        config=config,
+        analyzer=analyzer,
+        layers=layers,
+        plan=plan,
+        dpc=dpc,
+        ep_solve=ep_solve,
+        disk_ctx=disk_ctx,
+        quantizers=QuantizerStore(),
+    )
+
+
+def _capture_calibration(session: _Session, batches, seqlen, *, keep_fp: bool) -> None:
+    """Shard the calibration windows and capture this rank's block-0 inputs.
+
+    Data-parallel: each rank owns a contiguous shard of the samples and
+    accumulates partial statistics on it; the per-rank Hessians are merged
+    before every solve, so weights match a single-GPU run and stay in sync.
+    The activation banks hold only this shard (single-GPU: the full range).
+    """
+    dpc = session.dpc
+    nsamples = sum(batch.shape[0] for batch in batches)
+    session.local_js = dpc.shard(nsamples)
+    session.local_rows = list(range(len(session.local_js)))
+    if dpc.enabled:
+        logger.info(
+            "DP rank %d/%d handling %d/%d calibration samples.",
+            dpc.rank, dpc.world_size, len(session.local_js), nsamples,
+        )
+    dev = session.plan.primary
+    if session.disk_ctx is not None:
+        session.disk_ctx.load_block(session.layers, 0, dev)
+    inps, extra_args, kwargs = _capture_block_inputs(
+        session.model,
+        session.analyzer,
+        batches,
+        seqlen,
+        dev,
+        inps_device=session.plan.inps_device,
+        sample_ids=session.local_js,
+    )
+    session.ctx = _build_block_context(session.model, session.analyzer, batches, dev, extra_args, kwargs)
+    session.inps = inps
+    session.fp_inps = inps.clone() if keep_fp else None
+
+
+def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bool) -> None:
+    """Agree on a committed disk-layerwise boundary and restore the banks from it."""
+    disk_ctx = session.disk_ctx
+    if disk_ctx is None:
+        return
+    disk_ctx.run_identity = _checkpoint_run_identity(
+        session.model,
+        session.config,
+        batches if needs_activations else None,
+        seqlen,
+        session.dpc.world_size,
+    )
+    validate = None
+    if needs_activations:
+
+        def validate(boundary, checkpoint):
+            return _activation_checkpoint_problems(
+                checkpoint,
+                boundary,
+                disk_ctx.rank,
+                session.inps,
+                session.fp_inps,
+                session.local_js,
+                disk_ctx.run_identity,
+            )
+
+    start = disk_ctx.plan_resume(session.n_layers, needs_activations=needs_activations, validate=validate)
+    session.start_layer = start
+    if start == 0:
+        return
+    if needs_activations and start < session.n_layers:
+        _restore_inps(
+            disk_ctx, start, session.inps, session.fp_inps, session.local_js, disk_ctx.run_identity
+        )
+    disk_ctx.release_hydrated_below(session.layers, start)
+    cleanup_memory()
+    if disk_ctx.save_dir is not None:
+        # Committed blocks are not re-solved; serve their quantizers from disk.
+        for i in range(start):
+            path = disk_ctx.layer_path(i)
+            if path.is_file():
+                session.quantizers.adopt_layer_file(path)
+
+
+def _open_block(session: _Session, i: int) -> _Block:
+    """Hydrate / move block ``i`` to its compute device and list its linears."""
+    dev = session.plan.compute[i]
+    if session.disk_ctx is not None:
+        layer = session.disk_ctx.load_block(session.layers, i, dev)
+    else:
+        layer = session.layers[i].to(dev)
+    linears = session.analyzer.find_block_linears(layer)
+    sequential = session.analyzer.get_sequential_groups(layer)
+    groups = []
+    for names in sequential:
+        names = [n for n in names if not _skip(n, session.config) and linears.get(n) is not None]
+        if names:
+            groups.append(names)
+    return _Block(i, dev, layer, linears, sequential, groups)
+
+
+def _persist_block(session: _Session, block: _Block) -> None:
+    """Store the quantized block and release what it owned.
+
+    Disk-layerwise: save the layer checkpoint, commit the resume boundary and
+    serve the block's quantizers from its file afterwards. In memory: return
+    the block to its home device. Either way the block's quantizers are moved
+    off the compute device.
+    """
+    i = block.index
+    if block.fp_cache is not None:
+        block.fp_cache.clear_cache()
+        block.fp_cache = None
+    disk_ctx = session.disk_ctx
+    if disk_ctx is not None:
+        disk_ctx.finalize_block(session.layers, i, block.layer, session.quantizers)
+        disk_ctx.checkpoint_boundary(
+            i,
+            session.inps,
+            session.fp_inps,
+            session.local_js,
+            final=i + 1 == session.n_layers,
+        )
+    else:
+        session.layers[i] = block.layer.to(session.plan.home[i])
+    block.layer = None
+    for key in block.qkeys:
+        quantizer = session.quantizers[key]
+        if hasattr(quantizer, "cpu"):
+            session.quantizers[key] = quantizer.cpu()
+    if disk_ctx is not None and disk_ctx.save_dir is not None:
+        session.quantizers.persist(block.qkeys, disk_ctx.layer_path(i))
+
+
+# -- GPTQ family ---------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _GPTQPolicy:
+    """Algorithm switches of one GPTQ-family run."""
+
+    use_requant: bool
+    #: GPTAQ: the Phase-1 solve consumes the dXXT cross term.
+    use_phase1_dxxt: bool
+    #: Collect dXXT (GPTAQ Phase-1 and / or ReQuant Phase-2); needs an FP bank.
+    collect_dxxt: bool
+    #: Raw ``solve_intra_parallel`` preference of the Phase-1 / Phase-2 solves.
+    workers: object
+
+
+def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, names, *, routed_expert: bool):
+    """Statistics / solve wrappers of one sequential group.
+
+    Returns ``(wrappers, shared, collect_dxxt)``; ``shared`` groups (GPTAQ,
+    GPTQ+ReQuant) collect statistics once, on the first linear, from the
+    group's FP inputs when dXXT is collected. Routed experts are H-only.
+    """
+    collect_dxxt = policy.collect_dxxt and not routed_expert
+    phase1_dxxt = policy.use_phase1_dxxt and not routed_expert
+    wrappers = {}
+    for name in names:
+        mod = block.linears[name]
+        if policy.use_requant:
+            wrappers[name] = GPTQReQuant(mod, use_dxxt=collect_dxxt, use_phase1_dxxt=phase1_dxxt)
+        elif phase1_dxxt:
+            wrappers[name] = GPTAQ(mod)
+        else:
+            wrappers[name] = GPTQ(mod)
+        wrappers[name].quantizer = _make_quantizer(session.config)
+    first = names[0]
+    shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant))
+    if collect_dxxt and block.fp_cache is not None:
+        wrappers[first].fp_inp = block.fp_cache.fp_cache[first]
+    return wrappers, shared, collect_dxxt
+
+
+def _attach_statistics_hooks(linears, names, wrappers, shared) -> list:
+    def _hook(name):
+        def tmp(_m, inp, out):
+            wrappers[name].add_batch(inp[0].data, out.data)
+
+        return tmp
+
+    if shared:
+        return [linears[names[0]].register_forward_hook(_hook(names[0]))]
+    return [linears[name].register_forward_hook(_hook(name)) for name in names]
+
+
+def _share_first_statistics(names, wrappers) -> None:
+    """Point the other members of a shared group at the first linear's statistics."""
+    first = names[0]
+    for name in names[1:]:
+        wrappers[name].H = wrappers[first].H
+        if hasattr(wrappers[name], "dXXT"):
+            wrappers[name].dXXT = getattr(wrappers[first], "dXXT", None)
+
+
+def _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, dev) -> None:
+    first = names[0]
+    if shared:
+        dpc.merge_hessian_(
+            wrappers[first].H,
+            getattr(wrappers[first], "dXXT", None) if collect_dxxt else None,
+            wrappers[first].nsamples,
+            device=dev,
+        )
+        _share_first_statistics(names, wrappers)
+    else:
+        for name in names:
+            dpc.merge_hessian_(wrappers[name].H, None, wrappers[name].nsamples, device=dev)
+
+
+def _merge_stage_hessians(dpc, group_states, dev) -> None:
+    """One packed all-reduce per Hessian shape for a whole expert stage."""
+    merge_entries = []
+    for names, wrappers, shared, collect_dxxt in group_states:
+        if shared:
+            first = names[0]
+            dXXT = getattr(wrappers[first], "dXXT", None) if collect_dxxt else None
+            merge_entries.append((wrappers[first].H, dXXT, float(wrappers[first].nsamples)))
+        else:
+            for name in names:
+                merge_entries.append((wrappers[name].H, None, float(wrappers[name].nsamples)))
+    # Flush cached blocks first: after layer N-1 the allocator is often
+    # fragmented, and a full expert stack (256×2048²×4B) needs a large
+    # contiguous slab even though chunked merge caps the temp peak.
+    if len(merge_entries) > 1:
+        cleanup_memory(collect=False, empty_cache=True)
+    dpc.merge_hessians_batched_(merge_entries, device=dev)
+    for names, wrappers, shared, _ in group_states:
+        if shared:
+            _share_first_statistics(names, wrappers)
+
+
+def _drop_solve_buffers(wrappers) -> None:
+    """Release statistics on a rank that will not solve these wrappers."""
+    for wrapper in wrappers.values():
+        if isinstance(wrapper, GPTQReQuant):
+            wrapper.drop_solve_buffers()
+        else:
+            wrapper.H = None
+            if hasattr(wrapper, "dXXT"):
+                wrapper.dXXT = None
+
+
+def _sync_phase1(session: _Session, policy: _GPTQPolicy, block: _Block, names, owners, qkeys) -> None:
+    """EP: broadcast each owner's quantizer (and weight unless ReQuant overwrites it)."""
+    if session.ep_solve and names:
+        session.dpc.sync_solved_state_(
+            block.linears,
+            names,
+            owners,
+            quantizers=session.quantizers,
+            qkeys_by_name=qkeys,
+            include_weight=not policy.use_requant,
+            include_quantizer=True,
+            device=block.dev,
+            label=f"layer{block.index}.gptq-p1",
+        )
+
+
+def _sync_phase2(session: _Session, policy: _GPTQPolicy, block: _Block, names, owners) -> None:
+    """EP: broadcast the ReQuant-refined weights."""
+    if policy.use_requant and session.ep_solve and names:
+        session.dpc.sync_solved_state_(
+            block.linears,
+            names,
+            owners,
+            include_weight=True,
+            include_quantizer=False,
+            device=block.dev,
+            label=f"layer{block.index}.gptq-p2",
+        )
+
+
+def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, names) -> None:
+    """Collect, merge, solve and synchronize one sequential group."""
+    dpc, config = session.dpc, session.config
+    wrappers, shared, collect_dxxt = _make_group_wrappers(
+        session, policy, block, names, routed_expert=_is_routed_expert_group(names)
+    )
+    with _removing_hooks(_attach_statistics_hooks(block.linears, names, wrappers, shared)):
+        _forward_calibration_batches(
+            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev
+        )
+    _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, block.dev)
+
+    owner = _solve_group_owner(names, dpc)
+    owners = {name: owner for name in names}
+    qkeys = {name: _quantizer_key(block.index, name) for name in names}
+    owned = (not session.ep_solve) or owner == dpc.rank
+    for name in names:
+        if owned:
+            _fasterquant(wrappers[name], config, defer_requant=policy.use_requant, linear_name=name)
+        else:
+            _drop_solve_buffers({name: wrappers[name]})
+        session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
+    block.qkeys.extend(qkeys.values())
+
+    # With ReQuant, skip Phase-1 weight traffic (Phase-2 overwrites); still
+    # sync the quantizer. Without ReQuant, sync both once.
+    _sync_phase1(session, policy, block, names, owners, qkeys)
+    if policy.use_requant and owned:
+        jobs = _collect_pending_requant_jobs([(names, wrappers)])
+        if jobs:
+            _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
+    _sync_phase2(session, policy, block, names, owners)
+    _free_group_wrappers(wrappers, empty_cache=False)
+
+
+def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, groups) -> None:
+    """One forward collects H for every routed expert group of a dependency stage.
+
+    Owned groups then run Phase-1 (intra-rank parallel) and the deferred
+    Phase-2 before the next stage's forward.
+    """
+    dpc, config = session.dpc, session.config
+    group_states = []
+    with _removing_hooks([]) as handles:
+        for names in groups:
+            wrappers, shared, collect_dxxt = _make_group_wrappers(
+                session, policy, block, names, routed_expert=True
+            )
+            handles.extend(_attach_statistics_hooks(block.linears, names, wrappers, shared))
+            group_states.append((names, wrappers, shared, collect_dxxt))
+        _forward_calibration_batches(
+            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev
+        )
+    _merge_stage_hessians(dpc, group_states, block.dev)
+
+    owned_groups = []
+    sync_names = []
+    owners = {}
+    qkeys = {}
+    for names, wrappers, _, _ in group_states:
+        owner = _solve_group_owner(names, dpc)
+        for name in names:
+            sync_names.append(name)
+            owners[name] = owner
+            qkeys[name] = _quantizer_key(block.index, name)
+        if not session.ep_solve or owner == dpc.rank:
+            owned_groups.append((names, wrappers))
+        else:
+            _drop_solve_buffers(wrappers)
+
+    _run_owned_fasterquant_parallel(
+        owned_groups,
+        config=config,
+        workers=policy.workers,
+        device=block.dev,
+        defer_requant=policy.use_requant,
+    )
+    for names, wrappers, _, _ in group_states:
+        for name in names:
+            owned = (not session.ep_solve) or owners[name] == dpc.rank
+            session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
+    block.qkeys.extend(qkeys[name] for name in sync_names)
+
+    _sync_phase1(session, policy, block, sync_names, owners, qkeys)
+    if policy.use_requant:
+        jobs = _collect_pending_requant_jobs(owned_groups)
+        if jobs:
+            logger.debug(
+                "gptq Phase-2 shape-batched ReQuant: %d jobs on rank %d (workers=%s)",
+                len(jobs),
+                dpc.rank,
+                policy.workers,
+            )
+            _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
+        _sync_phase2(session, policy, block, sync_names, owners)
+    for _, wrappers, _, _ in group_states:
+        _free_group_wrappers(wrappers, empty_cache=False)
+
+
+def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
+    """Quantize every group of ``block``, then advance the quantized activations."""
+    if policy.collect_dxxt:
+        # Cache names come from the filtered groups the wrappers consume.
+        block.fp_cache = _capture_fp_block_inputs(
+            block.layer,
+            block.linears,
+            block.groups,
+            session.fp_inps,
+            session.local_rows,
+            session.ctx,
+            block.index,
+            block.dev,
+            session.plan.inps_device,
+        )
+    for kind, groups in _partition_sequential_groups(block.groups):
+        if kind == "serial":
+            _solve_serial_group(session, policy, block, groups[0])
+        else:
+            _solve_expert_stage(session, policy, block, groups)
+    _forward_calibration_batches(
+        block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
+    )
 
 
 @torch.no_grad()
@@ -930,439 +1509,114 @@ def run_gptq_family(
     ``expert_parallel_solve`` assigns each sequential group to one rank under
     torchrun and synchronizes its weights/quantizer state before the next group.
 
-    ``solve_intra_parallel`` runs owned expert-group solves concurrently on this
-    rank (threads + CUDA streams). Non-expert sequential groups stay serial.
+    ``solve_intra_parallel`` is the width of owned expert-group solves on this
+    rank: shape-batched Phase-1 / Phase-2 for GPTQ+ReQuant wrappers, a thread +
+    CUDA-stream fallback otherwise (act-order, GPTAQ ``P``). Non-expert
+    sequential groups stay serial.
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
     the source checkpoint right before quantization, saved to an incremental
-    per-layer checkpoint right after, and released again.
+    per-layer checkpoint right after, and released again. Every committed
+    boundary is a resume point, and the returned mapping then serves committed
+    blocks' quantizers from their layer files (see
+    :class:`~auto_quant.calibration.quantizer_store.QuantizerStore`).
+
+    Temporary run state (``use_cache``, hooks, capture wrappers, progress) is
+    restored when the run fails; see :func:`_calibration_session` for what a
+    retry has to reload.
     """
-    _assert_disk_ctx_supported(config, disk_ctx)
-    configure_hessian_device(hessian_device)
-    analyzer = ModelAnalyzer(model)
-    layers = analyzer.get_layers()
-    plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
-    dev = plan.primary
-    dpc = dp.DPContext.current()
-    ep_solve = dp.expert_parallel_enabled(
-        expert_parallel_solve,
-        dpc.world_size,
-    )
+    with _calibration_session(model) as progress:
+        return _run_gptq_family(
+            model,
+            config,
+            batches,
+            progress,
+            device=device,
+            seqlen=seqlen,
+            device_map=device_map,
+            disk_ctx=disk_ctx,
+            acts_device=acts_device,
+            hessian_device=hessian_device,
+            expert_parallel_solve=expert_parallel_solve,
+            solve_intra_parallel=solve_intra_parallel,
+        )
+
+
+def _run_gptq_family(
+    model,
+    config,
+    batches,
+    progress,
+    *,
+    device,
+    seqlen,
+    device_map,
+    disk_ctx,
+    acts_device,
+    hessian_device,
+    expert_parallel_solve,
+    solve_intra_parallel,
+):
     # Phase-1: owned expert groups are independent and run between Hessian merge
     # and weight sync (no NCCL inside the solve), so intra-rank streams are safe
     # under EP. Forcing serial left each 4090 solving ~32 experts one-by-one and
     # sat at ~15% util. Phase-2 stays shape-batched (bit-exact, no ThreadPool).
-    gptq_intra_workers = solve_intra_parallel
-    gptq_requant_workers = solve_intra_parallel
     # Shape-batched Phase-1/2: auto = all same-shaped owned linears on this rank.
-    phase1_auto = dp.resolve_solve_intra_parallel(
-        gptq_intra_workers, 64, cap=None
+    phase1_auto = dp.resolve_solve_intra_parallel(solve_intra_parallel, 64, cap=None)
+    phase2_auto = dp.resolve_solve_intra_parallel(solve_intra_parallel, 64, cap=None)
+    session = _open_session(
+        model,
+        config,
+        batches,
+        device=device,
+        device_map=device_map,
+        disk_ctx=disk_ctx,
+        acts_device=acts_device,
+        hessian_device=hessian_device,
+        expert_parallel_solve=expert_parallel_solve,
+        solve_intra_parallel=solve_intra_parallel,
+        log_details=" (gptq_phase1_shape_batch_auto=%s gptq_phase2_shape_batch_auto=%s)",
+        log_args=(phase1_auto, phase2_auto),
     )
-    phase2_auto = dp.resolve_solve_intra_parallel(
-        gptq_requant_workers, 64, cap=None
-    )
-    if dp.is_main():
-        logger.info(
-            "Placement: mode=%s acts_device=%s hessian_device=%s "
-            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s "
-            "(gptq_phase1_shape_batch_auto=%s gptq_phase2_shape_batch_auto=%s)",
-            plan.mode,
-            plan.inps_device,
-            hessian_device,
-            expert_parallel_solve,
-            ep_solve,
-            solve_intra_parallel,
-            phase1_auto,
-            phase2_auto,
-        )
-    if disk_ctx is None:
-        _maybe_rotate(
-            model, config, dev, device_map=device_map, calib_batches=batches
-        )
-    else:
-        _setup_streaming_rotation(model, config, dev, disk_ctx)
-    analyzer = ModelAnalyzer(model)
-    _warn_fused_experts(analyzer)
-    layers = analyzer.get_layers()
-    if disk_ctx is None:
-        _apply_placement(analyzer, plan, layers)
-
     use_requant = bool(getattr(config, "use_requant", False))
     use_phase1_dxxt = config.algorithm == "gptaq"
-    collect_dxxt = use_phase1_dxxt or use_requant
-    needs_fp = collect_dxxt
-
-    use_cache = getattr(model.config, "use_cache", None)
-    model.config.use_cache = False
-
-    if disk_ctx is not None:
-        disk_ctx.load_block(layers, 0, dev)
-    inps, extra_args, kwargs = _capture_block_inputs(
-        model, analyzer, batches, seqlen, dev, inps_device=plan.inps_device
+    policy = _GPTQPolicy(
+        use_requant=use_requant,
+        use_phase1_dxxt=use_phase1_dxxt,
+        collect_dxxt=use_phase1_dxxt or use_requant,
+        workers=solve_intra_parallel,
     )
-    ctx = _build_block_context(
-        model,
-        analyzer,
-        batches,
-        dev,
-        extra_args,
-        kwargs,
-        disk_ctx,
-    )
-    nsamples = inps.shape[0]
-    # Data-parallel sample shard for this rank (full range single-GPU). Each rank
-    # accumulates a partial Hessian on its shard; the per-rank Hessians are merged
-    # before the solve so weights match a single-GPU run and stay in sync.
-    local_js = dpc.shard(nsamples)
-    if dpc.enabled:
-        logger.info(
-            "DP rank %d/%d handling %d/%d calibration samples.",
-            dpc.rank, dpc.world_size, len(local_js), nsamples,
-        )
-    fp_inps = inps.clone() if needs_fp else None
+    _capture_calibration(session, batches, seqlen, keep_fp=policy.collect_dxxt)
+    _resume_session(session, batches, seqlen, needs_activations=True)
 
-    n_layers = len(layers)
-    start_layer = 0
-    if disk_ctx is not None:
-        start_layer = disk_ctx.plan_resume(n_layers, needs_activations=True)
-        if start_layer > 0:
-            _restore_inps(disk_ctx, start_layer, inps, fp_inps, local_js)
-            disk_ctx.release_hydrated_below(layers, start_layer)
-            cleanup_memory()
-
-    quantizers = {}
-    progress = get_progress_bar()
+    n_layers = session.n_layers
     progress.start()
-    _task = progress.add_task(
+    task = progress.add_task(
         "Quantizing · %s%s" % (config.algorithm, "+ReQuant" if use_requant else ""),
-        total=n_layers - start_layer,
+        total=n_layers - session.start_layer,
     )
-    for i in range(start_layer, n_layers):
-        _t0 = time.time()
-        dev = plan.compute[i]
-        if disk_ctx is not None:
-            layer = disk_ctx.load_block(layers, i, dev)
-        else:
-            layer = layers[i].to(dev)
-        full = analyzer.find_block_linears(layer)
-        sequential = analyzer.get_sequential_groups(layer)
-        block_kwargs = ctx.kwargs(i)
-
-        fp_cache = None
-        if needs_fp:
-            fp_cache = _capture_fp_block_inputs(
-                layer,
-                full,
-                sequential,
-                fp_inps,
-                local_js,
-                ctx,
-                i,
-                dev,
-                plan.inps_device,
-            )
-
-        filtered_sequential = []
-        for names in sequential:
-            names = [n for n in names if not _skip(n, config) and full.get(n) is not None]
-            if names:
-                filtered_sequential.append(names)
-
-        def _make_group_wrappers(names, *, routed_expert: bool):
-            name_collect_dxxt = collect_dxxt and not routed_expert
-            name_phase1_dxxt = use_phase1_dxxt and not routed_expert
-            wrappers = {}
-            for name in names:
-                mod = full[name]
-                if use_requant:
-                    wrappers[name] = GPTQReQuant(
-                        mod, use_dxxt=name_collect_dxxt, use_phase1_dxxt=name_phase1_dxxt
-                    )
-                elif name_phase1_dxxt:
-                    wrappers[name] = GPTAQ(mod)
-                else:
-                    wrappers[name] = GPTQ(mod)
-                wrappers[name].quantizer = _make_quantizer(config)
-            first = names[0]
-            shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant))
-            if name_collect_dxxt and fp_cache is not None:
-                wrappers[first].fp_inp = fp_cache.fp_cache[first]
-            return wrappers, shared, name_collect_dxxt
-
-        def _attach_hooks(names, wrappers, shared):
-            def _hook(name):
-                def tmp(_m, inp, out):
-                    wrappers[name].add_batch(inp[0].data, out.data)
-
-                return tmp
-
-            handles = []
-            if shared:
-                handles.append(full[names[0]].register_forward_hook(_hook(names[0])))
-            else:
-                for name in names:
-                    handles.append(full[name].register_forward_hook(_hook(name)))
-            return handles
-
-        def _merge_group_hessians(names, wrappers, shared, name_collect_dxxt):
-            first = names[0]
-            if shared:
-                dpc.merge_hessian_(
-                    wrappers[first].H,
-                    getattr(wrappers[first], "dXXT", None) if name_collect_dxxt else None,
-                    wrappers[first].nsamples,
-                    device=dev,
-                )
-                for name in names:
-                    if name == first:
-                        continue
-                    wrappers[name].H = wrappers[first].H
-                    if hasattr(wrappers[name], "dXXT"):
-                        wrappers[name].dXXT = getattr(wrappers[first], "dXXT", None)
-            else:
-                for name in names:
-                    dpc.merge_hessian_(
-                        wrappers[name].H, None, wrappers[name].nsamples, device=dev
-                    )
-
-        for kind, groups in _partition_sequential_groups(filtered_sequential):
-            if kind == "serial":
-                names = groups[0]
-                routed_expert = _is_routed_expert_group(names)
-                wrappers, shared, name_collect_dxxt = _make_group_wrappers(
-                    names, routed_expert=routed_expert
-                )
-                handles = _attach_hooks(names, wrappers, shared)
-                _forward_calibration_batches(layer, inps, local_js, ctx, i, dev)
-                for h in handles:
-                    h.remove()
-                _merge_group_hessians(names, wrappers, shared, name_collect_dxxt)
-
-                group_owner = _solve_group_owner(names, dpc)
-                group_owners = {name: group_owner for name in names}
-                group_qkeys = {}
-                owned = (not ep_solve) or group_owner == dpc.rank
-                for name in names:
-                    q_key = f"model.layers.{i}.{name}"
-                    group_qkeys[name] = q_key
-                    quantizers[q_key] = wrappers[name].quantizer
-                    if owned:
-                        _fasterquant(
-                            wrappers[name],
-                            config,
-                            defer_requant=use_requant,
-                            linear_name=name,
-                        )
-                    else:
-                        if isinstance(wrappers[name], GPTQReQuant):
-                            wrappers[name].drop_solve_buffers()
-                        else:
-                            wrappers[name].H = None
-                            if hasattr(wrappers[name], "dXXT"):
-                                wrappers[name].dXXT = None
-
-                if ep_solve:
-                    # With ReQuant, skip Phase-1 weight traffic (Phase-2 overwrites);
-                    # still sync quantizer. Without ReQuant, sync both once.
-                    dpc.sync_solved_state_(
-                        full,
-                        names,
-                        group_owners,
-                        quantizers=quantizers,
-                        qkeys_by_name=group_qkeys,
-                        include_weight=not use_requant,
-                        include_quantizer=True,
-                        device=dev,
-                        label=f"layer{i}.gptq-p1",
-                    )
-
-                if use_requant and owned:
-                    jobs = _collect_pending_requant_jobs([(names, wrappers)])
-                    if jobs:
-                        _execute_requant_jobs(
-                            jobs, workers=gptq_requant_workers, device=dev
-                        )
-                if use_requant and ep_solve:
-                    dpc.sync_solved_state_(
-                        full,
-                        names,
-                        group_owners,
-                        include_weight=True,
-                        include_quantizer=False,
-                        device=dev,
-                        label=f"layer{i}.gptq-p2",
-                    )
-
-                _free_group_wrappers(wrappers, empty_cache=False)
-                continue
-
-            # expert_batch: one forward collects H for every routed expert group,
-            # then owned groups run Phase-1 (intra-rank parallel) + deferred Phase-2.
-            group_states = []
-            handles = []
-            for names in groups:
-                wrappers, shared, name_collect_dxxt = _make_group_wrappers(
-                    names, routed_expert=True
-                )
-                handles.extend(_attach_hooks(names, wrappers, shared))
-                group_states.append((names, wrappers, shared, name_collect_dxxt))
-
-            _forward_calibration_batches(layer, inps, local_js, ctx, i, dev)
-            for h in handles:
-                h.remove()
-
-            # One packed all_reduce per Hessian shape instead of per-expert NCCL.
-            # Flush cached blocks first: after layer N-1 the allocator is often
-            # fragmented, and a full expert stack (256×2048²×4B) needs a large
-            # contiguous slab even though chunked merge caps the temp peak.
-            merge_entries = []
-            for names, wrappers, shared, name_collect_dxxt in group_states:
-                if shared:
-                    first = names[0]
-                    dXXT = (
-                        getattr(wrappers[first], "dXXT", None)
-                        if name_collect_dxxt
-                        else None
-                    )
-                    merge_entries.append(
-                        (
-                            wrappers[first].H,
-                            dXXT,
-                            float(wrappers[first].nsamples),
-                        )
-                    )
-                else:
-                    for name in names:
-                        merge_entries.append(
-                            (
-                                wrappers[name].H,
-                                None,
-                                float(wrappers[name].nsamples),
-                            )
-                        )
-            if len(merge_entries) > 1:
-                cleanup_memory(collect=False, empty_cache=True)
-            dpc.merge_hessians_batched_(merge_entries, device=dev)
-            for names, wrappers, shared, name_collect_dxxt in group_states:
-                if not shared:
-                    continue
-                first = names[0]
-                for name in names[1:]:
-                    wrappers[name].H = wrappers[first].H
-                    if hasattr(wrappers[name], "dXXT"):
-                        wrappers[name].dXXT = getattr(
-                            wrappers[first], "dXXT", None
-                        )
-
-            owned_solve_jobs = []
-            sync_names = []
-            sync_owners = {}
-            sync_qkeys = {}
-            for names, wrappers, shared, name_collect_dxxt in group_states:
-                group_owner = _solve_group_owner(names, dpc)
-                for name in names:
-                    q_key = f"model.layers.{i}.{name}"
-                    sync_names.append(name)
-                    sync_owners[name] = group_owner
-                    sync_qkeys[name] = q_key
-                    quantizers[q_key] = wrappers[name].quantizer
-                if not ep_solve or group_owner == dpc.rank:
-                    owned_solve_jobs.append((names, wrappers))
-                else:
-                    for wrapper in wrappers.values():
-                        if isinstance(wrapper, GPTQReQuant):
-                            wrapper.drop_solve_buffers()
-                        else:
-                            wrapper.H = None
-                            if hasattr(wrapper, "dXXT"):
-                                wrapper.dXXT = None
-
-            _run_owned_fasterquant_parallel(
-                owned_solve_jobs,
-                config=config,
-                workers=gptq_intra_workers,
-                device=dev,
-                defer_requant=use_requant,
-            )
-
-            if ep_solve and sync_names:
-                dpc.sync_solved_state_(
-                    full,
-                    sync_names,
-                    sync_owners,
-                    quantizers=quantizers,
-                    qkeys_by_name=sync_qkeys,
-                    include_weight=not use_requant,
-                    include_quantizer=True,
-                    device=dev,
-                    label=f"layer{i}.gptq-p1",
-                )
-
-            if use_requant:
-                jobs = _collect_pending_requant_jobs(owned_solve_jobs)
-                if jobs:
-                    logger.debug(
-                        "gptq Phase-2 shape-batched ReQuant: %d jobs on rank %d "
-                        "(workers=%s)",
-                        len(jobs),
-                        dpc.rank,
-                        gptq_requant_workers,
-                    )
-                    _execute_requant_jobs(
-                        jobs, workers=gptq_requant_workers, device=dev
-                    )
-                if ep_solve and sync_names:
-                    dpc.sync_solved_state_(
-                        full,
-                        sync_names,
-                        sync_owners,
-                        include_weight=True,
-                        include_quantizer=False,
-                        device=dev,
-                        label=f"layer{i}.gptq-p2",
-                    )
-
-            for _, wrappers, _, _ in group_states:
-                _free_group_wrappers(wrappers, empty_cache=False)
-
-        _forward_calibration_batches(
-            layer, inps, local_js, ctx, i, dev, update=True
-        )
-
-        if fp_cache is not None:
-            fp_cache.clear_cache()
-        if disk_ctx is not None:
-            disk_ctx.finalize_block(layers, i, layer, quantizers)
-            disk_ctx.save_activations(i, inps, fp_inps, local_js)
-        else:
-            layers[i] = layer.to(plan.home[i])
-        del layer
-        # Drop finished-layer quantizer tensors off GPU so they do not pile up
-        # across the 40-block pass (RTN path already does this).
-        layer_prefix = f"model.layers.{i}."
-        for q_key, q in list(quantizers.items()):
-            if q_key.startswith(layer_prefix) and hasattr(q, "cpu"):
-                try:
-                    quantizers[q_key] = q.cpu()
-                except Exception:  # noqa: BLE001
-                    pass
+    for i in range(session.start_layer, n_layers):
+        started = time.time()
+        block = _open_block(session, i)
+        _quantize_gptq_block(session, policy, block)
+        _persist_block(session, block)
         # Chunked Hessian merge no longer needs a 4 GiB slab; avoid empty_cache
         # every layer (stalls early EP ranks). Flush every 4 layers / last.
-        if (not ep_solve) or ((i - start_layer + 1) % 4 == 0) or (i + 1 == n_layers):
+        if (not session.ep_solve) or ((i - session.start_layer + 1) % 4 == 0) or (i + 1 == n_layers):
             cleanup_memory(collect=False, empty_cache=True)
-        progress.advance(_task)
-        if dpc.is_main:
+        progress.advance(task)
+        if session.dpc.is_main:
             logger.info(
                 "%s%s: layer %d/%d done on %s (%d groups) in %.1fs",
                 config.algorithm, "+requant" if use_requant else "",
-                i + 1, n_layers, dev, len(sequential), time.time() - _t0,
+                i + 1, n_layers, block.dev, len(block.sequential), time.time() - started,
             )
-    progress.stop()
+        del block
+    return session.quantizers.result()
 
-    if use_cache is not None:
-        model.config.use_cache = use_cache
-    return quantizers
+
+# -- RTN ---------------------------------------------------------------------
 
 
 @torch.no_grad()
@@ -1388,149 +1642,121 @@ def run_rtn(
     ``acts_device`` / ``hessian_device``: ``auto`` | ``cpu`` | ``cuda`` (or ``gpu``).
     ``expert_parallel_solve``: ``false`` | ``true`` | ``auto`` — shard RTN/ReQuant
     solve across torchrun ranks by expert id (scheme A).
-    ``solve_intra_parallel``: within-rank concurrent owned solves (threads +
-    CUDA streams); ``0`` means auto.
+    ``solve_intra_parallel``: width of the within-rank shape-batched ReQuant
+    solves (same-shaped owned linears stacked on a batch dim); ``0`` means
+    auto. ``AUTOQUANT_REQUANT_CHUNK_BYTES`` additionally bounds one batch's
+    estimated peak device bytes.
 
     ``disk_ctx`` (a :class:`~auto_quant.modeling.disk_layerwise.DiskLayerwiseContext`)
     enables disk streaming: blocks start on the ``meta`` device, are hydrated from
     the source checkpoint right before quantization, saved to an incremental
-    per-layer checkpoint right after, and released again.
-    """
-    _assert_disk_ctx_supported(config, disk_ctx)
-    configure_hessian_device(hessian_device)
-    analyzer = ModelAnalyzer(model)
-    layers = analyzer.get_layers()
-    plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
-    dev = plan.primary
-    dpc = dp.DPContext.current()
-    ep_solve = dp.expert_parallel_enabled(expert_parallel_solve, dpc.world_size)
-    if dp.is_main():
-        logger.info(
-            "Placement: mode=%s acts_device=%s hessian_device=%s "
-            "expert_parallel_solve=%s (enabled=%s) solve_intra_parallel=%s",
-            plan.mode,
-            plan.inps_device,
-            hessian_device,
-            expert_parallel_solve,
-            ep_solve,
-            solve_intra_parallel,
-        )
-    if disk_ctx is None:
-        _maybe_rotate(
-            model, config, dev, device_map=device_map, calib_batches=batches
-        )
-    else:
-        _setup_streaming_rotation(model, config, dev, disk_ctx)
-    analyzer = ModelAnalyzer(model)
-    _warn_fused_experts(analyzer)
-    layers = analyzer.get_layers()
-    if disk_ctx is None:
-        _apply_placement(analyzer, plan, layers)
+    per-layer checkpoint right after, and released again (see
+    :func:`run_gptq_family` for resume points and the returned mapping).
 
+    Temporary run state is restored when the run fails (see
+    :func:`_calibration_session`).
+    """
+    with _calibration_session(model) as progress:
+        return _run_rtn(
+            model,
+            config,
+            batches,
+            progress,
+            device=device,
+            seqlen=seqlen,
+            device_map=device_map,
+            disk_ctx=disk_ctx,
+            acts_device=acts_device,
+            hessian_device=hessian_device,
+            expert_parallel_solve=expert_parallel_solve,
+            solve_intra_parallel=solve_intra_parallel,
+        )
+
+
+def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
+    rq = config.requant
+    return SimpleNamespace(
+        requant_sweeps=rq.num_sweeps,
+        requant_candidates=rq.num_candidates,
+        requant_beta=rq.beta,
+        requant_min_gain_eps=rq.min_gain_eps,
+        requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
+        solve_intra_parallel=solve_intra_parallel,
+        percdamp=getattr(config, "damp_percent", 0.01),
+    )
+
+
+def _run_rtn(
+    model,
+    config,
+    batches,
+    progress,
+    *,
+    device,
+    seqlen,
+    device_map,
+    disk_ctx,
+    acts_device,
+    hessian_device,
+    expert_parallel_solve,
+    solve_intra_parallel,
+):
+    session = _open_session(
+        model,
+        config,
+        batches,
+        device=device,
+        device_map=device_map,
+        disk_ctx=disk_ctx,
+        acts_device=acts_device,
+        hessian_device=hessian_device,
+        expert_parallel_solve=expert_parallel_solve,
+        solve_intra_parallel=solve_intra_parallel,
+    )
+    dpc, quantizers = session.dpc, session.quantizers
     use_requant = bool(getattr(config, "use_requant", False)) and getattr(
         config.requant if hasattr(config, "requant") else config, "num_sweeps", 0
     ) > 0
     gs = _group_size(config)
 
-    inps = fp_inps = None
-    ctx = None
-    local_js = None
-    use_cache = getattr(model.config, "use_cache", None)
+    rq_args = None
     if use_requant:
-        # RTN itself needs no calibration, but ReQuant runs block forwards.
+        # RTN itself needs no calibration, but ReQuant runs block forwards;
+        # ``requant_layer`` merges the per-rank Hessians so every rank applies
+        # the same update and keeps its own bank shard in sync.
         if batches is None:
             raise ValueError("RTN+ReQuant requires calibration batches.")
-        model.config.use_cache = False
-        if disk_ctx is not None:
-            disk_ctx.load_block(layers, 0, dev)
-        inps, extra_args, kwargs = _capture_block_inputs(
-            model, analyzer, batches, seqlen, dev, inps_device=plan.inps_device
-        )
-        ctx = _build_block_context(
-            model,
-            analyzer,
-            batches,
-            dev,
-            extra_args,
-            kwargs,
-            disk_ctx,
-        )
-        fp_inps = inps.clone()
-        nsamples = inps.shape[0]
-        # Data-parallel: this rank owns a contiguous shard of the samples. It runs
-        # block forwards only on its shard (fp + quant statistics); ``requant_layer``
-        # merges the per-rank Hessians so every rank applies the same update and
-        # keeps its own inps shard in sync for the next block. Single-GPU -> full range.
-        local_js = dpc.shard(nsamples)
-        if dpc.enabled:
-            logger.info(
-                "DP rank %d/%d handling %d/%d calibration samples.",
-                dpc.rank, dpc.world_size, len(local_js), nsamples,
-            )
-        rq = config.requant
-        rq_args = SimpleNamespace(
-            requant_sweeps=rq.num_sweeps,
-            requant_candidates=rq.num_candidates,
-            requant_beta=rq.beta,
-            requant_min_gain_eps=rq.min_gain_eps,
-            requant_early_stop_consecutive_cols=getattr(
-                rq, "early_stop_consecutive_cols", 0
-            ),
-            solve_intra_parallel=solve_intra_parallel,
-            percdamp=getattr(config, "damp_percent", 0.01),
-        )
+        _capture_calibration(session, batches, seqlen, keep_fp=True)
+        rq_args = _requant_args(config, solve_intra_parallel)
+    _resume_session(session, batches, seqlen, needs_activations=use_requant)
 
-    n_layers = len(layers)
-    start_layer = 0
-    if disk_ctx is not None:
-        start_layer = disk_ctx.plan_resume(n_layers, needs_activations=use_requant)
-        if start_layer > 0:
-            if use_requant:
-                _restore_inps(disk_ctx, start_layer, inps, fp_inps, local_js)
-            disk_ctx.release_hydrated_below(layers, start_layer)
-            cleanup_memory()
-
-    quantizers = {}
-    progress = get_progress_bar()
+    n_layers = session.n_layers
     progress.start()
-    _task = progress.add_task(
-        "Quantizing · RTN%s" % ("+ReQuant" if use_requant else ""), total=n_layers - start_layer
+    task = progress.add_task(
+        "Quantizing · RTN%s" % ("+ReQuant" if use_requant else ""), total=n_layers - session.start_layer
     )
-    for i in range(start_layer, n_layers):
+    for i in range(session.start_layer, n_layers):
         _t0 = time.time()
         t_fp_fwd = t_rtn = t_rtn_sync = t_requant = t_inps_upd = t_save = 0.0
-        dev = plan.compute[i]
-        if disk_ctx is not None:
-            layer = disk_ctx.load_block(layers, i, dev)
-        else:
-            layer = layers[i].to(dev)
-        full = analyzer.find_block_linears(layer)
-        sequential = analyzer.get_sequential_groups(layer)
+        block = _open_block(session, i)
+        layer, full, sequential, dev = block.layer, block.linears, block.sequential, block.dev
 
         fp_cache = None
         fp_weights = None
-        block_kwargs = None
         if use_requant:
-            block_kwargs = ctx.kwargs(i)
             _t = time.time()
             fp_cache = _capture_fp_block_inputs(
                 layer,
                 full,
                 sequential,
-                fp_inps,
-                local_js,
-                ctx,
+                session.fp_inps,
+                session.local_rows,
+                session.ctx,
                 i,
                 dev,
-                plan.inps_device,
+                session.plan.inps_device,
             )
-            fp_weights = _clone_requant_fp_weights(
-                full,
-                i,
-                config,
-                dpc,
-                ep_solve,
-            )
+            fp_weights = _clone_requant_fp_weights(full, i, config, dpc, session.ep_solve)
             t_fp_fwd = time.time() - _t
 
         # Phase-1 RTN: fit scale/zero (optional clip_scale_search grid), then
@@ -1544,25 +1770,24 @@ def run_rtn(
         for name, mod in full.items():
             if _skip(name, config):
                 continue
-            q_key = f"model.layers.{i}.{name}"
-            owner = dpc.owner_for_linear(name) if ep_solve else dpc.rank
+            q_key = _quantizer_key(i, name)
+            owner = dpc.owner_for_linear(name) if session.ep_solve else dpc.rank
             sync_names.append(name)
             qkeys_by_name[name] = q_key
             name_to_owner[name] = owner
             quantizer = _make_quantizer(config, weight_groupsize=gs)
-            if (not ep_solve) or owner == dpc.rank:
+            if (not session.ep_solve) or owner == dpc.rank:
                 weight = mod.weight.data
                 quantizer.find_params(weight)
                 q_weight, _, _ = quantizer.fake_quantize(weight)
                 mod.weight.data = q_weight.to(layer_dtype)
             quantizers[q_key] = quantizer
+        block.qkeys.extend(qkeys_by_name.values())
         t_rtn = time.time() - _t
 
-        if ep_solve and sync_names:
+        if session.ep_solve and sync_names:
             _t = time.time()
-            dpc.sync_module_weights_(
-                full, sync_names, name_to_owner, device=dev
-            )
+            dpc.sync_module_weights_(full, sync_names, name_to_owner, device=dev)
             dpc.sync_quantizer_state_(
                 quantizers,
                 qkeys_by_name,
@@ -1574,26 +1799,27 @@ def run_rtn(
 
         if use_requant:
             _t = time.time()
-            dev_kwargs = _to_dev(block_kwargs, dev)
+            dev_kwargs = _to_dev(session.ctx.kwargs(i), dev)
             requant_layer(
                 layer, full, sequential, i, quantizers, fp_weights,
-                inps, dev_kwargs.get("attention_mask"), dev_kwargs.get("position_ids"),
+                session.inps, dev_kwargs.get("attention_mask"), dev_kwargs.get("position_ids"),
                 dev_kwargs.get("position_embeddings"), rq_args, dev,
-                input_indices=local_js,
+                input_indices=session.local_rows,
                 group=dpc.group,
                 fp_inputs_cache=fp_cache.fp_cache,
-                expert_parallel_solve=ep_solve,
-                forward_batch_size=ctx.batch_size,
-                context_batch_size=ctx.batch_size,
+                expert_parallel_solve=session.ep_solve,
+                forward_batch_size=session.ctx.batch_size,
+                context_batch_size=session.ctx.batch_size,
             )
             fp_cache.clear_cache()
+            del fp_cache, fp_weights
             for name in sync_names:
                 q_key = qkeys_by_name[name]
                 quantizers[q_key] = quantizers[q_key].cpu()
             t_requant = time.time() - _t
             _t = time.time()
             _forward_calibration_batches(
-                layer, inps, local_js, ctx, i, dev, update=True
+                layer, session.inps, session.local_rows, session.ctx, i, dev, update=True
             )
             t_inps_upd = time.time() - _t
         else:
@@ -1602,16 +1828,11 @@ def run_rtn(
                 quantizers[q_key] = quantizers[q_key].cpu()
 
         _t = time.time()
-        if disk_ctx is not None:
-            disk_ctx.finalize_block(layers, i, layer, quantizers)
-            if use_requant:
-                disk_ctx.save_activations(i, inps, fp_inps, local_js)
-        else:
-            layers[i] = layer.to(plan.home[i])
+        del layer, full
+        _persist_block(session, block)
         t_save = time.time() - _t
-        del layer
         cleanup_memory(collect=False, empty_cache=True)
-        progress.advance(_task)
+        progress.advance(task)
         if dpc.is_main:
             logger.info(
                 "RTN%s layer %d/%d done on %s (%d groups) in %.1fs "
@@ -1620,8 +1841,5 @@ def run_rtn(
                 len(sequential), time.time() - _t0,
                 t_fp_fwd, t_rtn, t_rtn_sync, t_requant, t_inps_upd, t_save,
             )
-    progress.stop()
-
-    if use_requant and use_cache is not None:
-        model.config.use_cache = use_cache
-    return quantizers
+        del block
+    return quantizers.result()

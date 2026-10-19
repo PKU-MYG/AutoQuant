@@ -13,6 +13,7 @@ from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 from auto_quant.calibration.driver import run_rtn
 from auto_quant.config import ReQuantHParams
 from test_hybrid_requant import _build
+from _hardware import requires_cuda_devices
 
 
 def _config(use_requant: bool = True):
@@ -158,6 +159,7 @@ def _nccl_worker(rank: int, world_size: int, init_file: str):
         dist.destroy_process_group()
 
 
+@requires_cuda_devices(2)
 def test_two_rank_nccl_rtn_weights_are_identical():
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         return

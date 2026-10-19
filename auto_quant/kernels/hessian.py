@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import math
 import os
 
 import torch
@@ -95,6 +96,48 @@ def hessian_storage_device(cols: int, dev: torch.device) -> torch.device:
     if hessian_workspace_on_cpu(cols, dev):
         return torch.device("cpu")
     return dev
+
+
+def accumulate_hessian_(
+    H: torch.Tensor,
+    n_acc: int,
+    inp: torch.Tensor,
+    *,
+    dXXT: torch.Tensor | None = None,
+    fp_inp: torch.Tensor | None = None,
+) -> int:
+    """Fold one batch of layer inputs into running ``H`` (and ``dXXT``) in place.
+
+    ``H`` is the token-normalized ``2/n * sum(x x^T)`` shared by GPTQ, GPTAQ and
+    ReQuant: counting tokens (``batch * seq``) makes batched and window-at-a-
+    time collection agree, including uneven final batches. ``dXXT`` (when
+    given) is rescaled with ``H``; with ``fp_inp`` (the matching FP inputs,
+    ``[cols, tokens]``) it also accumulates ``(X_fp - X_q) X_q^T``.
+
+    Inputs are moved to the accumulator's device and float32 before the
+    products, so block computation on CUDA may accumulate into CPU storage
+    (``hessian_device=cpu`` or the size heuristic). Returns the new count.
+    """
+    if inp.dim() == 2:
+        inp = inp.unsqueeze(0)
+    tmp = inp.shape[0] * inp.shape[1]
+    inp = inp.reshape(-1, inp.shape[-1]).t()
+    factor = n_acc / (n_acc + tmp)
+    H.mul_(factor)
+    if dXXT is not None:
+        dXXT.mul_(factor)
+    n_acc += tmp
+    hdev = H.device
+    inp = math.sqrt(2 / n_acc) * inp.float().to(hdev)
+    H.add_(inp.matmul(inp.t()))
+    if dXXT is not None and fp_inp is not None:
+        if dXXT.device != hdev:
+            raise ValueError(
+                f"H ({hdev}) and dXXT ({dXXT.device}) must share a storage device."
+            )
+        fp_row = fp_inp.to(device=hdev, dtype=torch.float32)
+        dXXT.add_((fp_row * math.sqrt(2 / n_acc) - inp).matmul(inp.t()))
+    return n_acc
 
 
 def cholesky_inverse_hessian(H: torch.Tensor, *, dev: torch.device) -> torch.Tensor:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections import OrderedDict
 from pathlib import Path
 from typing import Sequence
@@ -39,32 +38,30 @@ def _resolve_compute_device() -> torch.device:
 
 def _maybe_save_ref_cache(
     model,
+    tokenizer,
+    windows: torch.Tensor,
     hidden: torch.Tensor,
     *,
     dataset: str,
-    seq_len: int,
     max_batches: int | None,
     dataset_root: str | Path | None,
+    identity: dict | None = None,
 ) -> None:
     """Persist FP hidden states so a later KL run can reuse them."""
     try:
-        from eval.kl import resolve_ref_hidden_cache_path
+        from eval.kl import save_ref_hidden_cache
     except Exception:
         return
-    name = getattr(getattr(model, "config", None), "_name_or_path", None) or "fp"
-    model_name = re.sub(r"[^\w.\-]+", "_", Path(str(name)).name)[:80] or "fp"
-    path = resolve_ref_hidden_cache_path(
-        model_name=model_name,
+    save_ref_hidden_cache(
+        model,
+        tokenizer,
+        windows,
+        hidden,
         dataset=dataset,
-        seq_len=seq_len,
         max_batches=max_batches,
         dataset_root=dataset_root,
+        identity=identity,
     )
-    if path.is_file():
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(hidden.cpu(), path)
-    logger.info("Cached FP hidden for KL reuse: %s", path)
 
 
 @torch.no_grad()
@@ -88,6 +85,7 @@ def eval_wikitext2_ppl(
             dataset="wikitext2",
             dataset_root=dataset_root,
             save_ref_cache=True,
+            tokenizer=tokenizer,
         )
     return _ppl_from_windows(model, input_ids, seqlen=seqlen, max_batches=max_batches)
 
@@ -103,6 +101,8 @@ def _ppl_layerwise(
     dataset: str | None = None,
     dataset_root: str | Path | None = None,
     save_ref_cache: bool = False,
+    tokenizer=None,
+    ref_identity: dict | None = None,
 ) -> float:
     device = _resolve_compute_device()
     hidden, windows = get_hidden_states(
@@ -112,14 +112,17 @@ def _ppl_layerwise(
         max_batches=max_batches,
         device=device,
     )
-    if save_ref_cache and dataset is not None:
+    # Reference cache keys include the tokenizer fingerprint, so skip without one.
+    if save_ref_cache and dataset is not None and tokenizer is not None:
         _maybe_save_ref_cache(
             model,
+            tokenizer,
+            windows,
             hidden,
             dataset=dataset,
-            seq_len=seq_len,
             max_batches=max_batches,
             dataset_root=dataset_root,
+            identity=ref_identity,
         )
     lm_head = ModelAnalyzer(model).get_lm_head()
     if lm_head is None:
@@ -173,6 +176,13 @@ def eval_ppl_datasets(
 ) -> OrderedDict[str, float]:
     """Evaluate PPL on each named corpus; returns ``OrderedDict`` of ``PPL-<name>``."""
     metrics: OrderedDict[str, float] = OrderedDict()
+    ref_identity = None
+    if layerwise and save_ref_cache and tokenizer is not None:
+        # One teacher identity for every dataset (a strict hash reads the model).
+        from eval.kl import checkpoint_identity
+
+        model.cpu()
+        ref_identity = checkpoint_identity(model)
     for name in datasets:
         logger.info("Evaluating PPL on %s (layerwise=%s)", name, layerwise)
         ids = get_test_encoding(
@@ -187,6 +197,8 @@ def eval_ppl_datasets(
                 dataset=name,
                 dataset_root=dataset_root,
                 save_ref_cache=save_ref_cache,
+                tokenizer=tokenizer,
+                ref_identity=ref_identity,
             )
         else:
             ppl = _ppl_from_windows(

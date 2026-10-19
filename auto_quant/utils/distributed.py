@@ -224,6 +224,34 @@ def resolve_solve_intra_parallel(
     return max(1, min(n, n_jobs))
 
 
+def _multi_rank() -> bool:
+    import torch.distributed as dist
+
+    return dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+
+
+def broadcast_object(obj: Any, src: int = 0) -> Any:
+    """Return rank ``src``'s ``obj`` on every rank (identity single-process)."""
+    import torch.distributed as dist
+
+    if not _multi_rank():
+        return obj
+    buf = [obj if dist.get_rank() == src else None]
+    dist.broadcast_object_list(buf, src=src)
+    return buf[0]
+
+
+def all_gather_objects(obj: Any) -> List[Any]:
+    """Every rank's ``obj``, ordered by rank (``[obj]`` single-process)."""
+    import torch.distributed as dist
+
+    if not _multi_rank():
+        return [obj]
+    out: List[Any] = [None] * dist.get_world_size()
+    dist.all_gather_object(out, obj)
+    return out
+
+
 def _comm_device(device: torch.device | None = None) -> torch.device:
     if device is not None and torch.device(device).type == "cuda":
         return torch.device(device)
@@ -270,23 +298,22 @@ def broadcast_tensor_(
 
 
 def ensure_quantizer_sync_buffers_(quantizer: Any, weight: torch.Tensor) -> None:
-    """Allocate ``scale``/``zero`` to match ``weight`` so a broadcast can land.
+    """Allocate ``scale``/``zero`` (and ``g_idx``) so a broadcast can land.
 
     Non-owner ranks skip ``find_params``; their default ``scale`` is a scalar
     zero buffer and cannot receive a per-channel broadcast. Layout mirrors
-    :meth:`WeightQuantizer.find_params` for per-channel weights.
+    :class:`~auto_quant.kernels.quant_primitives.WeightQuantizer`: per-channel
+    ``[out, 1, ...]`` or compact group-wise ``[out, n_groups]``. A receiver
+    that will get act-order groups carries a ``g_idx`` placeholder (set by the
+    driver from the shared config), resized here to ``[in_features]``.
     """
     if weight is None:
         return
-    gs = int(getattr(quantizer, "weight_groupsize", -1) or -1)
-    if gs > 0:
-        quantizer.scale = torch.zeros_like(weight, dtype=torch.float32)
-        quantizer.zero = torch.zeros_like(quantizer.scale)
-        return
-    # per-channel: [out, 1, 1, ...] matching find_params reshape
-    tail = [1] * (weight.ndim - 1)
-    quantizer.scale = torch.zeros((weight.shape[0], *tail), dtype=torch.float32)
+    shape = _canonical_scale_zero_shape(weight, quantizer)
+    quantizer.scale = torch.zeros(shape, dtype=torch.float32)
     quantizer.zero = torch.zeros_like(quantizer.scale)
+    if getattr(quantizer, "g_idx", None) is not None:
+        quantizer.g_idx = torch.zeros(weight.shape[-1], dtype=torch.long)
 
 
 def _module_weight(modules_by_name: Mapping[str, torch.nn.Module], name: str):
@@ -320,7 +347,8 @@ def _dirty_sync_names(
 def _canonical_scale_zero_shape(weight: torch.Tensor, quantizer: Any) -> torch.Size:
     gs = int(getattr(quantizer, "weight_groupsize", -1) or -1)
     if gs > 0:
-        return torch.Size(weight.shape)
+        # Compact group layout: one entry per (possibly partial) column group.
+        return torch.Size((weight.shape[0], -(-weight.shape[-1] // gs)))
     tail = [1] * (weight.ndim - 1)
     return torch.Size((weight.shape[0], *tail))
 
@@ -341,6 +369,9 @@ def _quantizer_plan_entries(
     scale_shape = _canonical_scale_zero_shape(weight, quantizer)
     entries.append((name, "scale", scale_shape, torch.float32))
     entries.append((name, "zero", scale_shape, torch.float32))
+    if getattr(quantizer, "g_idx", None) is not None:
+        # Column indices travel exactly in the float32 payload (< 2**24).
+        entries.append((name, "g_idx", torch.Size((weight.shape[-1],)), torch.long))
     maxq = getattr(quantizer, "maxq", None)
     if maxq is None or not torch.is_tensor(maxq):
         quantizer.maxq = torch.tensor(0.0)

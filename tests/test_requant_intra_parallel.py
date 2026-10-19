@@ -15,6 +15,7 @@ from auto_quant.kernels.requant import (
     resolve_requant_intra_parallel,
 )
 from auto_quant.utils.distributed import resolve_solve_intra_parallel
+from _hardware import requires_cuda
 
 
 def test_resolve_solve_intra_parallel():
@@ -92,6 +93,7 @@ def test_intra_parallel_matches_serial_cpu():
         assert torch.equal(s_job.mod.weight.data, p_job.mod.weight.data), s_job.name
 
 
+@requires_cuda
 def test_intra_parallel_matches_serial_cuda():
     if not torch.cuda.is_available():
         return

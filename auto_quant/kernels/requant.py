@@ -10,24 +10,31 @@
 import copy
 import functools
 import logging
-import math
+import os
 import pprint
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 
 from auto_quant.utils import distributed
 from auto_quant.kernels.hessian import (
+    accumulate_hessian_,
     cholesky_inverse_hessian,
     gptaq_build_correction_P,
     hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
 )
-from auto_quant.kernels.quant_primitives import asym_dequant, sym_dequant
+from auto_quant.kernels.quant_primitives import (
+    act_order_group_index,
+    asym_dequant,
+    group_param_quantizer,
+    sym_dequant,
+)
+from auto_quant.modeling.block_replay import resize_batch_context
 
 logger = logging.getLogger("auto_quant")
 
@@ -105,31 +112,154 @@ def resolve_requant_intra_parallel(pref: Any, n_jobs: int) -> int:
 
 @dataclass
 class _RequantJob:
-    """One owned linear's ReQuant solve (inputs are private copies)."""
+    """One owned linear's ReQuant solve.
+
+    Inputs are private copies, either parked (usually on CPU) or produced on
+    the compute device by ``build(job, device)`` right before the job's chunk
+    is solved; ``shape`` / ``dtype`` then describe ``Q_w`` until it exists.
+    ``H_orig`` / ``dXXT`` may be shared (read-only) by the jobs of one
+    sequential group.
+    """
 
     name: str
     mod: nn.Module
-    W_orig: torch.Tensor
-    Q_w: torch.Tensor
-    W_int: torch.Tensor
-    scale: torch.Tensor
-    zero: torch.Tensor
-    H_orig: torch.Tensor
+    W_orig: Optional[torch.Tensor]
+    Q_w: Optional[torch.Tensor]
+    W_int: Optional[torch.Tensor]
+    scale: Optional[torch.Tensor]
+    zero: Optional[torch.Tensor]
+    H_orig: Optional[torch.Tensor]
     dXXT: Optional[torch.Tensor]
     min_int: int
     max_int: int
     cfg: ReQuantConfig
     weight_dtype: torch.dtype
     invperm: Optional[torch.Tensor] = None
+    build: Optional[Callable[["_RequantJob", torch.device], None]] = None
+    shape: Optional[Tuple[int, ...]] = None
+    dtype: Optional[torch.dtype] = None
+
+
+_JOB_TENSOR_ATTRS = ("W_orig", "Q_w", "W_int", "scale", "zero", "H_orig", "dXXT")
+# Per-element ``[out, in]`` inputs, stacked to ``[B, out, in]`` by batched solves.
+_JOB_ELEMENT_ATTRS = ("W_orig", "Q_w", "W_int", "scale", "zero")
+
+
+def _job_geometry(job: _RequantJob) -> Tuple[Tuple[int, ...], torch.dtype]:
+    if job.Q_w is not None:
+        return tuple(job.Q_w.shape), job.Q_w.dtype
+    return tuple(job.shape), job.dtype
 
 
 def _materialize_job_tensors(job: _RequantJob, device: torch.device) -> None:
-    """Move parked CPU job tensors onto ``device`` before the solve."""
+    """Build a lazy job, or move parked job tensors, onto ``device`` before the solve."""
     device = torch.device(device)
-    for attr in ("W_orig", "Q_w", "W_int", "scale", "zero", "H_orig", "dXXT"):
+    if job.build is not None:
+        build, job.build = job.build, None
+        build(job, device)
+    for attr in _JOB_TENSOR_ATTRS:
         tensor = getattr(job, attr, None)
         if tensor is not None and torch.is_tensor(tensor) and tensor.device != device:
             setattr(job, attr, tensor.to(device=device, non_blocking=device.type == "cuda"))
+
+
+def _release_job_tensors(job: _RequantJob) -> None:
+    """Drop a solved job's inputs and workspaces; the result lives in ``job.mod``.
+
+    Shared read-only statistics (``H_orig`` / ``dXXT`` of a sequential group)
+    are only dereferenced here; their storage is freed once no other job of
+    the group still references it.
+    """
+    for attr in _JOB_TENSOR_ATTRS:
+        setattr(job, attr, None)
+    job.invperm = None
+    job.build = None
+
+
+def _share_group_statistics(jobs: Sequence[_RequantJob]) -> None:
+    """Let the jobs of one sequential group reference one copy of equal ``H`` / ``dXXT``.
+
+    Members of a shared group each park their own copy of the same undamped
+    statistics; keeping one (after an exact equality check) halves or thirds
+    their host residency and lets batched solves stack them once.
+    """
+    for attr in ("H_orig", "dXXT"):
+        first = None
+        for job in jobs:
+            tensor = getattr(job, attr)
+            if tensor is None:
+                continue
+            if first is None:
+                first = tensor
+            elif (
+                tensor is not first
+                and tensor.shape == first.shape
+                and tensor.dtype == first.dtype
+                and tensor.device == first.device
+                and torch.equal(tensor, first)
+            ):
+                setattr(job, attr, first)
+
+
+def _unique_by_identity(tensors: Sequence[torch.Tensor]) -> Tuple[List[torch.Tensor], List[int]]:
+    """Distinct tensor objects and, per input, the index of its distinct object."""
+    unique: List[torch.Tensor] = []
+    position: Dict[int, int] = {}
+    index = []
+    for tensor in tensors:
+        key = id(tensor)
+        if key not in position:
+            position[key] = len(unique)
+            unique.append(tensor)
+        index.append(position[key])
+    return unique, index
+
+
+def _chunk_peak_bytes(jobs: Sequence[_RequantJob], device: Optional[torch.device] = None) -> int:
+    """Estimated peak ``device`` bytes of solving ``jobs`` as one chunk.
+
+    The largest of three phases of :func:`_stack_job_inputs` /
+    :func:`requant_from_config_batched`:
+
+    * stacking: the stacked per-element inputs (``W_orig``, ``Q``,
+      ``W_int``, ``Scale``, ``Zero``) and distinct ``H`` / ``dXXT`` matrices,
+      while the originals of matrices already on ``device`` are still alive
+      (and one lazily built job's inputs);
+    * initialization: the stacks plus ``E``, ``G``, one elementwise temporary
+      and, with the cross term, ``W @ dXXT``;
+    * column sweeps: ``W_orig`` / ``E`` are freed; ``Q_anchor`` (anchor
+      penalty) and the per-column ``[K, B, out]`` temporaries remain.
+
+    Plus a few ``[B, out]`` / ``[B, in]`` vectors. ``device=None`` treats
+    every original as resident. Allocator rounding and fragmentation are not
+    included.
+    """
+    if not jobs:
+        return 0
+    (rows, cols), dtype = _job_geometry(jobs[0])
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    element = rows * cols * itemsize
+    batch = len(jobs)
+    cfg = jobs[0].cfg
+    stacked = len(_JOB_ELEMENT_ATTRS) * element * batch
+    resident_originals = 0
+    for attr in ("H_orig", "dXXT"):
+        present = [getattr(job, attr) for job in jobs if getattr(job, attr) is not None]
+        unique, _ = _unique_by_identity(present)
+        for tensor in unique:
+            nbytes = tensor.numel() * tensor.element_size()
+            stacked += nbytes
+            if device is None or tensor.device == torch.device(device):
+                resident_originals += nbytes
+    lazy = any(job.build is not None for job in jobs)
+    stacking = stacked + resident_originals + lazy * len(_JOB_ELEMENT_ATTRS) * element
+    cross = jobs[0].dXXT is not None and float(cfg.beta) != 0.0
+    init = stacked + (3 + cross) * element * batch
+    candidates = 2 * int(cfg.num_candidates)
+    sweep = stacked - element * batch + (float(cfg.lambda_anchor) > 0) * element * batch
+    sweep += 6 * candidates * rows * itemsize * batch
+    vectors = 8 * (rows + cols) * itemsize * batch
+    return max(stacking, init, sweep) + vectors
 
 
 def _run_requant_job(
@@ -154,16 +284,23 @@ def _run_requant_job(
     if job.invperm is not None:
         Q_new = Q_new[:, job.invperm]
     job.mod.weight.data = Q_new.to(job.weight_dtype)
+    _release_job_tensors(job)
     return job.name, int(n_upd)
 
 
-def _job_batch_key(job: _RequantJob) -> tuple:
-    """Group key for shape-batched ReQuant (independent linears, same geometry)."""
+def _job_batch_key(job: _RequantJob, device: Optional[torch.device] = None) -> tuple:
+    """Group key for shape-batched ReQuant (independent linears, same geometry).
+
+    ``device`` is where the job will be solved. Keying on it rather than on
+    where the job's tensors are parked lets jobs be grouped before any of
+    them is moved to (or built on) the compute device.
+    """
     cfg = job.cfg
+    shape, dtype = _job_geometry(job)
     return (
-        tuple(job.Q_w.shape),
-        job.Q_w.dtype,
-        job.Q_w.device,
+        shape,
+        dtype,
+        torch.device(device) if device is not None else job.Q_w.device,
         job.min_int,
         job.max_int,
         int(cfg.num_sweeps),
@@ -176,58 +313,136 @@ def _job_batch_key(job: _RequantJob) -> tuple:
     )
 
 
+def _stack_job_inputs(jobs: Sequence[_RequantJob], device: torch.device) -> dict:
+    """Copy the jobs' inputs straight into stacked ``device`` buffers.
+
+    Each job is built (lazy jobs) or read from its parked copy one at a time
+    and its tensors are released right after their copy, so the device holds
+    the stacked buffers plus at most one job's lazily built inputs, never a
+    second full copy of the chunk. Shared ``H`` / ``dXXT`` matrices are stacked
+    once and addressed through ``h_index`` / ``dxxt_index``.
+    """
+    batch = len(jobs)
+    stacks: dict = {}
+    names = dict(zip(_JOB_ELEMENT_ATTRS, ("W_orig", "Q", "W_int", "Scale", "W_zero")))
+    h_unique, h_index = _unique_by_identity([job.H_orig for job in jobs])
+    has_dxxt = jobs[0].dXXT is not None
+    if has_dxxt:
+        d_unique, d_index = _unique_by_identity([job.dXXT for job in jobs])
+    for b, job in enumerate(jobs):
+        if job.build is not None:
+            _materialize_job_tensors(job, device)
+        for attr, key in names.items():
+            tensor = getattr(job, attr)
+            if key not in stacks:
+                stacks[key] = torch.empty(
+                    (batch,) + tuple(tensor.shape), dtype=tensor.dtype, device=device
+                )
+            stacks[key][b].copy_(tensor)
+            setattr(job, attr, None)
+
+    def _stack_unique(unique, attr):
+        out = torch.empty((len(unique),) + tuple(unique[0].shape), dtype=unique[0].dtype, device=device)
+        for u in range(len(unique)):
+            out[u].copy_(unique[u])
+            # Drop every reference to the copied original before the next one.
+            for job in jobs:
+                if getattr(job, attr) is unique[u]:
+                    setattr(job, attr, None)
+            unique[u] = None
+        return out
+
+    stacks["H_orig"] = _stack_unique(h_unique, "H_orig")
+    stacks["h_index"] = torch.tensor(h_index, dtype=torch.long, device=device)
+    stacks["dXXT"] = _stack_unique(d_unique, "dXXT") if has_dxxt else None
+    stacks["dxxt_index"] = torch.tensor(d_index, dtype=torch.long, device=device) if has_dxxt else None
+    for job in jobs:
+        _release_job_tensors(job)
+    return stacks
+
+
 def _run_requant_jobs_batched(
     jobs: Sequence[_RequantJob], *, device: Optional[torch.device] = None
 ) -> List[Tuple[str, int]]:
-    """Solve same-shape jobs with a batch dimension (algorithmically serial-equivalent)."""
+    """Solve same-shape jobs with a batch dimension (algorithmically serial-equivalent).
+
+    Only these jobs are built / copied onto ``device`` (directly into the
+    stacked buffers), and every job's own tensors are released before the
+    solve starts.
+    """
     if not jobs:
         return []
     if device is None and jobs[0].mod.weight is not None:
         device = jobs[0].mod.weight.device
-    if device is not None:
-        for job in jobs:
-            _materialize_job_tensors(job, device)
     if len(jobs) == 1:
-        return [_run_requant_job(jobs[0])]
+        return [_run_requant_job(jobs[0], device=device)]
 
     cfg = jobs[0].cfg
     # Early-stop / act-order invperm are per-linear; keep serial for bit-exactness.
     if int(cfg.early_stop_consecutive_cols) > 0 or any(
         job.invperm is not None for job in jobs
     ):
-        return [_run_requant_job(job) for job in jobs]
+        return [_run_requant_job(job, device=device) for job in jobs]
 
-    W_orig = torch.stack([j.W_orig for j in jobs], dim=0)
-    Q = torch.stack([j.Q_w for j in jobs], dim=0)
-    W_int = torch.stack([j.W_int for j in jobs], dim=0)
-    Scale = torch.stack([j.scale for j in jobs], dim=0)
-    W_zero = torch.stack([j.zero for j in jobs], dim=0)
-    H_orig = torch.stack([j.H_orig for j in jobs], dim=0)
-    if jobs[0].dXXT is not None:
-        dXXT = torch.stack([j.dXXT for j in jobs], dim=0)
-    else:
-        dXXT = None
-
+    min_int, max_int = jobs[0].min_int, jobs[0].max_int
+    stacks = _stack_job_inputs(jobs, device)
+    # ``pop`` hands the only references to the solver, which frees ``W_orig``
+    # and its initialization workspaces before the column sweeps.
     Q_new, _, n_upds = requant_from_config_batched(
-        W_orig,
-        Q,
-        W_int,
-        Scale,
-        W_zero,
-        H_orig,
-        dXXT,
-        jobs[0].min_int,
-        jobs[0].max_int,
+        stacks.pop("W_orig"),
+        stacks.pop("Q"),
+        stacks.pop("W_int"),
+        stacks.pop("Scale"),
+        stacks.pop("W_zero"),
+        stacks.pop("H_orig"),
+        stacks.pop("dXXT"),
+        min_int,
+        max_int,
         cfg,
+        h_index=stacks.pop("h_index"),
+        dxxt_index=stacks.pop("dxxt_index"),
     )
     out: List[Tuple[str, int]] = []
     for b, job in enumerate(jobs):
-        qb = Q_new[b]
-        if job.invperm is not None:
-            qb = qb[:, job.invperm]
-        job.mod.weight.data = qb.to(job.weight_dtype)
+        job.mod.weight.data = Q_new[b].to(job.weight_dtype)
         out.append((job.name, int(n_upds[b])))
     return out
+
+
+def _requant_chunks(
+    jobs: Sequence[_RequantJob],
+    width: int,
+    max_bytes: Optional[int],
+    device: Optional[torch.device] = None,
+):
+    """Split same-shape jobs into chunks of at most ``width`` jobs / ``max_bytes``.
+
+    ``max_bytes`` bounds :func:`_chunk_peak_bytes` of a chunk on ``device``
+    (stacked inputs, distinct Hessians and solve workspaces); a single job
+    larger than the budget still forms its own chunk. Statistics of jobs
+    waiting for a later chunk stay where they are parked.
+    """
+    chunk: List[_RequantJob] = []
+    for job in jobs:
+        if chunk and (
+            len(chunk) >= width
+            or (max_bytes is not None and _chunk_peak_bytes(chunk + [job], device) > max_bytes)
+        ):
+            yield chunk
+            chunk = []
+        chunk.append(job)
+    if chunk:
+        yield chunk
+
+
+def _requant_chunk_bytes_from_env() -> Optional[int]:
+    raw = os.environ.get("AUTOQUANT_REQUANT_CHUNK_BYTES", "").strip()
+    if not raw:
+        return None
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"AUTOQUANT_REQUANT_CHUNK_BYTES must be positive, got {raw!r}")
+    return value
 
 
 def _execute_requant_jobs(
@@ -235,6 +450,7 @@ def _execute_requant_jobs(
     *,
     workers: Any,
     device: torch.device,
+    max_chunk_bytes: Optional[int] = None,
 ) -> List[Tuple[str, int]]:
     """Run owned ReQuant jobs serially or shape-batched on a batch dimension.
 
@@ -243,26 +459,31 @@ def _execute_requant_jobs(
     one column-wise coordinate-descent loop. For ``auto``/``0``, ``B`` is all
     jobs of that shape owned by this rank (no artificial cap). Equivalent to
     solving each linear alone; the old ThreadPool + CUDA-stream path is gone.
+
+    Jobs are grouped from their descriptors while still parked (or not yet
+    built); only the active chunk reaches ``device``, and every job's tensors
+    are released once its chunk's solve inputs exist, so device residency
+    follows the chunk. ``max_chunk_bytes`` (default: env
+    ``AUTOQUANT_REQUANT_CHUNK_BYTES``) caps a chunk's estimated peak device
+    bytes (:func:`_chunk_peak_bytes`); chunking does not change results.
     """
     if not jobs:
         return []
     device = torch.device(device)
+    if max_chunk_bytes is None:
+        max_chunk_bytes = _requant_chunk_bytes_from_env()
     # Probe with total job count only to decide serial vs batched.
     probe = distributed.resolve_solve_intra_parallel(workers, len(jobs), cap=None)
     if probe <= 1 or len(jobs) <= 1:
         return [_run_requant_job(job, device=device) for job in jobs]
 
-    # Materialize before grouping so batch keys see the compute device.
-    for job in jobs:
-        _materialize_job_tensors(job, device)
-
     groups: Dict[tuple, List[Tuple[int, _RequantJob]]] = defaultdict(list)
     for idx, job in enumerate(jobs):
-        groups[_job_batch_key(job)].append((idx, job))
+        groups[_job_batch_key(job, device)].append((idx, job))
 
     results: List[Tuple[str, int]] = [("", 0)] * len(jobs)
+    position = {id(job): idx for idx, job in enumerate(jobs)}
     for key, items in groups.items():
-        idxs = [i for i, _ in items]
         group_jobs = [j for _, j in items]
         shape = key[0]
         # Auto = all same-shaped experts on this rank (e.g. 128), not min(8).
@@ -270,15 +491,16 @@ def _execute_requant_jobs(
             workers, len(group_jobs), cap=None
         )
         logger.debug(
-            "requant_layer shape-batched: %d jobs shape=%s on %s (batch_size=%d)",
+            "requant_layer shape-batched: %d jobs shape=%s on %s (batch_size=%d, "
+            "max_chunk_bytes=%s)",
             len(group_jobs),
             shape,
             device,
             batch_size,
+            max_chunk_bytes,
         )
-        for start in range(0, len(group_jobs), batch_size):
-            chunk_jobs = group_jobs[start : start + batch_size]
-            chunk_idxs = idxs[start : start + batch_size]
+        for chunk_jobs in _requant_chunks(group_jobs, batch_size, max_chunk_bytes, device):
+            chunk_idxs = [position[id(job)] for job in chunk_jobs]
             for local_i, (name, n_upd) in enumerate(
                 _run_requant_jobs_batched(chunk_jobs, device=device)
             ):
@@ -433,13 +655,19 @@ def requant_from_config_batched(
     min_int: int,
     max_int: int,
     cfg: ReQuantConfig,
+    *,
+    h_index: Optional[torch.Tensor] = None,
+    dxxt_index: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Batch-dim ReQuant for independent same-shaped linears.
 
-    Tensors are shaped ``[B, out_features, in_features]`` (``H`` / ``dXXT`` are
-    ``[B, in, in]``). Column-wise coordinate descent matches
-    :func:`requant_from_config` applied to each batch element separately: the
-    batch dimension has no cross-linear coupling through ``H``.
+    Tensors are shaped ``[B, out_features, in_features]``. ``H`` / ``dXXT`` are
+    ``[B, in, in]``, or ``[U, in, in]`` distinct matrices addressed by
+    ``h_index`` / ``dxxt_index`` (``int64[B]``) when linears share them.
+    Column-wise coordinate descent matches :func:`requant_from_config` applied
+    to each batch element separately: the batch dimension has no cross-linear
+    coupling through ``H``. ``W_orig`` and the initialization workspaces are
+    released before the column sweeps (when the caller holds no reference).
 
     Returns ``(Q, W_int, n_updates)`` where ``n_updates`` is ``int64[B]``.
     """
@@ -466,19 +694,29 @@ def requant_from_config_batched(
         W_orig = W_orig.to(device=dev, dtype=rdtype)
     beta = float(cfg.beta)
 
+    h_of = h_index.tolist() if h_index is not None else range(B)
+    d_of = dxxt_index.tolist() if dxxt_index is not None else range(B)
     E = W_orig - Q
     # Match serial ``E @ H`` per batch item (batched bmm can differ in fp roundoff
-    # enough to flip accept/reject on rare columns).
-    G = torch.stack([E[b] @ H_orig[b] for b in range(B)], dim=0)
+    # enough to flip accept/reject on rare columns); write each product in place.
+    G = torch.empty_like(E)
+    for b in range(B):
+        torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
     L_row = (G * E).sum(dim=2)
     if dXXT is not None and beta != 0.0:
-        WB = torch.stack([W_orig[b] @ dXXT[b] for b in range(B)], dim=0)
+        WB = torch.empty_like(E)
+        for b in range(B):
+            torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
         G.add_(beta * WB)
         L_row.add_(2.0 * beta * (E * WB).sum(dim=2))
         del WB
     L_row.clamp_min_(1e-12)
+    # Not read by the sweeps; frees them unless the caller still holds W_orig.
+    del E, W_orig, dXXT
 
-    H_diag = H_orig.diagonal(dim1=-2, dim2=-1)  # [B, d]
+    H_diag = H_orig.diagonal(dim1=-2, dim2=-1)  # [U, d]
+    if h_index is not None:
+        H_diag = H_diag[h_index]  # [B, d]
     ks_list = [k for k in range(-cfg.num_candidates, cfg.num_candidates + 1) if k != 0]
     if not ks_list:
         return Q, W_int, torch.zeros(B, dtype=torch.int64, device=dev)
@@ -526,7 +764,8 @@ def requant_from_config_batched(
             ) * s_j
             # G[b] -= outer(dq_b, H[b,j,:]) — broadcast form of torch.outer
             dq_rows = int_step.to(s_j.dtype) * s_j  # [B, n]
-            G.sub_(dq_rows.unsqueeze(-1) * H_orig[:, j, :].unsqueeze(1))
+            H_row = H_orig[:, j, :] if h_index is None else H_orig[:, j, :][h_index]
+            G.sub_(dq_rows.unsqueeze(-1) * H_row.unsqueeze(1))
             accepted_gain = torch.where(
                 improve, best_gain, torch.zeros_like(best_gain)
             )
@@ -954,26 +1193,15 @@ class GPTQReQuant:
         self._pending_requant: Optional[_RequantJob] = None
 
     def add_batch(self, inp, _out):
-        if inp.dim() == 2:
-            inp = inp.unsqueeze(0)
-        tmp = inp.shape[0] * inp.shape[1]
-        inp = inp.reshape(-1, inp.shape[-1]).t()
-
-        factor = self.nsamples / (self.nsamples + tmp)
-        self.H *= factor
-        if self.use_dxxt:
-            self.dXXT *= factor
-        self.nsamples += tmp
-        hdev = self.H.device
-        inp = math.sqrt(2 / self.nsamples) * inp.float().to(hdev)
-        self.H += inp.matmul(inp.t())
-
-        if self.use_dxxt and self.fp_inp:
-            # dXXT is intentionally (X_fp - X_q) @ X_q.T. ReQuant uses this
-            # sign convention directly in G = eH + beta * W @ dXXT.
-            fp_row = self.fp_inp.pop(0).to(device=hdev, dtype=torch.float32)
-            dX = fp_row * math.sqrt(2 / self.nsamples) - inp
-            self.dXXT += dX.matmul(inp.t())
+        # dXXT is intentionally (X_fp - X_q) @ X_q.T. ReQuant uses this
+        # sign convention directly in G = eH + beta * W @ dXXT.
+        self.nsamples = accumulate_hessian_(
+            self.H,
+            self.nsamples,
+            inp,
+            dXXT=self.dXXT if self.use_dxxt else None,
+            fp_inp=self.fp_inp.pop(0) if self.use_dxxt and self.fp_inp else None,
+        )
 
     def fasterquant(
         self,
@@ -1085,6 +1313,10 @@ class GPTQReQuant:
         else:
             W_int = Scale = Zero = None
             min_int = max_int = 0
+        # Grouped solves refit the quantizer per group; keep every group's params.
+        if groupsize != -1 and Scale is None:
+            Scale = torch.zeros_like(W)
+            Zero = torch.zeros_like(W)
 
         for i1 in range(0, self.columns, blocksize):
             i2 = min(i1 + blocksize, self.columns)
@@ -1102,6 +1334,7 @@ class GPTQReQuant:
 
             if need_requant:
                 W_int1 = torch.zeros_like(W1)
+            if Scale is not None:
                 Scale1 = torch.zeros_like(W1)
                 Zero1 = torch.zeros_like(W1)
 
@@ -1139,6 +1372,9 @@ class GPTQReQuant:
                     if zbuf.shape != sc.shape:
                         zbuf = zbuf.expand_as(sc)
                     Zero1[:, i] = zbuf.flatten()
+                elif Scale is not None:
+                    Scale1[:, i] = self.quantizer.scale.to(w.device).flatten()
+                    Zero1[:, i] = self.quantizer.zero.to(w.device).flatten()
 
             Q[:, i1:i2] = Q1
             tail = Err1 @ hessian_block_on_dev(Hinv[i1:i2, i2:], self.dev)
@@ -1148,10 +1384,27 @@ class GPTQReQuant:
 
             if need_requant:
                 W_int[:, i1:i2] = W_int1
+            if Scale is not None:
                 Scale[:, i1:i2] = Scale1
                 Zero[:, i1:i2] = Zero1
 
         del P
+
+        group_quantizer = None
+        if groupsize != -1:
+            group_scale, group_zero = Scale, Zero
+            if actorder:
+                group_scale = group_scale[:, invperm]
+                group_zero = group_zero[:, invperm]
+            group_quantizer = group_param_quantizer(
+                self.quantizer,
+                group_scale,
+                group_zero,
+                groupsize,
+                g_idx=act_order_group_index(
+                    invperm, groupsize, actorder, static_groups
+                ),
+            )
 
         if need_requant:
             # Park Phase-2 Hessians on CPU between Phase-1 sync and ReQuant.
@@ -1251,6 +1504,8 @@ class GPTQReQuant:
                     "zero", Zero.reshape(self.layer.weight.shape)
                 )
 
+        if group_quantizer is not None:
+            self.quantizer = group_quantizer
         self.layer.weight.data = Q.reshape(self.layer.weight.shape).to(
             self.layer.weight.data.dtype
         )
@@ -1286,32 +1541,76 @@ class GPTQReQuant:
 def _recover_w_int(Q: torch.Tensor, quantizer) -> torch.Tensor:
     """sym:  W_int = round(Q/scale); asym: W_int = round(Q/scale) + zero."""
     dev = Q.device
-    scale = quantizer.scale.to(dev).float()
+    scale, zero = quantizer.expanded_params(Q.shape[-1], device=dev)
+    scale = scale.float()
     maxq = int(quantizer.maxq.item())
     Qf = Q.float()
     if quantizer.sym:
         return torch.clamp(torch.round(Qf / scale), -(maxq + 1), maxq)
-    zero = quantizer.zero.to(dev).float()
+    zero = zero.float()
     return torch.clamp(torch.round(Qf / scale) + zero, 0, maxq)
 
 
-def _resize_batch_context(value, source_batch_size: int, batch_size: int):
-    if torch.is_tensor(value):
-        if value.ndim > 0 and value.shape[0] == source_batch_size:
-            return value[:batch_size]
-        return value
-    if isinstance(value, tuple):
-        return tuple(
-            _resize_batch_context(item, source_batch_size, batch_size) for item in value
+class _GroupStatsHook:
+    """Forward hook accumulating one sequential group's ``H`` (and ``dXXT``).
+
+    ``state`` holds the accumulators, the token count and, for ``dXXT``, the
+    FP input cache consumed one entry per forward. Accumulation follows the
+    storage device of ``state["H"]`` (see :func:`accumulate_hessian_`), so
+    CUDA block forwards may feed CPU Hessians.
+    """
+
+    def __init__(self, state: dict, layer_idx: int):
+        self.state = state
+        self.layer_idx = layer_idx
+
+    def __call__(self, _module, inp, _out):
+        st = self.state
+        fp_x = None
+        if st["use_dxxt"]:
+            fp_cache = st["fp_cache"]
+            cache_pos = st["cache_pos"]
+            if cache_pos >= len(fp_cache):
+                raise RuntimeError(
+                    f"requant_layer layers.{self.layer_idx}.{st['names'][0]}: "
+                    "fp_inputs_cache is shorter than quantized calibration forwards."
+                )
+            fp_x = fp_cache[cache_pos]
+            # Each FP entry has exactly one consumer: release it once read.
+            fp_cache[cache_pos] = None
+            st["cache_pos"] = cache_pos + 1
+        st["n_acc"] = accumulate_hessian_(
+            st["H"],
+            st["n_acc"],
+            inp[0].detach(),
+            dXXT=st["dXXT"] if st["use_dxxt"] else None,
+            fp_inp=fp_x,
         )
-    if isinstance(value, list):
-        return [
-            _resize_batch_context(item, source_batch_size, batch_size) for item in value
-        ]
-    return value
 
 
 @torch.no_grad()
+def _build_layer_job_inputs(job: _RequantJob, device, *, W_fp, quantizer, dead, dev) -> None:
+    """Build a ``requant_layer`` job's inputs from its module's current weight.
+
+    The weight is read when the job's chunk is solved; nothing else writes it
+    before then (every job publishes only its own module).
+    """
+    Q_w = job.mod.weight.data.to(dtype=torch.float32, copy=True)
+    Q_w[:, dead] = 0
+    W_orig = W_fp.to(device=Q_w.device, dtype=Q_w.dtype, copy=True)
+    W_orig[:, dead] = 0
+    scale, zero = quantizer.expanded_params(Q_w.shape[-1], device=dev)
+    scale = scale.float()
+    zero = zero.float()
+    if scale.shape != Q_w.shape:
+        scale = scale.expand_as(Q_w)
+    if zero.shape != Q_w.shape:
+        zero = zero.expand_as(Q_w)
+    job.Q_w, job.W_orig = Q_w, W_orig
+    job.W_int = _recover_w_int(Q_w, quantizer)
+    job.scale, job.zero = scale, zero
+
+
 def requant_layer(
     layer: nn.Module,
     full: dict,
@@ -1357,7 +1656,6 @@ def requant_layer(
     if requant_beta is None:
         requant_beta = 0.3
     min_gain_eps = getattr(args, "requant_min_gain_eps", 0.2)
-    percdamp = getattr(args, "percdamp", 0.01)
     nsamples = inps.shape[0]
     sample_indices = range(nsamples) if input_indices is None else input_indices
 
@@ -1398,59 +1696,28 @@ def requant_layer(
         }
         group_states.append(state)
 
-        def _make_hook(st):
-            def _hook(_m, inp, _out):
-                _H = st["H"]
-                _dXXT = st["dXXT"]
-                _use = st["use_dxxt"]
-                x = inp[0].detach()
-                if x.dim() == 2:
-                    x = x.unsqueeze(0)
-                tmp = x.shape[0] * x.shape[1]
-                x = x.reshape(-1, x.shape[-1]).t()
-                n_acc = st["n_acc"]
-                factor = n_acc / (n_acc + tmp)
-                _H.mul_(factor)
-                if _use:
-                    _dXXT.mul_(factor)
-                n_acc += tmp
-                st["n_acc"] = n_acc
-                x = math.sqrt(2 / n_acc) * x.float()
-                _H.add_(x.matmul(x.t()))
-                if _use:
-                    fp_cache = st["fp_cache"]
-                    cache_pos = st["cache_pos"]
-                    if cache_pos >= len(fp_cache):
-                        raise RuntimeError(
-                            f"requant_layer layers.{layer_idx}.{st['names'][0]}: "
-                            "fp_inputs_cache is shorter than quantized calibration forwards."
-                        )
-                    fp_x = fp_cache[cache_pos].to(device=x.device, dtype=x.dtype)
-                    _dXXT.add_((fp_x * math.sqrt(2 / n_acc) - x).matmul(x.t()))
-                    st["cache_pos"] = cache_pos + 1
+        handles.append(first_mod.register_forward_hook(_GroupStatsHook(state, layer_idx)))
 
-            return _hook
-
-        handles.append(first_mod.register_forward_hook(_make_hook(state)))
-
-    sample_indices = list(sample_indices)
-    for start in range(0, len(sample_indices), forward_batch_size):
-        indices = sample_indices[start : start + forward_batch_size]
-        batch_size = len(indices)
-        layer(
-            inps[indices].to(dev),
-            attention_mask=_resize_batch_context(
-                attention_mask, context_batch_size, batch_size
-            ),
-            position_ids=_resize_batch_context(
-                position_ids, context_batch_size, batch_size
-            ),
-            position_embeddings=_resize_batch_context(
-                position_embeddings, context_batch_size, batch_size
-            ),
-        )
-    for h in handles:
-        h.remove()
+    try:
+        sample_indices = list(sample_indices)
+        for start in range(0, len(sample_indices), forward_batch_size):
+            indices = sample_indices[start : start + forward_batch_size]
+            batch_size = len(indices)
+            layer(
+                inps[indices].to(dev),
+                attention_mask=resize_batch_context(
+                    attention_mask, context_batch_size, batch_size
+                ),
+                position_ids=resize_batch_context(
+                    position_ids, context_batch_size, batch_size
+                ),
+                position_embeddings=resize_batch_context(
+                    position_embeddings, context_batch_size, batch_size
+                ),
+            )
+    finally:
+        for h in handles:
+            h.remove()
 
     world = distributed.get_world_size()
     rank = distributed.get_rank()
@@ -1498,8 +1765,9 @@ def requant_layer(
         H[dead, dead] = 1
         if use_dxxt:
             dXXT[:, dead] = 0
-        H_orig = H.clone()
-        H.diagonal().add_(percdamp * torch.mean(torch.diag(H)))
+        # ReQuant solves against the undamped H, which the group's jobs share
+        # read-only (a damped copy was never read; keeping one doubled residency).
+        H_orig = H
 
         for name in names:
             q_key = f"model.layers.{layer_idx}.{name}"
@@ -1523,30 +1791,15 @@ def requant_layer(
             if expert_parallel_solve and owner != rank:
                 continue
 
-            Q_w = mod.weight.data.to(dtype=torch.float32, copy=True)
-            Q_w[:, dead] = 0
-            W_orig = fp_weights.get(q_key, fp_weights.get(name, None))
-            if W_orig is None:
+            W_fp = fp_weights.get(q_key, fp_weights.get(name, None))
+            if W_fp is None:
                 logging.warning(
                     "requant_layer skipped layers.%d.%s: missing FP weight in "
                     "fp_weights under key '%s' or '%s'.",
                     layer_idx, name, q_key, name,
                 )
                 continue
-            W_orig = W_orig.to(
-                device=Q_w.device,
-                dtype=Q_w.dtype,
-                copy=True,
-            )
-            W_orig[:, dead] = 0
-            scale = quantizer.scale.to(dev).float()
-            zero = quantizer.zero.to(dev).float()
-            if scale.shape != Q_w.shape:
-                scale = scale.expand_as(Q_w)
-            if zero.shape != Q_w.shape:
-                zero = zero.expand_as(Q_w)
             maxq = int(quantizer.maxq.item())
-            W_int = _recover_w_int(Q_w, quantizer)
             min_int = -(maxq + 1) if quantizer.sym else 0
             max_int = maxq
 
@@ -1559,21 +1812,28 @@ def requant_layer(
                 early_stop_consecutive_cols=early_stop_cols,
                 quiet=False,
             )
+            # Per-linear inputs are built when the job's chunk is solved, so
+            # only that chunk's copies exist on the device at once.
             jobs.append(
                 _RequantJob(
                     name=name,
                     mod=mod,
-                    W_orig=W_orig,
-                    Q_w=Q_w,
-                    W_int=W_int,
-                    scale=scale,
-                    zero=zero,
+                    W_orig=None,
+                    Q_w=None,
+                    W_int=None,
+                    scale=None,
+                    zero=None,
                     H_orig=H_orig,
                     dXXT=dXXT if use_dxxt else None,
                     min_int=min_int,
                     max_int=max_int,
                     cfg=cfg_rq,
                     weight_dtype=mod.weight.dtype,
+                    build=functools.partial(
+                        _build_layer_job_inputs, W_fp=W_fp, quantizer=quantizer, dead=dead, dev=dev
+                    ),
+                    shape=tuple(mod.weight.shape),
+                    dtype=torch.float32,
                 )
             )
 
@@ -1584,6 +1844,11 @@ def requant_layer(
     if batch_width > 1:
         for job in jobs:
             job.cfg.quiet = True
+    # The jobs own the statistics now: drop this function's references to the
+    # collection state (the removed hooks hold the rest), so each H / dXXT is
+    # freed once its chunk has been stacked and solved.
+    del group_states, merge_entries, merge_states
+    state = H = dXXT = H_orig = None
     results = _execute_requant_jobs(jobs, workers=intra_parallel, device=dev)
     total_updates = 0
     for name, n_upd in results:

@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import torch
 
 
@@ -112,6 +114,18 @@ class WeightQuantizer(torch.nn.Module):
     Clip search runs in the weight's native dtype (no FP32 upcast). Candidates
     may be evaluated in chunks of ``clip_scale_search_chunk`` while staying
     bit-exact with the serial nested ``(i, j)`` order.
+
+    Parameter layouts (``scale`` / ``zero``):
+
+    * per-channel: ``[out, 1]``;
+    * group-wise (``weight_groupsize > 0``): compact ``[out, n_groups]`` with
+      column ``c`` in group ``g_idx[c]`` (default ``c // weight_groupsize``;
+      an explicit ``g_idx`` buffer records act-order groups);
+    * per-element ``[out, in]``: group-wise checkpoints written before the
+      compact layout; still read as-is.
+
+    :meth:`expanded_params` materializes broadcastable per-column views for
+    compute; storage, checkpoints and synchronization keep the compact form.
     """
 
     def __init__(self, shape: int = 1) -> None:
@@ -119,6 +133,7 @@ class WeightQuantizer(torch.nn.Module):
         self.register_buffer("maxq", torch.tensor(0))
         self.register_buffer("scale", torch.zeros(shape))
         self.register_buffer("zero", torch.zeros(shape))
+        self.register_buffer("g_idx", None)
         self.clip_scale_search = False
 
     def configure(
@@ -197,8 +212,11 @@ class WeightQuantizer(torch.nn.Module):
         if self.clip_scale_search:
             self._search_clip_scales_groupwise(x, xmin, xmax)
 
-        self.scale = self.scale.reshape(init_shape)
-        self.zero = self.zero.reshape(init_shape)
+        # Every column of a group shares its parameters: keep one per group
+        # (``[out, n_groups]``; contiguous groups need no ``g_idx``).
+        self.scale = self.scale[..., 0].reshape(init_shape[:-1] + (-1,)).contiguous()
+        self.zero = self.zero[..., 0].reshape(init_shape[:-1] + (-1,)).contiguous()
+        self.g_idx = None
 
     def _search_clip_scales_groupwise(self, x, xmin, xmax) -> None:
         """Shrink xmin/xmax on a grid; keep the lowest ``|q-x|**norm`` scales.
@@ -362,6 +380,37 @@ class WeightQuantizer(torch.nn.Module):
                 self.scale[improved] = scale1[pick, oi]
                 self.zero[improved] = zero1[pick, oi]
 
+    def group_index(self, columns: int) -> torch.Tensor | None:
+        """Column -> group map when ``scale``/``zero`` hold one entry per group.
+
+        ``None`` when the parameters already broadcast against a weight with
+        ``columns`` input features (per-channel ``[out, 1]`` or the legacy
+        per-element ``[out, in]`` layout).
+        """
+        groupsize = int(getattr(self, "weight_groupsize", -1) or -1)
+        scale = self.scale
+        if groupsize <= 0 or scale.dim() < 2 or scale.shape[-1] in (1, columns):
+            return None
+        g_idx = getattr(self, "g_idx", None)
+        if g_idx is not None:
+            return g_idx.to(device=scale.device, dtype=torch.long)
+        return torch.arange(columns, device=scale.device) // groupsize
+
+    def expanded_params(self, columns: int, device=None):
+        """``(scale, zero)`` broadcastable against a ``[..., columns]`` weight.
+
+        Compact group parameters are gathered per column (a temporary
+        ``[out, columns]`` tensor); other layouts are returned unchanged.
+        """
+        scale, zero = self.scale, self.zero
+        if device is not None:
+            scale, zero = scale.to(device), zero.to(device)
+        g_idx = self.group_index(columns)
+        if g_idx is None:
+            return scale, zero
+        g_idx = g_idx.to(scale.device)
+        return scale[..., g_idx], zero[..., g_idx]
+
     def quantize(self, x):
         """
         Fake-quantize ``x`` with STE (for differentiable paths).
@@ -374,11 +423,10 @@ class WeightQuantizer(torch.nn.Module):
         """
         x_dtype = x.dtype
         if self.ready() and self.bits < 16:
+            scale, zero = self.expanded_params(x.shape[-1])
             if self.sym:
-                return STEQuantize.apply(x, self.scale, self.maxq).to(x_dtype)
-            return AsymSTEQuantize.apply(x, self.scale, self.zero, self.maxq).to(
-                x_dtype
-            )
+                return STEQuantize.apply(x, scale, self.maxq).to(x_dtype)
+            return AsymSTEQuantize.apply(x, scale, zero, self.maxq).to(x_dtype)
         return x
 
     def fake_quantize(self, x, st_idx=None, end_idx=None):
@@ -396,8 +444,7 @@ class WeightQuantizer(torch.nn.Module):
         """
         x_dtype = x.dtype
         if self.ready() and self.bits < 16:
-            scale = self.scale.to(x.device)
-            zero = self.zero.to(x.device)
+            scale, zero = self.expanded_params(x.shape[-1], device=x.device)
             if st_idx is not None and end_idx is not None:
                 scale = scale[st_idx:end_idx]
                 zero = zero[st_idx:end_idx]
@@ -416,3 +463,79 @@ class WeightQuantizer(torch.nn.Module):
 
     def ready(self):
         return torch.all(self.scale != 0)
+
+
+def act_order_group_index(
+    invperm: torch.Tensor | None,
+    groupsize: int,
+    actorder: bool,
+    static_groups: bool,
+) -> torch.Tensor | None:
+    """Column -> group map of a GPTQ-family solve (``None``: contiguous groups).
+
+    Dynamic act-order groups are formed over the permuted columns, so original
+    column ``c`` (at permuted position ``invperm[c]``) is in group
+    ``invperm[c] // groupsize``. Static groups and solves without act-order
+    group contiguous original columns.
+    """
+    if not actorder or static_groups or invperm is None:
+        return None
+    return invperm // int(groupsize)
+
+
+def group_param_quantizer(
+    template: WeightQuantizer,
+    scale: torch.Tensor,
+    zero: torch.Tensor,
+    groupsize: int,
+    g_idx: torch.Tensor | None = None,
+) -> WeightQuantizer:
+    """
+    Return a copy of ``template`` that carries every column group's parameters.
+
+    GPTQ-family solves with ``groupsize > 0`` refit (or, with static groups,
+    swap) the quantizer for each column group, so afterwards it only describes
+    the last group. The returned quantizer stores the compact group layout
+    (``[out_features, n_groups]`` ``scale`` / ``zero``, see
+    :class:`WeightQuantizer`), so int4 packing, expert-parallel sync and
+    checkpoints see the parameters each column was solved with.
+
+    Args:
+        template: Quantizer used during the solve (bits / sym / maxq source).
+        scale: Per-column scales, shaped like the weight, original column order.
+        zero: Per-column zero points, shaped like the weight.
+        groupsize: Column group size used by the solve.
+        g_idx: Column -> group map when groups are not contiguous column
+            ranges (dynamic act-order groups: ``invperm // groupsize``).
+            When given it is always stored, so every expert-parallel rank
+            builds the same sync layout.
+    """
+    columns = scale.shape[-1]
+    if g_idx is None:
+        index = torch.arange(columns, device=scale.device) // int(groupsize)
+    else:
+        index = g_idx.to(device=scale.device, dtype=torch.long)
+    n_groups = int(index.max()) + 1
+    first = torch.full((n_groups,), columns, dtype=torch.long, device=scale.device)
+    first.scatter_reduce_(
+        0, index, torch.arange(columns, device=scale.device), reduce="amin"
+    )
+    group_scale = scale[..., first].contiguous()
+    group_zero = zero[..., first].contiguous()
+    if not (
+        torch.equal(group_scale[..., index], scale)
+        and torch.equal(group_zero[..., index], zero)
+    ):
+        raise ValueError(
+            "group_param_quantizer: per-column parameters are not constant "
+            "within each column group."
+        )
+    quantizer = copy.deepcopy(template)
+    quantizer.weight_groupsize = int(groupsize)
+    quantizer.scale = group_scale
+    quantizer.zero = group_zero
+    if "g_idx" not in quantizer._buffers:
+        # Quantizers unpickled from releases without the buffer.
+        quantizer.register_buffer("g_idx", None)
+    quantizer.g_idx = None if g_idx is None else index.clone()
+    return quantizer

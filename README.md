@@ -168,9 +168,13 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
 **Resume rules**
 
 - Requires `--disk-layerwise` (on in the Qwen3.5 YAML)
-- Reads `layers/layer_*.pt`; restarts at `max(index) + 1`
-- Loads `activations/layer_{N}_inps_rank{R}.pt` instead of re-capturing from block 0
+- Restarts after the newest **committed generation** in `checkpoint_manifest.json`: a boundary after block N is committed only after rank 0 wrote `layers/layer_0000..N.pt` and every rank published `activations/layer_{N}_acts_rank{R}.bin`; a crash before the commit leaves the previous boundary in force
+- Every rank validates the candidate boundary before anything changes: layer files (rank 0: size and the attempt that wrote them), its own activation file (size, attempt, CRC32 checksums, tensors, shapes, sample ids) and the run identity. The newest boundary valid on **all** ranks wins; an incomplete or corrupt newest boundary falls back to an older committed one, an incompatible run (different calibration tokens, model, quantization / rotation settings, `seq_len` or world size) stops every rank with the reason
 - **Must match** the original run: same `torchrun` world size, `n_samples`, `seq_len`, and calibration data
+- Activation files are pruned only after a commit or an agreed resume: the newest `AUTOQUANT_ACT_KEEP` committed generations are kept (minimum 2 under data parallelism), together with nothing else of this rank (older or uncommitted boundaries, stale temporary files); other ranks' and unrelated files are untouched
+- Activation banks are written and restored through a host staging buffer of `AUTOQUANT_ACT_STAGE_BYTES` (no full host copy of a GPU bank, no full materialization on restore); committed files are flushed to stable storage unless `AUTOQUANT_CKPT_FSYNC=0`
+- Committed blocks' quantizers are served from their layer files, so host memory holds only the block being solved; the run's returned mapping loads them on access
+- Directories written before manifests (`activations/layer_{N}_inps_rank{R}.pt`, no manifest) still resume: boundaries are found by filename, validated the same way, and adopted into a new manifest (with a warning)
 
 **Monitor progress**
 
@@ -183,7 +187,7 @@ ls outputs/qwen35-35b-rtn-rq-norotate/layers/ | wc -l   # expect 40 for Qwen3.5-
 
 ## Post-quant: int4 pack & eval
 
-After disk-layerwise assembly, pack linear weights to uint8 int4 shards (~4× smaller than fake-quant BF16):
+After disk-layerwise assembly, pack linear weights to uint8 int4 shards (~4× smaller than fake-quant BF16). Group-wise quantizers keep one `scale` / `zero` per column group (`[out, n_groups]`, plus a `g_idx` column map for dynamic act-order groups) in memory, in `quantizers.pt` / `layer_*.pt`, and in the int4 pack; symmetric packs store no zero points:
 
 ```bash
 python scripts/pack_int4_checkpoint.py \
@@ -194,6 +198,8 @@ python scripts/eval_int4_model.py \
   --int4-dir outputs/qwen35-35b-rtn-rq-norotate/int4 \
   --max-batches 16
 ```
+
+Packing verifies that each quantizer's scale / zero reproduces the fake-quant weight and raises otherwise. Group-wise GPTQ / GPTAQ checkpoints written before quantizers kept every group's parameters fail this check; re-quantize them. Older per-element group metadata still loads: it is compacted when its groups are contiguous and stored per element otherwise; older int4 packs dequantize unchanged. Asymmetric zero points are stored as `uint8` when they fit `[0, 255]`, otherwise as `float32` (group-wise fits can produce zero points outside the code range).
 
 After packing, evaluate with the in-tree eval package:
 
@@ -231,8 +237,9 @@ outputs/my-run/
     layer_0000.pt          # quantized block state + quantizers
     layer_0001.pt
     ...
+  checkpoint_manifest.json # committed resume generations (rank 0)
   activations/             # per-rank shards (for resume)
-    layer_0000_inps_rank0.pt
+    layer_0000_acts_rank0.bin
     ...
   model.safetensors        # assembled after all blocks finish
   model.safetensors.index.json
@@ -273,7 +280,12 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `AUTOQUANT_ACT_KEEP` | `2` | Max activation checkpoints kept per rank |
+| `AUTOQUANT_ACT_KEEP` | `2` | Committed activation generations kept (>= 1; at least 2 under data parallelism) |
+| `AUTOQUANT_ACT_EVERY` | `1` | Commit a resume boundary after every N-th block (and the last); resume falls back to the latest committed one |
+| `AUTOQUANT_ACT_STAGE_BYTES` | `64 MiB` | Host staging buffer for writing / restoring activation banks (at least one calibration window) |
+| `AUTOQUANT_CKPT_FSYNC` | `1` | Flush committed layer / activation files and the manifest to stable storage (`0`: faster, a power loss may lose the newest boundary) |
+| `AUTOQUANT_REQUANT_CHUNK_BYTES` | unset | Cap on one shape-batched ReQuant chunk's estimated peak device bytes: stacked inputs, distinct Hessians and solve workspaces (does not change results) |
+| `AUTOQUANT_DATASET_REVISIONS` | unset | Hub revision per corpus, e.g. `wikitext2=<commit>,ultrachat_2k=<tag>` (calibration and eval loads) |
 | `AUTOQUANT_RANK_LOG_DIR` | `/tmp` | Per-rank log files under torchrun |
 | `AUTOQUANT_DATA_ROOT` | `~/dataset` | Offline dataset mirrors root (default: `/home/mayongge/dataset` when present) |
 | `AUTOQUANT_CACHE_DIR` | `<data_root>/cache` | Token cache directory |
@@ -389,6 +401,7 @@ PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 - A16W4 fake-quant for accuracy; int4 pack is a separate export step
 - lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'``
 - Resume: requires identical DP world size and calibration settings
+- Assembly still gathers every layer's (compact) quantizers into one `quantizers.pt` in host memory
 
 ---
 

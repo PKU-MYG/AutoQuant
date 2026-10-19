@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
@@ -26,6 +27,75 @@ from eval.ppl import eval_ppl_datasets, pretty_print_metrics
 from eval.qa import DEFAULT_QA_TASKS, run_qa_eval
 
 logger = logging.getLogger("auto_quant.eval")
+
+
+@dataclass
+class EvalSettings:
+    """Effective eval settings after merging checkpoint defaults with explicit args."""
+
+    dataset_root: str | None
+    eval_datasets: list[str]
+    eval_seq_len: int
+    max_batches: int | None
+    rotate: bool | None
+    ckpt_cfg: EvalCheckpointConfig | None = None
+
+
+def resolve_eval_settings(
+    *,
+    quant_model: str | None,
+    dataset_root: str | None,
+    eval_datasets: Sequence[str],
+    eval_seq_len: int,
+    max_batches: int | None,
+    rotate: bool | None,
+    auto_config: bool,
+    allow_hub_fallback: bool,
+) -> EvalSettings:
+    """Apply checkpoint defaults first, then resolve datasets with the effective root.
+
+    Explicit arguments stay authoritative: a caller-supplied ``dataset_root``,
+    ``rotate`` or ``max_batches`` (``<= 0`` = full test set) overrides the
+    checkpoint's ``config.yaml``. ``max_batches=None`` in the result means the
+    full test set.
+    """
+    explicit_full_set = max_batches is not None and max_batches <= 0
+    if explicit_full_set:
+        max_batches = None
+
+    ckpt_cfg: EvalCheckpointConfig | None = None
+    if quant_model and auto_config:
+        ckpt_cfg = load_eval_checkpoint_config(quant_model)
+        if dataset_root is None and ckpt_cfg.dataset_root:
+            dataset_root = ckpt_cfg.dataset_root
+            logger.info("auto_config: dataset_root=%s", dataset_root)
+        if rotate is None:
+            rotate = ckpt_cfg.rotate
+            logger.info(
+                "auto_config: rotate=%s rotation_mode=%s online_comp=%s",
+                ckpt_cfg.rotate,
+                ckpt_cfg.rotation_mode,
+                ckpt_cfg.online_compensation,
+            )
+        if max_batches is None and not explicit_full_set and ckpt_cfg.eval_max_batches is not None:
+            mb = ckpt_cfg.eval_max_batches
+            max_batches = None if mb <= 0 else mb
+        if eval_seq_len == 2048 and ckpt_cfg.eval_seq_len != 2048:
+            eval_seq_len = ckpt_cfg.eval_seq_len
+
+    resolved_datasets = resolve_eval_datasets(
+        list(eval_datasets),
+        dataset_root=dataset_root,
+        allow_hub_fallback=allow_hub_fallback,
+    )
+    return EvalSettings(
+        dataset_root=dataset_root,
+        eval_datasets=resolved_datasets,
+        eval_seq_len=eval_seq_len,
+        max_batches=max_batches,
+        rotate=rotate,
+        ckpt_cfg=ckpt_cfg,
+    )
 
 
 def run_benchmark(
@@ -48,39 +118,36 @@ def run_benchmark(
     allow_hub_fallback: bool = True,
     use_cache: bool = True,
     eval_fp: bool = False,
+    ref_cache_identity: str = "auto",
+    fp_model_generation: str | None = None,
 ) -> dict:
+    """Run PPL / KL / QA evaluation and write ``summary.json`` under ``output_dir``.
+
+    ``ref_cache_identity`` / ``fp_model_generation`` select how FP reference
+    caches identify the teacher (see :func:`eval.kl.checkpoint_identity`).
+    The runner loads the teacher itself from ``fp_model`` and never modifies
+    it, so ``auto`` means ``sampled`` here (file identity plus sampled
+    weights), or ``generation`` when a label is given.
+    """
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    explicit_full_set = max_batches is not None and max_batches <= 0
-    if explicit_full_set:
-        max_batches = None
-
-    eval_datasets = resolve_eval_datasets(
-        list(eval_datasets),
+    settings = resolve_eval_settings(
+        quant_model=quant_model,
         dataset_root=dataset_root,
+        eval_datasets=eval_datasets,
+        eval_seq_len=eval_seq_len,
+        max_batches=max_batches,
+        rotate=rotate,
+        auto_config=auto_config,
         allow_hub_fallback=allow_hub_fallback,
     )
-
-    ckpt_cfg: EvalCheckpointConfig | None = None
-    if quant_model and auto_config:
-        ckpt_cfg = load_eval_checkpoint_config(quant_model)
-        if dataset_root is None and ckpt_cfg.dataset_root:
-            dataset_root = ckpt_cfg.dataset_root
-            logger.info("auto_config: dataset_root=%s", dataset_root)
-        if rotate is None:
-            rotate = ckpt_cfg.rotate
-            logger.info(
-                "auto_config: rotate=%s rotation_mode=%s online_comp=%s",
-                ckpt_cfg.rotate,
-                ckpt_cfg.rotation_mode,
-                ckpt_cfg.online_compensation,
-            )
-        if max_batches is None and not explicit_full_set and ckpt_cfg.eval_max_batches is not None:
-            mb = ckpt_cfg.eval_max_batches
-            max_batches = None if mb is not None and mb <= 0 else mb
-        if eval_seq_len == 2048 and ckpt_cfg.eval_seq_len != 2048:
-            eval_seq_len = ckpt_cfg.eval_seq_len
+    ckpt_cfg = settings.ckpt_cfg
+    dataset_root = settings.dataset_root
+    eval_datasets = settings.eval_datasets
+    eval_seq_len = settings.eval_seq_len
+    max_batches = settings.max_batches
+    rotate = settings.rotate
 
     summary: dict = {
         "fp_model": fp_model,
@@ -200,6 +267,10 @@ def run_benchmark(
                     dataset_root=dataset_root,
                     use_cache=use_cache,
                     fp_model_path=fp_model,
+                    ref_cache_identity=_runner_teacher_identity(
+                        ref_cache_identity, fp_model_generation
+                    ),
+                    fp_model_generation=fp_model_generation,
                 )
             )
             del fp
@@ -259,6 +330,13 @@ def run_benchmark(
     _save(out / "summary.json", summary)
     logger.info("Wrote eval summary to %s", out / "summary.json")
     return summary
+
+
+def _runner_teacher_identity(requested: str, generation: str | None) -> str:
+    """Identity contract for a teacher the runner loaded, unmodified, from its files."""
+    if requested != "auto":
+        return requested
+    return "generation" if generation else "sampled"
 
 
 def _save(path: Path, obj) -> None:

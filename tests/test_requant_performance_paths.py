@@ -13,6 +13,7 @@ import torch.nn as nn
 from auto_quant.calibration.driver import _clone_requant_fp_weights
 from auto_quant.kernels.requant import ReQuantConfig, requant_from_config
 from auto_quant.utils.distributed import DPContext, merge_hessian_
+from _hardware import requires_cuda_devices
 
 
 def _requant_inputs(rows: int = 8, cols: int = 32):
@@ -125,6 +126,7 @@ def _nccl_cpu_hessian_worker(rank: int, world: int, init_file: str):
         dist.destroy_process_group()
 
 
+@requires_cuda_devices(2)
 def test_nccl_merge_stages_cpu_hessian():
     """Exercise CPU Hessian staging when at least two CUDA devices are free."""
     if not torch.cuda.is_available() or torch.cuda.device_count() < 2:

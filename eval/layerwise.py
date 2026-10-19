@@ -19,9 +19,32 @@ import torch.nn.functional as F
 from tqdm import tqdm
 
 from auto_quant.modeling.analyzer import ModelAnalyzer
+from auto_quant.modeling.block_replay import (
+    BlockContext,
+    ModulePlacement,
+    block_hidden_states,
+    block_layer_types,
+    capture_per_type_kwargs,
+    hybrid_reason,
+)
 from eval.distribute import cleanup_memory
 
 logger = logging.getLogger("auto_quant.eval")
+
+_REPLAY_KWARGS = ("attention_mask", "position_ids", "position_embeddings", "cache_position")
+
+
+class _CaptureDone(Exception):
+    """Stops the model forward once block-0 inputs have been captured."""
+
+
+def _detach_to(value, device: torch.device):
+    """Detach a captured forward kwarg (tensor or tuple/list of tensors) onto ``device``."""
+    if torch.is_tensor(value):
+        return value.detach().to(device)
+    if isinstance(value, (tuple, list)) and value and torch.is_tensor(value[0]):
+        return type(value)(t.detach().to(device) if torch.is_tensor(t) else t for t in value)
+    return value
 
 
 def _pick_act_device(
@@ -59,16 +82,14 @@ def get_hidden_states(
     max_batches: int | None = None,
     device: torch.device | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return post-norm hidden states (CPU) and windowed ``input_ids``."""
+    """Return post-norm hidden states (CPU) and windowed ``input_ids``.
+
+    Inputs are validated before the model is touched; ``config.use_cache``,
+    the block-0 capture wrapper and module placement are restored on every
+    exit, including failures.
+    """
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-    analyzer = ModelAnalyzer(model)
-    layers = analyzer.get_layers()
-    use_cache = getattr(model.config, "use_cache", False)
-    model.config.use_cache = False
-    model.cpu()
-    model.eval()
 
     if input_ids.dim() == 1:
         input_ids = input_ids.unsqueeze(0)
@@ -79,6 +100,25 @@ def get_hidden_states(
     if max_batches is not None and max_batches > 0:
         windows = windows[:max_batches]
         n = int(windows.shape[0])
+
+    analyzer = ModelAnalyzer(model)
+    norm = analyzer.get_norm_before_head()
+    if norm is None:
+        raise RuntimeError("Could not locate final RMSNorm for layer-wise eval")
+    use_cache = getattr(model.config, "use_cache", False)
+    model.config.use_cache = False
+    try:
+        hidden = _layerwise_hidden_states(model, analyzer, norm, windows, device)
+    finally:
+        model.config.use_cache = use_cache
+    return hidden, windows.cpu()
+
+
+def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Tensor:
+    layers = analyzer.get_layers()
+    n, seq_len = int(windows.shape[0]), int(windows.shape[1])
+    model.cpu()
+    model.eval()
 
     dtype = next(model.parameters()).dtype
     hidden_size = analyzer.hidden_size
@@ -97,10 +137,6 @@ def get_hidden_states(
             compute = torch.device("cpu")
             act_device = compute
 
-    for module in analyzer.get_pre_block_modules():
-        module.to(compute)
-    layers[0] = layers[0].to(compute)
-
     # FlexRound / ReQuant: corpus activations on compute device when VRAM allows.
     inps = torch.zeros((n, seq_len, hidden_size), dtype=dtype, device=act_device)
     cache: dict[str, Any] = {"i": 0}
@@ -115,72 +151,82 @@ def get_hidden_states(
         def forward(self, inp, **kwargs):
             inps[cache["i"]] = inp.detach().to(act_device)
             cache["i"] += 1
-            for k in (
-                "attention_mask",
-                "position_ids",
-                "position_embeddings",
-                "cache_position",
-            ):
+            for k in _REPLAY_KWARGS:
                 if k in kwargs:
-                    v = kwargs[k]
-                    if torch.is_tensor(v):
-                        cache[k] = v.detach().to(act_device)
-                    elif isinstance(v, (tuple, list)) and v and torch.is_tensor(v[0]):
-                        cache[k] = type(v)(
-                            t.detach().to(act_device) if torch.is_tensor(t) else t for t in v
-                        )
-                    else:
-                        cache[k] = v
-            raise ValueError
+                    cache[k] = _detach_to(kwargs[k], act_device)
+            raise _CaptureDone
 
-    layers[0] = Catcher(layers[0])
-    for i in range(n):
-        try:
-            model(windows[i : i + 1].to(compute), use_cache=False)
-        except ValueError:
-            pass
-    layers[0] = layers[0].module
-    layers[0] = layers[0].cpu()
-    for module in analyzer.get_pre_block_modules():
-        module.cpu()
-    cleanup_memory()
+    block0 = layers[0]
+    placement = ModulePlacement([*analyzer.get_pre_block_modules(), block0])
+    try:
+        placement.move(compute)
+        layers[0] = Catcher(block0)
+        for i in range(n):
+            try:
+                model(windows[i : i + 1].to(compute), use_cache=False)
+            except _CaptureDone:
+                pass
+    finally:
+        layers[0] = block0
+        placement.restore()
+        cleanup_memory()
 
     outs = torch.zeros_like(inps)
-    layer_kwargs = {
-        k: cache[k]
-        for k in ("attention_mask", "position_ids", "position_embeddings", "cache_position")
-        if k in cache
-    }
+    layer_kwargs = {k: cache[k] for k in _REPLAY_KWARGS if k in cache}
+    ctx = BlockContext((), layer_kwargs)
+    reason = hybrid_reason(analyzer)
+    if reason is not None:
+        # Hybrid stacks (e.g. Qwen3.5 linear + full attention) pass a different
+        # attention_mask to each layer type, so block 0's mask must not be
+        # replayed everywhere. Reuse the calibration per-type capture, which
+        # records kwargs without materializing any decoder block.
+        layer_types = block_layer_types(analyzer)
+        per_type, _, _ = capture_per_type_kwargs(
+            model, analyzer, windows[:1], compute, layer_types
+        )
+        per_type = {t: _detach_to(mask, act_device) for t, mask in per_type.items()}
+        ctx = BlockContext((), layer_kwargs, per_type, layer_types)
+        logger.info(
+            "Hybrid decoder detected (%s); replaying per-layer-type attention masks "
+            "(types: %s).",
+            reason,
+            sorted(set(layer_types)),
+        )
 
     for i in tqdm(range(len(layers)), ncols=80, desc="Forwarding layers"):
         layer = layers[i].to(compute)
-        for j in range(n):
-            kw = {
-                k: (v.to(compute) if torch.is_tensor(v) else v)
-                if not isinstance(v, (tuple, list))
-                else type(v)(t.to(compute) if torch.is_tensor(t) else t for t in v)
-                for k, v in layer_kwargs.items()
-            }
-            outs[j] = layer(inps[j].unsqueeze(0).to(compute), **kw)[0].detach().to(act_device)
-        layers[i] = layer.cpu()
+        try:
+            block_kwargs = ctx.kwargs(i)
+            for j in range(n):
+                kw = {
+                    k: (v.to(compute) if torch.is_tensor(v) else v)
+                    if not isinstance(v, (tuple, list))
+                    else type(v)(t.to(compute) if torch.is_tensor(t) else t for t in v)
+                    for k, v in block_kwargs.items()
+                }
+                hidden = inps[j].unsqueeze(0).to(compute)
+                out = block_hidden_states(layer(hidden, **kw), hidden.shape)
+                outs[j] = out[0].detach().to(act_device)
+        finally:
+            layers[i] = layer.cpu()
         del layer
         cleanup_memory()
         inps, outs = outs, inps
 
-    model.config.use_cache = use_cache
-
-    norm = analyzer.get_norm_before_head()
-    if norm is None:
-        raise RuntimeError("Could not locate final RMSNorm for layer-wise eval")
+    # Write normalized windows into one preallocated CPU bank instead of
+    # concatenating a list (which briefly holds two full copies).
+    hidden_bank = None
     norm.to(compute)
-    hiddens = []
-    for i in range(n):
-        hs = norm(inps[i : i + 1].to(compute))
-        hiddens.append(hs.detach().cpu())
-    hidden = torch.cat(hiddens, dim=0)
-    norm.cpu()
-    cleanup_memory()
-    return hidden, windows.cpu()
+    try:
+        for i in range(n):
+            hs = norm(inps[i : i + 1].to(compute)).detach()
+            if hidden_bank is None:
+                hidden_bank = torch.empty((n, *hs.shape[1:]), dtype=hs.dtype)
+            hidden_bank[i] = hs[0].cpu()
+    finally:
+        norm.cpu()
+        cleanup_memory()
+    return hidden_bank
 
 
 @torch.no_grad()

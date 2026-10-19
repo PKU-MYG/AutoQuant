@@ -14,6 +14,7 @@ from auto_quant.kernels.requant import (
     requant_from_config,
     requant_from_config_batched,
 )
+from _hardware import requires_cuda
 
 
 def _make_linear_bundle(
@@ -203,6 +204,7 @@ def test_execute_jobs_batch_matches_serial_mixed_shapes_cpu():
         assert torch.equal(s_job.mod.weight.data, b_job.mod.weight.data), s_job.name
 
 
+@requires_cuda
 def test_batched_kernel_matches_serial_cuda():
     if not torch.cuda.is_available():
         return
@@ -250,6 +252,7 @@ def test_batched_kernel_matches_serial_cuda():
         assert int(n_b[i].item()) == int(ni)
 
 
+@requires_cuda
 def test_execute_jobs_batch_matches_serial_cuda():
     if not torch.cuda.is_available():
         return

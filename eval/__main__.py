@@ -99,6 +99,22 @@ def _parse_args():
         "Default: auto-detect from quant checkpoint config.yaml.",
     )
     p.add_argument(
+        "--ref-cache-identity",
+        default="auto",
+        choices=("auto", "strict", "sampled", "generation"),
+        help="How FP reference caches identify the teacher: 'strict' hashes every "
+        "weight once per run; 'sampled' trusts the checkpoint files / revision plus "
+        "strided weight samples (the teacher is loaded unmodified from --fp-model); "
+        "'generation' trusts --fp-model-generation. 'auto' = 'sampled', or "
+        "'generation' when a label is given.",
+    )
+    p.add_argument(
+        "--fp-model-generation",
+        default=None,
+        help="Caller-managed label of the teacher's state; changing it invalidates "
+        "FP reference caches.",
+    )
+    p.add_argument(
         "--no-auto-config",
         action="store_true",
         help="Disable reading pretrained_model / rotate / dataset_root from "
@@ -144,6 +160,8 @@ def main() -> None:
         allow_hub_fallback=not args.local_only,
         use_cache=not args.no_cache,
         eval_fp=args.eval_fp,
+        ref_cache_identity=args.ref_cache_identity,
+        fp_model_generation=args.fp_model_generation,
     )
 
 

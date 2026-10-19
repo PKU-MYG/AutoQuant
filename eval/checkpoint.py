@@ -61,6 +61,16 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _optional_int(raw: dict[str, Any], key: str, default: int | None) -> int | None:
+    """Return ``int(raw[key])``, keeping ``default`` only for a missing / null value.
+
+    Zero and negative values are preserved (``eval_max_batches <= 0`` means the
+    full test set), unlike an ``or`` fallback that replaces every falsy value.
+    """
+    value = raw.get(key)
+    return default if value is None else int(value)
+
+
 def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig:
     """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON."""
     root = Path(quant_model).resolve()
@@ -73,8 +83,8 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
             cfg.pretrained_model = raw.get("pretrained_model") or cfg.pretrained_model
             cfg.dataset_root = raw.get("dataset_root") or cfg.dataset_root
             cfg.eval_seq_len = int(raw.get("eval_seqlen", cfg.eval_seq_len) or cfg.eval_seq_len)
-            cfg.eval_max_batches = int(
-                raw.get("eval_max_batches", cfg.eval_max_batches) or cfg.eval_max_batches
+            cfg.eval_max_batches = _optional_int(
+                raw, "eval_max_batches", cfg.eval_max_batches
             )
             quant = raw.get("quant") or {}
             rot = quant.get("rotation") or {}

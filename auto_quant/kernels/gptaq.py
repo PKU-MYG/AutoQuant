@@ -3,17 +3,21 @@
 
 import copy
 import logging
-import math
 import pprint
 
 import torch
 
 from auto_quant.kernels.hessian import (
+    accumulate_hessian_,
     cholesky_inverse_hessian,
     gptaq_build_correction_P,
     hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
+)
+from auto_quant.kernels.quant_primitives import (
+    act_order_group_index,
+    group_param_quantizer,
 )
 
 
@@ -31,23 +35,14 @@ class GPTAQ:
         self.fp_inp = []
 
     def add_batch(self, inp, out):
-        if len(inp.shape) == 2:
-            inp = inp.unsqueeze(0)
         # Token-level count: for [B, T, d] use B*T (aligned with GPTQReQuant.add_batch).
-        tmp = inp.shape[0] * inp.shape[1] if len(inp.shape) == 3 else inp.shape[0]
-        if len(inp.shape) == 3:
-            inp = inp.reshape((-1, inp.shape[-1]))
-        inp = inp.t()
-        hdev = self.H.device
-        self.H *= self.nsamples / (self.nsamples + tmp)
-        self.dXXT *= self.nsamples / (self.nsamples + tmp)
-        self.nsamples += tmp
-        inp = math.sqrt(2 / self.nsamples) * inp.float().to(hdev)
-        self.H += inp.matmul(inp.t())
-        if self.fp_inp:
-            fp_row = self.fp_inp.pop(0).to(device=hdev, dtype=torch.float32)
-            dX = fp_row * math.sqrt(2 / self.nsamples) - inp
-            self.dXXT += dX.matmul(inp.t())
+        self.nsamples = accumulate_hessian_(
+            self.H,
+            self.nsamples,
+            inp,
+            dXXT=self.dXXT,
+            fp_inp=self.fp_inp.pop(0) if self.fp_inp else None,
+        )
 
     def fasterquant(
         self,
@@ -90,6 +85,10 @@ class GPTAQ:
             invperm = torch.argsort(perm)
 
         Q = torch.zeros_like(W)
+        # Grouped solves refit the quantizer per group; keep every group's params.
+        if groupsize != -1:
+            Scale = torch.zeros_like(W)
+            Zero = torch.zeros_like(W)
 
         damp_percent = percdamp
         damp_auto_increment = 0.0015
@@ -145,6 +144,8 @@ class GPTAQ:
                         if actorder:
                             idx = perm[idx]
                         self.quantizer = groups[idx // groupsize]
+                    Scale[:, i1 + i] = self.quantizer.scale.flatten()
+                    Zero[:, i1 + i] = self.quantizer.zero.flatten()
 
                 q = self.quantizer.quantize(w.unsqueeze(1)).flatten()
                 Q1[:, i] = q
@@ -164,6 +165,20 @@ class GPTAQ:
 
         if actorder:
             Q = Q[:, invperm]
+
+        if groupsize != -1:
+            if actorder:
+                Scale = Scale[:, invperm]
+                Zero = Zero[:, invperm]
+            self.quantizer = group_param_quantizer(
+                self.quantizer,
+                Scale,
+                Zero,
+                groupsize,
+                g_idx=act_order_group_index(
+                    invperm if actorder else None, groupsize, actorder, static_groups
+                ),
+            )
 
         self.layer.weight.data = Q.reshape(self.layer.weight.shape).to(
             self.layer.weight.data.dtype
