@@ -51,8 +51,10 @@ from auto_quant.modeling.resume_checkpoints import (
     ActivationCheckpoint,
     Problem,
     identity_changes,
+    unverified_identity_fields,
 )
 from auto_quant.utils import distributed as dp
+from auto_quant.utils.fingerprint import model_semantics
 from auto_quant.utils.logging import get_progress_bar
 
 logger = logging.getLogger("auto_quant")
@@ -802,8 +804,10 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     logger.info("disk-layerwise: streaming QuaRot rotation enabled (rotate-on-hydrate).")
 
 
-# Bump when the checkpoint run identity gains or changes fields.
-_RUN_IDENTITY_VERSION = 1
+# Bump when the checkpoint run identity gains or changes fields. v2 adds the
+# source checkpoint contents, the model semantics and the execution dtype;
+# v1 identities are compared on their own fields (see ``identity_changes``).
+_RUN_IDENTITY_VERSION = 2
 
 
 def _config_fingerprint(config) -> str:
@@ -815,15 +819,20 @@ def _config_fingerprint(config) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _checkpoint_run_identity(model, config, batches, seqlen, world_size) -> dict:
+def _checkpoint_run_identity(
+    model, config, batches, seqlen, world_size, *, source=None, dtype=None
+) -> dict:
     """What a resume checkpoint depends on besides its layer index.
 
     Resuming from layers / activations produced with other calibration
-    tokens, model source, quantization / rotation settings, ``seqlen`` or
-    world size would silently continue a different computation, so the
-    identity is stored in the generation manifest and every activation
-    checkpoint and compared on resume. ``batches`` is ``None`` for runs that
-    consume no calibration data.
+    tokens, source weights, model configuration, quantization / rotation
+    settings, execution dtype, ``seqlen`` or world size would silently
+    continue a different computation, so the identity is stored in the
+    generation manifest and every activation checkpoint and compared on
+    resume. ``source`` is the content identity of the checkpoint the blocks
+    are read from (:meth:`DiskLayerwiseContext.source_identity`); the model
+    name alone does not change when the files at a path are replaced.
+    ``batches`` is ``None`` for runs that consume no calibration data.
     """
     tokens = hashlib.sha256()
     for batch in batches or ():
@@ -838,6 +847,9 @@ def _checkpoint_run_identity(model, config, batches, seqlen, world_size) -> dict
         "world_size": int(world_size),
         "nsamples": int(sum(batch.shape[0] for batch in batches or ())),
         "calibration_tokens": tokens.hexdigest(),
+        "source": source,
+        "model_semantics": model_semantics(model),
+        "dtype": str(dtype) if dtype is not None else None,
     }
 
 
@@ -929,6 +941,14 @@ def _restore_inps(
             "disk-layerwise resume: %s predates run identities; resuming "
             "without checking calibration tokens / settings.",
             where,
+        )
+    unverified = unverified_identity_fields(checkpoint.get("run_identity"), run_identity)
+    if unverified:
+        logger.warning(
+            "disk-layerwise resume: %s was written by an older release; resuming "
+            "without checking %s.",
+            where,
+            unverified,
         )
     if problems:
         raise RuntimeError(
@@ -1135,6 +1155,8 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
         batches if needs_activations else None,
         seqlen,
         session.dpc.world_size,
+        source=disk_ctx.source_identity(),
+        dtype=disk_ctx.dtype,
     )
     validate = None
     if needs_activations:

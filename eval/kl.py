@@ -26,6 +26,7 @@ import torch.nn as nn
 
 from auto_quant.calibration.data import resolve_cache_dir, resolve_data_root
 from auto_quant.modeling.analyzer import ModelAnalyzer
+from auto_quant.utils.fingerprint import model_semantics
 from eval import cache_store
 from eval.data import eval_windows, get_test_encoding, tokenizer_fingerprint
 from eval.distribute import cleanup_memory
@@ -35,9 +36,11 @@ from eval.ppl import pretty_print_metrics
 logger = logging.getLogger("auto_quant.eval")
 
 
-# Bump when the cached payload or the hidden-state computation changes so
-# stale entries written by older code are rebuilt instead of reused.
-_REF_CACHE_FORMAT = "autoquant-ref-cache-v3"
+# Bump when the cached payload, the hidden-state computation or the teacher
+# identity changes so stale entries written by older code are rebuilt instead
+# of reused. v4: identities of in-memory teachers include the model class and
+# effective configuration (:func:`model_semantics`).
+_REF_CACHE_FORMAT = "autoquant-ref-cache-v4"
 _CHECKPOINT_FILE_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".json", ".model")
 _PARAMETER_HASH_CHUNK_BYTES = 64 * 2**20
 # ``identity`` modes accepted by :func:`checkpoint_identity`.
@@ -170,6 +173,14 @@ def checkpoint_identity(
       parameters are included as a sanity check.
     * ``"auto"`` (default): ``"generation"`` when a label is given, else
       ``"strict"``. It never assumes an unmodified teacher.
+
+    With a ``model``, every mode also includes
+    :func:`~auto_quant.utils.fingerprint.model_semantics` (class and
+    effective configuration). Behavior outside the model's config is not
+    visible to any mode: forward hooks, patched ``forward`` methods, wrapper
+    modules that keep parameter names, or process-wide backend flags. A
+    teacher changed that way must use ``identity="generation"`` with a label
+    that names the change.
     """
     if identity not in IDENTITY_MODES:
         raise ValueError(f"identity must be one of {IDENTITY_MODES}, got {identity!r}")
@@ -199,6 +210,7 @@ def checkpoint_identity(
         if mode == "auto":
             mode = "generation" if generation else "strict"
         result["identity"] = mode
+        result["model"] = model_semantics(model)
         if mode == "strict":
             result["params_full"] = model_content_digest(model)
         else:

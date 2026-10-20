@@ -85,11 +85,17 @@ def unpack_asym_int4(packed: torch.Tensor, in_features: int) -> torch.Tensor:
 
 
 def _entry_column_index(entry: Int4LinearEntry, in_features: int) -> torch.Tensor | None:
-    """Column -> group map for compact group metadata (``None``: broadcasts as stored)."""
-    if not entry.group_size or entry.scale.shape[-1] in (1, in_features):
+    """Column -> group map for compact group metadata (``None``: broadcasts as stored).
+
+    A stored ``g_idx`` wins over the shape rule, as in
+    :meth:`~auto_quant.kernels.quant_primitives.WeightQuantizer.group_index`.
+    """
+    if not entry.group_size:
         return None
     if entry.g_idx is not None:
         return entry.g_idx.to(torch.long)
+    if entry.scale.shape[-1] in (1, in_features):
+        return None
     return torch.arange(in_features) // int(entry.group_size)
 
 

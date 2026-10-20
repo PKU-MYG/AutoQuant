@@ -102,16 +102,187 @@ python -m eval \
   --output-dir outputs/qwen35-35b-gptq-rq-norotate/eval
 ```
 
-`--fp-model` is the KL teacher only (no FP PPL unless `--eval-fp`).
+`--fp-model` is the KL teacher only (no FP metrics unless `--eval-fp`).
+`--eval-fp` runs each selected metric phase on the FP model too, before the
+quantized model: FP PPL with `ppl`, FP lm-eval accuracy with `qa` (same tasks
+and batch size; an OOM is recorded as `{"skipped": "oom"}`). The results go to
+`fp_results.json`, `summary["fp"]` and the structured `summary["fp_metrics"]`,
+with `phases.fp_ppl` / `phases.fp_qa` durations. This baseline is separate
+from the KL teacher, which is loaded again for the KL phase.
 `config.yaml` beside the quant checkpoint auto-fills rotate / dataset_root /
 eval_seqlen when present.
+
+Teacher identities of in-memory models (all `--ref-cache-identity` modes)
+include the model class and a digest of its effective configuration, without
+provenance fields such as `_name_or_path` or `transformers_version`: equal
+weights with a different activation function, normalization epsilon or
+attention implementation get different reference caches. Behavior outside the
+config (forward hooks, patched `forward` methods, process-wide backend flags)
+is not visible to any mode; such a teacher needs `generation` with a label
+that names the change.
+
+## Phases: PPL, accuracy and speed in one command
+
+`--eval-mode` takes a comma list of `ppl` (PPL / KL), `qa` (lm-eval accuracy;
+alias `acc`) and `speed` (inference speed); `both` = `ppl,qa` (the historical
+meaning) and `all` = `ppl,qa,speed`. The selected phases run in that order in
+one invocation:
+
+1. `ppl`: layer-wise PPL / KL as above (one decoder block on GPU at a time).
+2. `qa`: the quantized model on GPU for lm-eval.
+3. `speed`: after the metric models are freed, fresh worker processes load the
+   **same checkpoint** with the same restore settings (rotation /
+   activation-quantization wrappers) and time it. The checkpoint's file
+   manifest is pinned when the run starts; a worker refuses to time files
+   that changed in between.
+
+The speed entry point (`eval.speed.run_speed_benchmark`, also used directly
+from Python) resolves the restore settings itself, exactly like the eval
+loader: the given checkpoint config, or the checkpoint's own `config.yaml` /
+sidecars when none is given, with an explicit `rotate` / `--[no-]rotate`
+override applied. That one resolved configuration drives the support checks
+and every worker; workers re-check it before loading. The report records it
+under `checkpoint.restore`. Local model paths and `--output-dir` may be
+relative to the caller's working directory: they are resolved to absolute
+paths before any worker starts (`checkpoint.source` is `local`); anything
+that is not an existing directory is a hub id and is passed on verbatim
+(`hub`).
+
+`summary.json` (schema `autoquant-eval-report-v1`) holds the resolved
+configuration (`config`, including `config.speed`), structured metrics
+(`metrics.ppl`, `metrics.kl`, `metrics.accuracy`), the speed report (`speed`,
+also written to `speed_results.json`), per-phase durations (`phases`) and the
+software / GPU environment. The historical keys and `quant_results.json` /
+`fp_results.json` are unchanged. A failed speed phase still leaves the metrics
+in `summary.json`, with `speed.error`. In an FP-only run (`--fp-model` without
+`--quant-model`) the speed phase times the FP checkpoint.
+
+## Inference speed (`--eval-mode speed`)
+
+Two independent parallelism axes:
+
+| Axis | Option | Meaning |
+| --- | --- | --- |
+| Replicas (data parallel) | `--speed-gpus` / `--speed-num-gpus` | Full copies of the model, one per GPU group. The batches are split across replicas and run concurrently: aggregate throughput grows with the replica count, the latency of one batch stays that of one replica. |
+| Model sharding | `--speed-gpus-per-replica N` (alias `--speed-tp-size`), `--speed-sharding tensor\|layers` | One copy of the model split over N GPUs because it does not fit on one. `tensor` = tensor parallelism (every layer split, collectives per layer; transformers `tp_plan` or vLLM); `layers` = whole decoder layers on different GPUs, run one after another. |
+
+GPUs used = replicas × GPUs per replica. GPU indices are positions in
+`CUDA_VISIBLE_DEVICES` (the `cuda:N` numbering of the eval process); the
+default is one GPU (`cuda:0`).
+
+Workload: `--speed-batch-size` sequences per batch, `--speed-num-batches`
+batches per repeat (split across replicas), `--speed-input-len` prompt tokens
+(consecutive wikitext-2 test windows, or `--speed-prompts random`),
+`--speed-gen-tokens` generated tokens (greedy, EOS ignored, so every sequence
+generates exactly that many), `--speed-warmup` untimed generate calls per
+replica and `--speed-repeats` timed passes. `--speed-backend hf` (default) uses
+transformers `generate`; `--speed-backend vllm` uses the vLLM offline engine
+(prefix caching off) when vLLM is installed.
+
+**Benchmark boundaries.** Each replica loads and warms up untimed, then waits
+for a common start signal. Per repeat it synchronizes its GPUs, starts its
+clock, runs each assigned batch between two device synchronizations (per-batch
+latency) and stops its clock. Aggregate throughput of a repeat = generated
+tokens of all replicas / (latest replica end − earliest replica start), with
+window timestamps from `time.monotonic` (one host-wide clock; replicas run on
+one host). TTFT comes from a separate pass with one new token after the
+throughput repeats (`--no-speed-ttft` skips it). The generated tokens stay
+where the backend returns them (GPU tensors for `hf`, host token lists for
+`vllm`) until the window closes; counting them and the per-batch output
+checksums (`tokens_sha256`, used to check that replicas and sharded models
+generate the same tokens) run afterwards. Model loading, warmup, the prompt
+host-to-device copy and the output checksums are never timed. Held outputs
+(batch × (input + generated) token ids per batch) count toward the reported
+peak memory.
+
+**Report** (`speed_results.json`): output tokens/s and sequences/s (mean, min,
+max, stdev and per repeat), batch latency (mean, p50, p90, p99, max), TTFT and
+the derived decode-step time, per-replica throughput; the backend and its
+versions, requested and actual parameter dtypes, the GPU allocation (replica →
+GPU indices, physical ids, names, memory), replica count, GPUs per replica,
+model sharding and the batch configuration.
+
+**What is timed.** `runtime_format` states the actual weights and kernels. An
+AutoQuant fake-quant checkpoint stores weights on the low-bit grid in a dense
+dtype, so the timed GEMMs are dense bf16 (`"AutoQuant fake-quant W4 g128
+values stored as bfloat16; dense bfloat16 GEMMs (no low-bit kernels)"`); restored
+online Hadamard or activation-quantization wrappers are listed because they add
+compute. The packed `int4/` shards are a storage format: no int4 inference
+kernel in this repository consumes them, and the report says so. Only a
+checkpoint whose transformers or vLLM integration supplies low-bit kernels
+(e.g. a GPTQ-format export) is reported with `low_bit_kernels: true`.
+
+Refusals (they would time a model different from the evaluated one):
+tensor parallelism (transformers) or vLLM for checkpoints that need online
+rotation / activation-quantization wrappers (from the resolved settings,
+including a `quant_config.json` activation-quantization sidecar) or whose MoE
+experts the eval loader unfuses (use `--speed-sharding layers`), architectures
+without a transformers tensor-parallel plan, a layer split that would offload
+to CPU. They are raised before any worker starts; if a launch or setup step
+fails, every worker already started is stopped and reaped.
+
+Single-GPU batching:
+
+```bash
+python -m eval --quant-model outputs/llama2-7b-gptq-requant \
+  --eval-mode speed --speed-batch-size 16 --speed-num-batches 8 \
+  --speed-input-len 512 --speed-gen-tokens 128 \
+  --output-dir outputs/llama2-7b-gptq-requant/eval
+```
+
+Four replicas, one per GPU (the 32 batches are split 8 per replica):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval --quant-model outputs/llama2-7b-gptq-requant \
+  --eval-mode speed --speed-gpus 0,1,2,3 --speed-batch-size 16 --speed-num-batches 32 \
+  --output-dir outputs/llama2-7b-gptq-requant/eval
+```
+
+Tensor parallelism for a model that needs two GPUs (one replica of 2 GPUs), or
+two such replicas on four GPUs:
+
+```bash
+python -m eval --quant-model outputs/qwen3-32b-rtn --eval-mode speed \
+  --speed-num-gpus 2 --speed-tp-size 2 --output-dir outputs/qwen3-32b-rtn/eval
+python -m eval --quant-model outputs/qwen3-32b-rtn --eval-mode speed \
+  --speed-gpus 0,1,2,3 --speed-tp-size 2 --speed-num-batches 8 --output-dir outputs/qwen3-32b-rtn/eval
+```
+
+A layer split instead of tensor parallelism (e.g. a rotated checkpoint with
+online Hadamard wrappers on 4 GPUs):
+
+```bash
+python -m eval --quant-model outputs/qwen35-35b-rtn-rot-rq --eval-mode speed \
+  --speed-num-gpus 4 --speed-gpus-per-replica 4 --speed-sharding layers \
+  --output-dir outputs/qwen35-35b-rtn-rot-rq/eval
+```
+
+All metrics together (PPL + KL, accuracy, then speed on 2 replicas):
+
+```bash
+python -m eval --quant-model outputs/llama2-7b-gptq-requant \
+  --fp-model /share/models/Llama-2-7b-hf --dataset-root /home/mayongge/dataset \
+  --eval-mode all --speed-gpus 0,1 --speed-batch-size 8 --speed-num-batches 16 \
+  --output-dir outputs/llama2-7b-gptq-requant/eval
+
+# Shell wrapper (SPEED_* variables map to the --speed-* options)
+EVAL_MODE=all SPEED_GPUS=0,1 SPEED_BATCH_SIZE=8 SPEED_NUM_BATCHES=16 \
+  bash scripts/eval_quant_model.sh outputs/llama2-7b-gptq-requant 0,1
+```
+
+`--speed-device cpu` runs the replicas as CPU processes (a dry run of the
+protocol, used by the tests; not a speed measurement). Worker logs, specs and
+the prompt tensor are kept under `<output-dir>/speed_workers/`. All replicas
+run on the local host.
 
 ## Layout
 
 ```
 eval/
-  runner.py      # orchestration
-  kl.py          # run_kl_ppl / get_or_build_ref_cache
-  layerwise.py   # get_hidden_states (one layer on GPU)
+  runner.py        # orchestration (phases, summary.json)
+  speed.py         # speed config, GPU / batch planning, aggregation, report
+  speed_worker.py  # one speed-benchmark process (per replica / TP rank)
+  kl.py            # run_kl_ppl / get_or_build_ref_cache
+  layerwise.py     # get_hidden_states (one layer on GPU)
   ppl.py qa.py data.py checkpoint.py model_loader.py ...
 ```

@@ -40,6 +40,7 @@ ReQuant reuses phase-1 scales/zero-points and only refines **integer weight code
 | **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
 | **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
 | **Export** | HF safetensors + `quantizers.pt`; optional int4 pack |
+| **Eval** | Layer-wise PPL / KL, lm-eval accuracy and inference speed (replicas, tensor parallelism) in one `python -m eval --eval-mode all` run |
 
 ---
 
@@ -169,12 +170,13 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
 
 - Requires `--disk-layerwise` (on in the Qwen3.5 YAML)
 - Restarts after the newest **committed generation** in `checkpoint_manifest.json`: a boundary after block N is committed only after rank 0 wrote `layers/layer_0000..N.pt` and every rank published `activations/layer_{N}_acts_rank{R}.bin`; a crash before the commit leaves the previous boundary in force
-- Every rank validates the candidate boundary before anything changes: layer files (rank 0: size and the attempt that wrote them), its own activation file (size, attempt, CRC32 checksums, tensors, shapes, sample ids) and the run identity. The newest boundary valid on **all** ranks wins; an incomplete or corrupt newest boundary falls back to an older committed one, an incompatible run (different calibration tokens, model, quantization / rotation settings, `seq_len` or world size) stops every rank with the reason
+- Every rank validates the candidate boundary before anything changes: layer files (rank 0: size and the attempt that wrote them), its own activation file (size, attempt, CRC32 checksums, tensors, shapes, sample ids) and the run identity. The newest boundary valid on **all** ranks wins; an incomplete or corrupt newest boundary falls back to an older committed one, an incompatible run (different calibration tokens, model, source weights, model configuration, execution dtype, quantization / rotation settings, `seq_len` or world size) stops every rank with the reason
 - **Must match** the original run: same `torchrun` world size, `n_samples`, `seq_len`, and calibration data
+- The source checkpoint is identified by content, once per run: each safetensors shard's size, header and a strided data sample (about 1 MiB read per shard), plus `config.json` and the shard index. Replacing the weights at the same path (even keeping the modification time) stops the resume before anything is adopted or pruned; a byte-identical copy at another path (e.g. node-local disks) resumes. Checkpoints from the previous release (run identity v1, no source fingerprint) still resume, with a warning naming the fields that could not be checked
 - Activation files are pruned only after a commit or an agreed resume: the newest `AUTOQUANT_ACT_KEEP` committed generations are kept (minimum 2 under data parallelism), together with nothing else of this rank (older or uncommitted boundaries, stale temporary files); other ranks' and unrelated files are untouched
 - Activation banks are written and restored through a host staging buffer of `AUTOQUANT_ACT_STAGE_BYTES` (no full host copy of a GPU bank, no full materialization on restore); committed files are flushed to stable storage unless `AUTOQUANT_CKPT_FSYNC=0`
 - Committed blocks' quantizers are served from their layer files, so host memory holds only the block being solved; the run's returned mapping loads them on access
-- Directories written before manifests (`activations/layer_{N}_inps_rank{R}.pt`, no manifest) still resume: boundaries are found by filename, validated the same way, and adopted into a new manifest (with a warning)
+- Directories written before manifests (`activations/layer_{N}_inps_rank{R}.pt`, no manifest) still resume: boundaries are found by filename, validated the same way, and adopted into a new manifest (with a warning). Adopted boundaries are marked `legacy` and accept only token-less legacy files, so an interruption after adoption resumes from the same boundary again
 
 **Monitor progress**
 
@@ -187,7 +189,7 @@ ls outputs/qwen35-35b-rtn-rq-norotate/layers/ | wc -l   # expect 40 for Qwen3.5-
 
 ## Post-quant: int4 pack & eval
 
-After disk-layerwise assembly, pack linear weights to uint8 int4 shards (~4× smaller than fake-quant BF16). Group-wise quantizers keep one `scale` / `zero` per column group (`[out, n_groups]`, plus a `g_idx` column map for dynamic act-order groups) in memory, in `quantizers.pt` / `layer_*.pt`, and in the int4 pack; symmetric packs store no zero points:
+After disk-layerwise assembly, pack linear weights to uint8 int4 shards (~4× smaller than fake-quant BF16). Group-wise quantizers keep one `scale` / `zero` per column group (`[out, n_groups]`, plus a `g_idx` column map for dynamic act-order groups) in memory, in `quantizers.pt` / `layer_*.pt`, and in the int4 pack; symmetric packs store no zero points. A present `g_idx` always defines the column groups, including `group_size=1`, where the compact layout is as wide as the weight:
 
 ```bash
 python scripts/pack_int4_checkpoint.py \
@@ -224,7 +226,22 @@ python -m eval \
   --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
 ```
 
-See ``eval/README.md`` for details.
+PPL, accuracy and inference speed in one run (the speed phase starts after the
+metric models are freed; here two replicas, one per GPU):
+
+```bash
+python -m eval \
+  --quant-model outputs/qwen35-35b-rtn-rq-norotate \
+  --dataset-root /home/mayongge/dataset \
+  --eval-mode all --speed-gpus 0,1 --speed-batch-size 8 --speed-num-batches 16 \
+  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
+```
+
+The speed report states the timed runtime format: fake-quant checkpoints run
+dense bf16 GEMMs; the int4 pack is not used by any inference kernel here.
+
+See ``eval/README.md`` for details (replicas vs tensor parallelism vs layer
+split, benchmark boundaries, report fields).
 ---
 
 ## Disk-layerwise output layout
@@ -250,7 +267,7 @@ outputs/my-run/
   tokenizer files (copied)
 ```
 
-Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After the last block, `assemble_hf_checkpoint` streams layers into a standard HF layout (MoE experts re-fused).
+Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After the last block, `assemble_hf_checkpoint` streams layers into a standard HF layout (MoE experts re-fused). It first requires a completed run: the newest committed generation is the final one, covers every decoder layer of the source (`num_hidden_layers`) and each layer file is the committed one (size, index, attempt token). Otherwise it fails before writing anything: there is no partial export (resume the run first), and missing blocks are never filled with FP source weights. Only tensors outside the quantized blocks (embeddings, norm, `lm_head`, vision / MTP towers) or that the in-memory blocks never held come from the source. Directories from before manifests export only with the complete contiguous layer set, with a warning.
 
 ---
 

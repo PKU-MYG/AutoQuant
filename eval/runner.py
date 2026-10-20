@@ -5,12 +5,21 @@ Flow when ``fp_model`` + ``quant_model`` are set (default quant eval):
   2. ``run_kl_ppl`` (layer-wise; metrics are quant PPL + KL only)
   3. ``del fp``; empty CUDA cache
   4. Place **quant** on GPU for lm-eval Acc only
+  5. ``del quant``; speed benchmark of the same checkpoint in fresh worker
+     processes (:mod:`eval.speed`), when ``speed`` is selected
+
+Every phase is optional (``eval_mode``); ``summary.json`` holds the resolved
+configuration, the metrics, the speed report and per-phase durations. With
+``eval_fp`` the selected PPL / accuracy phases also run on the FP model first
+(``fp_results.json``, ``summary["fp_metrics"]``), independently of the KL
+teacher.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +36,16 @@ from eval.ppl import eval_ppl_datasets, pretty_print_metrics
 from eval.qa import DEFAULT_QA_TASKS, run_qa_eval
 
 logger = logging.getLogger("auto_quant.eval")
+
+#: Selectable phases; ``qa`` is the lm-eval accuracy benchmark.
+EVAL_MODES = ("ppl", "qa", "speed")
+_EVAL_MODE_ALIASES = {
+    "acc": ("qa",),
+    "accuracy": ("qa",),
+    "both": ("ppl", "qa"),
+    "all": EVAL_MODES,
+}
+REPORT_SCHEMA = "autoquant-eval-report-v1"
 
 
 @dataclass
@@ -98,6 +117,123 @@ def resolve_eval_settings(
     )
 
 
+def parse_eval_modes(spec: str | Sequence[str]) -> tuple[str, ...]:
+    """``"ppl,speed"`` -> ``("ppl", "speed")`` (canonical order: ppl, qa, speed).
+
+    ``qa`` (aliases ``acc`` / ``accuracy``) is the lm-eval accuracy benchmark;
+    ``both`` = ppl,qa (the historical default) and ``all`` = ppl,qa,speed.
+    """
+    parts = spec.split(",") if isinstance(spec, str) else list(spec)
+    modes: set[str] = set()
+    for part in (p.strip().lower() for p in parts):
+        if not part:
+            continue
+        if part in _EVAL_MODE_ALIASES:
+            modes.update(_EVAL_MODE_ALIASES[part])
+        elif part in EVAL_MODES:
+            modes.add(part)
+        else:
+            raise ValueError(
+                f"unknown eval mode {part!r}; use a comma list of "
+                f"{', '.join(EVAL_MODES + tuple(_EVAL_MODE_ALIASES))}"
+            )
+    if not modes:
+        raise ValueError("no eval mode selected")
+    return tuple(m for m in EVAL_MODES if m in modes)
+
+
+def _structured_metrics(results: dict) -> dict:
+    """``{"ppl": {dataset: value}, "kl": {...}, "accuracy": {...}}`` from flat results."""
+    out: dict = {}
+    ppl = {k[len("PPL-"):]: v for k, v in results.items() if k.startswith("PPL-")}
+    kl = {k[len("KL-"):]: v for k, v in results.items() if k.startswith("KL-")}
+    if ppl:
+        out["ppl"] = ppl
+    if kl:
+        out["kl"] = kl
+    if "qa" in results:
+        out["accuracy"] = results["qa"]
+    return out
+
+
+def _parent_gpu_allocated_gb() -> list[float]:
+    if not torch.cuda.is_available():
+        return []
+    return [torch.cuda.memory_allocated(i) / 2**30 for i in range(torch.cuda.device_count())]
+
+
+def _run_speed_phase(
+    summary: dict,
+    out: Path,
+    *,
+    speed,
+    target: str,
+    role: str,
+    ckpt_cfg: EvalCheckpointConfig | None,
+    rotate: bool | None,
+    fingerprint: dict,
+    tokenizer,
+    dataset_root,
+    use_cache: bool,
+) -> None:
+    """Timing phase: fresh worker processes after every metric model was freed."""
+    from eval.speed import run_speed_benchmark, speed_prompts
+
+    cleanup_memory()
+    leftover = _parent_gpu_allocated_gb()
+    if leftover and max(leftover) > 0.5:
+        logger.warning(
+            "speed: the eval process still holds %s GiB per GPU; speed workers share those GPUs",
+            [round(x, 2) for x in leftover],
+        )
+    started = time.time()
+    try:
+        prompts = speed_prompts(speed, tokenizer, dataset_root=dataset_root, use_cache=use_cache)
+        report = run_speed_benchmark(
+            target,
+            speed,
+            prompts,
+            work_dir=out / "speed_workers",
+            ckpt_cfg=ckpt_cfg,
+            rotate=rotate,
+            role=role,
+            expected_fingerprint=fingerprint,
+        )
+    except Exception as exc:
+        summary["speed"] = {"error": f"{type(exc).__name__}: {exc}", "config": speed.to_json()}
+        summary["phases"]["speed"] = {"seconds": time.time() - started, "failed": True}
+        _save(out / "summary.json", summary)
+        raise
+    report["parent_gpu_allocated_gb"] = leftover
+    summary["speed"] = report
+    summary["phases"]["speed"] = {"seconds": time.time() - started}
+    _save(out / "speed_results.json", report)
+
+
+def _run_qa_phase(model, tokenizer, *, placement, qa_tasks, batch_size, dataset_root, label: str) -> dict:
+    """lm-eval accuracy of ``model`` on the GPU; an OOM is recorded, not raised."""
+    try:
+        logger.info("Moving %s model to GPU for lm-eval ...", label)
+        place_model(model, placement)
+        return run_qa_eval(
+            model,
+            tokenizer,
+            tasks=qa_tasks,
+            batch_size=batch_size,
+            dataset_root=dataset_root,
+        )
+    except torch.OutOfMemoryError as exc:
+        logger.warning(
+            "QA of the %s model skipped (need a mostly-free GPU for full-model Acc): %s. "
+            "PPL/KL results are kept. Retry with EVAL_MODE=qa when the card is free.",
+            label,
+            exc,
+        )
+        model.cpu()
+        cleanup_memory()
+        return OrderedDict({"skipped": "oom"})
+
+
 def run_benchmark(
     *,
     fp_model: str | None = None,
@@ -120,8 +256,15 @@ def run_benchmark(
     eval_fp: bool = False,
     ref_cache_identity: str = "auto",
     fp_model_generation: str | None = None,
+    speed=None,
 ) -> dict:
-    """Run PPL / KL / QA evaluation and write ``summary.json`` under ``output_dir``.
+    """Run PPL / KL, accuracy (QA) and / or speed and write ``summary.json`` under ``output_dir``.
+
+    ``eval_mode`` selects the phases (see :func:`parse_eval_modes`). They run in
+    order ppl -> qa -> speed; the speed phase (:class:`eval.speed.SpeedConfig`
+    ``speed``, default settings when omitted) starts after the metric models are
+    freed and measures the evaluated checkpoint: the quantized model, or the FP
+    model in an FP-only run.
 
     ``ref_cache_identity`` / ``fp_model_generation`` select how FP reference
     caches identify the teacher (see :func:`eval.kl.checkpoint_identity`).
@@ -129,6 +272,14 @@ def run_benchmark(
     it, so ``auto`` means ``sampled`` here (file identity plus sampled
     weights), or ``generation`` when a label is given.
     """
+    from eval.speed import SpeedConfig, checkpoint_fingerprint, describe_environment
+
+    modes = parse_eval_modes(eval_mode)
+    need_ppl = "ppl" in modes
+    need_qa = "qa" in modes
+    need_speed = "speed" in modes
+    if need_speed and speed is None:
+        speed = SpeedConfig()
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -150,15 +301,36 @@ def run_benchmark(
     rotate = settings.rotate
 
     summary: dict = {
+        "schema": REPORT_SCHEMA,
         "fp_model": fp_model,
         "quant_model": quant_model,
         "eval_mode": eval_mode,
+        "modes": list(modes),
         "eval_datasets": list(eval_datasets),
         "eval_seq_len": eval_seq_len,
         "max_batches": max_batches,
         "rotate": rotate,
         "eval_fp": eval_fp,
         "auto_config": auto_config,
+        "config": {
+            "fp_model": fp_model,
+            "quant_model": quant_model,
+            "dataset_root": dataset_root,
+            "eval_datasets": list(eval_datasets),
+            "eval_seq_len": eval_seq_len,
+            "max_batches": max_batches,
+            "qa_tasks": list(qa_tasks),
+            "lm_eval_batch_size": lm_eval_batch_size,
+            "placement": placement,
+            "rotate": rotate,
+            "use_cache": use_cache,
+            "eval_fp": eval_fp,
+            "ref_cache_identity": ref_cache_identity,
+            "fp_model_generation": fp_model_generation,
+            "speed": speed.to_json() if need_speed else None,
+        },
+        "environment": describe_environment(),
+        "phases": {},
     }
     if ckpt_cfg is not None:
         summary["checkpoint_config"] = {
@@ -176,55 +348,84 @@ def run_benchmark(
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_src, trust_remote_code=True)
 
-    need_ppl = eval_mode in ("ppl", "both")
-    need_qa = eval_mode in ("qa", "both")
     need_kl = bool(fp_model and need_ppl and quant_model and not skip_quant)
+    fp_only = bool(fp_model and (not quant_model or skip_quant))
+    if not fp_only and (not quant_model or skip_quant):
+        raise ValueError("quant_model is required for quantized evaluation")
+
+    # The speed phase times the evaluated checkpoint; pin its files now so the
+    # workers can refuse a checkpoint rewritten while the metrics ran.
+    speed_target = fp_model if fp_only else quant_model
+    speed_fingerprint = checkpoint_fingerprint(speed_target) if need_speed else None
+
+    def _speed(role: str, ckpt: EvalCheckpointConfig | None, rotate_override: bool | None) -> None:
+        _run_speed_phase(
+            summary,
+            out,
+            speed=speed,
+            target=speed_target,
+            role=role,
+            ckpt_cfg=ckpt,
+            rotate=rotate_override,
+            fingerprint=speed_fingerprint,
+            tokenizer=tokenizer,
+            dataset_root=dataset_root,
+            use_cache=use_cache,
+        )
 
     # ---- FP-only (no quant) ----
-    if fp_model and (not quant_model or skip_quant):
+    if fp_only:
         logger.info("FP-only eval from %s", fp_model)
-        fp, _ = load_eval_model(fp_model, rotate=False)
         fp_metrics: OrderedDict = OrderedDict()
-        if need_ppl:
-            fp_metrics.update(
-                eval_ppl_datasets(
+        if need_ppl or need_qa:
+            fp, _ = load_eval_model(fp_model, rotate=False)
+            if need_ppl:
+                started = time.time()
+                fp_metrics.update(
+                    eval_ppl_datasets(
+                        fp,
+                        tokenizer,
+                        eval_datasets,
+                        seq_len=eval_seq_len,
+                        max_batches=max_batches,
+                        dataset_root=dataset_root,
+                        layerwise=True,
+                        use_cache=use_cache,
+                    )
+                )
+                summary["phases"]["ppl"] = {"seconds": time.time() - started}
+            if need_qa:
+                started = time.time()
+                place_model(fp, placement)
+                fp_metrics["qa"] = run_qa_eval(
                     fp,
                     tokenizer,
-                    eval_datasets,
-                    seq_len=eval_seq_len,
-                    max_batches=max_batches,
+                    tasks=qa_tasks,
+                    batch_size=lm_eval_batch_size,
                     dataset_root=dataset_root,
-                    layerwise=True,
-                    use_cache=use_cache,
                 )
-            )
-        if need_qa:
-            place_model(fp, placement)
-            fp_metrics["qa"] = run_qa_eval(
-                fp,
-                tokenizer,
-                tasks=qa_tasks,
-                batch_size=lm_eval_batch_size,
-                dataset_root=dataset_root,
-            )
-        summary["fp"] = {
-            k: (dict(v) if isinstance(v, OrderedDict) else v) for k, v in fp_metrics.items()
-        }
-        _save(out / "fp_results.json", summary["fp"])
-        del fp
-        cleanup_memory()
+                summary["phases"]["qa"] = {"seconds": time.time() - started}
+            summary["fp"] = {
+                k: (dict(v) if isinstance(v, OrderedDict) else v) for k, v in fp_metrics.items()
+            }
+            _save(out / "fp_results.json", summary["fp"])
+            del fp
+            cleanup_memory()
+        summary["metrics"] = _structured_metrics(summary.get("fp", {}))
+        if need_speed:
+            _save(out / "summary.json", summary)
+            _speed("fp", None, False)
         _save(out / "summary.json", summary)
         return summary
 
-    if not quant_model or skip_quant:
-        raise ValueError("quant_model is required for quantized evaluation")
-
-    # Optional FP baseline (off by default; FlexRound does not do this).
-    if eval_fp and fp_model and not skip_fp:
+    # Optional FP baseline (off by default; FlexRound does not do this): the
+    # selected metric phases on the FP model, separate from the KL teacher.
+    if eval_fp and fp_model and not skip_fp and (need_ppl or need_qa):
         logger.info("eval_fp=1: FP baseline from %s", fp_model)
         fp_base, _ = load_eval_model(fp_model, rotate=False)
         fp_metrics = OrderedDict()
         if need_ppl:
+            started = time.time()
             fp_metrics.update(
                 eval_ppl_datasets(
                     fp_base,
@@ -237,7 +438,21 @@ def run_benchmark(
                     use_cache=use_cache,
                 )
             )
-        summary["fp"] = dict(fp_metrics)
+            summary["phases"]["fp_ppl"] = {"seconds": time.time() - started}
+        if need_qa:
+            started = time.time()
+            fp_metrics["qa"] = _run_qa_phase(
+                fp_base,
+                tokenizer,
+                placement=placement,
+                qa_tasks=qa_tasks,
+                batch_size=lm_eval_batch_size,
+                dataset_root=dataset_root,
+                label="FP",
+            )
+            summary["phases"]["fp_qa"] = {"seconds": time.time() - started}
+        summary["fp"] = {k: (dict(v) if isinstance(v, OrderedDict) else v) for k, v in fp_metrics.items()}
+        summary["fp_metrics"] = _structured_metrics(summary["fp"])
         _save(out / "fp_results.json", summary["fp"])
         del fp_base
         cleanup_memory()
@@ -248,12 +463,16 @@ def run_benchmark(
         logger.info("Loading FP teacher on CPU: %s", fp_model)
         fp, _ = load_eval_model(fp_model, rotate=False)
 
-    logger.info("Loading quant model on CPU: %s", quant_model)
-    q, q_cfg = load_eval_model(quant_model, ckpt_cfg=ckpt_cfg, rotate=rotate)
+    q = None
+    q_cfg = ckpt_cfg
+    if need_ppl or need_qa:
+        logger.info("Loading quant model on CPU: %s", quant_model)
+        q, q_cfg = load_eval_model(quant_model, ckpt_cfg=ckpt_cfg, rotate=rotate)
     q_metrics: OrderedDict = OrderedDict()
 
     # ---- KL + quant PPL (layer-wise; never full-model GPU) ----
     if need_ppl:
+        started = time.time()
         if need_kl:
             assert fp is not None
             q_metrics.update(
@@ -289,6 +508,7 @@ def run_benchmark(
                     use_cache=use_cache,
                 )
             )
+        summary["phases"]["ppl"] = {"seconds": time.time() - started}
 
     if fp is not None:
         del fp
@@ -296,36 +516,35 @@ def run_benchmark(
 
     # ---- Acc: full quant on GPU only (FlexRound q_model.to(device)) ----
     if need_qa:
-        try:
-            logger.info("Moving quantized model to GPU for lm-eval ...")
-            place_model(q, placement)
-            q_metrics["qa"] = run_qa_eval(
-                q,
-                tokenizer,
-                tasks=qa_tasks,
-                batch_size=lm_eval_batch_size,
-                dataset_root=dataset_root,
-            )
-        except torch.OutOfMemoryError as exc:
-            logger.warning(
-                "QA skipped (need a mostly-free GPU for full-model Acc): %s. "
-                "PPL/KL results are kept. Retry with EVAL_MODE=qa when the card is free.",
-                exc,
-            )
-            q.cpu()
-            cleanup_memory()
-            q_metrics["qa"] = OrderedDict({"skipped": "oom"})
+        started = time.time()
+        q_metrics["qa"] = _run_qa_phase(
+            q,
+            tokenizer,
+            placement=placement,
+            qa_tasks=qa_tasks,
+            batch_size=lm_eval_batch_size,
+            dataset_root=dataset_root,
+            label="quantized",
+        )
+        summary["phases"]["qa"] = {"seconds": time.time() - started}
 
-    summary["quant"] = {
-        k: (dict(v) if isinstance(v, OrderedDict) else v) for k, v in q_metrics.items()
-    }
-    summary["quant"]["rotation_mode"] = q_cfg.rotation_mode
-    _save(out / "quant_results.json", summary["quant"])
-    pretty_print_metrics(
-        {k: v for k, v in q_metrics.items() if not isinstance(v, dict)}
-    )
-    del q
-    cleanup_memory()
+    if q is not None:
+        summary["quant"] = {
+            k: (dict(v) if isinstance(v, OrderedDict) else v) for k, v in q_metrics.items()
+        }
+        summary["quant"]["rotation_mode"] = q_cfg.rotation_mode
+        _save(out / "quant_results.json", summary["quant"])
+        pretty_print_metrics(
+            {k: v for k, v in q_metrics.items() if not isinstance(v, dict)}
+        )
+        del q
+        cleanup_memory()
+    summary["metrics"] = _structured_metrics(summary.get("quant", {}))
+
+    # ---- Speed: separate timing phase in fresh processes ----
+    if need_speed:
+        _save(out / "summary.json", summary)  # metrics survive a failed speed phase
+        _speed("quant", ckpt_cfg, rotate)
 
     _save(out / "summary.json", summary)
     logger.info("Wrote eval summary to %s", out / "summary.json")

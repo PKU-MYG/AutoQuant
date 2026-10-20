@@ -67,8 +67,17 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig) -> None:
         logger.info("Restored OnlineHadamard on %d down_proj layers", n)
 
 
+def effective_act_quant_config(ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> SimpleNamespace | None:
+    """Activation-quantization settings :func:`load_eval_model` restores for ``path``.
+
+    The checkpoint config's ``a_bits`` first, else the ``quant_config.json``
+    sidecar (which ``config.yaml`` checkpoints may also carry).
+    """
+    return ckpt_cfg.act_quant_config or _load_act_quant_config(path)
+
+
 def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
-    aq_cfg = ckpt_cfg.act_quant_config or _load_act_quant_config(path)
+    aq_cfg = effective_act_quant_config(ckpt_cfg, path)
     if aq_cfg is None:
         return
     try:
@@ -97,8 +106,13 @@ def load_eval_model(
     dtype: torch.dtype = torch.bfloat16,
     ckpt_cfg: EvalCheckpointConfig | None = None,
     rotate: bool | None = None,
+    device_map: Any = "cpu",
 ) -> tuple[Any, EvalCheckpointConfig]:
-    """Load a causal LM and restore inference wrappers required by AutoQuant PTQ."""
+    """Load a causal LM and restore inference wrappers required by AutoQuant PTQ.
+
+    ``device_map`` is passed to ``from_pretrained`` (default: CPU, where the
+    layer-wise metrics start); the speed workers load straight onto their GPUs.
+    """
     root = Path(path).resolve()
     ckpt_cfg = ckpt_cfg or load_eval_checkpoint_config(root)
     if rotate is not None:
@@ -107,7 +121,7 @@ def load_eval_model(
     model = AutoModelForCausalLM.from_pretrained(
         str(root),
         dtype=dtype,
-        device_map="cpu",
+        device_map=device_map,
         trust_remote_code=True,
     )
     model.eval()

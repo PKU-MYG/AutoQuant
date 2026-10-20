@@ -216,6 +216,125 @@ def test_incompatible_run_is_rejected_before_anything_is_pruned(source, tmp_path
     assert (out / MANIFEST_NAME).read_bytes() == manifest
 
 
+def _replace_source(reference, src, *, keep_mtime=False):
+    """Overwrite the source checkpoint in place with blocks 0 and 2 changed."""
+    path = src / "model.safetensors"
+    old = path.stat()
+    updated = copy.deepcopy(reference)
+    with torch.no_grad():
+        for i in (0, 2):
+            for param in updated.model.language_model.layers[i].parameters():
+                param.add_(0.25)
+    save_file({k: v.contiguous() for k, v in updated.state_dict().items()}, str(path))
+    assert path.stat().st_size == old.st_size
+    if keep_mtime:
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+    return updated
+
+
+def _files(out):
+    return {p.relative_to(out): p.read_bytes() for p in sorted(out.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("keep_mtime", [False, True], ids=["rewritten", "mtime-preserved"])
+def test_replaced_source_weights_are_refused_before_anything_changes(source, tmp_path, keep_mtime):
+    """New weights at the same path used to keep the run identity, so resume
+    combined old solved blocks with the new source (N1)."""
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2)
+    before = _files(out)
+    updated = _replace_source(reference, src, keep_mtime=keep_mtime)
+
+    with pytest.raises(RuntimeError, match=r"different run \(changed: \['source'\]\)"):
+        _run(updated, src, out, resume=True)
+    assert _files(out) == before  # nothing adopted or pruned
+
+
+def test_identical_source_bytes_resume_from_another_path(source, tmp_path, expected):
+    """Copies (node-local disks) and rewrites with the same bytes keep the identity;
+    the source is fingerprinted once per run, not per block."""
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2)
+    copied = tmp_path / "copy"
+    copied.mkdir()
+    (copied / "model.safetensors").write_bytes((src / "model.safetensors").read_bytes())
+
+    digests = []
+    real_digest = disk_layerwise._sampled_file_digest
+
+    def _count(path):
+        digests.append(path)
+        return real_digest(path)
+
+    with patch.object(disk_layerwise, "_sampled_file_digest", _count):
+        resumed, _ = _run(reference, copied, out, resume=True)
+    assert resumed.start_layer == 2
+    assert len(digests) == 1  # one shard, read once
+    _assert_same_layers(out, expected)
+
+
+_V2_IDENTITY_FIELDS = ("source", "model_semantics", "dtype")
+
+
+def _as_v1(identity):
+    return {**{k: v for k, v in identity.items() if k not in _V2_IDENTITY_FIELDS}, "version": 1}
+
+
+def test_previous_release_identities_resume_with_a_warning(source, tmp_path, expected, caplog):
+    """Version-1 identities (before source fingerprints) are compared on their own fields."""
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2)
+    manifest = _manifest(out)
+    manifest["run_identity"] = _as_v1(manifest["run_identity"])
+    (out / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="auto_quant"):
+        resumed, _ = _run(reference, src, out, resume=True)
+    assert resumed.start_layer == 2
+    assert "written by an older release" in caplog.text
+    assert "['dtype', 'model_semantics', 'source']" in caplog.text
+    _assert_same_layers(out, expected)
+
+
+def test_previous_release_identities_still_check_their_own_fields(source, tmp_path):
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2)
+    manifest = _manifest(out)
+    manifest["run_identity"] = {**_as_v1(manifest["run_identity"]), "calibration_tokens": "0" * 64}
+    (out / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"changed: \['calibration_tokens'\]"):
+        _run(reference, src, out, resume=True)
+
+
+def test_identity_comparison_across_versions():
+    from auto_quant.modeling.resume_checkpoints import identity_changes, unverified_identity_fields
+
+    v2 = {"version": 2, "config": "c", "source": {"shards": [["a", 1, "d"]]}, "dtype": "torch.float32"}
+    v1 = {"version": 1, "config": "c"}
+    assert identity_changes(v1, v2) == []
+    assert unverified_identity_fields(v1, v2) == ["dtype", "source"]
+    assert identity_changes({**v1, "config": "x"}, v2) == ["config"]
+    assert identity_changes(v2, {**v2, "source": {"shards": [["a", 1, "e"]]}}) == ["source"]
+    assert unverified_identity_fields(v2, v2) == [] and identity_changes(v2, v2) == []
+    # A newer saved identity than this release understands is compared in full.
+    assert identity_changes({**v2, "version": 3, "extra": 1}, v2) == ["extra", "version"]
+
+
+def test_run_identity_records_source_semantics_and_dtype(source, tmp_path):
+    reference, src = source
+    ctx, _ = _run(reference, src, tmp_path / "out")
+    identity = _manifest(tmp_path / "out")["run_identity"]
+    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 2
+    assert identity["source"] == ctx.source_identity()
+    assert identity["source"]["shards"][0][:2] == ["model.safetensors", (src / "model.safetensors").stat().st_size]
+    assert identity["dtype"] == "torch.float32"
+    assert set(identity["model_semantics"]) == {"class", "config"}
+
+
 def test_no_valid_generation_restarts_from_block_zero(source, tmp_path, expected, caplog):
     reference, src = source
     out = tmp_path / "out"
@@ -271,16 +390,29 @@ def test_committed_layers_serve_quantizers_from_disk(source, tmp_path):
             assert torch.equal(got, want), key
 
 
-def _to_legacy(out):
-    """Rewrite a run's checkpoints in the pre-manifest layout."""
+def _to_legacy(out, rank=0, drop_manifest=True):
+    """Rewrite a run's checkpoints (this rank's activations) in the pre-manifest layout."""
     act_dir = out / "activations"
-    for path in sorted(act_dir.glob("*_acts_rank0.bin")):
+    for path in sorted(act_dir.glob(f"*_acts_rank{rank}.bin")):
         ckpt = ActivationCheckpoint.open(path)
         payload = {k: v for k, v in ckpt.header.items() if k not in ("kind", "attempt")}
         payload["inps"], payload["fp_inps"] = ckpt.read("inps"), ckpt.read("fp_inps")
-        torch.save(payload, act_dir / path.name.replace("_acts_rank0.bin", "_inps_rank0.pt"))
+        torch.save(payload, act_dir / path.name.replace(f"_acts_rank{rank}.bin", f"_inps_rank{rank}.pt"))
         path.unlink()
-    (out / MANIFEST_NAME).unlink()
+    if drop_manifest:
+        (out / MANIFEST_NAME).unlink()
+
+
+def _recording_resume_starts():
+    """Patch ``plan_resume`` to record the start block of every resume."""
+    starts = []
+    real_plan = DiskLayerwiseContext.plan_resume
+
+    def _plan(self, *args, **kwargs):
+        starts.append(real_plan(self, *args, **kwargs))
+        return starts[-1]
+
+    return starts, patch.object(DiskLayerwiseContext, "plan_resume", _plan)
 
 
 def test_legacy_directory_resumes_by_filename(source, tmp_path, expected, caplog):
@@ -295,6 +427,47 @@ def test_legacy_directory_resumes_by_filename(source, tmp_path, expected, caplog
     assert "no checkpoint manifest" in caplog.text
     _assert_same_layers(out, expected)
     assert _manifest(out)["generations"][-1]["final"] is True
+
+
+def test_repeated_interruptions_after_legacy_adoption_keep_the_boundary(source, tmp_path, expected):
+    """Adopted legacy generations used to expect an attempt token their files lack:
+    a second resume before the next commit fell back to block 0 (N4)."""
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2)
+    _to_legacy(out)
+
+    starts, recording = _recording_resume_starts()
+    with recording:
+        _crash(reference, src, out, crash_at=2, resume=True)  # adopts, then stops before a commit
+        adopted = _manifest(out)["generations"]
+        assert [(g["boundary"], g["attempt"]) for g in adopted] == [(0, "legacy"), (1, "legacy")]
+        _crash(reference, src, out, crash_at=2, resume=True)
+        assert _manifest(out)["generations"] == adopted  # idempotent
+        _run(reference, src, out, resume=True)
+    assert starts == [2, 2, 2]
+    _assert_same_layers(out, expected)
+
+
+def test_legacy_generation_rejects_files_with_an_attempt_token(source, tmp_path, caplog):
+    """The legacy marker accepts token-less files only; new files keep the attempt check."""
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2)
+    _to_legacy(out)
+    _crash(reference, src, out, crash_at=2, resume=True)
+    path = out / "activations" / "layer_0001_inps_rank0.pt"
+    payload = torch.load(path, weights_only=False)
+    payload["attempt"] = "f" * 32
+    torch.save(payload, path)
+    manifest = _manifest(out)
+    manifest["generations"][-1]["activations"][0]["bytes"] = path.stat().st_size
+    (out / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="auto_quant"):
+        resumed, _ = _run(reference, src, out, resume=True)
+    assert resumed.start_layer == 1  # falls back to the legacy boundary 0
+    assert "layer_0001_inps_rank0.pt was written by another attempt" in caplog.text
 
 
 def test_legacy_per_element_quantizers_load_from_layer_files(tmp_path):
@@ -398,8 +571,31 @@ def _scenario_fatal_on_one_rank(rank, root, reference, src):
     assert sorted(p.relative_to(out) for p in out.rglob("*")) == before
 
 
+def _scenario_repeated_legacy_resume(rank, root, reference, src):
+    import torch.distributed as dist
+
+    _run(reference, src, root / "ref")
+    out = root / "out"
+    _crash(reference, src, out, crash_at=2)
+    dist.barrier()
+    _to_legacy(out, rank=rank, drop_manifest=rank == 0)
+    dist.barrier()
+
+    starts, recording = _recording_resume_starts()
+    with recording:
+        for _ in range(2):  # adopt, interrupt before a commit, twice
+            _crash(reference, src, out, crash_at=2, resume=True)
+            dist.barrier()
+        _run(reference, src, out, resume=True)
+    assert starts == [2, 2, 2]
+    dist.barrier()
+    if rank == 0:
+        _assert_same_layers(out, root / "ref")
+
+
 _SCENARIOS = {
     "interrupted_save": _scenario_interrupted_save,
+    "repeated_legacy_resume": _scenario_repeated_legacy_resume,
     "inconsistent_generations": _scenario_inconsistent_generations,
     "fatal_on_one_rank": _scenario_fatal_on_one_rank,
 }
@@ -444,3 +640,95 @@ def test_two_rank_generations(tmp_path, scenario):
 def test_two_rank_generations_nccl(tmp_path, scenario):
     """Same protocol with NCCL object collectives (unverified without 2 GPUs)."""
     _spawn(tmp_path, scenario, "nccl")
+
+
+# -- HF export from committed generations (N3) --------------------------------
+
+
+def _export(src, run, tmp_path):
+    out = tmp_path / "export"
+    disk_layerwise.assemble_hf_checkpoint(src, run / "layers", out)
+    return out
+
+
+def test_completed_run_exports_and_reloads_unchanged(source, expected, tmp_path):
+    from safetensors.torch import load_file
+
+    reference, src = source
+    exported = load_file(str(_export(src, expected, tmp_path) / "model.safetensors"))
+    original = load_file(str(src / "model.safetensors"))
+    assert set(exported) == set(original)
+    quantized = {}
+    for i, state in _layer_states(expected).items():
+        quantized.update({f"model.language_model.layers.{i}.{k}": v for k, v in state.items()})
+    for key, tensor in exported.items():
+        assert torch.equal(tensor, quantized.get(key, original[key])), key
+    assert any(not torch.equal(exported[k], original[k]) for k in quantized)  # blocks are quantized
+    reloaded = copy.deepcopy(reference)
+    reloaded.load_state_dict(exported)  # loads into the source architecture as-is
+
+
+def _copy_run(expected, tmp_path):
+    import shutil
+
+    run = tmp_path / "run"
+    shutil.copytree(expected, run)
+    return run
+
+
+def _corrupt(case, reference, src, expected, tmp_path):
+    """A run directory in one of the states a normal export must refuse."""
+    if case in ("incomplete", "uncommitted-files"):
+        run = tmp_path / "run"
+        _crash(reference, src, run, crash_at=2)
+        if case == "uncommitted-files":  # complete-looking layer set, never committed
+            for i in (2, 3):
+                name = f"layer_{i:04d}.pt"
+                (run / "layers" / name).write_bytes((expected / "layers" / name).read_bytes())
+        return run, "records no completed run"
+    run = _copy_run(expected, tmp_path)
+    if case == "missing":
+        (run / "layers" / "layer_0001.pt").unlink()
+        return run, "layer_0001.pt is missing"
+    if case == "stale":
+        path = run / "layers" / "layer_0002.pt"
+        blob = torch.load(path, weights_only=False)
+        blob["attempt"] = "f" * len(blob["attempt"])  # written by another attempt
+        torch.save(blob, path)
+        manifest = _manifest(run)  # only the attempt token tells it apart
+        manifest["layers"]["2"]["bytes"] = path.stat().st_size
+        (run / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+        return run, "layer_0002.pt was rewritten after its commit"
+    if case == "short":
+        (src / "config.json").write_text(json.dumps({"num_hidden_layers": N_LAYERS + 1}), encoding="utf-8")
+        return run, f"covers {N_LAYERS} layer\\(s\\), the source has {N_LAYERS + 1}"
+    raise AssertionError(case)
+
+
+@pytest.mark.parametrize("case", ["incomplete", "uncommitted-files", "missing", "stale", "short"])
+def test_export_refuses_runs_without_a_complete_committed_generation(source, expected, tmp_path, case):
+    """Assembly used to export uncommitted layer files and fill missing blocks
+    with FP source weights (N3)."""
+    reference, src = source
+    run, message = _corrupt(case, reference, src, expected, tmp_path)
+    with pytest.raises(RuntimeError, match=message):
+        _export(src, run, tmp_path)
+    assert not (tmp_path / "export").exists()  # nothing published
+
+
+def test_pre_manifest_directories_export_only_complete_layer_sets(source, expected, tmp_path, caplog):
+    from safetensors.torch import load_file
+
+    _, src = source
+    run = _copy_run(expected, tmp_path)
+    (run / MANIFEST_NAME).unlink()
+    with caplog.at_level(logging.WARNING, logger="auto_quant"):
+        out = _export(src, run, tmp_path)
+    assert "without commit verification" in caplog.text
+    reference_export = load_file(str(_export(src, expected, tmp_path / "ref") / "model.safetensors"))
+    assert load_file(str(out / "model.safetensors")).keys() == reference_export.keys()
+
+    (run / "layers" / "layer_0002.pt").unlink()
+    with pytest.raises(RuntimeError, match=r"layer checkpoint\(s\) \[2\] are missing"):
+        _export(src, run, tmp_path / "again")
+    assert not (tmp_path / "again" / "export").exists()

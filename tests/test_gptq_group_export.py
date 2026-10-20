@@ -25,7 +25,12 @@ from auto_quant import GPTAQConfig, GPTQConfig
 from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 from auto_quant.calibration.driver import run_gptq_family
 from auto_quant.config import ReQuantHParams
-from auto_quant.export.int4_pack import dequant_linear_entry, pack_linear_weight
+from auto_quant.export.int4_pack import (
+    dequant_linear_entry,
+    entry_from_dict,
+    entry_to_dict,
+    pack_linear_weight,
+)
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.quant_primitives import WeightQuantizer
@@ -52,7 +57,7 @@ def _calibration_inputs(cols=16, tokens=64, seed=1):
     return torch.randn(1, tokens, cols, generator=generator) * col_energy
 
 
-def _solve(kind, *, sym, actorder, static_groups):
+def _solve(kind, *, sym, actorder, static_groups, groupsize=GROUPSIZE):
     torch.manual_seed(0)
     layer = nn.Linear(16, 3, bias=False)
     layer.weight.data = _grouped_weight()
@@ -68,7 +73,7 @@ def _solve(kind, *, sym, actorder, static_groups):
     quantizer = WeightQuantizer()
     quantizer.configure(4, perchannel=True, sym=sym)
     wrapper.quantizer = quantizer
-    common = dict(groupsize=GROUPSIZE, actorder=actorder, static_groups=static_groups)
+    common = dict(groupsize=groupsize, actorder=actorder, static_groups=static_groups)
     if kind == "gptq+requant":
         wrapper.fasterquant(**common, requant_sweeps=1, requant_candidates=2)
     else:
@@ -116,6 +121,66 @@ def test_grouped_solve_exports_every_group(kind, sym, actorder, static_groups):
     _assert_exports_every_group(
         weight, quantizer, act_order_map=actorder and not static_groups
     )
+
+
+@pytest.mark.parametrize("kind", ["gptq", "gptaq", "gptq+requant"])
+@pytest.mark.parametrize("groupsize", [1, GROUPSIZE, 16], ids=["g1", "g4", "full-width"])
+@pytest.mark.parametrize("sym", [True, False], ids=["sym", "asym"])
+@pytest.mark.parametrize(
+    "actorder,static_groups",
+    [(True, False), (True, True), (False, False)],
+    ids=["dynamic-actorder", "static-actorder", "no-actorder"],
+)
+def test_group_size_edge_cases_keep_the_column_map(kind, groupsize, sym, actorder, static_groups):
+    """``group_size=1`` + dynamic act-order: compact metadata as wide as the weight (N5).
+
+    Its ``g_idx`` used to be ignored because the scale width equals the input
+    width (the legacy per-element shape): scales were applied in group order
+    and int4 packing rejected every weight.
+    """
+    weight, quantizer = _solve(
+        kind, sym=sym, actorder=actorder, static_groups=static_groups, groupsize=groupsize
+    )
+    columns = weight.shape[1]
+    assert tuple(quantizer.scale.shape) == (weight.shape[0], columns // groupsize)
+    dynamic = actorder and not static_groups
+    assert (quantizer.g_idx is not None) == dynamic
+    index = quantizer.g_idx if dynamic else torch.arange(columns) // groupsize
+    if dynamic and groupsize < columns:
+        assert not torch.equal(index, torch.arange(columns) // groupsize)  # a real permutation
+
+    # Compute and code recovery use each column's own group.
+    scale, zero = quantizer.expanded_params(columns)  # [out, 1] stays broadcastable
+    assert torch.equal(scale.expand_as(weight), quantizer.scale[:, index])
+    assert torch.equal(zero.expand_as(weight), quantizer.zero[:, index])
+    codes = _recover_w_int(weight, quantizer)
+    assert torch.allclose((codes - zero.float()) * scale.float(), weight.float(), rtol=1e-6, atol=1e-7)
+    assert torch.equal(quantizer.quantize(weight), weight)
+
+    # Pack -> serialize -> dequantize keeps the codes; only the bf16 scale storage differs.
+    entry = entry_from_dict(entry_to_dict(pack_linear_weight(weight, quantizer)))
+    unpacked = dequant_linear_entry(entry, dtype=torch.float32)
+    assert torch.equal(unpacked, (codes - zero.float()) * scale.to(torch.bfloat16).float())
+
+
+def test_group_index_rejects_a_column_map_of_another_width():
+    quantizer = WeightQuantizer()
+    quantizer.configure(4, perchannel=True, sym=True, weight_groupsize=1)
+    quantizer.scale = torch.ones(3, 8)
+    quantizer.zero = torch.zeros(3, 8)
+    quantizer.g_idx = torch.arange(8).flip(0)
+    assert torch.equal(quantizer.group_index(8), torch.arange(8).flip(0))
+    with pytest.raises(ValueError, match="maps 8 columns, the weight has 6"):
+        quantizer.group_index(6)
+
+
+def test_legacy_per_element_metadata_without_a_column_map_is_read_as_is():
+    quantizer = WeightQuantizer()
+    quantizer.configure(4, perchannel=True, sym=True, weight_groupsize=4)
+    quantizer.scale = torch.rand(3, 8) + 0.5  # per-element layout, no g_idx
+    quantizer.zero = torch.zeros(3, 8)
+    assert quantizer.group_index(8) is None
+    assert torch.equal(quantizer.expanded_params(8)[0], quantizer.scale)
 
 
 def test_review_example_round_trips():

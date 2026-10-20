@@ -187,3 +187,59 @@ def test_ppl_side_writer_shares_keys_with_kl_reader(tmp_path, builds):
 
     assert builds == []
     assert torch.equal(cached, hidden)
+
+
+def _llama(hidden_act, *, state_dict=None):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    torch.manual_seed(5)
+    config = LlamaConfig(
+        vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, hidden_act=hidden_act,
+    )
+    model = LlamaForCausalLM(config).eval()
+    if state_dict is not None:
+        model.load_state_dict(state_dict)
+    return model
+
+
+@pytest.mark.parametrize("identity", ["strict", "sampled"])
+def test_model_configuration_is_part_of_the_teacher_identity(tmp_path, builds, monkeypatch, identity):
+    """Equal tensors, different activation function: different hidden states (N2)."""
+    real = kl.checkpoint_identity
+    monkeypatch.setattr(kl, "checkpoint_identity", lambda m, p, **k: real(m, p, identity=identity))
+    silu = _llama("silu")
+    relu = _llama("relu", state_dict=silu.state_dict())
+    ids = _ids(0)
+    assert kl.model_content_digest(silu) == kl.model_content_digest(relu)
+
+    hidden_silu, _ = _ref(silu, None, ids)
+    hidden_relu, _ = _ref(relu, None, ids)
+    assert len(builds) == 2
+    assert torch.equal(hidden_silu, _true_hidden(silu, ids))
+    assert torch.equal(hidden_relu, _true_hidden(relu, ids))
+    assert not torch.equal(hidden_silu, hidden_relu)
+
+    # An equivalent copy (another instance: same class, config and tensors) reuses the entry.
+    copy = _llama("silu", state_dict=silu.state_dict())
+    copy.config.transformers_version = "0.0.0"  # provenance only
+    hidden_copy, _ = _ref(copy, None, ids)
+    assert len(builds) == 2
+    assert torch.equal(hidden_copy, _true_hidden(copy, ids))
+
+
+def test_model_semantics_covers_class_and_config():
+    import torch.nn as nn
+
+    silu, relu = _llama("silu"), _llama("relu")
+    assert kl.model_semantics(silu)["class"] == "transformers.models.llama.modeling_llama.LlamaForCausalLM"
+    assert kl.model_semantics(silu)["config"] != kl.model_semantics(relu)["config"]
+    eps = _llama("silu")
+    eps.config.rms_norm_eps = 1e-3
+    assert kl.model_semantics(eps)["config"] != kl.model_semantics(silu)["config"]
+    assert kl.model_semantics(nn.Linear(2, 2))["class"] == "torch.nn.modules.linear.Linear"
+    # The toy hybrid model's namespace config is fingerprinted as well.
+    toy = _build(n_layers=2, seed=1)
+    before = kl.model_semantics(toy)["config"]
+    toy.config.text_config.num_experts += 1
+    assert kl.model_semantics(toy)["config"] != before

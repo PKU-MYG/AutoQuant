@@ -132,10 +132,22 @@ def _load_legacy_payload(path: Path):
         return torch.load(path, map_location="cpu", weights_only=False)
 
 
+def read_layer_header(path: Path) -> tuple[Optional[int], Optional[str]]:
+    """``(layer_index, attempt)`` of a layer checkpoint (tensors are mapped, not read)."""
+    blob = _load_legacy_payload(path)
+    if not isinstance(blob, dict):
+        return None, None
+    return blob.get("layer_index"), blob.get("attempt")
+
+
 def read_layer_attempt(path: Path) -> Optional[str]:
     """Attempt token stored in a layer checkpoint (tensors are mapped, not read)."""
-    blob = _load_legacy_payload(path)
-    return blob.get("attempt") if isinstance(blob, dict) else None
+    return read_layer_header(path)[1]
+
+
+#: ``Generation.attempt`` of boundaries adopted from a directory written before
+#: manifests existed; their activation files carry no attempt token.
+LEGACY_ATTEMPT = "legacy"
 
 
 @dataclass
@@ -146,6 +158,11 @@ class Generation:
     attempt: str
     activations: Optional[list] = None  # per rank: {"rank", "file", "bytes"}
     final: bool = False
+
+    @property
+    def file_attempt(self) -> Optional[str]:
+        """Attempt token the generation's activation files must carry (``None``: legacy files)."""
+        return None if self.attempt == LEGACY_ATTEMPT else self.attempt
 
     def entry_for(self, rank: int) -> Optional[dict]:
         for entry in self.activations or ():
@@ -236,11 +253,33 @@ def write_manifest(path: Path, manifest: Manifest, *, durable: bool) -> None:
     atomic_write_json(manifest.to_json(), path, durable=durable)
 
 
+def _identity_version(identity: dict) -> int:
+    try:
+        return int(identity.get("version", 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def identity_changes(saved: Optional[dict], current: Optional[dict]) -> list[str]:
-    """Names of identity fields that differ (empty when equal or either is unknown)."""
+    """Names of identity fields that differ (empty when equal or either is unknown).
+
+    An identity written by an older release (lower ``version``) lacks the
+    fields added since; only the fields both record are compared, and
+    :func:`unverified_identity_fields` names the rest so callers can warn.
+    """
     if saved is None or current is None:
         return []
-    return sorted(key for key in set(saved) | set(current) if saved.get(key) != current.get(key))
+    keys = set(saved) | set(current)
+    if _identity_version(saved) < _identity_version(current):
+        keys = (set(saved) & set(current)) - {"version"}
+    return sorted(key for key in keys if saved.get(key) != current.get(key))
+
+
+def unverified_identity_fields(saved: Optional[dict], current: Optional[dict]) -> list[str]:
+    """Fields of ``current`` that an older ``saved`` identity cannot confirm."""
+    if saved is None or current is None or _identity_version(saved) >= _identity_version(current):
+        return []
+    return sorted(set(current) - set(saved))
 
 
 def worst_status(problems: list) -> int:

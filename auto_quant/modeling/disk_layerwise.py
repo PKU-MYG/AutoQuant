@@ -15,6 +15,7 @@ buffer.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ import torch
 import torch.nn as nn
 
 from auto_quant.modeling.resume_checkpoints import (
+    LEGACY_ATTEMPT,
     MANIFEST_NAME,
     STATUS_FATAL,
     STATUS_OK,
@@ -39,7 +41,9 @@ from auto_quant.modeling.resume_checkpoints import (
     Problem,
     identity_changes,
     read_layer_attempt,
+    read_layer_header,
     read_manifest,
+    unverified_identity_fields,
     worst_status,
     write_manifest,
 )
@@ -110,6 +114,57 @@ class ShardedSafetensorsLoader:
 
     def close(self) -> None:
         self._handles.clear()
+
+    def content_identity(self) -> dict:
+        """Identity of the checkpoint contents, for resume compatibility.
+
+        Each weight shard contributes its size, its whole safetensors header
+        (tensor names, dtypes, shapes, offsets) and a strided sample of its
+        data (:data:`_SOURCE_SAMPLE_BLOCKS` blocks of
+        :data:`_SOURCE_SAMPLE_BYTES`; shards with less data are read whole);
+        ``config.json`` and the shard index are hashed whole. At most about
+        1 MiB is read per shard. Paths and modification times are left out,
+        so ranks reading node-local copies of one checkpoint agree, and a
+        checkpoint copied or rewritten with the same bytes keeps its identity.
+        """
+        shards = []
+        for name in sorted(set(self.weight_map.values())):
+            path = self.model_dir / name
+            shards.append([name, path.stat().st_size, _sampled_file_digest(path)])
+        meta = {}
+        for name in _SOURCE_META_FILES:
+            path = self.model_dir / name
+            if path.is_file():
+                meta[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return {"shards": shards, "files": meta}
+
+
+# Strided data sample per shard read by :meth:`ShardedSafetensorsLoader.content_identity`.
+_SOURCE_SAMPLE_BLOCKS = 16
+_SOURCE_SAMPLE_BYTES = 64 * 2**10
+_SOURCE_META_FILES = ("config.json", "model.safetensors.index.json")
+
+
+def _sampled_file_digest(path: Path) -> str:
+    """SHA-256 of a safetensors file's header plus a strided sample of its data."""
+    size = path.stat().st_size
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        prefix = f.read(8)
+        h.update(prefix)
+        header = int.from_bytes(prefix, "little") if len(prefix) == 8 else 0
+        header = max(0, min(header, size - len(prefix)))
+        h.update(f.read(header))
+        start = len(prefix) + header
+        data = size - start
+        if data <= _SOURCE_SAMPLE_BLOCKS * _SOURCE_SAMPLE_BYTES:
+            h.update(f.read(data))
+        else:
+            step = (data - _SOURCE_SAMPLE_BYTES) / (_SOURCE_SAMPLE_BLOCKS - 1)
+            for k in range(_SOURCE_SAMPLE_BLOCKS):
+                f.seek(start + int(k * step))
+                h.update(f.read(_SOURCE_SAMPLE_BYTES))
+    return h.hexdigest()
 
 
 def build_meta_model(model_path: str | Path, dtype: torch.dtype = torch.bfloat16):
@@ -416,6 +471,13 @@ class DiskLayerwiseContext:
         self._layer_records: dict[int, dict] = {}
         self.act_bytes_written = 0
         self.act_seconds = 0.0
+        self._source_identity: dict | None = None
+
+    def source_identity(self) -> dict:
+        """Content identity of the source checkpoint (computed once per context)."""
+        if self._source_identity is None:
+            self._source_identity = self.loader.content_identity()
+        return self._source_identity
 
     def close(self) -> None:
         """Release cached safetensor shard handles."""
@@ -706,7 +768,7 @@ class DiskLayerwiseContext:
             return [Problem(f"activation checkpoint {path.name} changed size since its commit")], None
         try:
             ckpt = ActivationCheckpoint.open(path)
-            if gen is not None and ckpt.get("attempt") != gen.attempt:
+            if gen is not None and ckpt.get("attempt") != gen.file_attempt:
                 return [Problem(f"activation checkpoint {path.name} was written by another attempt")], None
             ckpt.verify(chunk_bytes=self.stage_bytes)
         except Exception as exc:  # noqa: BLE001 - incomplete / corrupt file: older boundary
@@ -738,6 +800,14 @@ class DiskLayerwiseContext:
                 "disk-layerwise resume: %s has no run identity; resuming without "
                 "checking calibration tokens / settings.",
                 self.manifest_path,
+            )
+        unverified = unverified_identity_fields(manifest.run_identity, self.run_identity)
+        if unverified:
+            logger.warning(
+                "disk-layerwise resume: %s was written by an older release; resuming "
+                "without checking %s.",
+                self.manifest_path,
+                unverified,
             )
 
     def _legacy_candidates(self, n_layers: int) -> list[int]:
@@ -779,10 +849,14 @@ class DiskLayerwiseContext:
                                 key=lambda e: e["rank"],
                             )
                             manifest.generations.append(
-                                Generation(b, "legacy", [{k: e[k] for k in ("rank", "file", "bytes")} for e in entries])
+                                Generation(
+                                    b,
+                                    LEGACY_ATTEMPT,
+                                    [{k: e[k] for k in ("rank", "file", "bytes")} for e in entries],
+                                )
                             )
                     elif boundary >= 0:
-                        manifest.generations.append(Generation(boundary, "legacy"))
+                        manifest.generations.append(Generation(boundary, LEGACY_ATTEMPT))
                 manifest.run_identity = self.run_identity
                 manifest.needs_activations = self.needs_activations
                 manifest.truncate(boundary, self.act_keep if self.needs_activations else 1)
@@ -1017,6 +1091,109 @@ def save_rotated_non_block(
     return path
 
 
+def _expected_layer_count(model_path: Path) -> int | None:
+    """``num_hidden_layers`` of the source config (text config of composite models)."""
+    try:
+        config = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for section in (config, config.get("text_config") or {}):
+        value = section.get("num_hidden_layers") if isinstance(section, dict) else None
+        if isinstance(value, int) and value > 0:
+            return value
+    return None
+
+
+def committed_layer_files(layers_dir: str | Path, model_path: str | Path) -> list[tuple[Path, str | None]]:
+    """The layer files of a completed run, validated against its manifest.
+
+    Requires the newest committed generation to be the final one and to cover
+    every decoder layer of the source (``num_hidden_layers`` when the source
+    config names it), each layer recorded as committed with an unchanged
+    file (size, index, attempt token). Directories written before manifests
+    existed are accepted only with the complete contiguous layer set, and
+    with a warning that commits cannot be verified. Raises before anything
+    is written; there is no partial-export mode (resume the run first).
+    Returns ``(path, attempt)`` per layer, in order.
+    """
+    layers_dir, model_path = Path(layers_dir), Path(model_path)
+    expected = _expected_layer_count(model_path)
+    manifest_path = layers_dir.parent / MANIFEST_NAME
+    try:
+        manifest = read_manifest(manifest_path)
+    except ManifestError as exc:
+        raise RuntimeError(
+            f"Cannot export {layers_dir}: its checkpoint manifest is unusable ({exc})."
+        ) from exc
+    problems: list[str] = []
+    files: list[tuple[Path, str | None]] = []
+    if manifest is not None:
+        newest = manifest.generations[-1] if manifest.generations else None
+        if newest is None or not newest.final:
+            raise RuntimeError(
+                f"Cannot export {layers_dir}: {manifest_path.name} records no completed run "
+                f"(newest committed boundary: {newest.boundary if newest else None}). "
+                "Resume the run to completion first."
+            )
+        count = newest.boundary + 1
+        if expected is not None and count != expected:
+            raise RuntimeError(
+                f"Cannot export {layers_dir}: the completed run covers {count} layer(s), "
+                f"the source has {expected}."
+            )
+        for k in range(count):
+            record = manifest.layers.get(str(k))
+            if record is None:
+                problems.append(f"layer {k} was never recorded as committed")
+                continue
+            path = layers_dir / str(record.get("file") or f"layer_{k:04d}.pt")
+            if not path.is_file():
+                problems.append(f"{path.name} is missing")
+                continue
+            if path.stat().st_size != record.get("bytes"):
+                problems.append(f"{path.name} changed size since its commit")
+                continue
+            try:
+                index, attempt = read_layer_header(path)
+            except Exception as exc:  # noqa: BLE001 - reported below
+                problems.append(f"{path.name} is unreadable ({exc})")
+                continue
+            if index != k or attempt != record.get("attempt"):
+                problems.append(f"{path.name} was rewritten after its commit")
+            files.append((path, attempt))
+    else:
+        found = {}
+        for path in layers_dir.glob("layer_*.pt"):
+            match = re.fullmatch(r"layer_(\d+)\.pt", path.name)
+            if match:
+                found[int(match.group(1))] = path
+        count = expected if expected is not None else (max(found) + 1 if found else 0)
+        if count == 0:
+            raise FileNotFoundError(f"No incremental layer checkpoints under {layers_dir}.")
+        missing = [k for k in range(count) if k not in found]
+        if missing:
+            problems.append(f"layer checkpoint(s) {missing} are missing")
+        for k in range(count):
+            if k in found:
+                index, attempt = read_layer_header(found[k])
+                if index != k:
+                    problems.append(f"{found[k].name} holds layer {index}")
+                files.append((found[k], attempt))
+        if not problems:
+            logger.warning(
+                "%s has no checkpoint manifest (written before committed generations): "
+                "exporting the complete layer set 0..%d without commit verification.",
+                layers_dir.parent,
+                count - 1,
+            )
+    if problems:
+        raise RuntimeError(f"Cannot export {layers_dir}: " + "; ".join(problems) + ".")
+    extra = sorted(p.name for p in layers_dir.glob("layer_*.pt") if p not in {f for f, _ in files})
+    if extra:
+        logger.warning("Ignoring layer files outside the completed run: %s", extra)
+    return files
+
+
 def assemble_hf_checkpoint(
     model_path: str | Path,
     layers_dir: str | Path,
@@ -1025,41 +1202,32 @@ def assemble_hf_checkpoint(
 ) -> None:
     """Assemble the final HF checkpoint from the incremental layer checkpoints.
 
-    Streams one layer at a time: quantized blocks come from
-    ``layers/layer_XXXX.pt`` (per-expert weights re-fused into the checkpoint's
-    stacked format); every other tensor (embeddings, norm, lm_head, vision /
-    MTP towers of multimodal checkpoints, ...) is copied from ``non_block.pt``
-    when present (rotated embed/head), otherwise verbatim from the source shards.
-    Aux files (config/tokenizer/...) are copied as-is.
+    The layer files must form a completed run (:func:`committed_layer_files`,
+    checked before anything is written). Streams one layer at a time:
+    quantized blocks come from ``layers/layer_XXXX.pt`` (per-expert weights
+    re-fused into the checkpoint's stacked format); every other tensor
+    (embeddings, norm, lm_head, vision / MTP towers of multimodal
+    checkpoints, block tensors the in-memory model never held, ...) is copied
+    from ``non_block.pt`` when present (rotated embed/head), otherwise
+    verbatim from the source shards. Aux files (config/tokenizer/...) are
+    copied as-is.
     """
     model_path = Path(model_path)
     layers_dir = Path(layers_dir)
     out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     loader = ShardedSafetensorsLoader(model_path)
-    layer_files = sorted(layers_dir.glob("layer_*.pt"))
-    if not layer_files:
-        raise FileNotFoundError(f"No incremental layer checkpoints under {layers_dir}.")
-    try:
-        manifest = read_manifest(layers_dir.parent / MANIFEST_NAME)
-    except ManifestError as exc:
-        logger.warning("Ignoring unreadable checkpoint manifest: %s", exc)
-        manifest = None
-    if manifest is not None and not (manifest.generations and manifest.generations[-1].final):
-        logger.warning(
-            "Assembling from %s although its manifest records no completed run "
-            "(newest committed boundary: %s); later layer files may be uncommitted.",
-            layers_dir,
-            manifest.generations[-1].boundary if manifest.generations else None,
-        )
+    layer_files = committed_layer_files(layers_dir, model_path)
+    out_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Assembling HF checkpoint from %d layer checkpoint(s) -> %s", len(layer_files), out_dir)
 
     writer = _ShardWriter(out_dir, max_shard_bytes=max_shard_bytes)
     emitted: set[str] = set()
     quantizers: dict = {}
-    for f in layer_files:
+    for f, attempt in layer_files:
         blob = torch.load(f, map_location="cpu", weights_only=False)
+        if blob.get("attempt") != attempt:
+            raise RuntimeError(f"{f} changed while the checkpoint was assembled")
         entries = _refuse_layer_entries(
             loader, blob["layer_index"], blob["state_dict"],
             block_prefix=blob.get("block_prefix", "model.layers"),

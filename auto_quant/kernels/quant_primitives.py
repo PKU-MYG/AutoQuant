@@ -383,17 +383,26 @@ class WeightQuantizer(torch.nn.Module):
     def group_index(self, columns: int) -> torch.Tensor | None:
         """Column -> group map when ``scale``/``zero`` hold one entry per group.
 
-        ``None`` when the parameters already broadcast against a weight with
+        An explicit ``g_idx`` always wins: with ``weight_groupsize == 1`` the
+        compact layout has one group per column, so its width cannot tell it
+        apart from the legacy per-element layout. Without ``g_idx``, ``None``
+        when the parameters already broadcast against a weight with
         ``columns`` input features (per-channel ``[out, 1]`` or the legacy
-        per-element ``[out, in]`` layout).
+        per-element ``[out, in]`` layout, which never carries a ``g_idx``).
         """
         groupsize = int(getattr(self, "weight_groupsize", -1) or -1)
         scale = self.scale
-        if groupsize <= 0 or scale.dim() < 2 or scale.shape[-1] in (1, columns):
+        if groupsize <= 0 or scale.dim() < 2:
             return None
         g_idx = getattr(self, "g_idx", None)
         if g_idx is not None:
+            if g_idx.numel() != columns:
+                raise ValueError(
+                    f"quantizer g_idx maps {g_idx.numel()} columns, the weight has {columns}"
+                )
             return g_idx.to(device=scale.device, dtype=torch.long)
+        if scale.shape[-1] in (1, columns):
+            return None
         return torch.arange(columns, device=scale.device) // groupsize
 
     def expanded_params(self, columns: int, device=None):
