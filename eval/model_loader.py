@@ -104,6 +104,9 @@ def load_eval_model(
     if rotate is not None:
         ckpt_cfg.rotate = bool(rotate)
 
+    from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
+
+    install_qwen35_mtp_support()
     model = AutoModelForCausalLM.from_pretrained(
         str(root),
         dtype=dtype,

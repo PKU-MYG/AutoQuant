@@ -11,7 +11,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import SimpleNamespace
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -32,6 +32,41 @@ from auto_quant.utils import distributed as dp
 from auto_quant.utils.logging import get_progress_bar
 
 logger = logging.getLogger("auto_quant")
+
+
+def _act_quant_active(config) -> bool:
+    return int(getattr(config, "a_bits", 16)) < 16 or int(getattr(config, "v_bits", 16)) < 16
+
+
+def _install_act_quant(layer: nn.Module, config) -> int:
+    """Wrap the block like GPTQ_plus ``add_actquant`` + ``configure_actquant_from_args``."""
+    if not _act_quant_active(config):
+        return 0
+    from auto_quant.algorithms.quantization.act import (
+        configure_block_actquant,
+        wrap_block_actquant,
+    )
+
+    n = wrap_block_actquant(layer)
+    configure_block_actquant(
+        layer,
+        a_bits=int(getattr(config, "a_bits", 16)),
+        a_asym=bool(getattr(config, "a_asym", True)),
+        a_clip_ratio=float(getattr(config, "a_clip_ratio", 0.9)),
+        a_groupsize=int(getattr(config, "a_groupsize", -1)),
+        v_bits=int(getattr(config, "v_bits", 16)),
+        v_asym=bool(getattr(config, "v_asym", False)),
+        v_clip_ratio=float(getattr(config, "v_clip_ratio", 1.0)),
+        v_groupsize=int(getattr(config, "v_groupsize", -1)),
+    )
+    return n
+
+
+def _remove_act_quant(layer: nn.Module) -> None:
+    """Drop ActQuant wrappers before the block is saved as a plain HF layer."""
+    from auto_quant.algorithms.quantization.act import unwrap_block_actquant
+
+    unwrap_block_actquant(layer)
 
 
 def _resolve_device(device) -> torch.device:
@@ -440,6 +475,9 @@ def _warn_fused_experts(analyzer) -> None:
 def _skip(name: str, config) -> bool:
     if "lm_head" in name:
         return True
+    # Qwen3.5 multi-token head stays full precision and is exported as ``mtp.*``.
+    if name.startswith("mtp.") or ".mtp." in name:
+        return True
     # MoE router / gating linears (e.g. ``mlp.gate``, ``block_sparse_moe.gate``,
     # Qwen2-MoE ``mlp.shared_expert_gate``) are tiny and accuracy-critical; keep
     # them in full precision like the reference recipes do.
@@ -503,13 +541,22 @@ def _clone_requant_fp_weights(
     config,
     dpc: dp.DPContext,
     expert_parallel_solve: bool,
+    keep_all: Optional[Callable[[str], bool]] = None,
 ) -> dict[str, torch.Tensor]:
-    """Clone only weights this rank will use as ReQuant FP anchors."""
+    """Clone only weights this rank will use as ReQuant FP anchors.
+
+    ``keep_all(name)`` marks linears every rank clones even under expert-parallel
+    solve.
+    """
     fp_weights = {}
     for name, module in full.items():
         if _skip(name, config):
             continue
-        if expert_parallel_solve and dpc.owner_for_linear(name) != dpc.rank:
+        if (
+            expert_parallel_solve
+            and dpc.owner_for_linear(name) != dpc.rank
+            and not (keep_all is not None and keep_all(name))
+        ):
             continue
         key = f"model.layers.{layer_idx}.{name}"
         fp_weights[key] = module.weight.data.to(dtype=torch.float32, copy=True)
@@ -671,11 +718,18 @@ def _fasterquant(
         actorder=getattr(config, "act_order", False),
         static_groups=getattr(config, "static_groups", False),
     )
-    if isinstance(wrapper, GPTQReQuant):
+    # Match ReQuant's GPTQ launcher: static_groups tracks act_order. No-op
+    # when group_size=-1; required when grouped + act_order.
+    common["static_groups"] = bool(
+        common["static_groups"] or common["actorder"]
+    )
+    use_requant = bool(getattr(config, "use_requant", False))
+    if isinstance(wrapper, GPTQReQuant) or (
+        isinstance(wrapper, GPTQ) and use_requant
+    ):
         rq = config.requant
-        wrapper.fasterquant(
+        kwargs = dict(
             **common,
-            alpha=getattr(config, "alpha", 0.25),
             requant_sweeps=rq.num_sweeps,
             requant_candidates=rq.num_candidates,
             requant_anchor_lambda=rq.lambda_anchor,
@@ -685,6 +739,9 @@ def _fasterquant(
             defer_requant=defer_requant,
             linear_name=linear_name,
         )
+        if isinstance(wrapper, GPTQReQuant):
+            kwargs["alpha"] = getattr(config, "alpha", 0.25)
+        wrapper.fasterquant(**kwargs)
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
     else:
@@ -748,6 +805,12 @@ def _run_owned_fasterquant_parallel(
             device=device,
         ):
             return
+        if bool(getattr(config, "act_order", False)):
+            logger.warning(
+                "gptq Phase-1 shape-batch skipped because act_order=True; "
+                "falling back to ThreadPool/serial. Use --no-act-order or "
+                "quant.act_order=false to enable MoE same-shape expert batching."
+            )
 
     resolved = dp.resolve_solve_intra_parallel(workers, len(owned_groups), cap=16)
 
@@ -815,7 +878,7 @@ def _collect_pending_requant_jobs(
     for names, wrappers in owned_groups:
         for name in names:
             wrapper = wrappers.get(name)
-            if wrapper is None or not isinstance(wrapper, GPTQReQuant):
+            if wrapper is None or not hasattr(wrapper, "take_pending_requant_job"):
                 continue
             job = wrapper.take_pending_requant_job()
             if job is not None:
@@ -1045,12 +1108,28 @@ def run_gptq_family(
             layer = disk_ctx.load_block(layers, i, dev)
         else:
             layer = layers[i].to(dev)
+        n_aq = _install_act_quant(layer, config)
+        if n_aq and dpc.is_main and i == start_layer:
+            logger.info(
+                "ActQuant on %d linears (a_bits=%d a_asym=%s clip=%.3f v_bits=%d)",
+                n_aq,
+                int(getattr(config, "a_bits", 16)),
+                bool(getattr(config, "a_asym", True)),
+                float(getattr(config, "a_clip_ratio", 0.9)),
+                int(getattr(config, "v_bits", 16)),
+            )
         full = analyzer.find_block_linears(layer)
         sequential = analyzer.get_sequential_groups(layer)
         block_kwargs = ctx.kwargs(i)
 
         fp_cache = None
         if needs_fp:
+            from auto_quant.algorithms.quantization.act import (
+                disable_act_quant,
+                enable_act_quant,
+            )
+
+            bits_config = disable_act_quant(layer) if n_aq else None
             fp_cache = _capture_fp_block_inputs(
                 layer,
                 full,
@@ -1062,6 +1141,8 @@ def run_gptq_family(
                 dev,
                 plan.inps_device,
             )
+            if bits_config is not None:
+                enable_act_quant(layer, bits_config)
 
         filtered_sequential = []
         for names in sequential:
@@ -1075,19 +1156,29 @@ def run_gptq_family(
             wrappers = {}
             for name in names:
                 mod = full[name]
-                if use_requant:
+                # GPTQ+ReQuant keeps the GPTQ Phase-1 class so the ablation is
+                # "same GPTQ, then requant". GPTAQ+ReQuant still uses GPTQReQuant
+                # because Phase-1 needs the GPTAQ P correction.
+                if name_phase1_dxxt and use_requant:
                     wrappers[name] = GPTQReQuant(
-                        mod, use_dxxt=name_collect_dxxt, use_phase1_dxxt=name_phase1_dxxt
+                        mod, use_dxxt=name_collect_dxxt, use_phase1_dxxt=True
                     )
                 elif name_phase1_dxxt:
                     wrappers[name] = GPTAQ(mod)
                 else:
-                    wrappers[name] = GPTQ(mod)
+                    wrappers[name] = GPTQ(mod, use_dxxt=name_collect_dxxt)
                 wrappers[name].quantizer = _make_quantizer(config)
             first = names[0]
-            shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant))
+            # ReQuant DP shares one Hessian for the group (q/k/v, gate/up).
+            shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant)) or (
+                isinstance(wrappers[first], GPTQ)
+                and getattr(wrappers[first], "use_dxxt", False)
+            )
             if name_collect_dxxt and fp_cache is not None:
-                wrappers[first].fp_inp = fp_cache.fp_cache[first]
+                for name in names:
+                    cached = fp_cache.fp_cache.get(name)
+                    if cached is not None and hasattr(wrappers[name], "fp_inp"):
+                        wrappers[name].fp_inp = cached
             return wrappers, shared, name_collect_dxxt
 
         def _attach_hooks(names, wrappers, shared):
@@ -1097,12 +1188,22 @@ def run_gptq_family(
 
                 return tmp
 
+            from auto_quant.algorithms.quantization.act import unwrap_weight_module
+
             handles = []
             if shared:
-                handles.append(full[names[0]].register_forward_hook(_hook(names[0])))
+                handles.append(
+                    unwrap_weight_module(full[names[0]]).register_forward_hook(
+                        _hook(names[0])
+                    )
+                )
             else:
                 for name in names:
-                    handles.append(full[name].register_forward_hook(_hook(name)))
+                    handles.append(
+                        unwrap_weight_module(full[name]).register_forward_hook(
+                            _hook(name)
+                        )
+                    )
             return handles
 
         def _merge_group_hessians(names, wrappers, shared, name_collect_dxxt):
@@ -1123,7 +1224,12 @@ def run_gptq_family(
             else:
                 for name in names:
                     dpc.merge_hessian_(
-                        wrappers[name].H, None, wrappers[name].nsamples, device=dev
+                        wrappers[name].H,
+                        getattr(wrappers[name], "dXXT", None)
+                        if name_collect_dxxt
+                        else None,
+                        wrappers[name].nsamples,
+                        device=dev,
                     )
 
         for kind, groups in _partition_sequential_groups(filtered_sequential):
@@ -1155,7 +1261,7 @@ def run_gptq_family(
                             linear_name=name,
                         )
                     else:
-                        if isinstance(wrappers[name], GPTQReQuant):
+                        if hasattr(wrappers[name], "drop_solve_buffers"):
                             wrappers[name].drop_solve_buffers()
                         else:
                             wrappers[name].H = None
@@ -1177,8 +1283,8 @@ def run_gptq_family(
                         label=f"layer{i}.gptq-p1",
                     )
 
-                if use_requant and owned:
-                    jobs = _collect_pending_requant_jobs([(names, wrappers)])
+                if use_requant:
+                    jobs = _collect_pending_requant_jobs([(names, wrappers)]) if owned else []
                     if jobs:
                         _execute_requant_jobs(
                             jobs, workers=gptq_requant_workers, device=dev
@@ -1237,7 +1343,9 @@ def run_gptq_family(
                         merge_entries.append(
                             (
                                 wrappers[name].H,
-                                None,
+                                getattr(wrappers[name], "dXXT", None)
+                                if name_collect_dxxt
+                                else None,
                                 float(wrappers[name].nsamples),
                             )
                         )
@@ -1271,7 +1379,7 @@ def run_gptq_family(
                     owned_solve_jobs.append((names, wrappers))
                 else:
                     for wrapper in wrappers.values():
-                        if isinstance(wrapper, GPTQReQuant):
+                        if hasattr(wrapper, "drop_solve_buffers"):
                             wrapper.drop_solve_buffers()
                         else:
                             wrapper.H = None
@@ -1332,6 +1440,8 @@ def run_gptq_family(
 
         if fp_cache is not None:
             fp_cache.clear_cache()
+        if n_aq:
+            _remove_act_quant(layer)
         if disk_ctx is not None:
             disk_ctx.finalize_block(layers, i, layer, quantizers)
             disk_ctx.save_activations(i, inps, fp_inps, local_js)
@@ -1504,6 +1614,16 @@ def run_rtn(
             layer = disk_ctx.load_block(layers, i, dev)
         else:
             layer = layers[i].to(dev)
+        n_aq = _install_act_quant(layer, config)
+        if n_aq and dpc.is_main and i == start_layer:
+            logger.info(
+                "ActQuant on %d linears (a_bits=%d a_asym=%s clip=%.3f v_bits=%d)",
+                n_aq,
+                int(getattr(config, "a_bits", 16)),
+                bool(getattr(config, "a_asym", True)),
+                float(getattr(config, "a_clip_ratio", 0.9)),
+                int(getattr(config, "v_bits", 16)),
+            )
         full = analyzer.find_block_linears(layer)
         sequential = analyzer.get_sequential_groups(layer)
 
@@ -1511,8 +1631,14 @@ def run_rtn(
         fp_weights = None
         block_kwargs = None
         if use_requant:
+            from auto_quant.algorithms.quantization.act import (
+                disable_act_quant,
+                enable_act_quant,
+            )
+
             block_kwargs = ctx.kwargs(i)
             _t = time.time()
+            bits_config = disable_act_quant(layer) if n_aq else None
             fp_cache = _capture_fp_block_inputs(
                 layer,
                 full,
@@ -1524,6 +1650,8 @@ def run_rtn(
                 dev,
                 plan.inps_device,
             )
+            if bits_config is not None:
+                enable_act_quant(layer, bits_config)
             fp_weights = _clone_requant_fp_weights(
                 full,
                 i,
@@ -1601,6 +1729,8 @@ def run_rtn(
                 q_key = qkeys_by_name[name]
                 quantizers[q_key] = quantizers[q_key].cpu()
 
+        if n_aq:
+            _remove_act_quant(layer)
         _t = time.time()
         if disk_ctx is not None:
             disk_ctx.finalize_block(layers, i, layer, quantizers)

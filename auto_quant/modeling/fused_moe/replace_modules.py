@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
 from typing import Dict, Type
 
 import torch
@@ -28,7 +27,7 @@ class ReplacementModuleBase(ABC, torch.nn.Module):
 
     def __init__(self, original: torch.nn.Module):
         super().__init__()
-        _global_tracker.register_replacement(str(id(self)), original, self)
+        _global_tracker.register_replacement(original, self)
         self._materialized = False
 
     @classmethod
@@ -139,13 +138,14 @@ def apply_replacements(model: torch.nn.Module, auto_detect_moe: bool = True) -> 
     return model
 
 
-@dataclass
-class ReplacedModuleInfo:
-    original_module: torch.nn.Module
-    replacement_module: ReplacementModuleBase
-
-
 class ModuleReplacementTracker:
+    """Replacement -> original module until the replacement materializes its weights.
+
+    Process-global, so it must never hold the replacement itself: that would keep every
+    replaced block (and its weights, on whatever device they were moved to) alive after the
+    model is deleted.
+    """
+
     _instance = None
     _initialized = False
 
@@ -158,12 +158,10 @@ class ModuleReplacementTracker:
         if ModuleReplacementTracker._initialized:
             return
         self._replacement_to_original: Dict[int, torch.nn.Module] = {}
-        self._name_to_info: Dict[str, ReplacedModuleInfo] = {}
         ModuleReplacementTracker._initialized = True
 
-    def register_replacement(self, name: str, original: torch.nn.Module, replacement: ReplacementModuleBase) -> None:
+    def register_replacement(self, original: torch.nn.Module, replacement: ReplacementModuleBase) -> None:
         self._replacement_to_original[id(replacement)] = original
-        self._name_to_info[name] = ReplacedModuleInfo(original_module=original, replacement_module=replacement)
 
     def get_original(self, replacement: ReplacementModuleBase) -> torch.nn.Module:
         return self._replacement_to_original[id(replacement)]

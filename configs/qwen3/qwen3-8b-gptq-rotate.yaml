@@ -1,0 +1,36 @@
+# Qwen3-8B W4A16: QuaRot + GPTQ (no ReQuant), 8-GPU torchrun.
+# Full QuaRot (untie lm_head, LN fusion + R1 + R2) + online down_proj Hadamard.
+#
+#   bash scripts/run_qwen3_8b_gptq_quarot.sh
+run_name: qwen3-8b-w4a16-quarot-gptq
+pretrained_model: /share/models/Qwen3-8B
+dataset_root: /home/mayongge/dataset
+output_dir: outputs/Qwen3-8B/w4a16-quarot-gptq
+backend: standalone
+device_map: "0,1,2,3,4,5,6,7"
+acts_device: cpu
+hessian_device: auto
+disk_layerwise: true
+eval_ppl: true
+eval_seqlen: 2048
+eval_max_batches: 512
+
+quant:
+  algorithm: gptq
+  bits: 4
+  group_size: -1
+  sym: false
+  act_order: true
+  clip_scale_search: true
+  use_requant: false
+  rotation:
+    enabled: true
+    mode: quarot
+    online_compensation: true
+    # false = untie lm_head + full QuaRot (LN fusion + R1 + R2).
+    tie_gating: false
+
+calibration:
+  dataset: neuralmagic
+  nsamples: 512
+  seqlen: 2048

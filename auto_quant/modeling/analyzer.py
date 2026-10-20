@@ -109,10 +109,24 @@ class ModelAnalyzer:
         return pre
 
     @staticmethod
-    def find_block_linears(block: nn.Module) -> dict[str, nn.Linear]:
-        out: dict[str, nn.Linear] = {}
+    def find_block_linears(block: nn.Module) -> dict[str, nn.Module]:
+        """Linears in this block, keyed by the unwrapped module name.
+
+        ``ActQuantWrapper`` and ``OnlineHadamardLinear`` stand in for the linear
+        they wrap, so a rotated ``down_proj`` stays ``mlp.down_proj`` rather than
+        ``mlp.down_proj.module``.
+        """
+        from auto_quant.algorithms.quantization.act import ActQuantWrapper
+        from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+            OnlineHadamardLinear,
+        )
+
+        wrappers = (ActQuantWrapper, OnlineHadamardLinear)
+        out: dict[str, nn.Module] = {}
         for name, module in block.named_modules():
-            if isinstance(module, nn.Linear):
+            if name.endswith(".module"):
+                continue
+            if isinstance(module, wrappers) or isinstance(module, nn.Linear):
                 out[name] = module
         return out
 

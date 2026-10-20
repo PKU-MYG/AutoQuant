@@ -22,6 +22,9 @@ from scripts.run_quantization import eval_wikitext2_ppl
 
 
 def _load_model(model_dir: str, device_map: str):
+    from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
+
+    install_qwen35_mtp_support()
     kwargs = dict(
         dtype=torch.bfloat16,
         trust_remote_code=True,

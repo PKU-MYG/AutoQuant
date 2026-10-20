@@ -1,98 +1,271 @@
 # AutoQuant
 
-Standalone **weight-only post-training quantization (PTQ)** for causal LMs, with first-class support for **MoE** and **Qwen3.5 hybrid decoders** (linear attention + full attention).
+Weight-only post-training quantization (PTQ) for causal LMs. First-class support for **dense** models (Qwen3, Llama) and **MoE / Qwen3.5 hybrid** decoders (linear attention + full attention).
 
-This repository extends [AutoQuant](https://github.com/PKU-MYG/AutoQuant) with:
+Typical recipe: **W4A16**, per-channel scales, optional **QuaRot**, then **RTN / GPTQ / GPTAQ**, optionally refined by **ReQuant**.
 
-- **[ReQuant](https://github.com/PKU-MYG/AutoQuant)** — plug-and-play phase-2 refinement on the discrete quantization grid (orthogonal to RTN / GPTQ / GPTAQ / AWQ)
-- **Disk-layerwise streaming** — quantize 35B+ models without a full CPU replica per rank
-- **Checkpoint resume** — restart from `layers/layer_*.pt` + per-rank activations
-- **Int4 packing** — pack fake-quant weights into compact `uint8` shards for deployment smoke tests
-
-Core numerics (weight quantizer, Hessian Cholesky, GPTQ / GPTAQ error feedback, ReQuant coordinate descent) are ported from the reference implementation and verified bit-identical in `tests/test_kernel_equivalence.py`.
-
----
-
-## Method overview
-
-PTQ in AutoQuant is a **two-stage** pipeline when ReQuant is enabled:
-
-| Stage | What happens | Scale | Weights |
-| --- | --- | --- | --- |
-| **Phase-1** (RTN / GPTQ / GPTAQ) | Per-channel quant params + initial fake-quant | Clip-based scale search when `--clip-scale-search` / `quant.clip_scale_search` (default on; [QuaRot](https://arxiv.org/abs/2404.00456)-style) | RTN: round-to-nearest; GPTQ-family: greedy column-wise |
-| **Phase-2** (**ReQuant**, optional) | Coordinate descent on the **fixed** int grid | **Fixed** from phase-1 | Search integer codes `W_int` with Hessian (+ optional `dXXT`) |
-
-ReQuant reuses phase-1 scales/zero-points and only refines **integer weight codes** — it does not re-search scale. See the ReQuant repository for the full objective and acceptance rule.
-
-**Recommended for Qwen3.5-35B-A3B:** `RTN + ReQuant`, no rotation (`configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml`). GPTQ / GPTAQ block drivers do not yet support hybrid Qwen3.5 decoders.
-
----
-
-## Features
-
-| Area | Support |
-| --- | --- |
-| **Algorithms** | RTN, GPTQ, GPTAQ — each optionally `+ ReQuant` |
-| **Rotation** | QuaRot / SpinQuant-style Hadamard; **disk-layerwise uses streaming rotate-on-hydrate** |
-| **MoE** | Qwen3.5 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
-| **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 linear / full attention mix) |
-| **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards solves by expert; `solve_intra_parallel` runs owned experts concurrently per rank |
-| **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
-| **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
-| **Export** | HF safetensors + `quantizers.pt`; optional int4 pack |
-
----
-
-## Supported method matrix
-
-| Config | `use_requant` | Method |
-| --- | --- | --- |
-| `RTNConfig` | `False` | RTN |
-| `RTNConfig` / `ReQuantConfig` | `True` | RTN + ReQuant |
-| `GPTQConfig` | `False` | GPTQ |
-| `GPTQConfig` | `True` | GPTQ + ReQuant |
-| `GPTAQConfig` | `False` | GPTAQ |
-| `GPTAQConfig` | `True` | GPTAQ + ReQuant |
-
-Set `rotation.enabled: true` (or `--rotate`) for rotation before quantization.
-Default `rotation.mode: quarot`. SpinQuant: `mode: spinquant` (R1/R2 offline,
-optional R3/R4 online; dense + homogeneous MoE full-attention; hybrid /
-disk-layerwise unsupported).
-
-Train learned R1/R2 (Meta-style Cayley) then quantize:
-
-```bash
-python scripts/optimize_spinquant_rotation.py \
-  --pretrained-model /path/to/dense-model \
-  --output-rotation-path outputs/R.bin --iters 200
-
-python scripts/run_quantization.py \
-  --pretrained-model /path/to/dense-model \
-  --quantized-model-dir outputs/spinquant-ptq \
-  --rotate --rotation-mode spinquant \
-  --optimized-rotation-path outputs/R.bin --online-compensation
+```
+HF model  →  [QuaRot]  →  Phase-1 (RTN | GPTQ | GPTAQ)  →  [ReQuant]  →  HF checkpoint
 ```
 
+| Stage | What it does | Scale | Weights |
+| --- | --- | --- | --- |
+| **Phase-1** | Fit per-channel `scale` / `zero` and an initial int grid | Clip-based scale search (on by default) | RTN: round-to-nearest; GPTQ / GPTAQ: Hessian column updates |
+| **Phase-2 (ReQuant)** | Coordinate descent on the **fixed** int grid | Frozen from phase-1 | Search integer codes only |
+
+ReQuant does **not** re-search scale. GPTAQ is GPTQ plus a phase-1 `dXXT` correction (`--alpha`, default `0.25`).
+
 ---
 
-## Installation
+## Install
+
+Python ≥ 3.10, a recent CUDA PyTorch, and Transformers ≥ 4.38 (Qwen3.5 needs a new enough build).
 
 ```bash
-cd AutoQuant-MoE
-pip install -e .
+git clone git@github.com:PKU-MYG/AutoQuant.git
+cd AutoQuant
+conda create -n autoquant python=3.10 -y
+conda activate autoquant
 
-# optional
-pip install -e ".[rotation]"   # fast-hadamard-transform
+pip install -e .
+pip install -e ".[rotation]"   # fast-hadamard-transform (QuaRot / SpinQuant)
 pip install -e ".[eval]"       # lm-eval
 ```
 
-`pip install -e .` is required so `torchrun` workers can import `auto_quant` without setting `PYTHONPATH`.
+`pip install -e .` is required so `torchrun` workers can `import auto_quant`. If you skip it:
 
-**Dependencies:** PyTorch, Transformers ≥ 4.38, safetensors. Calibration loaders are in-tree. Offline mirrors default to ``~/dataset`` (e.g. `/home/mayongge/dataset`); models used by configs live under ``~/models``.
+```bash
+export PYTHONPATH=$PWD
+```
+
+Optional: pin versions from a known-good env with `requirements.txt` if present.
+
+### Data
+
+Calibration and PPL loaders look for an offline mirror, then the Hugging Face hub.
+
+```bash
+export AUTOQUANT_DATA_ROOT=$HOME/dataset   # default if ~/dataset exists
+```
+
+Expected layout:
+
+```
+$AUTOQUANT_DATA_ROOT/
+  LLM_compression_calibration/   # default calib set (neuralmagic)
+  wikitext/
+  cache/                         # tokenized windows
+```
+
+See `datasets/README.md`. Models are ordinary Hugging Face directories (local path or hub id).
 
 ---
 
-## Quick start (Python API)
+## Quick start
+
+### 1. Copy a YAML, edit paths
+
+```yaml
+pretrained_model: /path/to/Qwen3-8B
+output_dir: outputs/Qwen3-8B/w4a16-quarot-gptq-requant
+dataset_root: /path/to/dataset
+device_map: "0"                  # or "0,1,2,3,4,5,6,7" for torchrun
+disk_layerwise: true             # required with torchrun + --rotate
+eval_ppl: true
+
+quant:
+  algorithm: gptq                # rtn | gptq | gptaq | requant
+  bits: 4
+  group_size: -1                 # -1 = per-output-channel
+  sym: false                     # false = asymmetric (zero-point)
+  act_order: true
+  clip_scale_search: true
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+  rotation:
+    enabled: true
+    mode: quarot
+    online_compensation: true
+    tie_gating: false            # Qwen3 dense: full R1+R2 (untie lm_head)
+
+calibration:
+  dataset: neuralmagic
+  nsamples: 512
+  seqlen: 2048
+```
+
+`algorithm: requant` is an alias for **RTN + ReQuant**.
+
+### 2. Run
+
+Single GPU:
+
+```bash
+python scripts/run_quantization.py \
+  --config configs/qwen3/qwen3-8b-gptq-requant-rotate.yaml
+```
+
+Eight GPUs (`torchrun` shards calibration samples; Hessian is all-reduced):
+
+```bash
+PYTHONPATH=$PWD torchrun --nproc_per_node=8 scripts/run_quantization.py \
+  --config configs/qwen3/qwen3-8b-gptq-requant-rotate.yaml
+```
+
+CLI flags override YAML. The resolved config is written to `{output_dir}/config.yaml`.
+
+Equivalent CLI without a file:
+
+```bash
+python scripts/run_quantization.py \
+  --pretrained-model /path/to/Qwen3-8B \
+  --quantized-model-dir outputs/Qwen3-8B/w4a16-quarot-gptq-requant \
+  --algorithm gptq --requant --bits 4 --w-asym --act-order \
+  --rotate --rotation-mode quarot --online-compensation --no-tie-gating \
+  --n-samples 512 --seq-len 2048 --eval-ppl
+```
+
+---
+
+## Ready-made configs
+
+| Preset | Model | Method |
+| --- | --- | --- |
+| `configs/qwen3/qwen3-8b-gptq-requant-rotate.yaml` | Qwen3-8B | QuaRot + GPTQ + ReQuant, W4A16, asymmetric |
+| `configs/qwen3/qwen3-8b-gptaq-requant-rotate.yaml` | Qwen3-8B | QuaRot + GPTAQ + ReQuant, W4A16, asymmetric |
+| `configs/qwen3/qwen3-0.6b-gptq-requant-rotate.yaml` | Qwen3-0.6B | QuaRot + GPTQ + ReQuant (parity / smoke) |
+| `configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml` | Qwen3.5-35B-A3B | **RTN + ReQuant**, no rotation (recommended) |
+| `configs/qwen3.5/qwen3.5-35b-rtn-rotate-requant.yaml` | Qwen3.5-35B-A3B | RTN + ReQuant + QuaRot |
+| `configs/w4a16/*.yaml` | any HF causal LM | generic RTN / GPTQ / GPTAQ ablations |
+
+**Qwen3.5-35B-A3B:** use RTN + ReQuant. GPTQ / GPTAQ block drivers do **not** support hybrid (linear + full attention) Qwen3.5 decoders yet.
+
+```bash
+export AUTOQUANT_ACT_KEEP=50
+PYTHONPATH=$PWD torchrun --nproc_per_node=8 scripts/run_quantization.py \
+  --config configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml
+```
+
+---
+
+## Multi-GPU rules
+
+- `torchrun --nproc_per_node=N` + `device_map: "0,1,...,N-1"`.
+- Each rank uses `cuda:{LOCAL_RANK}`, shards `nsamples / N` windows, all-reduces Hessians.
+- **`torchrun` + QuaRot requires `disk_layerwise: true`.** Otherwise every rank loads a full CPU replica and the process aborts.
+- Disk-layerwise hydrates one decoder block, quantizes it, writes `layers/layer_XXXX.pt`, then releases it. The HF checkpoint is assembled at the end.
+- MoE: `expert_parallel_solve: auto` shards solves by expert id (`e % world_size`). Dense models ignore this; 8 GPUs still help via sample sharding.
+- `solve_intra_parallel: 0` = auto batch same-shaped experts on one rank (ReQuant). Use `1` for serial.
+
+### Activation placement (`acts_device`)
+
+The **full** `nsamples × seqlen × hidden` cache (`inps` and, for GPTQ-family, `fp_inps`) lives on `acts_device` on **every** rank — not only the local shard.
+
+| Setting | When to use |
+| --- | --- |
+| `cpu` | Dense 8B+ on 24 GB GPUs (512 × 2048 × 4096 × 2 tensors ≈ 17 GB if left on CUDA) |
+| `cuda` | Large MoE where per-rank working set is small and you want faster block forwards |
+| `auto` | Single GPU → compute device; multi-GPU / offload → CPU |
+
+---
+
+## Resume
+
+Interrupted disk-layerwise runs can continue from the last finished block:
+
+```bash
+PYTHONPATH=$PWD torchrun --nproc_per_node=8 scripts/run_quantization.py \
+  --config configs/qwen3/qwen3-8b-gptaq-requant-rotate.yaml \
+  --resume-from outputs/Qwen3-8B/w4a16-quarot-gptaq-requant
+```
+
+Rules:
+
+- Same config, same `nproc`, same `nsamples` / `seqlen` / calibration set.
+- Restarts at `max(layer_XXXX) + 1` and reloads `activations/layer_{N}_inps_rank{R}.pt`.
+- Do **not** delete `layers/` or `activations/`.
+- `AUTOQUANT_ACT_KEEP` must be high enough that the last block’s shards are still on disk (use `50` for 35B).
+
+```bash
+ls outputs/.../layers/layer_*.pt | wc -l    # Qwen3-8B = 36, Qwen3.5-35B = 40
+```
+
+---
+
+## Evaluate
+
+`--eval-ppl` in the quant YAML runs a WikiText-2 subset after export.
+
+Full eval (PPL / KL / lm-eval) after the run:
+
+```bash
+python -m eval \
+  --quant-model outputs/Qwen3-8B/w4a16-quarot-gptq-requant \
+  --dataset-root $HOME/dataset \
+  --eval-mode ppl \
+  --eval-datasets wikitext2 \
+  --output-dir outputs/Qwen3-8B/w4a16-quarot-gptq-requant/eval
+```
+
+FP vs quant (PPL + top-20 KL + QA):
+
+```bash
+python -m eval \
+  --fp-model /path/to/Qwen3-8B \
+  --quant-model outputs/Qwen3-8B/w4a16-quarot-gptq-requant \
+  --dataset-root $HOME/dataset \
+  --eval-mode both \
+  --output-dir outputs/Qwen3-8B/w4a16-quarot-gptq-requant/eval
+```
+
+See `eval/README.md`. Optional int4 pack:
+
+```bash
+python scripts/pack_int4_checkpoint.py --fake-quant-dir outputs/my-run
+```
+
+---
+
+## Output layout
+
+```
+outputs/my-run/
+  config.yaml                 # resolved ExperimentConfig
+  run_summary.json            # timing, layer count, optional PPL
+  layers/layer_XXXX.pt        # per-block state + quantizers
+  activations/                # per-rank shards (resume)
+  model.safetensors*          # assembled HF weights (fake-quant)
+  quantizers.pt
+  tokenizer / config files
+```
+
+Accuracy eval uses the **fake-quant** HF checkpoint (dequantized W4 in BF16/FP16), not the packed int4 shards.
+
+---
+
+## What is quantized
+
+**Quantized (W4):** decoder `nn.Linear` — attention, MLP, and (after unfuse) per-expert gate / up / down.
+
+**Left in full precision:**
+
+- `lm_head` (unless `quant.quant_lm_head: true`)
+- MoE routers (`mlp.gate`, `mlp.shared_expert_gate`)
+- Norms, embeddings, SSM `conv1d`, vision / MTP
+  (`Qwen3_5ForConditionalGeneration` keeps `mtp.*` and `mtp_logits`; MoE MTP tensors are copied through on export)
+- Names matching `quant.ignore_layers`
+
+MoE notes:
+
+- Fused Qwen3.5 expert tensors are unfused for per-expert quant, then re-fused on export.
+- Routed experts use **H-only** ReQuant (no `dXXT`); the shared expert may use `dXXT`.
+- `act_order: true` disables same-shape expert batching (each linear gets its own `invperm`). Dense GPTQ/GPTAQ YAMLs often keep it on.
+
+---
+
+## Python API
 
 ```python
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -101,7 +274,7 @@ from auto_quant import AutoQuant, CalibrationConfig, GPTAQConfig
 model = AutoModelForCausalLM.from_pretrained("path/to/model", torch_dtype="auto")
 tokenizer = AutoTokenizer.from_pretrained("path/to/model")
 
-config = GPTAQConfig(bits=4, sym=True, use_requant=True, alpha=0.25)
+config = GPTAQConfig(bits=4, sym=False, use_requant=True, alpha=0.25)
 quant = AutoQuant(
     model,
     quant_config=config,
@@ -109,233 +282,67 @@ quant = AutoQuant(
     tokenizer=tokenizer,
     device="cuda:0",
 )
-quantizers = quant.quantize()
+quant.quantize()
 quant.export("./outputs/my-model-w4")
 ```
 
 ---
 
-## CLI: `scripts/run_quantization.py`
+## Key flags
 
-### Small model (single GPU)
-
-```bash
-python scripts/run_quantization.py \
-  --pretrained-model /path/to/Qwen3-0.6B \
-  --quantized-model-dir ./outputs/qwen3-0.6b-w4 \
-  --algorithm gptaq --requant \
-  --bits 4 --n-samples 128 --seq-len 2048 \
-  --device cuda:0
-```
-
-### YAML preset
-
-```bash
-python scripts/run_quantization.py \
-  --config configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml
-```
-
-CLI flags override YAML values. The resolved config is written to `{output_dir}/config.yaml`.
-
-### Qwen3.5-35B-A3B (8× GPU, disk-layerwise)
-
-For models that do not fit in CPU RAM per rank:
-
-```bash
-cd /path/to/AutoQuant-MoE
-conda activate gptq   # or your env with torch + transformers
-
-export AUTOQUANT_ACT_KEEP=50   # keep enough activation checkpoints for resume
-
-torchrun --nproc_per_node=8 scripts/run_quantization.py \
-  --config configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml \
-  2>&1 | tee qwen35-35b.log
-```
-
-Under `torchrun`, each rank uses `cuda:{LOCAL_RANK}`, shards calibration samples, and saves its own activation shard. Rank 0 writes layer checkpoints. With `expert_parallel_solve: auto` (Qwen3.5 configs), RTN/ReQuant linears and GPTQ/GPTAQ sequential groups are sharded by expert id (`e % world_size`); weights and quantizer state are broadcast so every rank stays in sync — see `docs/todo_expert_parallel_solve.md`.
-
-### Resume from checkpoint
-
-```bash
-export AUTOQUANT_ACT_KEEP=50
-
-torchrun --nproc_per_node=8 scripts/run_quantization.py \
-  --config configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml \
-  --resume-from outputs/qwen35-35b-rtn-rq-norotate \
-  2>&1 | tee qwen35-35b-resume.log
-```
-
-**Resume rules**
-
-- Requires `--disk-layerwise` (on in the Qwen3.5 YAML)
-- Reads `layers/layer_*.pt`; restarts at `max(index) + 1`
-- Loads `activations/layer_{N}_inps_rank{R}.pt` instead of re-capturing from block 0
-- **Must match** the original run: same `torchrun` world size, `n_samples`, `seq_len`, and calibration data
-
-**Monitor progress**
-
-```bash
-tail -f qwen35-35b-resume.log
-ls outputs/qwen35-35b-rtn-rq-norotate/layers/ | wc -l   # expect 40 for Qwen3.5-35B
-```
-
----
-
-## Post-quant: int4 pack & eval
-
-After disk-layerwise assembly, pack linear weights to uint8 int4 shards (~4× smaller than fake-quant BF16):
-
-```bash
-python scripts/pack_int4_checkpoint.py \
-  --fake-quant-dir outputs/qwen35-35b-rtn-rq-norotate
-
-python scripts/eval_int4_model.py \
-  --model-dir outputs/qwen35-35b-rtn-rq-norotate \
-  --int4-dir outputs/qwen35-35b-rtn-rq-norotate/int4 \
-  --max-batches 16
-```
-
-After packing, evaluate with the in-tree eval package:
-
-```bash
-python -m eval \
-  --quant-model outputs/qwen35-35b-rtn-rq-norotate \
-  --dataset-root /home/mayongge/dataset \
-  --eval-mode ppl \
-  --eval-datasets wikitext2 \
-  --max-batches 16 \
-  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
-```
-
-FP vs quant (PPL + top-20 KL + lm-eval QA):
-
-```bash
-python -m eval \
-  --fp-model /home/mayongge/models/Qwen3.5-35B-A3B \
-  --quant-model outputs/qwen35-35b-rtn-rq-norotate \
-  --dataset-root /home/mayongge/dataset \
-  --eval-mode both \
-  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
-```
-
-See ``eval/README.md`` for details.
----
-
-## Disk-layerwise output layout
-
-```
-outputs/my-run/
-  config.yaml              # resolved run config
-  run_summary.json         # timing, layer count, optional PPL subset
-  layers/
-    layer_0000.pt          # quantized block state + quantizers
-    layer_0001.pt
-    ...
-  activations/             # per-rank shards (for resume)
-    layer_0000_inps_rank0.pt
-    ...
-  model.safetensors        # assembled after all blocks finish
-  model.safetensors.index.json
-  quantizers.pt
-  int4/                    # optional packed shards
-    int4_0000.pt
-    ...
-  tokenizer files (copied)
-```
-
-Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After the last block, `assemble_hf_checkpoint` streams layers into a standard HF layout (MoE experts re-fused).
-
----
-
-## Key CLI flags
-
-| Flag | Default | Description |
+| Flag / YAML | Default | Meaning |
 | --- | --- | --- |
-| `--pretrained-model` | (required*) | HF model directory |
-| `--quantized-model-dir` | (required*) | Output directory |
-| `--config` | — | YAML preset under `configs/` |
-| `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
-| `--requant` | off | Enable ReQuant phase-2 |
-| `--clip-scale-search` / `--no-clip-scale-search` | on | Clip-based per-channel scale search (phase-1; YAML: `quant.clip_scale_search`) |
-| `--bits` | 4 | Weight bit width |
-| `--group-size` | `-1` | `-1` = per-output-channel; `128` = group-wise |
-| `--n-samples` | 128 | Calibration windows (wikitext-2) |
-| `--seq-len` | 2048 | Tokens per calibration window |
-| `--device-map` | `0` | `0`, `0,1,2,3`, or `auto` |
+| `--algorithm` / `quant.algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` (`requant` in YAML → RTN+ReQuant) |
+| `--requant` / `quant.use_requant` | off | Phase-2 integer refinement |
+| `--w-asym` / `quant.sym: false` | symmetric | Asymmetric weights (zero-point) |
+| `--act-order` / `quant.act_order` | off (CLI) | Hessian-diagonal column order; YAML may set `true` |
+| `--clip-scale-search` | on | Phase-1 clip grid for scale |
+| `--bits` / `--group-size` | `4` / `-1` | Bit width; `-1` = per-channel |
+| `--rotate` / `quant.rotation.enabled` | off | QuaRot (default) or SpinQuant |
+| `--no-tie-gating` / `tie_gating: false` | gated | Full R1+R2; recommended for Qwen3 dense |
+| `--online-compensation` | off | Keep `down_proj` online Hadamard |
+| `--alpha` | `0.25` | GPTAQ correction strength (CLI only; not a YAML field) |
 | `--disk-layerwise` | off | Stream blocks from disk |
-| `--resume-from` | — | Resume directory (disk-layerwise) |
-| `--eval-ppl` | off | Wikitext-2 PPL subset after quant |
-| `--rotate` | off | Hadamard rotation (works with disk-layerwise via streaming) |
+| `--resume-from` | — | Resume a disk-layerwise run |
+| `--eval-ppl` | off | WikiText-2 subset after export |
+| `--acts-device` | `auto` | Where the calib activation cache lives |
 
-\*Not required when `--config` provides `pretrained_model` and `output_dir`.
+Environment:
 
-**Environment variables**
-
-| Variable | Default | Description |
+| Variable | Default | Meaning |
 | --- | --- | --- |
-| `AUTOQUANT_ACT_KEEP` | `2` | Max activation checkpoints kept per rank |
-| `AUTOQUANT_RANK_LOG_DIR` | `/tmp` | Per-rank log files under torchrun |
-| `AUTOQUANT_DATA_ROOT` | `~/dataset` | Offline dataset mirrors root (default: `/home/mayongge/dataset` when present) |
-| `AUTOQUANT_CACHE_DIR` | `<data_root>/cache` | Token cache directory |
+| `PYTHONPATH` | — | Set to repo root if the package is not installed |
+| `AUTOQUANT_ACT_KEEP` | `2` | Activation shards kept per rank (raise for resume) |
+| `AUTOQUANT_RANK_LOG_DIR` | `/tmp` | Non-rank-0 logs (`autoquant_rank{R}.log`) |
+| `AUTOQUANT_DATA_ROOT` | `~/dataset` | Offline datasets |
+| `AUTOQUANT_SHOW_ALL_RANK_LOGS` | off | Print every rank to the terminal |
+
+If `torchrun` dies on a non-zero rank, the traceback is in `/tmp/autoquant_rank{R}.log`, not the terminal.
 
 ---
 
-## Config presets
+## Troubleshooting
 
-```
-configs/
-  qwen3/          # Qwen3-0.6B (GPTQ + ReQuant + rotation)
-  qwen3.5/        # Qwen3.5-35B-A3B (RTN+ReQuant, with/without rotation)
-  w4a16/          # generic W4 ablations
-```
-
-Example — Qwen3.5-35B, W4A16, per-channel, RTN + ReQuant, no rotation:
-
-```yaml
-pretrained_model: /path/to/Qwen3.5-35B-A3B
-output_dir: outputs/qwen35-35b-rtn-rq-norotate
-disk_layerwise: true
-device_map: "0,1,2,3,4,5,6,7"
-acts_device: auto          # auto|cpu|cuda — where inps/fp_inps (+ FP cache) live
-hessian_device: auto       # auto|cpu|cuda — where H/dXXT + Cholesky/P live
-expert_parallel_solve: auto  # false|true|auto — shard quantization solve by expert under torchrun
-solve_intra_parallel: 0     # 1=serial, N>1=width; 0=auto — ReQuant: all same-shape jobs on rank; GPTQ/GPTAQ: min(8, n_jobs)
-eval_ppl: true
-
-quant:
-  algorithm: requant      # YAML alias → RTN + use_requant
-  bits: 4
-  group_size: -1          # per-output-channel (not g128)
-  use_requant: true
-  requant:
-    num_sweeps: 2
-    num_candidates: 2
-  rotation:
-    enabled: false
-
-calibration:
-  nsamples: 256
-  seqlen: 1024
-```
+| Symptom | Fix |
+| --- | --- |
+| `No module named 'auto_quant'` | `pip install -e .` or `PYTHONPATH=$PWD` |
+| `torchrun + rotate without --disk-layerwise` | Set `disk_layerwise: true` |
+| CUDA OOM on first block (`online_hadamard` / 17 GB activations) | `acts_device: cpu` |
+| Resume: “shard covers N samples but this run expects M” | Same `nproc` and `nsamples` as the original run |
+| Rank 3 failed, no traceback on screen | `tail /tmp/autoquant_rank3.log` |
 
 ---
 
-## What gets quantized (Qwen3.5-MoE)
+## Tests
 
-**Quantized (W4):** all decoder `nn.Linear` modules — attention, MLP, linear-attention projections, per-expert gate/up/down (after unfuse).
-
-**Kept in full precision:**
-
-- `lm_head`
-- MoE routers: `mlp.gate`, `mlp.shared_expert_gate`
-- Norms, embeddings, SSM `conv1d`, vision / MTP modules
-- Anything matching `quant.ignore_layers`
-
-**MoE / ReQuant specifics**
-
-- Fused Qwen3.5 expert tensors are unfused in memory for per-expert quant, then re-fused on export.
-- Gate/up linears that share activations are grouped for Hessian collection.
-- **Routed experts:** ReQuant uses **H-only** (no `dXXT`) because FP and quant passes see different token subsets; shared expert can use `dXXT`.
+```bash
+PYTHONPATH=$PWD python tests/test_kernel_equivalence.py
+PYTHONPATH=$PWD python tests/test_hybrid_requant.py
+PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
+PYTHONPATH=$PWD python tests/test_spinquant_dense.py
+PYTHONPATH=$PWD python tests/test_spinquant_moe.py
+PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
+```
 
 ---
 
@@ -343,60 +350,31 @@ calibration:
 
 ```
 auto_quant/
-  algorithms/
-    quantization/   # rtn / gptq / gptaq / requant configs + quantizers
-    transforms/
-      rotation/     # QuaRot Hadamard rotation
-  calibration/      # block-wise driver (run_rtn, run_gptq, …)
-  kernels/          # quant primitives, hessian, gptq, gptaq, requant
-  modeling/
-    analyzer.py     # block / linear discovery, MoE grouping
-    disk_layerwise.py
-    fused_moe/      # Qwen3.5 MoE unfuse / refuse
-  export/           # HF export, int4 pack / runtime
-scripts/
-  run_quantization.py
-  pack_int4_checkpoint.py
-  eval_int4_model.py
-eval/                   # PPL / KL / lm-eval QA (python -m eval)
+  algorithms/quantization/    # RTN / GPTQ / GPTAQ / ReQuant
+  algorithms/transforms/rotation/
+  calibration/                # block-wise driver
+  kernels/                    # Hessian, GPTQ, GPTAQ, ReQuant
+  modeling/                   # analyzer, disk-layerwise, fused MoE
+  export/
+scripts/run_quantization.py
+eval/                         # python -m eval
 configs/
 tests/
 ```
 
 ---
 
-## Tests
-
-```bash
-# hybrid decoder ReQuant
-PYTHONPATH=$PWD python tests/test_hybrid_requant.py
-
-# QuaRot / Qwen3.5 rotation
-PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
-# Dense + MoE SpinQuant
-PYTHONPATH=$PWD python tests/test_spinquant_dense.py
-PYTHONPATH=$PWD python tests/test_spinquant_moe.py
-
-# RMSNorm fuse
-PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
-```
-
----
-
 ## Limitations
 
-- SpinQuant dense + MoE full-attention is wired (``mode=spinquant``); hybrid / disk-layerwise SpinQuant still unsupported
-- A16W4 fake-quant for accuracy; int4 pack is a separate export step
-- lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'``
-- Resume: requires identical DP world size and calibration settings
+- Accuracy numbers are **fake-quant** (dequant W4). Packed int4 is a separate export.
+- GPTQ / GPTAQ do not yet run on hybrid Qwen3.5 decoders; use RTN + ReQuant.
+- SpinQuant (`rotation.mode: spinquant`) is wired for dense and homogeneous MoE full-attention; hybrid and disk-layerwise SpinQuant are unsupported.
+- Resume needs the same world size and calibration settings.
+- `quant.alpha` is **not** a YAML field; override GPTAQ α with `--alpha`.
 
 ---
 
 ## Citation
-
-### ReQuant (this work)
-
-If you use **ReQuant**, please cite our work (paper link TBD) and optionally this codebase:
 
 ```bibtex
 @misc{requant2025,
@@ -407,22 +385,4 @@ If you use **ReQuant**, please cite our work (paper link TBD) and optionally thi
 }
 ```
 
-### AutoRound
-
-AutoQuant follows the **project layout and pipeline design** of [Intel AutoRound](https://github.com/intel/auto-round) (`AutoQuant` entry point, algorithm configs + registry, calibration driver, export hooks). If you use that stack or compare against SignRound-style rounding, please also cite AutoRound:
-
-```bibtex
-@inproceedings{cheng2024signround,
-  title     = {Optimize Weight Rounding via Signed Gradient Descent for the Quantization of LLMs},
-  author    = {Cheng, Wenhua and Cai, Yiyang and Lv, Kaokao and Shen, Haihao and others},
-  booktitle = {Findings of the Association for Computational Linguistics: EMNLP 2024},
-  year      = {2024},
-  url       = {https://arxiv.org/abs/2309.05516}
-}
-```
-
-Code: [https://github.com/intel/auto-round](https://github.com/intel/auto-round)
-
-### Related prior work
-
-[GPTQ](https://arxiv.org/abs/2210.17323), [GPTAQ](https://github.com/GPTAQ), [QuaRot](https://arxiv.org/abs/2404.00456) (weight MSE clip), [AWQ](https://arxiv.org/abs/2306.00978).
+Layout follows [Intel AutoRound](https://github.com/intel/auto-round). Also cite [GPTQ](https://arxiv.org/abs/2210.17323), [GPTAQ](https://github.com/GPTAQ), [QuaRot](https://arxiv.org/abs/2404.00456), [AWQ](https://arxiv.org/abs/2306.00978) as applicable.

@@ -95,15 +95,46 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--bits", type=int, default=4, help="Weight bit width.")
     parser.add_argument("--group-size", type=int, default=-1, help="Per-channel when -1.")
     parser.add_argument(
+        "--a-bits",
+        type=int,
+        default=16,
+        help="Activation bits. 16 keeps activations in full precision; 4 is "
+        "per-token W*A4 fake-quant (GPTQ_plus ActQuantWrapper).",
+    )
+    parser.add_argument(
+        "--a-group-size",
+        type=int,
+        default=-1,
+        help="Activation group size. -1 is per-token.",
+    )
+    parser.add_argument(
+        "--a-asym",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Asymmetric activation quant (GPTQ_plus A_ASYM=1).",
+    )
+    parser.add_argument(
+        "--a-clip-ratio",
+        type=float,
+        default=0.9,
+        help="Per-token activation clip ratio in (0, 1]. GPTQ_plus W4A4 uses 0.9.",
+    )
+    parser.add_argument("--v-bits", type=int, default=16, help="v_proj output bits.")
+    parser.add_argument(
         "--w-asym",
         action="store_true",
         help="Use asymmetric weight quantization.",
     )
     parser.add_argument(
         "--act-order",
-        default=True,
+        default=False,
         action=argparse.BooleanOptionalAction,
-        help="Use GPTQ activation-order column sorting.",
+        help=(
+            "Use GPTQ activation-order column sorting. Default off to match "
+            "QuantConfig and keep MoE shape-batched GPTQ/ReQuant enabled; "
+            "YAML may still set quant.act_order=true. Use --act-order to enable "
+            "(disables same-shape expert batching)."
+        ),
     )
     parser.add_argument(
         "--clip-scale-search",
@@ -388,6 +419,11 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "algorithm": algorithm,
         "bits": e.quant.bits,
         "group_size": e.quant.group_size,
+        "a_bits": getattr(e.quant, "a_bits", 16),
+        "a_group_size": getattr(e.quant, "a_groupsize", -1),
+        "a_asym": getattr(e.quant, "a_asym", True),
+        "a_clip_ratio": getattr(e.quant, "a_clip_ratio", 0.9),
+        "v_bits": getattr(e.quant, "v_bits", 16),
         "w_asym": not e.quant.sym,
         "act_order": e.quant.act_order,
         "clip_scale_search": e.quant.clip_scale_search,
@@ -439,6 +475,11 @@ def _experiment_from_args(args: argparse.Namespace):
         "algorithm": args.algorithm,
         "bits": args.bits,
         "group_size": args.group_size,
+        "a_bits": int(getattr(args, "a_bits", 16)),
+        "a_groupsize": int(getattr(args, "a_group_size", -1)),
+        "a_asym": bool(getattr(args, "a_asym", True)),
+        "a_clip_ratio": float(getattr(args, "a_clip_ratio", 0.9)),
+        "v_bits": int(getattr(args, "v_bits", 16)),
         "sym": not args.w_asym,
         "act_order": args.act_order,
         "clip_scale_search": args.clip_scale_search,
@@ -525,6 +566,11 @@ def _build_standalone_quant_config(args: argparse.Namespace):
     )
     common = dict(
         bits=args.bits,
+        a_bits=int(getattr(args, "a_bits", 16)),
+        a_groupsize=int(getattr(args, "a_group_size", -1)),
+        a_asym=bool(getattr(args, "a_asym", True)),
+        a_clip_ratio=float(getattr(args, "a_clip_ratio", 0.9)),
+        v_bits=int(getattr(args, "v_bits", 16)),
         sym=not args.w_asym,
         group_size=args.group_size,
         act_order=args.act_order,
@@ -818,6 +864,14 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
             n = wrap_online_hadamard_for_inference(model)
             print(f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval")
 
+        a_bits = int(getattr(args, "a_bits", 16))
+        v_bits = int(getattr(args, "v_bits", 16))
+        if a_bits < 16 or v_bits < 16:
+            from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+
+            n_aq = wrap_actquant_for_inference(model, args)
+            print(f"[Info] restored ActQuant on {n_aq} linears (a_bits={a_bits})")
+
         eval_seqlen = int(getattr(args, "eval_seq_len", 2048) or 2048)
         ppl = eval_wikitext2_ppl(
             model,
@@ -887,8 +941,9 @@ def main() -> None:
         print(f"[Info] dataset_root={data_root_msg}")
         print(f"[Info] tokens_cache={cache_path or args.tokens_cache or 'auto'}")
         print(
-            f"[Info] algorithm={args.algorithm} W{args.bits} rotate={int(args.rotate)} "
-            f"requant={int(args.requant)} n_samples={args.n_samples} seq_len={args.seq_len}"
+            f"[Info] algorithm={args.algorithm} W{args.bits}A{args.a_bits} "
+            f"rotate={int(args.rotate)} requant={int(args.requant)} "
+            f"n_samples={args.n_samples} seq_len={args.seq_len}"
         )
 
     run_summary = _run_standalone(args, out_dir, model_name, cache_path)

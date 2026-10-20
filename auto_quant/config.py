@@ -62,6 +62,9 @@ class BaseConfig:
     _FIELD_ALIASES: ClassVar[dict[str, str]] = {
         "gptq_plus_root": "dataset_root",
         "gptq_plus_tie_gating": "tie_gating",
+        # Historical QuantConfig names for clip-based scale search.
+        "w_clip": "clip_scale_search",
+        "mse": "clip_scale_search",
     }
 
     @classmethod
@@ -158,7 +161,8 @@ class BaseConfig:
         Deep-copy ``self`` and apply ``overrides``, including nested dataclasses.
 
         Legacy keys listed in ``_FIELD_ALIASES`` are rewritten when the alias
-        target exists on this class and was not also supplied explicitly. Nested
+        target exists on this class. If the canonical field is also supplied,
+        the legacy key is ignored. Nested
         :class:`BaseConfig` values are merged via ``_merge``; other dataclasses
         are reconstructed from ``{**asdict(current), **value}``.
 
@@ -176,7 +180,10 @@ class BaseConfig:
         for key, value in overrides.items():
             if key not in valid:
                 alias = self._FIELD_ALIASES.get(key)
-                if alias is not None and alias in valid and alias not in overrides:
+                if alias is not None and alias in valid:
+                    if alias in overrides:
+                        # Explicit canonical field wins; drop the legacy key.
+                        continue
                     key = alias
                 else:
                     raise AutoQuantConfigurationError(
@@ -227,6 +234,12 @@ class ReQuantHParams(BaseConfig):
     early_stop_consecutive_cols: int = 0
     """Stop after this many consecutive no-improvement columns (0 disables)."""
 
+    def _merge(self, overrides: dict):
+        # Saved configs from before QK-coupled ReQuant was removed.
+        if "qk_coupled" in overrides:
+            overrides = {k: v for k, v in overrides.items() if k != "qk_coupled"}
+        return super()._merge(overrides)
+
 
 @dataclass
 class QuantConfig(BaseConfig):
@@ -234,6 +247,30 @@ class QuantConfig(BaseConfig):
 
     bits: int = 4
     """Weight bit-width."""
+
+    a_bits: int = 16
+    """Activation bit-width. ``16`` leaves activations in full precision.
+
+    Below 16, each linear input is per-token fake-quantized on every forward
+    (GPTQ_plus ``ActQuantWrapper``). The FP calibration pass disables it so
+    ReQuant still sees ``X_fp``; the Hessian / next-block pass keeps it on.
+    """
+
+    a_groupsize: int = -1
+    """Activation group size along the hidden axis. ``-1`` is per-token."""
+
+    a_asym: bool = True
+    """Asymmetric activation quantization. Matches GPTQ_plus ``A_ASYM=1``."""
+
+    a_clip_ratio: float = 0.9
+    """Per-token activation clip ratio in ``(0, 1]``. GPTQ_plus W4A4 uses 0.9."""
+
+    v_bits: int = 16
+    """``v_proj`` output bits. ``16`` disables output activation quant."""
+
+    v_groupsize: int = -1
+    v_asym: bool = False
+    v_clip_ratio: float = 1.0
 
     group_size: int = -1
     """GPTQ column group size; ``-1`` (or ``<=0``) means per-channel."""
@@ -259,7 +296,7 @@ class QuantConfig(BaseConfig):
     When True, phase-1 shrinks per-channel ``xmin``/``xmax`` on a grid and
     keeps the reconstruction-error–optimal scale/zero. Clip is only the
     search step; the quantity selected is the scale. Default matches the CLI
-    (enabled when omitted).
+    (enabled when omitted). Legacy YAML keys ``w_clip`` and ``mse`` remap here.
     """
 
     clip_scale_search_chunk: int = 16
@@ -271,7 +308,12 @@ class QuantConfig(BaseConfig):
     """Hessian damping as a fraction of ``mean(diag(H))``."""
 
     act_order: bool = False
-    """Activation-order (descending Hessian diagonal) column reordering."""
+    """Activation-order (descending Hessian diagonal) column reordering.
+
+    Default ``False`` matches the CLI and keeps MoE same-shape GPTQ/ReQuant
+    batching available (``act_order=True`` forces per-linear ``invperm`` and
+    disables shape-batch). Dense GPTQ YAML presets may still set this ``true``.
+    """
 
     static_groups: bool = False
     """Precompute group quant params before the GPTQ loop."""

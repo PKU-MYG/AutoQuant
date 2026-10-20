@@ -11,6 +11,7 @@ import copy
 import functools
 import logging
 import math
+import os
 import pprint
 from collections import defaultdict
 from dataclasses import dataclass
@@ -47,7 +48,9 @@ class FPInputsCache:
         # Override via ``acts_device`` (driver passes ``plan.inps_device``).
         self.device = torch.device("cpu") if device is None else torch.device(device)
 
-    def _cache_pre(self, _m, inp, name):
+    def _cache(self, _m, inp, _out, name):
+        # Bit-exact with ReQuant/requant.py: native-dtype Linear input, then .t().
+        # float() happens in add_batch, not here.
         x = inp[0].detach().to(self.device)
         if x.dim() == 3:
             x = x.reshape(-1, x.shape[-1])
@@ -58,12 +61,14 @@ class FPInputsCache:
             mod = full.get(name, full.get(name + ".module", None))
             if mod is None:
                 continue
-            weight_mod = getattr(mod, "module", mod)
+            from auto_quant.algorithms.quantization.act import unwrap_weight_module
+
+            weight_mod = unwrap_weight_module(mod)
             if weight_mod is None:
                 continue
             self.handles.append(
-                weight_mod.register_forward_pre_hook(
-                    functools.partial(self._cache_pre, name=name)
+                weight_mod.register_forward_hook(
+                    functools.partial(self._cache, name=name)
                 )
             )
 
@@ -101,6 +106,54 @@ class ReQuantConfig:
 def resolve_requant_intra_parallel(pref: Any, n_jobs: int) -> int:
     """Deprecated alias: ReQuant auto = all same-shape jobs on this rank."""
     return distributed.resolve_solve_intra_parallel(pref, n_jobs, cap=None)
+
+
+def _requant_stack_bytes_per_job(job: "_RequantJob") -> int:
+    """Approximate peak bytes contributed by one linear in a shape-batch stack."""
+    H = job.H_orig
+    rows, cols = job.Q_w.shape
+    es = max(int(H.element_size()), 4)
+    # Stacked: W, Q, W_int, Scale, Zero, H; workspace G ≈ Q; optional dXXT.
+    per = int(H.numel()) * es + 6 * rows * cols * es
+    if job.dXXT is not None:
+        per += int(job.dXXT.numel()) * es
+    return max(per, 1)
+
+
+def resolve_requant_shape_batch_size(
+    workers: Any,
+    group_jobs: Sequence["_RequantJob"],
+    *,
+    max_bytes: Optional[int] = None,
+) -> int:
+    """Solve width for one same-shape ReQuant chunk, capped by stack VRAM budget.
+
+    ``workers`` follows :func:`distributed.resolve_solve_intra_parallel` (``auto``
+    means all jobs on this rank). Independently, the temporary ``[B,…]`` stacks
+    in :func:`requant_from_config_batched` are limited by
+    ``AUTOQUANT_REQUANT_STACK_MAX_BYTES`` (fallback:
+    ``AUTOQUANT_HESSIAN_STACK_MAX_BYTES``, default 512 MiB) so uncapped ``auto``
+    cannot OOM on wide MoE ranks. Chunking does not change per-linear math.
+    """
+    n = len(group_jobs)
+    if n <= 0:
+        return 1
+    resolved = distributed.resolve_solve_intra_parallel(workers, n, cap=None)
+    if resolved <= 1:
+        return 1
+    if max_bytes is None:
+        max_bytes = int(
+            os.environ.get(
+                "AUTOQUANT_REQUANT_STACK_MAX_BYTES",
+                os.environ.get(
+                    "AUTOQUANT_HESSIAN_STACK_MAX_BYTES",
+                    str(512 * 1024 * 1024),
+                ),
+            )
+        )
+    per = _requant_stack_bytes_per_job(group_jobs[0])
+    mem_cap = max(1, int(max_bytes) // per)
+    return min(resolved, mem_cap)
 
 
 @dataclass
@@ -240,9 +293,10 @@ def _execute_requant_jobs(
 
     ``workers`` is the raw ``solve_intra_parallel`` preference (int / ``auto`` /
     ``0`` / …). Same-shaped linears are stacked as ``[B, out, in]`` and share
-    one column-wise coordinate-descent loop. For ``auto``/``0``, ``B`` is all
-    jobs of that shape owned by this rank (no artificial cap). Equivalent to
-    solving each linear alone; the old ThreadPool + CUDA-stream path is gone.
+    one column-wise coordinate-descent loop. For ``auto``/``0``, ``B`` prefers
+    all same-shaped jobs on this rank, then is capped by the ReQuant stack
+    VRAM budget (see :func:`resolve_requant_shape_batch_size`). Chunked solves
+    stay equivalent to solving each linear alone.
     """
     if not jobs:
         return []
@@ -265,10 +319,7 @@ def _execute_requant_jobs(
         idxs = [i for i, _ in items]
         group_jobs = [j for _, j in items]
         shape = key[0]
-        # Auto = all same-shaped experts on this rank (e.g. 128), not min(8).
-        batch_size = distributed.resolve_solve_intra_parallel(
-            workers, len(group_jobs), cap=None
-        )
+        batch_size = resolve_requant_shape_batch_size(workers, group_jobs)
         logger.debug(
             "requant_layer shape-batched: %d jobs shape=%s on %s (batch_size=%d)",
             len(group_jobs),
@@ -395,6 +446,10 @@ def requant_from_config(
                 sweep_improved += n
             else:
                 sweep_improved += n_updates
+                # Zero-accept columns are a pure no-op for W_int/Q/G; skip the
+                # rank-1 ``G`` update (dominant cost for large ``d``).
+                if not bool(improve.any().item()):
+                    continue
 
             int_step = ks[best_idx, 0].to(W_int.dtype) * improve.to(W_int.dtype)
             W_int[:, j] += int_step
@@ -484,6 +539,8 @@ def requant_from_config_batched(
         return Q, W_int, torch.zeros(B, dtype=torch.int64, device=dev)
     K = len(ks_list)
     ks = torch.tensor(ks_list, device=dev, dtype=rdtype).view(K, 1, 1)
+    # Hoist once; indexing ``ks_vals[best_idx]`` matches serial ``ks[best_idx, 0]``.
+    ks_vals = torch.tensor(ks_list, device=dev, dtype=rdtype)
     pos_inf = torch.tensor(float("inf"), device=dev, dtype=rdtype)
     min_gain_eps = torch.tensor(float(cfg.min_gain_eps), device=dev, dtype=rdtype)
 
@@ -516,9 +573,11 @@ def requant_from_config_batched(
             eps_row = min_gain_eps * (L_row / d)
             improve = best_gain < -eps_row
             sweep_improved += improve.sum(dim=1).to(torch.int64)
+            # No accepted update in this column across the whole batch → skip
+            # the masked rank-1 ``G`` write (still bit-exact: int_step would be 0).
+            if not bool(improve.any().item()):
+                continue
 
-            # Match serial: ks[best_idx, 0].to(W_int.dtype) * improve
-            ks_vals = torch.tensor(ks_list, device=dev, dtype=rdtype)
             int_step = ks_vals[best_idx].to(W_int.dtype) * improve.to(W_int.dtype)
             W_int[:, :, j] += int_step
             Q[:, :, j] = (
@@ -943,10 +1002,9 @@ class GPTQReQuant:
         self.rows, self.columns = layer.weight.shape
         self.use_dxxt = use_dxxt
         self.use_phase1_dxxt = use_dxxt if use_phase1_dxxt is None else use_phase1_dxxt
-        hdev = hessian_storage_device(self.columns, self.dev)
-        self.H = torch.zeros((self.columns, self.columns), device=hdev)
+        self.H = torch.zeros((self.columns, self.columns), device=self.dev)
         self.dXXT = (
-            torch.zeros((self.columns, self.columns), device=hdev)
+            torch.zeros((self.columns, self.columns), device=self.dev)
             if use_dxxt else None
         )
         self.nsamples = 0
@@ -964,16 +1022,20 @@ class GPTQReQuant:
         if self.use_dxxt:
             self.dXXT *= factor
         self.nsamples += tmp
-        hdev = self.H.device
-        inp = math.sqrt(2 / self.nsamples) * inp.float().to(hdev)
+        inp = math.sqrt(2 / self.nsamples) * inp.float()
+        if inp.device != self.H.device:
+            inp = inp.to(self.H.device)
         self.H += inp.matmul(inp.t())
 
         if self.use_dxxt and self.fp_inp:
             # dXXT is intentionally (X_fp - X_q) @ X_q.T. ReQuant uses this
             # sign convention directly in G = eH + beta * W @ dXXT.
-            fp_row = self.fp_inp.pop(0).to(device=hdev, dtype=torch.float32)
+            fp_row = self.fp_inp[0].float()
+            if fp_row.device != inp.device:
+                fp_row = fp_row.to(inp.device)
             dX = fp_row * math.sqrt(2 / self.nsamples) - inp
             self.dXXT += dX.matmul(inp.t())
+            del self.fp_inp[0]
 
     def fasterquant(
         self,
@@ -1121,6 +1183,8 @@ class GPTQReQuant:
                             idx = perm[idx]
                         self.quantizer = groups[idx // groupsize]
 
+                # Same split as ReQuant/requant.py: Phase-1 error feedback uses
+                # ``quantize``; integer grid for Phase-2 comes from ``fake_quantize``.
                 q = self.quantizer.quantize(w.unsqueeze(1)).flatten()
                 Q1[:, i] = q
 
@@ -1311,6 +1375,62 @@ def _resize_batch_context(value, source_batch_size: int, batch_size: int):
     return value
 
 
+# Leaf roles used to wave-batch independent routed-expert groups. Must stay
+# consistent with ``ModelAnalyzer.get_sequential_groups`` (mlp_in vs solo down).
+_REQUANT_MLP_IN_LEAVES = frozenset({"gate_proj", "up_proj", "w1", "w3", "ff_proj"})
+_REQUANT_MLP_OUT_LEAVES = frozenset({"down_proj", "w2"})
+
+
+def _is_routed_expert_group(names: Sequence[str]) -> bool:
+    return any(".experts." in n for n in names)
+
+
+def _expert_group_role(names: Sequence[str]) -> str:
+    leaves = [n.rsplit(".", 1)[-1] for n in names]
+    if any(leaf in _REQUANT_MLP_IN_LEAVES for leaf in leaves):
+        return "mlp_in"
+    if any(leaf in _REQUANT_MLP_OUT_LEAVES for leaf in leaves):
+        return "mlp_out"
+    return ",".join(leaves)
+
+
+def requant_sequential_waves(
+    sequential_names: Sequence[Sequence[str]],
+) -> List[List[List[str]]]:
+    """Partition sequential groups into ReQuant-equivalent collect/requant waves.
+
+    ReQuant's ``requant_layer`` walks ``sequential_names`` in order: collect H
+    for one group, requant that group, then the next group (so ``o_proj`` /
+    ``down_proj`` see earlier requantized weights). Routed MoE experts do not
+    read each other's outputs, so same-role groups (all ``gate/up``, then all
+    ``down``) can share one forward without changing that sequential math.
+    """
+    waves: List[List[List[str]]] = []
+    i = 0
+    n = len(sequential_names)
+    while i < n:
+        names = list(sequential_names[i])
+        if not _is_routed_expert_group(names):
+            waves.append([names])
+            i += 1
+            continue
+        region: List[List[str]] = []
+        while i < n and _is_routed_expert_group(sequential_names[i]):
+            region.append(list(sequential_names[i]))
+            i += 1
+        role_order: List[str] = []
+        by_role: Dict[str, List[List[str]]] = {}
+        for group in region:
+            role = _expert_group_role(group)
+            if role not in by_role:
+                role_order.append(role)
+                by_role[role] = []
+            by_role[role].append(group)
+        for role in role_order:
+            waves.append(by_role[role])
+    return waves
+
+
 @torch.no_grad()
 def requant_layer(
     layer: nn.Module,
@@ -1338,8 +1458,14 @@ def requant_layer(
     must contain the original full-precision weights keyed by either
     ``model.layers.{layer_idx}.{name}`` or ``name``.
 
+    Matches ReQuant's sequential collect-then-requant: each wave gathers H on
+    the current (already requantized earlier-wave) block, applies ReQuant, then
+    the next wave forwards again. Routed-expert same-role groups share a wave
+    because they do not read each other's outputs.
+
     When ``expert_parallel_solve`` is True under torchrun, only the owner rank
-    for each linear runs the ReQuant solve; weights are broadcast afterward.
+    for each linear runs the ReQuant solve; weights are broadcast after each
+    wave so later waves see the same updated block on every rank.
     """
     sweeps = getattr(args, "requant_sweeps", 0)
     if sweeps <= 0:
@@ -1361,102 +1487,8 @@ def requant_layer(
     nsamples = inps.shape[0]
     sample_indices = range(nsamples) if input_indices is None else input_indices
 
-    # -- Single-pass statistics collection --------------------------------
-    # Gather H / dXXT for *every* sequential group in ONE set of block forwards by
-    # hooking all groups' first modules at once, instead of re-forwarding the whole
-    # block ``nsamples`` times per group. For MoE blocks with hundreds of experts
-    # (~2 groups/expert) this turns ``num_groups x nsamples`` forwards into just
-    # ``nsamples`` -- the difference between hours and minutes per layer. Experts
-    # are independent (one expert's input does not depend on another's weights) and
-    # H is collected on the already-RTN-quantized block, so per-group statistics
-    # match the per-group re-forwarding scheme.
-    group_states: list = []
-    handles = []
-    for names in sequential_names:
-        first_mod = full.get(names[0]) or full.get(names[0] + ".module")
-        if first_mod is None:
-            group_states.append(None)
-            continue
-        first_mod = getattr(first_mod, "module", first_mod)
-        cols = first_mod.weight.shape[1]
-        fp_cache = None if fp_inputs_cache is None else fp_inputs_cache.get(names[0])
-        # Routed MoE experts (``mlp.experts.{i}.*``) route a data-dependent token
-        # subset, so FP-pass and quant-pass tokens do not align and the dXXT term
-        # is undefined. Use H-only ReQuant for them (shared expert keeps dXXT).
-        if ".experts." in names[0]:
-            fp_cache = None
-        use_dxxt = fp_cache is not None
-        hdev = hessian_storage_device(cols, torch.device(dev))
-        state = {
-            "names": names,
-            "H": torch.zeros(cols, cols, device=hdev),
-            "dXXT": torch.zeros(cols, cols, device=hdev) if use_dxxt else None,
-            "n_acc": 0,
-            "cache_pos": 0,
-            "use_dxxt": use_dxxt,
-            "fp_cache": fp_cache,
-        }
-        group_states.append(state)
-
-        def _make_hook(st):
-            def _hook(_m, inp, _out):
-                _H = st["H"]
-                _dXXT = st["dXXT"]
-                _use = st["use_dxxt"]
-                x = inp[0].detach()
-                if x.dim() == 2:
-                    x = x.unsqueeze(0)
-                tmp = x.shape[0] * x.shape[1]
-                x = x.reshape(-1, x.shape[-1]).t()
-                n_acc = st["n_acc"]
-                factor = n_acc / (n_acc + tmp)
-                _H.mul_(factor)
-                if _use:
-                    _dXXT.mul_(factor)
-                n_acc += tmp
-                st["n_acc"] = n_acc
-                x = math.sqrt(2 / n_acc) * x.float()
-                _H.add_(x.matmul(x.t()))
-                if _use:
-                    fp_cache = st["fp_cache"]
-                    cache_pos = st["cache_pos"]
-                    if cache_pos >= len(fp_cache):
-                        raise RuntimeError(
-                            f"requant_layer layers.{layer_idx}.{st['names'][0]}: "
-                            "fp_inputs_cache is shorter than quantized calibration forwards."
-                        )
-                    fp_x = fp_cache[cache_pos].to(device=x.device, dtype=x.dtype)
-                    _dXXT.add_((fp_x * math.sqrt(2 / n_acc) - x).matmul(x.t()))
-                    st["cache_pos"] = cache_pos + 1
-
-            return _hook
-
-        handles.append(first_mod.register_forward_hook(_make_hook(state)))
-
-    sample_indices = list(sample_indices)
-    for start in range(0, len(sample_indices), forward_batch_size):
-        indices = sample_indices[start : start + forward_batch_size]
-        batch_size = len(indices)
-        layer(
-            inps[indices].to(dev),
-            attention_mask=_resize_batch_context(
-                attention_mask, context_batch_size, batch_size
-            ),
-            position_ids=_resize_batch_context(
-                position_ids, context_batch_size, batch_size
-            ),
-            position_embeddings=_resize_batch_context(
-                position_embeddings, context_batch_size, batch_size
-            ),
-        )
-    for h in handles:
-        h.remove()
-
     world = distributed.get_world_size()
     rank = distributed.get_rank()
-    sync_names: list[str] = []
-    name_to_owner: dict[str, int] = {}
-    jobs: list[_RequantJob] = []
     # Prefer top-level solve_intra_parallel; fall back to legacy requant_* name.
     intra_parallel = getattr(
         args,
@@ -1466,153 +1498,246 @@ def requant_layer(
     early_stop_cols = int(
         getattr(args, "requant_early_stop_consecutive_cols", 0) or 0
     )
+    sample_indices = list(sample_indices)
 
-    # Packed DP merge: one all_reduce per Hessian shape (not per expert group).
-    merge_entries = []
-    merge_states = []
-    for state in group_states:
-        if state is None:
-            continue
-        merge_entries.append(
-            (
-                state["H"],
-                state["dXXT"] if state["use_dxxt"] else None,
-                float(state["n_acc"]),
+    def _forward_wave() -> None:
+        for start in range(0, len(sample_indices), forward_batch_size):
+            indices = sample_indices[start : start + forward_batch_size]
+            batch_size = len(indices)
+            layer(
+                inps[indices].to(dev),
+                attention_mask=_resize_batch_context(
+                    attention_mask, context_batch_size, batch_size
+                ),
+                position_ids=_resize_batch_context(
+                    position_ids, context_batch_size, batch_size
+                ),
+                position_embeddings=_resize_batch_context(
+                    position_embeddings, context_batch_size, batch_size
+                ),
             )
-        )
-        merge_states.append(state)
-    distributed.merge_hessians_batched_(
-        merge_entries, device=dev, group=group
-    )
 
-    # -- Per-group ReQuant application ------------------------------------
-    # Collect owned jobs first, then solve with shape-batched ReQuant when
-    # ``solve_intra_parallel > 1``. H_orig/dXXT are read-only inside the solve.
-    for state in merge_states:
-        names = state["names"]
-        H = state["H"]
-        dXXT = state["dXXT"]
-        use_dxxt = state["use_dxxt"]
-
-        dead = torch.diag(H) == 0
-        H[dead, dead] = 1
-        if use_dxxt:
-            dXXT[:, dead] = 0
-        H_orig = H.clone()
-        H.diagonal().add_(percdamp * torch.mean(torch.diag(H)))
-
-        for name in names:
-            q_key = f"model.layers.{layer_idx}.{name}"
-            if q_key not in quantizers:
+    def _collect_wave_states(wave: Sequence[Sequence[str]]) -> list:
+        # Same H / dXXT hook math as ReQuant/requant.py ``requant_layer``.
+        group_states: list = []
+        handles = []
+        for names in wave:
+            first_mod = full.get(names[0]) or full.get(names[0] + ".module")
+            if first_mod is None:
                 continue
-            quantizer = quantizers[q_key]
-            if not quantizer.ready():
-                continue
-            mod = full.get(name) or full.get(name + ".module")
-            if mod is None:
-                continue
-            mod = getattr(mod, "module", mod)
+            from auto_quant.algorithms.quantization.act import unwrap_weight_module
 
-            owner = (
-                distributed.owner_for_linear(name, world)
-                if expert_parallel_solve
-                else rank
-            )
-            sync_names.append(name)
-            name_to_owner[name] = owner
-            if expert_parallel_solve and owner != rank:
-                continue
+            first_mod = unwrap_weight_module(first_mod)
+            cols = first_mod.weight.shape[1]
+            fp_cache = None if fp_inputs_cache is None else fp_inputs_cache.get(names[0])
+            # Routed MoE experts (``mlp.experts.{i}.*``) route a data-dependent
+            # token subset, so FP-pass and quant-pass tokens do not align and
+            # the dXXT term is undefined. H-only ReQuant (shared expert keeps dXXT).
+            if ".experts." in names[0]:
+                fp_cache = None
+            use_dxxt = fp_cache is not None
+            hdev = hessian_storage_device(cols, torch.device(dev))
+            state = {
+                "names": names,
+                "H": torch.zeros(cols, cols, device=hdev),
+                "dXXT": torch.zeros(cols, cols, device=hdev) if use_dxxt else None,
+                "n_acc": 0,
+                "cache_pos": 0,
+                "use_dxxt": use_dxxt,
+                "fp_cache": fp_cache,
+            }
+            group_states.append(state)
 
-            Q_w = mod.weight.data.to(dtype=torch.float32, copy=True)
-            Q_w[:, dead] = 0
-            W_orig = fp_weights.get(q_key, fp_weights.get(name, None))
-            if W_orig is None:
-                logging.warning(
-                    "requant_layer skipped layers.%d.%s: missing FP weight in "
-                    "fp_weights under key '%s' or '%s'.",
-                    layer_idx, name, q_key, name,
+            def _make_hook(st):
+                def _hook(_m, inp, _out):
+                    _H = st["H"]
+                    _dXXT = st["dXXT"]
+                    _use = st["use_dxxt"]
+                    x = inp[0].detach()
+                    if x.dim() == 2:
+                        x = x.unsqueeze(0)
+                    tmp = x.shape[0] * x.shape[1]
+                    x = x.reshape(-1, x.shape[-1]).t()
+                    n_acc = st["n_acc"]
+                    factor = n_acc / (n_acc + tmp)
+                    _H.mul_(factor)
+                    if _use:
+                        _dXXT.mul_(factor)
+                    n_acc += tmp
+                    st["n_acc"] = n_acc
+                    x = math.sqrt(2 / n_acc) * x.float()
+                    _H.add_(x.matmul(x.t()))
+                    if _use:
+                        cache = st["fp_cache"]
+                        cache_pos = st["cache_pos"]
+                        if cache_pos >= len(cache):
+                            raise RuntimeError(
+                                f"requant_layer layers.{layer_idx}.{st['names'][0]}: "
+                                "fp_inputs_cache is shorter than quantized calibration forwards."
+                            )
+                        fp_x = cache[cache_pos].to(device=x.device, dtype=x.dtype)
+                        _dXXT.add_((fp_x * math.sqrt(2 / n_acc) - x).matmul(x.t()))
+                        st["cache_pos"] = cache_pos + 1
+
+                return _hook
+
+            handles.append(first_mod.register_forward_hook(_make_hook(state)))
+
+        if group_states:
+            _forward_wave()
+        for h in handles:
+            h.remove()
+        return group_states
+
+    def _jobs_from_states(merge_states: list) -> tuple[list[_RequantJob], list[str], dict[str, int]]:
+        jobs: list[_RequantJob] = []
+        sync_names: list[str] = []
+        name_to_owner: dict[str, int] = {}
+        for state in merge_states:
+            names = state["names"]
+            H = state["H"]
+            dXXT = state["dXXT"]
+            use_dxxt = state["use_dxxt"]
+
+            dead = torch.diag(H) == 0
+            H[dead, dead] = 1
+            if use_dxxt:
+                dXXT[:, dead] = 0
+            H_orig = H.clone()
+            # Same unused damp as ReQuant/requant.py (H_orig is what the solver sees).
+            H.diagonal().add_(percdamp * torch.mean(torch.diag(H)))
+
+            for name in names:
+                q_key = f"model.layers.{layer_idx}.{name}"
+                if q_key not in quantizers:
+                    continue
+                quantizer = quantizers[q_key]
+                if not quantizer.ready():
+                    continue
+                mod = full.get(name) or full.get(name + ".module")
+                if mod is None:
+                    continue
+                mod = getattr(mod, "module", mod)
+
+                owner = (
+                    distributed.owner_for_linear(name, world)
+                    if expert_parallel_solve
+                    else rank
                 )
-                continue
-            W_orig = W_orig.to(
-                device=Q_w.device,
-                dtype=Q_w.dtype,
-                copy=True,
-            )
-            W_orig[:, dead] = 0
-            scale = quantizer.scale.to(dev).float()
-            zero = quantizer.zero.to(dev).float()
-            if scale.shape != Q_w.shape:
-                scale = scale.expand_as(Q_w)
-            if zero.shape != Q_w.shape:
-                zero = zero.expand_as(Q_w)
-            maxq = int(quantizer.maxq.item())
-            W_int = _recover_w_int(Q_w, quantizer)
-            min_int = -(maxq + 1) if quantizer.sym else 0
-            max_int = maxq
+                sync_names.append(name)
+                name_to_owner[name] = owner
+                if expert_parallel_solve and owner != rank:
+                    continue
 
-            cfg_rq = ReQuantConfig(
-                num_sweeps=sweeps,
-                num_candidates=num_candidates,
-                beta=requant_beta,
-                lambda_anchor=0.0,
-                min_gain_eps=min_gain_eps,
-                early_stop_consecutive_cols=early_stop_cols,
-                quiet=False,
-            )
-            jobs.append(
-                _RequantJob(
-                    name=name,
-                    mod=mod,
-                    W_orig=W_orig,
-                    Q_w=Q_w,
-                    W_int=W_int,
-                    scale=scale,
-                    zero=zero,
-                    H_orig=H_orig,
-                    dXXT=dXXT if use_dxxt else None,
-                    min_int=min_int,
-                    max_int=max_int,
-                    cfg=cfg_rq,
-                    weight_dtype=mod.weight.dtype,
+                Q_w = mod.weight.data.to(dtype=torch.float32, copy=True)
+                Q_w[:, dead] = 0
+                W_orig = fp_weights.get(q_key, fp_weights.get(name, None))
+                if W_orig is None:
+                    logging.warning(
+                        "requant_layer skipped layers.%d.%s: missing FP weight in "
+                        "fp_weights under key '%s' or '%s'.",
+                        layer_idx, name, q_key, name,
+                    )
+                    continue
+                W_orig = W_orig.to(
+                    device=Q_w.device,
+                    dtype=Q_w.dtype,
+                    copy=True,
+                )
+                W_orig[:, dead] = 0
+                scale = quantizer.scale.to(dev).float()
+                zero = quantizer.zero.to(dev).float()
+                if scale.shape != Q_w.shape:
+                    scale = scale.expand_as(Q_w)
+                if zero.shape != Q_w.shape:
+                    zero = zero.expand_as(Q_w)
+                maxq = int(quantizer.maxq.item())
+                W_int = _recover_w_int(Q_w, quantizer)
+                min_int = -(maxq + 1) if quantizer.sym else 0
+                max_int = maxq
+
+                cfg_rq = ReQuantConfig(
+                    num_sweeps=sweeps,
+                    num_candidates=num_candidates,
+                    beta=requant_beta,
+                    lambda_anchor=0.0,
+                    min_gain_eps=min_gain_eps,
+                    early_stop_consecutive_cols=early_stop_cols,
+                    quiet=False,
+                )
+                jobs.append(
+                    _RequantJob(
+                        name=name,
+                        mod=mod,
+                        W_orig=W_orig,
+                        Q_w=Q_w,
+                        W_int=W_int,
+                        scale=scale,
+                        zero=zero,
+                        H_orig=H_orig,
+                        dXXT=dXXT if use_dxxt else None,
+                        min_int=min_int,
+                        max_int=max_int,
+                        cfg=cfg_rq,
+                        weight_dtype=mod.weight.dtype,
+                    )
+                )
+        return jobs, sync_names, name_to_owner
+
+    # ReQuant: collect H → requant group → next group. Same-role routed experts
+    # share a wave (independent inputs) so MoE still does a handful of forwards.
+    for wave in requant_sequential_waves(sequential_names):
+        group_states = _collect_wave_states(wave)
+        merge_entries = []
+        merge_states = []
+        for state in group_states:
+            merge_entries.append(
+                (
+                    state["H"],
+                    state["dXXT"] if state["use_dxxt"] else None,
+                    float(state["n_acc"]),
                 )
             )
+            merge_states.append(state)
+        distributed.merge_hessians_batched_(
+            merge_entries, device=dev, group=group
+        )
 
-    # ReQuant auto = all owned same-shape jobs (cap=None); GPTQ path keeps min(8).
-    batch_width = distributed.resolve_solve_intra_parallel(
-        intra_parallel, len(jobs), cap=None
-    )
-    if batch_width > 1:
-        for job in jobs:
-            job.cfg.quiet = True
-    results = _execute_requant_jobs(jobs, workers=intra_parallel, device=dev)
-    total_updates = 0
-    for name, n_upd in results:
-        total_updates += n_upd
-        if batch_width <= 1:
-            logging.debug(
-                "requant_layer layers.%d.%s sweeps=%d beta=%.3f updates=%d",
-                layer_idx, name, sweeps, requant_beta, n_upd,
+        jobs, sync_names, name_to_owner = _jobs_from_states(merge_states)
+        batch_width = distributed.resolve_solve_intra_parallel(
+            intra_parallel, len(jobs), cap=None
+        )
+        if batch_width > 1:
+            for job in jobs:
+                job.cfg.quiet = True
+        results = _execute_requant_jobs(jobs, workers=intra_parallel, device=dev)
+        total_updates = 0
+        for name, n_upd in results:
+            total_updates += n_upd
+            if batch_width <= 1:
+                logging.debug(
+                    "requant_layer layers.%d.%s sweeps=%d beta=%.3f updates=%d",
+                    layer_idx, name, sweeps, requant_beta, n_upd,
+                )
+        if batch_width > 1 and results:
+            logger.debug(
+                "requant_layer layers.%d: %d linears, %d total updates "
+                "(sweeps=%d beta=%.3f shape_batched max_batch=%d)",
+                layer_idx,
+                len(results),
+                total_updates,
+                sweeps,
+                requant_beta,
+                batch_width,
             )
-    if batch_width > 1 and results:
-        logger.debug(
-            "requant_layer layers.%d: %d linears, %d total updates "
-            "(sweeps=%d beta=%.3f shape_batched max_batch=%d)",
-            layer_idx,
-            len(results),
-            total_updates,
-            sweeps,
-            requant_beta,
-            batch_width,
-        )
 
-    if expert_parallel_solve and sync_names:
-        # Deduplicate while preserving order (a name appears once per group).
-        seen = set()
-        uniq_names = []
-        for n in sync_names:
-            if n not in seen:
-                seen.add(n)
-                uniq_names.append(n)
-        distributed.sync_module_weights_(
-            full, uniq_names, name_to_owner, group=group, device=dev
-        )
+        if expert_parallel_solve and sync_names:
+            seen = set()
+            uniq_names = []
+            for n in sync_names:
+                if n not in seen:
+                    seen.add(n)
+                    uniq_names.append(n)
+            distributed.sync_module_weights_(
+                full, uniq_names, name_to_owner, group=group, device=dev
+            )

@@ -1,3 +1,7 @@
+from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
+
+install_qwen35_mtp_support()
+
 from auto_quant.auto_quant import AutoQuant
 from auto_quant.algorithms.quantization.gptaq import GPTAQConfig
 from auto_quant.algorithms.quantization.gptq import GPTQConfig
