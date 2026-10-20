@@ -27,6 +27,21 @@ Examples::
         --eval-mode all --speed-gpus 0,1,2,3 \\
         --speed-batch-size 8 --speed-num-batches 16 \\
         --output-dir outputs/llama2-7b-gptq-requant/eval
+
+    # Accuracy through lm-eval's vLLM adapter: one engine, tensor-parallel over
+    # every visible GPU, loaded straight from the checkpoint (no HF model in the
+    # eval process). The workers run this interpreter if it imports vLLM, else
+    # the python of the conda env named "vllm" (or --qa-vllm-python).
+    CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval \\
+        --quant-model outputs/qwen35-35b-gptq-rq-norotate \\
+        --eval-mode qa --qa-backend vllm \\
+        --output-dir outputs/qwen35-35b-gptq-rq-norotate/eval
+
+    # The same with 4 replicas (one engine per GPU) splitting the requests
+    python -m eval \\
+        --quant-model outputs/llama2-7b-gptq-requant \\
+        --eval-mode qa --qa-backend vllm --qa-gpus 0,1,2,3 --qa-tp-size 1 \\
+        --output-dir outputs/llama2-7b-gptq-requant/eval
 """
 
 from __future__ import annotations
@@ -46,6 +61,24 @@ def _csv_ints(value: str | None) -> tuple[int, ...] | None:
     if value is None:
         return None
     return tuple(int(part) for part in value.split(",") if part.strip())
+
+
+def _key_values(items: list[str] | None, *, json_values: bool) -> dict:
+    """``["k=v", ...]`` -> dict; with ``json_values`` a value parses as JSON when it can."""
+    import json
+
+    out: dict = {}
+    for item in items or ():
+        key, sep, value = item.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"expected KEY=VALUE, got {item!r}")
+        if json_values:
+            try:
+                value = json.loads(value)
+            except ValueError:
+                pass
+        out[key.strip()] = value
+    return out
 
 
 def _parse_args(argv: list[str] | None = None):
@@ -102,7 +135,6 @@ def _parse_args(argv: list[str] | None = None):
         default=None,
         help="Comma-separated lm-eval tasks (default: built-in QA set)",
     )
-    p.add_argument("--lm-eval-batch-size", type=int, default=4)
     p.add_argument("--placement", default="auto", choices=("auto", "single", "dispatch"))
     p.add_argument(
         "--skip-fp",
@@ -139,6 +171,66 @@ def _parse_args(argv: list[str] | None = None):
         help="Disable reading pretrained_model / rotate / dataset_root from "
         "the quant model's config.yaml.",
     )
+    q = p.add_argument_group(
+        "accuracy (--eval-mode qa)",
+        "lm-eval tasks through --qa-backend hf (HFLM around the loaded model; default) or vllm "
+        "(lm-eval's official vLLM adapter, model 'vllm': the same tasks, log-likelihood scoring for "
+        "multiple choice; loaded from the checkpoint in fresh worker processes after the PPL / KL "
+        "models are freed, bfloat16, no image / video inputs, VLLM_USE_FLASHINFER_SAMPLER=0). vllm "
+        "refuses checkpoints that need online rotation or activation-quantization wrappers (use hf). "
+        "vllm GPUs: --qa-gpus / --qa-num-gpus, else all visible; one engine is tensor-parallel over "
+        "them unless --qa-dp-size / --qa-tp-size split them into replicas.",
+    )
+    q.add_argument("--qa-backend", default="hf", choices=("hf", "vllm"),
+                   help="hf: lm-eval HFLM on the loaded model (default); vllm: lm-eval's vLLM model")
+    q.add_argument("--lm-eval-batch-size", "--qa-batch-size", dest="qa_batch_size", default=None,
+                   help="Requests per backend call: an integer or 'auto' (default: 4 for hf, auto for vllm)")
+    q.add_argument("--qa-max-batch-size", type=int, default=None,
+                   help="Upper bound for automatic batching (hf auto detection; vllm max_num_seqs default)")
+    q.add_argument("--qa-limit", type=float, default=None,
+                   help="Documents per task: a count, or a fraction < 1 (default: all)")
+    q.add_argument("--qa-num-fewshot", type=int, default=None, help="Few-shot examples (default: each task's)")
+    q.add_argument("--qa-seed", type=int, default=None,
+                   help="Seed for lm-eval's python / numpy / torch / few-shot generators (default: lm-eval's)")
+    q.add_argument("--qa-apply-chat-template", action="store_true", help="Format prompts with the chat template")
+    q.add_argument("--qa-fewshot-as-multiturn", action=argparse.BooleanOptionalAction, default=None,
+                   help="Few-shot examples as chat turns (default: with --qa-apply-chat-template)")
+    q.add_argument("--qa-log-samples", action="store_true",
+                   help="Also write lm-eval's per-document samples under <output-dir>/lm_eval/")
+    q.add_argument("--qa-max-length", type=int, default=None,
+                   help="Context length: hf max_length (default: the model's), vllm max_model_len (default 4096)")
+    q.add_argument("--qa-gpus", default=None,
+                   help="vllm: comma list of GPU indices (cuda:N numbering of the visible GPUs)")
+    q.add_argument("--qa-num-gpus", type=int, default=None,
+                   help="vllm: use the first N visible GPUs (default: --qa-tp-size x --qa-dp-size when "
+                   "both are given, else all visible GPUs)")
+    q.add_argument("--qa-tp-size", type=int, default=None,
+                   help="vllm: GPUs one engine is tensor-parallel over (default: all the GPUs // --qa-dp-size)")
+    q.add_argument("--qa-dp-size", type=int, default=None,
+                   help="vllm: replicas, independent engines splitting the requests (default: GPUs // "
+                   "--qa-tp-size, or 1)")
+    q.add_argument("--qa-dp-mode", default="replicas", choices=("replicas", "harness"),
+                   help="vllm: replicas = one engine per worker process (default); harness = the adapter's "
+                   "own data_parallel_size (Ray; engines rebuilt per request type)")
+    q.add_argument("--qa-dtype", default="bfloat16", choices=("auto", "bfloat16", "float16", "float32"),
+                   help="vllm: engine dtype (default bfloat16, as the hf eval model)")
+    q.add_argument("--qa-gpu-memory-utilization", type=float, default=0.9)
+    q.add_argument("--qa-max-num-seqs", type=int, default=None)
+    q.add_argument("--qa-max-num-batched-tokens", type=int, default=None)
+    q.add_argument("--qa-enforce-eager", action="store_true", help="vllm: no CUDA graphs")
+    q.add_argument("--qa-vllm-arg", action="append", default=None, metavar="KEY=VALUE",
+                   help="vllm: extra engine argument (repeatable; VALUE parsed as JSON when possible)")
+    q.add_argument("--qa-vllm-env", action="append", default=None, metavar="KEY=VALUE",
+                   help="vllm: extra worker environment variable (repeatable; overrides the defaults, "
+                   "e.g. VLLM_USE_FLASHINFER_SAMPLER)")
+    q.add_argument("--qa-vllm-python", default=None,
+                   help="vllm: interpreter of the workers, e.g. another conda env's python (default: "
+                   "$AUTOQUANT_VLLM_PYTHON, else this interpreter if it imports vllm, else the python of "
+                   "the conda env named 'vllm'); it must import vllm and lm_eval")
+    q.add_argument("--qa-revision", default=None, help="vllm: hub revision of the checkpoint and tokenizer")
+    q.add_argument("--qa-device", default="cuda", choices=("cuda", "cpu"),
+                   help="vllm: cpu runs the replicas without GPUs (a CPU vLLM build or a test double)")
+    q.add_argument("--qa-timeout", type=float, default=6 * 3600.0, help="vllm: seconds for one accuracy phase")
     s = p.add_argument_group(
         "speed (--eval-mode speed)",
         "Replicas are independent model copies that split the batches (aggregate "
@@ -203,6 +295,40 @@ def build_speed_config(args):
     )
 
 
+def build_qa_config(args):
+    """:class:`eval.qa.QAConfig` from the ``--qa-*`` / ``--lm-eval-batch-size`` arguments."""
+    from eval.qa import QAConfig
+
+    return QAConfig(
+        backend=args.qa_backend,
+        batch_size=args.qa_batch_size,
+        max_batch_size=args.qa_max_batch_size,
+        limit=args.qa_limit,
+        num_fewshot=args.qa_num_fewshot,
+        seed=args.qa_seed,
+        apply_chat_template=args.qa_apply_chat_template,
+        fewshot_as_multiturn=args.qa_fewshot_as_multiturn,
+        log_samples=args.qa_log_samples,
+        max_length=args.qa_max_length,
+        gpus=_csv_ints(args.qa_gpus),
+        num_gpus=args.qa_num_gpus,
+        tp_size=args.qa_tp_size,
+        dp_size=args.qa_dp_size,
+        dp_mode=args.qa_dp_mode,
+        dtype=args.qa_dtype,
+        gpu_memory_utilization=args.qa_gpu_memory_utilization,
+        max_num_seqs=args.qa_max_num_seqs,
+        max_num_batched_tokens=args.qa_max_num_batched_tokens,
+        enforce_eager=args.qa_enforce_eager,
+        engine_args=_key_values(args.qa_vllm_arg, json_values=True),
+        python=args.qa_vllm_python,
+        env=_key_values(args.qa_vllm_env, json_values=False),
+        revision=args.qa_revision,
+        device_type=args.qa_device,
+        timeout_s=args.qa_timeout,
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -218,6 +344,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         modes = parse_eval_modes(args.eval_mode)
         speed = build_speed_config(args) if "speed" in modes else None
+        qa = build_qa_config(args)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
@@ -237,7 +364,7 @@ def main(argv: list[str] | None = None) -> None:
         eval_seq_len=args.eval_seq_len,
         max_batches=args.max_batches,
         qa_tasks=tasks,
-        lm_eval_batch_size=args.lm_eval_batch_size,
+        lm_eval_batch_size=qa.resolved_batch_size,
         placement=args.placement,
         skip_fp=args.skip_fp,
         skip_quant=args.skip_quant,
@@ -249,6 +376,7 @@ def main(argv: list[str] | None = None) -> None:
         ref_cache_identity=args.ref_cache_identity,
         fp_model_generation=args.fp_model_generation,
         speed=speed,
+        qa=qa,
     )
 
 

@@ -17,7 +17,7 @@
 #   EVAL_FP=1                   # also measure FP baseline (usually off)
 #   EVAL_DATASETS=wikitext2,ultrachat_2k,numinamath
 #   MAX_BATCHES=-1              # full test set; use 16 for a quick smoke
-#   LM_EVAL_BATCH_SIZE=4
+#   LM_EVAL_BATCH_SIZE=4         # default: 4 for QA_BACKEND=hf, auto for vllm
 #   EVAL_SEQ_LEN=2048
 #   LOCAL_ONLY=1                # require datasets/ mirrors
 #   AUTOQUANT_DATA_ROOT=/root/autodl-tmp/dataset
@@ -34,7 +34,7 @@ export FP_MODEL="${FP_MODEL:-/share/models/Qwen3.5-35B-A3B}"
 export EVAL_MODE=both
 export EVAL_DATASETS="${EVAL_DATASETS:-wikitext2}"
 export MAX_BATCHES="${MAX_BATCHES:-16}"
-export LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-4}"
+export LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-}"
 export EVAL_SEQ_LEN="${EVAL_SEQ_LEN:-2048}"
 export LOCAL_ONLY="${LOCAL_ONLY:-0}"
 export EVAL_FP="${EVAL_FP:-0}"

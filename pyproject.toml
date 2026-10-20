@@ -21,6 +21,11 @@ dependencies = [
 
 [project.optional-dependencies]
 eval = ["lm-eval>=0.4.4"]
+# --qa-backend vllm: lm-eval's vLLM adapter (pulls vLLM). Validated on CPU with lm-eval 0.4.13
+# and a vLLM test double; the vLLM version is recorded per run (eval/README.md).
+eval-vllm = ["lm-eval[vllm]>=0.4.9,<0.5"]
+# --qa-dp-mode harness: the adapter's own data parallelism runs on Ray.
+eval-vllm-ray = ["lm-eval[vllm]>=0.4.9,<0.5", "ray"]
 rotation = ["fast-hadamard-transform>=1.1.0"]
 gptq-ref = ["sentencepiece", "requests", "loguru", "termcolor"]
 extras = ["protobuf", "einops", "matplotlib"]

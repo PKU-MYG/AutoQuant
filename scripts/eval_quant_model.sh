@@ -20,7 +20,12 @@
 #   SPEED_GEN_TOKENS=128  SPEED_WARMUP=1  SPEED_REPEATS=3
 #   SPEED_PROMPTS=wikitext2|random  SPEED_DEVICE=cpu (dry run of the speed phase without GPUs)
 #   EVAL_DATASETS=wikitext2        (default: wikitext2)
-#   LM_EVAL_BATCH_SIZE=4
+#   LM_EVAL_BATCH_SIZE=4|auto      (default: 4 for QA_BACKEND=hf, auto for vllm)
+#   QA_BACKEND=hf|vllm             accuracy backend (default hf; vllm = lm-eval's vLLM adapter)
+#   QA_GPUS=0,1  QA_NUM_GPUS=4  QA_TP_SIZE=1  QA_DP_SIZE=4  QA_LIMIT=100  QA_MAX_LENGTH=4096
+#                                  (vllm default: one engine tensor-parallel over all visible GPUs)
+#   QA_GPU_MEMORY_UTILIZATION=0.9  QA_VLLM_PYTHON=/path/to/vllm-env/bin/python
+#                                  (default: this python if it imports vllm, else conda env "vllm")
 #   MAX_BATCHES=16                 (PPL window limit; <=0 = full test set)
 #   FP_MODEL=/path/to/fp           (optional; only then loads FP for KL/baseline)
 #   AUTOQUANT_DATA_ROOT=/path      (dataset mirrors under {root}/datasets/)
@@ -44,7 +49,7 @@ export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 
 EVAL_MODE="${EVAL_MODE:-ppl}"
 EVAL_DATASETS="${EVAL_DATASETS:-wikitext2}"
-LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-4}"
+LM_EVAL_BATCH_SIZE="${LM_EVAL_BATCH_SIZE:-}"
 EVAL_SEQ_LEN="${EVAL_SEQ_LEN:-2048}"
 MAX_BATCHES="${MAX_BATCHES:-16}"
 FP_MODEL="${FP_MODEL:-}"
@@ -82,6 +87,16 @@ fi
 if [[ "${LOCAL_ONLY}" == "1" ]]; then
   EXTRA+=(--local-only)
 fi
+[[ -n "${LM_EVAL_BATCH_SIZE}" ]] && EXTRA+=(--lm-eval-batch-size "${LM_EVAL_BATCH_SIZE}")
+[[ -n "${QA_BACKEND:-}" ]] && EXTRA+=(--qa-backend "${QA_BACKEND}")
+[[ -n "${QA_GPUS:-}" ]] && EXTRA+=(--qa-gpus "${QA_GPUS}")
+[[ -n "${QA_NUM_GPUS:-}" ]] && EXTRA+=(--qa-num-gpus "${QA_NUM_GPUS}")
+[[ -n "${QA_TP_SIZE:-}" ]] && EXTRA+=(--qa-tp-size "${QA_TP_SIZE}")
+[[ -n "${QA_DP_SIZE:-}" ]] && EXTRA+=(--qa-dp-size "${QA_DP_SIZE}")
+[[ -n "${QA_LIMIT:-}" ]] && EXTRA+=(--qa-limit "${QA_LIMIT}")
+[[ -n "${QA_MAX_LENGTH:-}" ]] && EXTRA+=(--qa-max-length "${QA_MAX_LENGTH}")
+[[ -n "${QA_GPU_MEMORY_UTILIZATION:-}" ]] && EXTRA+=(--qa-gpu-memory-utilization "${QA_GPU_MEMORY_UTILIZATION}")
+[[ -n "${QA_VLLM_PYTHON:-}" ]] && EXTRA+=(--qa-vllm-python "${QA_VLLM_PYTHON}")
 [[ -n "${SPEED_BACKEND:-}" ]] && EXTRA+=(--speed-backend "${SPEED_BACKEND}")
 [[ -n "${SPEED_GPUS:-}" ]] && EXTRA+=(--speed-gpus "${SPEED_GPUS}")
 [[ -n "${SPEED_GPUS_PER_REPLICA:-}" ]] && EXTRA+=(--speed-gpus-per-replica "${SPEED_GPUS_PER_REPLICA}")
@@ -111,7 +126,6 @@ PYTHONPATH="${ROOT}" python -m eval \
   --eval-mode "${EVAL_MODE}" \
   --eval-datasets "${EVAL_DATASETS}" \
   --eval-seq-len "${EVAL_SEQ_LEN}" \
-  --lm-eval-batch-size "${LM_EVAL_BATCH_SIZE}" \
   --placement "${PLACEMENT}" \
   "${EXTRA[@]}" \
   2>&1 | tee "${LOG}" || rc=$?
@@ -133,6 +147,19 @@ if flat:
 qa = data.get("qa")
 if isinstance(qa, dict) and qa.get("acc_avg") is not None:
     print(f"[eval] QA acc_avg={qa['acc_avg']}%")
+PY
+fi
+if [[ -f "${OUT_DIR}/qa_results.json" ]]; then
+  python - <<PY
+import json
+from pathlib import Path
+r = json.loads((Path("${OUT_DIR}") / "qa_results.json").read_text())
+cov, tp = r["coverage"], r["performance"]["throughput"]
+fmt = lambda v: "n/a" if v is None else f"{v:.1f}"
+print(f"[eval] QA ({r['backend']}): {len(cov['completed'])}/{len(cov['resolved'])} tasks completed, "
+      f"failed={cov['failed']} skipped={cov['skipped']} unmatched={cov['unmatched']}")
+print(f"[eval] QA throughput: {fmt(tp['examples_per_s'])} examples/s, {fmt(tp['requests_per_s'])} requests/s, "
+      f"{fmt(tp['scored_tokens_per_s'])} scored tok/s, {fmt(tp['generated_tokens_per_s'])} generated tok/s")
 PY
 fi
 if [[ -f "${OUT_DIR}/speed_results.json" ]]; then

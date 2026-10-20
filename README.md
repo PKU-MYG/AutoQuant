@@ -85,6 +85,7 @@ pip install -e .
 # optional
 pip install -e ".[rotation]"   # fast-hadamard-transform
 pip install -e ".[eval]"       # lm-eval
+pip install -e ".[eval-vllm]"  # lm-eval's vLLM adapter (--qa-backend vllm); may live in another env
 ```
 
 `pip install -e .` is required so `torchrun` workers can import `auto_quant` without setting `PYTHONPATH`.
@@ -239,6 +240,22 @@ python -m eval \
 
 The speed report states the timed runtime format: fake-quant checkpoints run
 dense bf16 GEMMs; the int4 pack is not used by any inference kernel here.
+
+Accuracy through lm-eval's official vLLM adapter: the same tasks and
+`acc_avg`, with the engine loaded straight from the checkpoint after the PPL /
+KL models are freed, by default tensor-parallel over every visible GPU in
+bfloat16 (`--qa-tp-size 1` makes one replica per GPU instead). The workers run
+the eval interpreter if it imports vLLM, else the python of the conda env named
+`vllm` (or `--qa-vllm-python`); that interpreter needs lm-eval as well.
+Checkpoints that need online rotation or activation quantization are refused
+for this backend; keep the default `--qa-backend hf` for them:
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval \
+  --quant-model outputs/qwen35-35b-rtn-rq-norotate \
+  --eval-mode qa --qa-backend vllm \
+  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
+```
 
 See ``eval/README.md`` for details (replicas vs tensor parallelism vs layer
 split, benchmark boundaries, report fields).
@@ -416,7 +433,8 @@ PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 
 - SpinQuant dense + MoE full-attention is wired (``mode=spinquant``); hybrid / disk-layerwise SpinQuant still unsupported
 - A16W4 fake-quant for accuracy; int4 pack is a separate export step
-- lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'``
+- lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'`` (``[eval-vllm]`` for the vLLM backend)
+- vLLM accuracy cannot evaluate checkpoints that need online rotation / activation-quantization wrappers
 - Resume: requires identical DP world size and calibration settings
 - Assembly still gathers every layer's (compact) quantizers into one `quantizers.pt` in host memory
 

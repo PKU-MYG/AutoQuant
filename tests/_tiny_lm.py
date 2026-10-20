@@ -9,7 +9,10 @@ import torch
 VOCAB = 64
 
 
-def write_tiny_checkpoint(path: Path, *, seed: int = 0, layers: int = 2) -> Path:
+def write_tiny_checkpoint(
+    path: Path, *, seed: int = 0, layers: int = 2, hidden: int = 32, heads: int = 4, kv_heads: int = 2
+) -> Path:
+    """Save the model and tokenizer under ``path`` (``hidden / heads`` is the head size)."""
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import AutoModelForCausalLM, LlamaConfig, PreTrainedTokenizerFast
 
@@ -17,11 +20,11 @@ def write_tiny_checkpoint(path: Path, *, seed: int = 0, layers: int = 2) -> Path
     path.mkdir(parents=True, exist_ok=True)
     config = LlamaConfig(
         vocab_size=VOCAB,
-        hidden_size=32,
-        intermediate_size=64,
+        hidden_size=hidden,
+        intermediate_size=2 * hidden,
         num_hidden_layers=layers,
-        num_attention_heads=4,
-        num_key_value_heads=2,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
         max_position_embeddings=512,
         bos_token_id=2,
         eos_token_id=1,

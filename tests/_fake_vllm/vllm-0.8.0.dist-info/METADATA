@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: vllm
+Version: 0.8.0+autoquant.test.double
+Summary: CPU test double of the vLLM offline API (AutoQuant tests only)

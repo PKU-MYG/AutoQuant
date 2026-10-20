@@ -19,13 +19,15 @@ for each dataset:          # run_kl_ppl
 del FP
     │
     ▼
-quant → GPU → lm-eval Acc   # only step that needs full-model VRAM
+quant → GPU → lm-eval Acc   # --qa-backend hf: only step that needs full-model VRAM
+  (or: del quant → vLLM engines load the checkpoint → lm-eval Acc   # --qa-backend vllm)
 ```
 
 | Step | GPU residency |
 |------|----------------|
 | PPL / KL | one decoder block (+ act buffer if VRAM allows) |
-| Acc | full quantized model |
+| Acc (hf) | full quantized model |
+| Acc (vllm) | one engine per replica, in worker processes; nothing in the eval process |
 
 ## Offline data
 
@@ -129,7 +131,9 @@ meaning) and `all` = `ppl,qa,speed`. The selected phases run in that order in
 one invocation:
 
 1. `ppl`: layer-wise PPL / KL as above (one decoder block on GPU at a time).
-2. `qa`: the quantized model on GPU for lm-eval.
+2. `qa`: lm-eval accuracy, through the quantized model on GPU (`--qa-backend
+   hf`) or through lm-eval's vLLM adapter in fresh worker processes after the
+   metric models are freed (`--qa-backend vllm`, see below).
 3. `speed`: after the metric models are freed, fresh worker processes load the
    **same checkpoint** with the same restore settings (rotation /
    activation-quantization wrappers) and time it. The checkpoint's file
@@ -149,13 +153,187 @@ that is not an existing directory is a hub id and is passed on verbatim
 (`hub`).
 
 `summary.json` (schema `autoquant-eval-report-v1`) holds the resolved
-configuration (`config`, including `config.speed`), structured metrics
-(`metrics.ppl`, `metrics.kl`, `metrics.accuracy`), the speed report (`speed`,
-also written to `speed_results.json`), per-phase durations (`phases`) and the
-software / GPU environment. The historical keys and `quant_results.json` /
+configuration (`config`, including `config.speed` and `config.qa`), structured
+metrics (`metrics.ppl`, `metrics.kl`, `metrics.accuracy`), the accuracy report
+(`accuracy`) and its workload throughput (`accuracy_performance`, both also in
+`qa_results.json`), the speed report (`speed`, also written to
+`speed_results.json`), per-phase durations (`phases`) and the software / GPU
+environment. The historical keys and `quant_results.json` /
 `fp_results.json` are unchanged. A failed speed phase still leaves the metrics
 in `summary.json`, with `speed.error`. In an FP-only run (`--fp-model` without
 `--quant-model`) the speed phase times the FP checkpoint.
+
+## Accuracy (`--eval-mode qa`)
+
+Two backends run the same lm-eval tasks (default: piqa, hellaswag, arc_easy,
+arc_challenge, winogrande, openbookqa, social_iqa, boolq, lambada_openai,
+ceval-valid) with the same task configuration:
+
+| `--qa-backend` | Engine | Model |
+| --- | --- | --- |
+| `hf` (default) | lm-eval `HFLM` | the model the runner loaded (rotation / activation-quantization wrappers restored), placed by `--placement`; one task per `simple_evaluate` call, a fixed batch size halved on OOM |
+| `vllm` | lm-eval's official vLLM adapter (`lm_eval.models.vllm_causallms.VLLM`) | loaded by vLLM straight from the checkpoint in fresh worker processes, after the PPL / KL models are freed; a vLLM-only accuracy run loads no HF model |
+
+Task semantics come from lm-eval in both cases: multiple-choice tasks are
+scored by continuation log-likelihoods (`loglikelihood` requests, one per
+choice), generative tasks generate with each task's `generation_kwargs` and stop
+strings (`generate_until`), perplexity tasks use `loglikelihood_rolling`. Task
+options shared by both backends: `--tasks`, `--qa-limit` (documents per task: a
+count, or a fraction < 1), `--qa-num-fewshot`, `--qa-seed` (lm-eval's python /
+numpy / torch / few-shot seeds; default lm-eval's), `--qa-apply-chat-template`,
+`--[no-]qa-fewshot-as-multiturn`, `--lm-eval-batch-size` / `--qa-batch-size`
+(an integer or `auto`; default 4 for hf, `auto` for vllm, where the engine
+schedules the batches), `--qa-max-batch-size`, `--qa-max-length` (context
+length: HF `max_length`, default the model's; vLLM `max_model_len`, default
+4096) and `--qa-log-samples` (per-document samples next to lm-eval's raw
+output under `<output-dir>/lm_eval/<role>/`).
+
+**Results.** Each task keeps its own primary metric: `acc_norm` when the task
+defines it, else `acc` (the historical choice), else `exact_match` (generative
+tasks; filter `none`, else `strict-match`, else the first), else the task's first
+metric. All numeric metrics, subtask results of groups and lm-eval's sample
+counts (`examples.original` / `examples.effective`) are kept. `acc_avg` is the
+mean, in percent, of the completed tasks whose primary metric is a fraction
+(accuracy, exact match); `accuracy.average` lists the averaged tasks and why
+each other task is excluded. Coverage (`accuracy.coverage`) lists the
+requested names, the resolved tasks, names matching no task, and the
+`completed`, `failed` (backend error, out of memory at batch size 1, ...) and
+`skipped` (dataset could not be loaded) tasks with their reasons; failures are
+logged as errors instead of disappearing. `metrics.accuracy` and
+`quant_results.json["qa"]` keep the historical flat mapping
+(`{task: percent, ..., "acc_avg"}`).
+
+### vLLM backend
+
+```bash
+# default: one engine, tensor-parallel over every visible GPU, bfloat16
+CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval --quant-model outputs/qwen35-35b-gptq-rq-norotate \
+  --eval-mode ppl,qa --qa-backend vllm --output-dir outputs/qwen35-35b-gptq-rq-norotate/eval
+
+# 4 replicas (one engine per GPU) on a model that fits one GPU
+python -m eval --quant-model outputs/llama2-7b-gptq-requant --eval-mode qa \
+  --qa-backend vllm --qa-gpus 0,1,2,3 --qa-tp-size 1 --output-dir outputs/llama2-7b-gptq-requant/eval
+
+# 2 replicas x tensor parallelism over 2 GPUs each, an explicit worker interpreter
+python -m eval --quant-model outputs/qwen35-35b-rtn-rq-norotate --eval-mode qa \
+  --qa-backend vllm --qa-num-gpus 4 --qa-tp-size 2 --qa-gpu-memory-utilization 0.92 \
+  --qa-vllm-python ~/miniconda3/envs/vllm/bin/python \
+  --output-dir outputs/qwen35-35b-rtn-rq-norotate/eval
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--qa-gpus` / `--qa-num-gpus` | GPUs (indices of the visible GPUs, as `cuda:N`); default: `tp_size x dp_size` when both are given, else every visible GPU |
+| `--qa-tp-size N` | GPUs one engine is sharded over (vLLM tensor parallelism; its ranks are one replica); default: all the GPUs / dp_size, i.e. one engine over all of them |
+| `--qa-dp-size N` | Replicas (default: GPUs / tp_size, or 1); GPUs must equal tp_size x dp_size |
+| `--qa-dp-mode replicas\|harness` | `replicas` (default): one worker process and engine per GPU group; `harness`: the adapter's own `data_parallel_size` (Ray) |
+| `--qa-dtype` | Engine dtype (default `bfloat16`, like the HF eval model) |
+| `--qa-gpu-memory-utilization`, `--qa-max-num-seqs`, `--qa-max-num-batched-tokens`, `--qa-enforce-eager` | Engine residency and concurrency |
+| `--qa-vllm-arg KEY=VALUE` | Any other `vllm.LLM` argument (repeatable; JSON values) |
+| `--qa-vllm-env KEY=VALUE` | Extra worker environment (repeatable; overrides the defaults below) |
+| `--qa-vllm-python PATH` | Interpreter of the workers (default: `$AUTOQUANT_VLLM_PYTHON`, else the eval interpreter if it imports vLLM, else the `vllm` conda env's python; see below) |
+| `--qa-revision` | Hub revision of the checkpoint and its tokenizer |
+| `--qa-timeout` | Seconds for one accuracy phase |
+| `--qa-device cpu` | Run the protocol without GPUs (a CPU vLLM build, or the tests' test double) |
+
+**Worker interpreter.** vLLM usually lives in its own conda env. The workers
+run `--qa-vllm-python` or `$AUTOQUANT_VLLM_PYTHON` when given; otherwise the
+eval interpreter when it can import vLLM, else `bin/python` of the conda env
+named `vllm` (looked up under `$CONDA_ENVS_PATH`, the conda base of
+`$CONDA_EXE`, the base of the running env and `~/.conda/envs`, then `conda env
+list`). Before any phase runs, a subprocess probe checks that the chosen
+interpreter imports `vllm`, `lm_eval` and this repository's worker module; if
+none does, the run stops with each candidate's import error (install lm-eval
+next to vLLM: `pip install "lm-eval[vllm]"`). The env is not activated: the
+workers get its `bin` first on `PATH`, `CONDA_PREFIX` and its `conda env config
+vars`; set anything its activation scripts add with `--qa-vllm-env`. The choice
+is recorded in `accuracy.worker_python` (`path`, `selected_by`).
+
+Each worker gets `CUDA_VISIBLE_DEVICES` for its GPU group before it starts and
+`VLLM_USE_FLASHINFER_SAMPLER=0` (always, unless `--qa-vllm-env` sets it:
+FlashInfer's sampler JIT-compiles with nvcc; greedy decoding and prompt
+log-probabilities never use it), plus `TOKENIZERS_PARALLELISM=false` and
+`HF_DATASETS_TRUST_REMOTE_CODE=1` unless the environment already sets them.
+The tokenizer is the one the HF backend uses (the quantized checkpoint's, also
+for the FP baseline); a local multimodal checkpoint (a `vision_config` in
+`config.json`, e.g. Qwen3.5) gets `limit_mm_per_prompt` of zero images /
+videos, the text-only limits of the vLLM speed benchmark. A tensor-parallel
+size that does not divide a local checkpoint's attention / key-value heads is
+refused before any phase runs.
+
+**Replicas.** Every replica builds the same requests as a single-process run
+(same tasks, documents, few-shot contexts and order), runs the interleaved
+share `rank, rank + replicas, ...` of each request call through the adapter's
+own `loglikelihood` / `loglikelihood_rolling` / `generate_until` and exchanges
+the results over a `TCPStore` of the eval process. The merge checks that each
+request ran exactly once, and the replicas check that they built identical
+request lists. Each engine is built once, before a common start signal; a task
+that fails on one replica is aborted on all of them, recorded, and the next
+task runs. `--qa-dp-mode harness` uses the adapter's upstream data
+parallelism instead: lm-eval then forces automatic batching and builds the
+engines (Ray actors) inside every request-type call, so engine construction
+is part of the measured inference time (`backend_config.effective` says so).
+
+**Compatibility.** vLLM loads the stored weights as they are and cannot apply
+the online rotations (QuaRot online Hadamard, SpinQuant) or the
+activation quantization the eval loader restores. Such checkpoints, from the
+resolved settings including a `quant_config.json` activation-quantization
+sidecar, are refused before any phase starts, by the same rule as
+`--speed-backend vllm` (`eval.speed.needs_online_wrappers`); use `--qa-backend
+hf` (the default), which restores the wrappers.
+A rotation without online compensation is folded into the weights and is
+accepted, as is an explicit `--no-rotate`. A dense fake-quant checkpoint runs
+as dense weights: `accuracy.runtime_format` states the actual weights and
+kernels and `low_bit_kernels` is true only when vLLM itself loaded a low-bit
+format (e.g. a GPTQ export). The checkpoint's file manifest is pinned when the
+run starts: the phase refuses files that changed in between, and
+`accuracy.checkpoint.files_unchanged_during_qa` records whether they changed
+while it ran.
+
+**Lifecycle.** Each worker starts its own process session, which vLLM's engine
+and tensor-parallel processes inherit. On success (after the results are
+written, workers get 120 s to exit on their own), error, timeout or interrupt
+the eval process terminates and then kills every worker's process group and
+reaps the workers; on Linux a worker also receives SIGTERM if the
+eval process dies. Worker specs, logs and per-replica records stay under
+`<output-dir>/qa_workers/<role>/`.
+
+### Accuracy throughput (`accuracy_performance`)
+
+Measured on the actual accuracy workload, separately from the generation-speed
+benchmark (`speed`), for both backends:
+
+| Field | Definition |
+| --- | --- |
+| `durations.setup_s` | hf: `HFLM` wrapping and task indexing; vllm: worker start to the last replica's ready signal (engine construction, weight load, KV-cache profiling, CUDA graph capture, task indexing) |
+| `tasks.<t>.task_s` | Earliest replica start to latest replica end of the task's `simple_evaluate` call (request building, inference, metric computation) |
+| `tasks.<t>.inference_s` | Earliest start to latest end of the request-method calls over all replicas |
+| `examples_per_s` | Completed documents (lm-eval's effective sample count) / `task_s` |
+| `requests_per_s` | Evaluator requests (one per answer choice; repeats included) / `inference_s` |
+| `scored_tokens_per_s` | Continuation tokens whose log-probabilities are summed (rolling windows included; before truncation to the context length) / `inference_s` |
+| `generated_tokens_per_s` | Token ids vLLM returned for `generate_until` requests / their `inference_s`; `null` for hf, whose batched generate does not expose exact counts |
+| `executed_per_replica`, `distribution_exact` | Requests each replica ran; whether they add up to the requests issued |
+
+Run totals sum the completed tasks; failed tasks' time is listed separately.
+Replicas share one host-wide monotonic clock; tensor-parallel ranks are not
+counted as replicas. There is no warmup (every request is measured); the
+lm-eval request / response caches are off and vLLM's effective prefix-caching
+setting is reported (`cache_policy`). The effective engine settings (dtype,
+context length, batch size, `max_num_seqs`, tensor parallelism, adapter
+arguments), the GPU allocation per replica, the task configuration (few-shot,
+limit, seeds, chat template) and the lm-eval / vLLM versions are in
+`accuracy.backend_config`, `accuracy.parallelism`, `accuracy.task_config` and
+`accuracy.versions`.
+
+**Dependencies.** `pip install -e ".[eval-vllm]"` (lm-eval with its vLLM
+extra) in the environment that runs the workers; `[eval-vllm-ray]` adds Ray for
+`--qa-dp-mode harness`. Validated here on CPU only, with lm-eval 0.4.13 and the
+vLLM test double of `tests/_fake_vllm` (real adapter and evaluator, CPU
+engine): HF / vLLM-adapter parity of per-request log-likelihoods and
+generations, replica distribution, coverage, counters, cleanup. Real vLLM on
+GPUs (parity in bf16, tensor parallelism, replicas, Ray data parallelism,
+throughput) is covered by `tests/test_eval_qa_vllm_gpu.py`, which has not been
+run on GPUs yet.
 
 ## Inference speed (`--eval-mode speed`)
 
@@ -280,9 +458,12 @@ run on the local host.
 ```
 eval/
   runner.py        # orchestration (phases, summary.json)
+  qa.py            # lm-eval tasks, result parsing, coverage, request accounting, hf backend
+  qa_vllm.py       # vllm accuracy backend: GPU plan, workers, report
+  qa_vllm_worker.py  # one vllm accuracy replica (lm-eval's vLLM adapter)
   speed.py         # speed config, GPU / batch planning, aggregation, report
   speed_worker.py  # one speed-benchmark process (per replica / TP rank)
   kl.py            # run_kl_ppl / get_or_build_ref_cache
   layerwise.py     # get_hidden_states (one layer on GPU)
-  ppl.py qa.py data.py checkpoint.py model_loader.py ...
+  ppl.py data.py checkpoint.py model_loader.py ...
 ```
