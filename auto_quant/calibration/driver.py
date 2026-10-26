@@ -22,6 +22,14 @@ from typing import Sequence
 import torch
 import torch.nn as nn
 
+from auto_quant.algorithms.quantization.act import (
+    configure_block_actquant,
+    disable_act_quant,
+    enable_act_quant,
+    unwrap_block_actquant,
+    unwrap_weight_module,
+    wrap_block_actquant,
+)
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
@@ -270,6 +278,9 @@ def _warn_fused_experts(analyzer) -> None:
 
 def _skip(name: str, config) -> bool:
     if "lm_head" in name:
+        return True
+    # Qwen3.5 multi-token head stays full precision and is exported as ``mtp.*``.
+    if name.startswith("mtp.") or ".mtp." in name:
         return True
     # MoE router / gating linears (e.g. ``mlp.gate``, ``block_sparse_moe.gate``,
     # Qwen2-MoE ``mlp.shared_expert_gate``) are tiny and accuracy-critical; keep
@@ -542,6 +553,14 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
     return q
 
 
+def _static_groups(config) -> bool:
+    if getattr(config, "static_groups", False):
+        return True
+    # ReQuant DP: static_groups follows act_order when group quantization is on.
+    # group_size=-1 must stay false (range(..., -1) would skip all groups).
+    return bool(getattr(config, "act_order", False) and _group_size(config) != -1)
+
+
 def _fasterquant(
     wrapper,
     config,
@@ -554,7 +573,7 @@ def _fasterquant(
         percdamp=getattr(config, "damp_percent", 0.01),
         groupsize=_group_size(config),
         actorder=getattr(config, "act_order", False),
-        static_groups=getattr(config, "static_groups", False),
+        static_groups=_static_groups(config),
     )
     if isinstance(wrapper, GPTQReQuant):
         rq = config.requant
@@ -1275,7 +1294,7 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
                 session.quantizers.adopt_layer_file(path)
 
 
-def _open_block(session: _Session, i: int) -> _Block:
+def _open_block(session: _Session, i: int, *, actquant: bool = False) -> _Block:
     """Hydrate / move block ``i`` to its compute device and list its linears."""
     dev = session.plan.compute[i]
     timer = _StageTimer(dev)
@@ -1284,6 +1303,21 @@ def _open_block(session: _Session, i: int) -> _Block:
             layer = session.disk_ctx.load_block(session.layers, i, dev)
         else:
             layer = session.layers[i].to(dev)
+    if actquant:
+        n_aq = wrap_block_actquant(layer)
+        a_bits = int(getattr(session.config, "a_bits", 16))
+        configure_block_actquant(
+            layer,
+            a_bits=a_bits,
+            a_asym=bool(getattr(session.config, "a_asym", True)),
+            a_clip_ratio=float(getattr(session.config, "a_clip_ratio", 0.9)),
+            a_groupsize=int(getattr(session.config, "a_groupsize", -1)),
+        )
+        if session.dpc.is_main and n_aq:
+            logger.info(
+                "layer %d: wrapped %d linears with ActQuant (a_bits=%d%s)",
+                i, n_aq, a_bits, ", identity" if a_bits >= 16 else "",
+            )
     linears = session.analyzer.find_block_linears(layer)
     sequential = session.analyzer.get_sequential_groups(layer)
     groups = []
@@ -1367,7 +1401,12 @@ def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, 
     for name in names:
         mod = block.linears[name]
         if policy.use_requant:
-            wrappers[name] = GPTQReQuant(mod, use_dxxt=collect_dxxt, use_phase1_dxxt=phase1_dxxt)
+            wrappers[name] = GPTQReQuant(
+                mod,
+                use_dxxt=collect_dxxt,
+                use_phase1_dxxt=phase1_dxxt,
+                use_phase2_dxxt=collect_dxxt and not policy.use_phase1_dxxt,
+            )
         elif phase1_dxxt:
             wrappers[name] = GPTAQ(mod)
         else:
@@ -1435,13 +1474,17 @@ class _StatisticsPass:
             for name in names[:1] if shared else names:
                 self._calls[name] = 0
                 self.handles.append(
-                    linears[name].register_forward_hook(self._statistics_hook(name, wrappers[name]))
+                    unwrap_weight_module(linears[name]).register_forward_hook(
+                        self._statistics_hook(name, wrappers[name])
+                    )
                 )
             if shared and len(names) > 1:
                 group = tuple(names)
                 for name in names:
                     self.handles.append(
-                        linears[name].register_forward_pre_hook(self._input_witness(group, name))
+                        unwrap_weight_module(linears[name]).register_forward_pre_hook(
+                            self._input_witness(group, name)
+                        )
                     )
 
     def _statistics_hook(self, name, wrapper):
@@ -1736,17 +1779,22 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
     if policy.collect_dxxt:
         # Cache names come from the filtered groups the wrappers consume.
         with timer.stage("fp"):
-            block.fp_cache = _capture_fp_block_inputs(
-                block.layer,
-                block.linears,
-                block.groups,
-                session.fp_inps,
-                session.local_rows,
-                session.ctx,
-                block.index,
-                block.dev,
-                session.plan.inps_device,
-            )
+            bits_config = disable_act_quant(block.layer) if policy.use_requant else None
+            try:
+                block.fp_cache = _capture_fp_block_inputs(
+                    block.layer,
+                    block.linears,
+                    block.groups,
+                    session.fp_inps,
+                    session.local_rows,
+                    session.ctx,
+                    block.index,
+                    block.dev,
+                    session.plan.inps_device,
+                )
+            finally:
+                if bits_config is not None:
+                    enable_act_quant(block.layer, bits_config)
     for kind, groups in _partition_sequential_groups(block.groups):
         if kind == "serial":
             _solve_serial_group(session, policy, block, groups[0])
@@ -1870,6 +1918,19 @@ def _run_gptq_family(
             policy.share_plain_hessian,
             policy.early_stop,
         )
+        a_bits = int(getattr(config, "a_bits", 16))
+        if a_bits < 16 and use_requant:
+            dxxt_kind = "same-residual AQ"
+        elif use_requant:
+            dxxt_kind = "A16 two-stream residual"
+        elif policy.collect_dxxt:
+            dxxt_kind = "GPTAQ phase-1 two-stream"
+        else:
+            dxxt_kind = "off"
+        logger.info(
+            "ReQuant alignment: collect_dxxt=%s phase2_dxxt=%s a_bits=%d (%s)",
+            policy.collect_dxxt, use_requant and not use_phase1_dxxt, a_bits, dxxt_kind,
+        )
     _capture_calibration(session, batches, seqlen, keep_fp=policy.collect_dxxt)
     _resume_session(session, batches, seqlen, needs_activations=True)
 
@@ -1882,8 +1943,12 @@ def _run_gptq_family(
     totals = _StageTimer()
     for i in range(session.start_layer, n_layers):
         started = time.perf_counter()
-        block = _open_block(session, i)
-        _quantize_gptq_block(session, policy, block)
+        block = _open_block(session, i, actquant=use_requant)
+        try:
+            _quantize_gptq_block(session, policy, block)
+        finally:
+            if use_requant:
+                unwrap_block_actquant(block.layer)
         with block.timer.stage("persist"):
             _persist_block(session, block)
             # Chunked Hessian merge no longer needs a 4 GiB slab; avoid empty_cache
@@ -2034,21 +2099,10 @@ def _run_rtn(
         block = _open_block(session, i)
         layer, full, sequential, dev = block.layer, block.linears, block.sequential, block.dev
 
-        fp_cache = None
         fp_weights = None
         if use_requant:
             _t = time.time()
-            fp_cache = _capture_fp_block_inputs(
-                layer,
-                full,
-                sequential,
-                session.fp_inps,
-                session.local_rows,
-                session.ctx,
-                i,
-                dev,
-                session.plan.inps_device,
-            )
+            # RTN Phase-2 is H-only; it needs no two-stream FP input cache.
             fp_weights = _clone_requant_fp_weights(full, i, config, dpc, session.ep_solve)
             t_fp_fwd = time.time() - _t
 
@@ -2099,13 +2153,12 @@ def _run_rtn(
                 dev_kwargs.get("position_embeddings"), rq_args, dev,
                 input_indices=session.local_rows,
                 group=dpc.group,
-                fp_inputs_cache=fp_cache.fp_cache,
+                fp_inputs_cache=None,
                 expert_parallel_solve=session.ep_solve,
                 forward_batch_size=session.ctx.batch_size,
                 context_batch_size=session.ctx.batch_size,
             )
-            fp_cache.clear_cache()
-            del fp_cache, fp_weights
+            del fp_weights
             for name in sync_names:
                 q_key = qkeys_by_name[name]
                 quantizers[q_key] = quantizers[q_key].cpu()

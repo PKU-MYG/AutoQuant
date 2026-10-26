@@ -48,7 +48,14 @@ def init_distributed() -> tuple[int, int, int]:
         # model while the other ranks idle at the final barrier.
         from datetime import timedelta
 
-        dist.init_process_group(backend="nccl", timeout=timedelta(hours=2))
+        backend = os.environ.get("AUTOQUANT_DIST_BACKEND", "nccl").lower()
+        if backend not in ("nccl", "gloo"):
+            raise ValueError(
+                f"AUTOQUANT_DIST_BACKEND must be nccl or gloo; got {backend!r}"
+            )
+        dist.init_process_group(backend=backend, timeout=timedelta(hours=2))
+        if local_rank == 0:
+            logger.info("distributed backend=%s world=%s", backend, dist.get_world_size())
     return dist.get_rank(), dist.get_world_size(), local_rank
 
 
@@ -129,7 +136,11 @@ def all_reduce_min_int(value: int) -> int:
 
     if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
         return value
-    device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    backend = dist.get_backend()
+    if backend == "nccl" and torch.cuda.is_available():
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device("cpu")
     buf = torch.tensor([int(value)], dtype=torch.int64, device=device)
     dist.all_reduce(buf, op=dist.ReduceOp.MIN)
     return int(buf.item())
@@ -693,7 +704,9 @@ def merge_hessian_(
         return float(n_local)
 
     backend = dist.get_backend(group)
-    reduce_device = _comm_device(device) if backend == "nccl" else H.device
+    reduce_device = (
+        _comm_device(device) if backend == "nccl" else torch.device("cpu")
+    )
     H_work = H if H.device == reduce_device else H.to(reduce_device)
     dXXT_work = None
     if dXXT is not None:
@@ -782,7 +795,9 @@ def merge_hessians_batched_(
         return [merge_hessian_(H, dXXT, n_local, device=device, group=group)]
 
     backend = dist.get_backend(group)
-    reduce_device = _comm_device(device) if backend == "nccl" else entries[0][0].device
+    reduce_device = (
+        _comm_device(device) if backend == "nccl" else torch.device("cpu")
+    )
 
     buckets: Dict[
         Tuple[Tuple[int, ...], torch.dtype, bool],
