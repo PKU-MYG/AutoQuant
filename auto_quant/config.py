@@ -387,7 +387,11 @@ class ExperimentConfig(BaseConfig):
     * ReQuant: shape-batched coordinate descent — same-shaped linears are
       stacked on a batch dim with chunk size ``N`` (not ThreadPool).
       ``0`` / auto = all same-shaped jobs owned by this rank (no cap).
-    * GPTQ/GPTAQ: threads + CUDA streams; ``0`` / auto = ``min(8, n_jobs)``.
+    * GPTQ Phase-1 of routed experts (plain GPTQ, GPTQ+ReQuant, and GPTAQ's
+      H-only experts), per-channel without act-order: shape-batched the same
+      way. Plain GPTQ never runs ReQuant there.
+    * Other GPTQ/GPTAQ expert solves (grouped, act-order): threads + CUDA
+      streams; ``0`` / auto = ``min(16, n_groups)``.
 
     * ``1`` — serial (legacy).
     * ``N > 1`` — parallelize with width / batch size ``N`` on this rank.

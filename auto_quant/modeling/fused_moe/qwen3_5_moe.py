@@ -35,16 +35,30 @@ class LinearQwen3_5MoeSparseMoeBlock(ReplacementModuleBase):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         final_hidden_states = torch.zeros_like(hidden_states)
+        n_tokens = top_k_index.shape[0]
+        if n_tokens == 0:
+            return final_hidden_states
         with torch.no_grad():
-            expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=self.num_experts)
-            expert_mask = expert_mask.permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+            # Each hit expert's (slot, token) pairs, in the order
+            # ``torch.where(one_hot(top_k_index).permute(2, 1, 0)[e])`` yields
+            # them (slot-major, then token): a stable sort of the slot-major
+            # flattening by expert id. One host sync (the per-expert counts)
+            # replaces a nonzero, two tensor-to-int conversions and a
+            # ``torch.where`` per hit expert, and no [E, top_k, tokens]
+            # one-hot mask is built.
+            flat = top_k_index.t().reshape(-1)
+            order = torch.argsort(flat, stable=True)
+            counts = torch.bincount(flat, minlength=self.num_experts).tolist()
+            sorted_top_k_pos = order // n_tokens
+            sorted_token_idx = order % n_tokens
 
-        for expert_idx in expert_hit:
-            expert_idx = expert_idx[0]
-            if expert_idx == self.num_experts:
+        start = 0
+        for expert_idx, count in enumerate(counts[: self.num_experts]):
+            if count == 0:
                 continue
-            top_k_pos, token_idx = torch.where(expert_mask[expert_idx])
+            top_k_pos = sorted_top_k_pos[start : start + count]
+            token_idx = sorted_token_idx[start : start + count]
+            start += count
             current_state = hidden_states[token_idx]
             current_hidden_states = self.experts[expert_idx](current_state)
             current_hidden_states = current_hidden_states * top_k_weights[token_idx, top_k_pos, None]

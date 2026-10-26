@@ -25,9 +25,7 @@ class GPTAQ:
     def __init__(self, layer):
         self.layer = layer
         self.dev = self.layer.weight.device
-        W = layer.weight.data.clone()
-        self.rows = W.shape[0]
-        self.columns = W.shape[1]
+        self.rows, self.columns = layer.weight.shape
         hdev = hessian_storage_device(self.columns, self.dev)
         self.H = torch.zeros((self.columns, self.columns), device=hdev)
         self.dXXT = torch.zeros((self.columns, self.columns), device=hdev)

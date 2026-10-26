@@ -11,6 +11,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -473,6 +474,28 @@ def _iter_index_batches(indices: Sequence[int], batch_size: int):
         yield indices[start : start + batch_size]
 
 
+def _bank_rows(indices: Sequence[int]):
+    """A slice for a contiguous ascending run of bank rows, else the row list."""
+    first = indices[0]
+    if list(indices) == list(range(first, first + len(indices))):
+        return slice(first, first + len(indices))
+    return indices
+
+
+def _bank_batch(activations: torch.Tensor, rows, dev: torch.device) -> torch.Tensor:
+    """Rows ``rows`` of an activation bank as a tensor the block may own.
+
+    A slice is a view, so a bank on another device than ``dev`` is copied once
+    (by the block's ``.to(dev)``) instead of gathered first and copied again.
+    On ``dev`` itself the view is cloned, like the gather it replaces, so a
+    block that writes into its input cannot corrupt the bank.
+    """
+    if not isinstance(rows, slice):
+        return activations[rows]
+    batch = activations[rows]
+    return batch.clone() if batch.device == dev else batch
+
+
 def _forward_calibration_batches(
     layer,
     activations,
@@ -486,9 +509,14 @@ def _forward_calibration_batches(
     """Forward one rank's calibration shard in configured-size batches."""
     for indices in _iter_index_batches(input_indices, ctx.batch_size):
         extra_args, kwargs = ctx.resized(layer_idx, len(indices))
-        output = _run_block(layer, activations[indices], extra_args, kwargs, dev)
+        rows = _bank_rows(indices)
+        output = _run_block(layer, _bank_batch(activations, rows, dev), extra_args, kwargs, dev)
         if update:
-            activations[indices] = output.to(activations.device)
+            if isinstance(rows, slice):
+                # Straight into the bank (one device-to-host copy, no temporary).
+                activations[rows].copy_(output)
+            else:
+                activations[rows] = output.to(activations.device)
 
 
 def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
@@ -643,8 +671,10 @@ def _run_owned_fasterquant_parallel(
     """Solve owned GPTQ-family groups on this rank.
 
     Preferred path for MoE experts: shape-batched Phase-1 (stack same-shaped
-    linears on a batch dim, like ReQuant Phase-2). Falls back to ThreadPool +
-    CUDA streams when shape-batching is unsupported (act-order / GPTAQ P / …).
+    linears on a batch dim, like ReQuant Phase-2) for plain GPTQ and
+    GPTQ+ReQuant wrappers; plain GPTQ never runs ReQuant there. Falls back to
+    ThreadPool + CUDA streams when shape-batching is unsupported (grouped /
+    act-order / GPTAQ P / ``solve_intra_parallel=1``).
     """
     if not owned_groups:
         return
@@ -656,7 +686,7 @@ def _run_owned_fasterquant_parallel(
 
     # Shape-batched GPTQ Phase-1 (matrix parallel / batch-dim), same idea as
     # ReQuant's ``requant_from_config_batched``.
-    if all(isinstance(wr, GPTQReQuant) for _n, wr in flat):
+    if all(isinstance(wr, (GPTQ, GPTQReQuant)) for _n, wr in flat):
         if _execute_gptq_phase1_shape_batched(
             flat,  # type: ignore[arg-type]
             config=config,
@@ -1005,6 +1035,60 @@ def _calibration_session(model):
 # creates; a block's wrappers, caches and solve jobs end with its stage.
 
 
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return default
+    return value not in ("0", "false", "off", "no")
+
+
+class _StageTimer:
+    """Host wall-clock seconds per calibration stage, plus statistics-forward counts.
+
+    CUDA work is asynchronous: without synchronization a stage's device time
+    is billed to whichever later stage synchronizes first (a Hessian merge,
+    a Cholesky, a ``.cpu()``). ``AUTOQUANT_STAGE_TIMING_SYNC=1`` synchronizes
+    the compute device at every stage boundary for exact attribution, at the
+    cost of the host/device overlap it removes.
+    """
+
+    STAGES = ("load", "fp", "stats", "merge", "solve", "sync", "requant", "update", "persist")
+
+    def __init__(self, device: torch.device | None = None):
+        self.seconds = dict.fromkeys(self.STAGES, 0.0)
+        #: Statistics-only block forwards, and how many of them stopped early.
+        self.forwards = 0
+        self.early_stopped = 0
+        self._device = device
+        self._synchronize = (
+            device is not None
+            and device.type == "cuda"
+            and _env_flag("AUTOQUANT_STAGE_TIMING_SYNC", False)
+        )
+
+    @contextmanager
+    def stage(self, name: str):
+        if self._synchronize:
+            torch.cuda.synchronize(self._device)
+        start = time.perf_counter()
+        try:
+            yield
+        finally:
+            if self._synchronize:
+                torch.cuda.synchronize(self._device)
+            self.seconds[name] += time.perf_counter() - start
+
+    def add(self, other: "_StageTimer") -> None:
+        for name, seconds in other.seconds.items():
+            self.seconds[name] += seconds
+        self.forwards += other.forwards
+        self.early_stopped += other.early_stopped
+
+    def summary(self) -> str:
+        stages = " ".join(f"{name}={seconds:.2f}" for name, seconds in self.seconds.items())
+        return f"{stages} stats_fwd={self.forwards} (early-stopped {self.early_stopped})"
+
+
 @dataclasses.dataclass
 class _Session:
     """State shared by every block of one calibration run."""
@@ -1047,6 +1131,7 @@ class _Block:
     #: Quantizer keys recorded for this block.
     qkeys: list = dataclasses.field(default_factory=list)
     fp_cache: FPInputsCache | None = None
+    timer: _StageTimer = dataclasses.field(default_factory=_StageTimer)
 
 
 def _quantizer_key(layer_idx: int, name: str) -> str:
@@ -1193,10 +1278,12 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
 def _open_block(session: _Session, i: int) -> _Block:
     """Hydrate / move block ``i`` to its compute device and list its linears."""
     dev = session.plan.compute[i]
-    if session.disk_ctx is not None:
-        layer = session.disk_ctx.load_block(session.layers, i, dev)
-    else:
-        layer = session.layers[i].to(dev)
+    timer = _StageTimer(dev)
+    with timer.stage("load"):
+        if session.disk_ctx is not None:
+            layer = session.disk_ctx.load_block(session.layers, i, dev)
+        else:
+            layer = session.layers[i].to(dev)
     linears = session.analyzer.find_block_linears(layer)
     sequential = session.analyzer.get_sequential_groups(layer)
     groups = []
@@ -1204,7 +1291,7 @@ def _open_block(session: _Session, i: int) -> _Block:
         names = [n for n in names if not _skip(n, session.config) and linears.get(n) is not None]
         if names:
             groups.append(names)
-    return _Block(i, dev, layer, linears, sequential, groups)
+    return _Block(i, dev, layer, linears, sequential, groups, timer=timer)
 
 
 def _persist_block(session: _Session, block: _Block) -> None:
@@ -1254,14 +1341,25 @@ class _GPTQPolicy:
     collect_dxxt: bool
     #: Raw ``solve_intra_parallel`` preference of the Phase-1 / Phase-2 solves.
     workers: object
+    #: Plain GPTQ: one Hessian per sequential group (its members read one
+    #: input). ``AUTOQUANT_GPTQ_SHARE_HESSIAN=0`` restores one per linear.
+    share_plain_hessian: bool = True
+    #: Stop statistics-only forwards once their hooked linears have fired
+    #: (``AUTOQUANT_STATS_EARLY_STOP=0`` disables). See :class:`_StatisticsPass`.
+    early_stop: bool = True
 
 
 def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, names, *, routed_expert: bool):
     """Statistics / solve wrappers of one sequential group.
 
-    Returns ``(wrappers, shared, collect_dxxt)``; ``shared`` groups (GPTAQ,
-    GPTQ+ReQuant) collect statistics once, on the first linear, from the
-    group's FP inputs when dXXT is collected. Routed experts are H-only.
+    Returns ``(wrappers, shared, collect_dxxt)``. A ``shared`` group collects
+    statistics once, on its first linear (from the group's FP inputs when
+    dXXT is collected), and its other members solve from that Hessian: always
+    for GPTAQ / GPTQ+ReQuant, and for plain GPTQ unless
+    ``policy.share_plain_hessian`` is off. Members of a sequential group read
+    one input (checked during collection, see :class:`_StatisticsPass`), so a
+    shared Hessian equals each member's own, bit for bit. Routed experts are
+    H-only.
     """
     collect_dxxt = policy.collect_dxxt and not routed_expert
     phase1_dxxt = policy.use_phase1_dxxt and not routed_expert
@@ -1276,22 +1374,160 @@ def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, 
             wrappers[name] = GPTQ(mod)
         wrappers[name].quantizer = _make_quantizer(session.config)
     first = names[0]
-    shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant))
+    shared = isinstance(wrappers[first], (GPTAQ, GPTQReQuant)) or policy.share_plain_hessian
+    if shared:
+        # The other members are pointed at the first one's statistics after
+        # the merge; drop the accumulators they would never fill.
+        for name in names[1:]:
+            wrappers[name].H = None
+            if getattr(wrappers[name], "dXXT", None) is not None:
+                wrappers[name].dXXT = None
     if collect_dxxt and block.fp_cache is not None:
         wrappers[first].fp_inp = block.fp_cache.fp_cache[first]
     return wrappers, shared, collect_dxxt
 
 
-def _attach_statistics_hooks(linears, names, wrappers, shared) -> list:
-    def _hook(name):
-        def tmp(_m, inp, out):
-            wrappers[name].add_batch(inp[0].data, out.data)
+class _StopStatistics(BaseException):
+    """Ends a statistics-only block forward once every hooked linear has fired.
 
-        return tmp
+    A ``BaseException`` so model code that catches ``Exception`` around a
+    projection (e.g. a kernel fallback) cannot swallow it and repeat the call.
+    """
 
-    if shared:
-        return [linears[names[0]].register_forward_hook(_hook(names[0]))]
-    return [linears[name].register_forward_hook(_hook(name)) for name in names]
+
+class _StatisticsPass:
+    """Statistics hooks and block forwards of one solve step.
+
+    A step is one sequential group or one routed-expert dependency stage
+    (``group_states`` holds ``(names, wrappers, shared, collect_dxxt)`` per
+    group). Every batch:
+
+    * each hooked linear (a shared group's first member, every member
+      otherwise) feeds its wrapper;
+    * the members of a shared group must receive the first member's input
+      (the same tensor, or equal values) equally often; anything else would
+      make the shared Hessian wrong, so the pass raises.
+
+    With ``early_stop`` the first batch runs the whole block and counts the
+    hooked linears' calls. If each was called exactly once, later batches stop
+    the block right after the last hooked linear fires: nothing computed after
+    that point feeds the statistics, so they are unchanged while the rest of
+    the block (attention, the MoE, ...) is skipped. Data-dependent call
+    patterns (routed experts) must not use it.
+    """
+
+    def __init__(self, linears, group_states, *, early_stop: bool, handles: list | None = None):
+        # Hook handles are appended to ``handles`` (owned by the caller's
+        # removal context) as they are registered.
+        self.handles: list = [] if handles is None else handles
+        self.forwards = 0
+        self.early_stopped = 0
+        self._early_stop_wanted = early_stop
+        self._early_stop = False
+        self._probed = False
+        self._stopped = False
+        self._calls: dict[str, int] = {}
+        # Shared-input witness, per group: each member's call count and, per
+        # call round, the first input seen (released when the round is full).
+        self._member_calls: dict[tuple, dict[str, int]] = {}
+        self._rounds: dict[tuple, list] = {}
+        for names, wrappers, shared, _collect_dxxt in group_states:
+            for name in names[:1] if shared else names:
+                self._calls[name] = 0
+                self.handles.append(
+                    linears[name].register_forward_hook(self._statistics_hook(name, wrappers[name]))
+                )
+            if shared and len(names) > 1:
+                group = tuple(names)
+                for name in names:
+                    self.handles.append(
+                        linears[name].register_forward_pre_hook(self._input_witness(group, name))
+                    )
+
+    def _statistics_hook(self, name, wrapper):
+        def hook(_module, inp, out):
+            if self._stopped:
+                # The stop was swallowed and the call repeated: count it once.
+                return
+            wrapper.add_batch(inp[0].data, out.data)
+            self._calls[name] += 1
+            if self._early_stop and all(self._calls.values()):
+                self._stopped = True
+                raise _StopStatistics
+
+        return hook
+
+    def _input_witness(self, group, name):
+        def hook(_module, args):
+            if not args:
+                return
+            inp = args[0]
+            calls = self._member_calls.setdefault(group, {})
+            k = calls.get(name, 0)
+            calls[name] = k + 1
+            rounds = self._rounds.setdefault(group, [])
+            if k == len(rounds):
+                rounds.append([inp, name, 1])
+                return
+            reference, first_name, seen = rounds[k]
+            if reference is not inp and not (
+                reference.shape == inp.shape and torch.equal(reference, inp)
+            ):
+                raise RuntimeError(
+                    f"{first_name} and {name} are grouped to share one Hessian but "
+                    "received different inputs. For plain GPTQ set "
+                    "AUTOQUANT_GPTQ_SHARE_HESSIAN=0; GPTAQ / ReQuant require "
+                    "ModelAnalyzer.get_sequential_groups to group only linears "
+                    "that read the same input."
+                )
+            rounds[k][2] = seen + 1
+            if seen + 1 == len(group):
+                rounds[k][0] = None
+
+        return hook
+
+    def _check_complete_forward(self) -> None:
+        for group, calls in self._member_calls.items():
+            counts = {name: calls.get(name, 0) for name in group}
+            if len(set(counts.values())) > 1:
+                raise RuntimeError(
+                    f"Linears {list(group)} share one Hessian but were called "
+                    f"{counts} times in one block forward. For plain GPTQ set "
+                    "AUTOQUANT_GPTQ_SHARE_HESSIAN=0."
+                )
+
+    def run(self, layer, activations, input_indices, ctx, layer_idx, dev) -> None:
+        for indices in _iter_index_batches(input_indices, ctx.batch_size):
+            self._calls = dict.fromkeys(self._calls, 0)
+            self._member_calls.clear()
+            self._rounds.clear()
+            self._stopped = False
+            extra_args, kwargs = ctx.resized(layer_idx, len(indices))
+            batch = _bank_batch(activations, _bank_rows(indices), dev)
+            self.forwards += 1
+            try:
+                _run_block(layer, batch, extra_args, kwargs, dev)
+            except _StopStatistics:
+                self.early_stopped += 1
+            else:
+                if not self._stopped:
+                    self._check_complete_forward()
+            del batch
+            if not self._probed:
+                self._probed = True
+                self._early_stop = self._early_stop_wanted and all(
+                    count == 1 for count in self._calls.values()
+                )
+        self._rounds.clear()
+
+
+def _collect_statistics(session: _Session, block: _Block, group_states, *, early_stop: bool) -> None:
+    """Run the statistics forwards of one solve step over this rank's shard."""
+    with _removing_hooks([]) as handles:
+        stats = _StatisticsPass(block.linears, group_states, early_stop=early_stop, handles=handles)
+        stats.run(block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev)
+    block.timer.forwards += stats.forwards
+    block.timer.early_stopped += stats.early_stopped
 
 
 def _share_first_statistics(names, wrappers) -> None:
@@ -1299,6 +1535,7 @@ def _share_first_statistics(names, wrappers) -> None:
     first = names[0]
     for name in names[1:]:
         wrappers[name].H = wrappers[first].H
+        wrappers[name].nsamples = wrappers[first].nsamples
         if hasattr(wrappers[name], "dXXT"):
             wrappers[name].dXXT = getattr(wrappers[first], "dXXT", None)
 
@@ -1331,8 +1568,9 @@ def _merge_stage_hessians(dpc, group_states, dev) -> None:
                 merge_entries.append((wrappers[name].H, None, float(wrappers[name].nsamples)))
     # Flush cached blocks first: after layer N-1 the allocator is often
     # fragmented, and a full expert stack (256×2048²×4B) needs a large
-    # contiguous slab even though chunked merge caps the temp peak.
-    if len(merge_entries) > 1:
+    # contiguous slab even though chunked merge caps the temp peak. Without
+    # DP the merge is a no-op, so the flush would only cost re-allocations.
+    if dpc.enabled and len(merge_entries) > 1:
         cleanup_memory(collect=False, empty_cache=True)
     dpc.merge_hessians_batched_(merge_entries, device=dev)
     for names, wrappers, shared, _ in group_states:
@@ -1383,36 +1621,45 @@ def _sync_phase2(session: _Session, policy: _GPTQPolicy, block: _Block, names, o
 
 def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, names) -> None:
     """Collect, merge, solve and synchronize one sequential group."""
-    dpc, config = session.dpc, session.config
+    dpc, config, timer = session.dpc, session.config, block.timer
+    routed_expert = _is_routed_expert_group(names)
     wrappers, shared, collect_dxxt = _make_group_wrappers(
-        session, policy, block, names, routed_expert=_is_routed_expert_group(names)
+        session, policy, block, names, routed_expert=routed_expert
     )
-    with _removing_hooks(_attach_statistics_hooks(block.linears, names, wrappers, shared)):
-        _forward_calibration_batches(
-            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev
+    with timer.stage("stats"):
+        _collect_statistics(
+            session,
+            block,
+            [(names, wrappers, shared, collect_dxxt)],
+            early_stop=policy.early_stop and not routed_expert,
         )
-    _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, block.dev)
+    with timer.stage("merge"):
+        _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, block.dev)
 
     owner = _solve_group_owner(names, dpc)
     owners = {name: owner for name in names}
     qkeys = {name: _quantizer_key(block.index, name) for name in names}
     owned = (not session.ep_solve) or owner == dpc.rank
-    for name in names:
-        if owned:
-            _fasterquant(wrappers[name], config, defer_requant=policy.use_requant, linear_name=name)
-        else:
-            _drop_solve_buffers({name: wrappers[name]})
-        session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
+    with timer.stage("solve"):
+        for name in names:
+            if owned:
+                _fasterquant(wrappers[name], config, defer_requant=policy.use_requant, linear_name=name)
+            else:
+                _drop_solve_buffers({name: wrappers[name]})
+            session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
     block.qkeys.extend(qkeys.values())
 
     # With ReQuant, skip Phase-1 weight traffic (Phase-2 overwrites); still
     # sync the quantizer. Without ReQuant, sync both once.
-    _sync_phase1(session, policy, block, names, owners, qkeys)
+    with timer.stage("sync"):
+        _sync_phase1(session, policy, block, names, owners, qkeys)
     if policy.use_requant and owned:
         jobs = _collect_pending_requant_jobs([(names, wrappers)])
         if jobs:
-            _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
-    _sync_phase2(session, policy, block, names, owners)
+            with timer.stage("requant"):
+                _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
+    with timer.stage("sync"):
+        _sync_phase2(session, policy, block, names, owners)
     _free_group_wrappers(wrappers, empty_cache=False)
 
 
@@ -1420,21 +1667,20 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
     """One forward collects H for every routed expert group of a dependency stage.
 
     Owned groups then run Phase-1 (intra-rank parallel) and the deferred
-    Phase-2 before the next stage's forward.
+    Phase-2 before the next stage's forward. Routing decides which experts a
+    forward calls, so these forwards always run the whole block.
     """
-    dpc, config = session.dpc, session.config
+    dpc, config, timer = session.dpc, session.config, block.timer
     group_states = []
-    with _removing_hooks([]) as handles:
-        for names in groups:
-            wrappers, shared, collect_dxxt = _make_group_wrappers(
-                session, policy, block, names, routed_expert=True
-            )
-            handles.extend(_attach_statistics_hooks(block.linears, names, wrappers, shared))
-            group_states.append((names, wrappers, shared, collect_dxxt))
-        _forward_calibration_batches(
-            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev
+    for names in groups:
+        wrappers, shared, collect_dxxt = _make_group_wrappers(
+            session, policy, block, names, routed_expert=True
         )
-    _merge_stage_hessians(dpc, group_states, block.dev)
+        group_states.append((names, wrappers, shared, collect_dxxt))
+    with timer.stage("stats"):
+        _collect_statistics(session, block, group_states, early_stop=False)
+    with timer.stage("merge"):
+        _merge_stage_hessians(dpc, group_states, block.dev)
 
     owned_groups = []
     sync_names = []
@@ -1451,20 +1697,22 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         else:
             _drop_solve_buffers(wrappers)
 
-    _run_owned_fasterquant_parallel(
-        owned_groups,
-        config=config,
-        workers=policy.workers,
-        device=block.dev,
-        defer_requant=policy.use_requant,
-    )
-    for names, wrappers, _, _ in group_states:
-        for name in names:
-            owned = (not session.ep_solve) or owners[name] == dpc.rank
-            session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
+    with timer.stage("solve"):
+        _run_owned_fasterquant_parallel(
+            owned_groups,
+            config=config,
+            workers=policy.workers,
+            device=block.dev,
+            defer_requant=policy.use_requant,
+        )
+        for names, wrappers, _, _ in group_states:
+            for name in names:
+                owned = (not session.ep_solve) or owners[name] == dpc.rank
+                session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
     block.qkeys.extend(qkeys[name] for name in sync_names)
 
-    _sync_phase1(session, policy, block, sync_names, owners, qkeys)
+    with timer.stage("sync"):
+        _sync_phase1(session, policy, block, sync_names, owners, qkeys)
     if policy.use_requant:
         jobs = _collect_pending_requant_jobs(owned_groups)
         if jobs:
@@ -1474,35 +1722,40 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
                 dpc.rank,
                 policy.workers,
             )
-            _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
-        _sync_phase2(session, policy, block, sync_names, owners)
+            with timer.stage("requant"):
+                _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
+        with timer.stage("sync"):
+            _sync_phase2(session, policy, block, sync_names, owners)
     for _, wrappers, _, _ in group_states:
         _free_group_wrappers(wrappers, empty_cache=False)
 
 
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
+    timer = block.timer
     if policy.collect_dxxt:
         # Cache names come from the filtered groups the wrappers consume.
-        block.fp_cache = _capture_fp_block_inputs(
-            block.layer,
-            block.linears,
-            block.groups,
-            session.fp_inps,
-            session.local_rows,
-            session.ctx,
-            block.index,
-            block.dev,
-            session.plan.inps_device,
-        )
+        with timer.stage("fp"):
+            block.fp_cache = _capture_fp_block_inputs(
+                block.layer,
+                block.linears,
+                block.groups,
+                session.fp_inps,
+                session.local_rows,
+                session.ctx,
+                block.index,
+                block.dev,
+                session.plan.inps_device,
+            )
     for kind, groups in _partition_sequential_groups(block.groups):
         if kind == "serial":
             _solve_serial_group(session, policy, block, groups[0])
         else:
             _solve_expert_stage(session, policy, block, groups)
-    _forward_calibration_batches(
-        block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
-    )
+    with timer.stage("update"):
+        _forward_calibration_batches(
+            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
+        )
 
 
 @torch.no_grad()
@@ -1608,7 +1861,15 @@ def _run_gptq_family(
         use_phase1_dxxt=use_phase1_dxxt,
         collect_dxxt=use_phase1_dxxt or use_requant,
         workers=solve_intra_parallel,
+        share_plain_hessian=_env_flag("AUTOQUANT_GPTQ_SHARE_HESSIAN", True),
+        early_stop=_env_flag("AUTOQUANT_STATS_EARLY_STOP", True),
     )
+    if session.dpc.is_main:
+        logger.info(
+            "GPTQ calibration: share_plain_hessian=%s stats_early_stop=%s",
+            policy.share_plain_hessian,
+            policy.early_stop,
+        )
     _capture_calibration(session, batches, seqlen, keep_fp=policy.collect_dxxt)
     _resume_session(session, batches, seqlen, needs_activations=True)
 
@@ -1618,23 +1879,33 @@ def _run_gptq_family(
         "Quantizing · %s%s" % (config.algorithm, "+ReQuant" if use_requant else ""),
         total=n_layers - session.start_layer,
     )
+    totals = _StageTimer()
     for i in range(session.start_layer, n_layers):
-        started = time.time()
+        started = time.perf_counter()
         block = _open_block(session, i)
         _quantize_gptq_block(session, policy, block)
-        _persist_block(session, block)
-        # Chunked Hessian merge no longer needs a 4 GiB slab; avoid empty_cache
-        # every layer (stalls early EP ranks). Flush every 4 layers / last.
-        if (not session.ep_solve) or ((i - session.start_layer + 1) % 4 == 0) or (i + 1 == n_layers):
-            cleanup_memory(collect=False, empty_cache=True)
+        with block.timer.stage("persist"):
+            _persist_block(session, block)
+            # Chunked Hessian merge no longer needs a 4 GiB slab; avoid empty_cache
+            # every layer (stalls early EP ranks). Flush every 4 layers / last.
+            if (not session.ep_solve) or ((i - session.start_layer + 1) % 4 == 0) or (i + 1 == n_layers):
+                cleanup_memory(collect=False, empty_cache=True)
         progress.advance(task)
+        totals.add(block.timer)
         if session.dpc.is_main:
             logger.info(
-                "%s%s: layer %d/%d done on %s (%d groups) in %.1fs",
+                "%s%s: layer %d/%d done on %s (%d groups) in %.1fs (%s)",
                 config.algorithm, "+requant" if use_requant else "",
-                i + 1, n_layers, block.dev, len(block.sequential), time.time() - started,
+                i + 1, n_layers, block.dev, len(block.sequential),
+                time.perf_counter() - started, block.timer.summary(),
             )
         del block
+    if session.dpc.is_main and n_layers > session.start_layer:
+        logger.info(
+            "%s%s: stage totals over %d layers (s): %s",
+            config.algorithm, "+requant" if use_requant else "",
+            n_layers - session.start_layer, totals.summary(),
+        )
     return session.quantizers.result()
 
 

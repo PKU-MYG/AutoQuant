@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 
 from auto_quant.utils import distributed
+from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import (
     accumulate_hessian_,
     cholesky_inverse_hessian,
@@ -821,7 +822,7 @@ def requant(
 #  GPTQ Phase-1 shape-batched (multi-expert, same geometry)
 
 def gptq_phase1_supports_shape_batch(
-    wrapper: "GPTQReQuant",
+    wrapper: Any,
     *,
     groupsize: int = -1,
     actorder: bool = False,
@@ -829,23 +830,70 @@ def gptq_phase1_supports_shape_batch(
 ) -> bool:
     """Whether ``wrapper`` can join a ``[B, out, in]`` Phase-1 batch.
 
-    Requires per-channel ``groupsize=-1``, no act-order, and no GPTAQ Phase-1
-    ``P`` correction (routed MoE experts already disable ``dXXT`` / Phase-1 P).
+    Accepts plain :class:`~auto_quant.kernels.gptq.GPTQ` and
+    :class:`GPTQReQuant` wrappers solving per-channel (``groupsize=-1``)
+    without act-order and with a fitted-per-row, sub-16-bit quantizer. A
+    ``GPTQReQuant`` must collect no ``dXXT``: the batch carries neither
+    GPTAQ's Phase-1 ``P`` correction nor the Phase-2 cross term (routed MoE
+    experts are H-only, see ``_make_group_wrappers``).
     """
-    if not isinstance(wrapper, GPTQReQuant):
+    if not isinstance(wrapper, (GPTQ, GPTQReQuant)):
         return False
     if groupsize != -1 or actorder or static_groups:
         return False
-    if getattr(wrapper, "use_phase1_dxxt", False):
+    if isinstance(wrapper, GPTQReQuant) and (wrapper.use_dxxt or wrapper.use_phase1_dxxt):
         return False
-    if wrapper.H is None:
+    quantizer = getattr(wrapper, "quantizer", None)
+    if quantizer is None or getattr(quantizer, "bits", 16) >= 16:
         return False
-    return True
+    if not getattr(quantizer, "perchannel", False) or getattr(quantizer, "weight_groupsize", -1) > 0:
+        return False
+    return wrapper.H is not None
+
+
+def _phase1_inverse_hessian(
+    H: torch.Tensor,
+    *,
+    percdamp: float,
+    dev: torch.device,
+    keep_undamped: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """``(Hinv, dead, H_undamped)`` of one Phase-1 Hessian, exactly as a serial solve.
+
+    Repeats the steps of :meth:`GPTQ.fasterquant` / :meth:`GPTQReQuant.fasterquant`
+    on ``H``'s storage device: clone, identity for an all-zero ``H``, unit
+    diagonal for dead columns, then damping that *accumulates* across
+    Cholesky retries (each retry damps the already-damped ``H``). ``H`` itself
+    is never modified, so members of a sequential group may share it.
+    """
+    cols = H.shape[0]
+    H = H.clone()
+    if (H == 0).all():
+        H = torch.eye(cols, device=H.device, dtype=H.dtype)
+    dead = torch.diag(H) == 0
+    # Same entries as ``H[dead, dead] = 1`` without building index tensors.
+    H.diagonal().masked_fill_(dead, 1)
+    H_undamped = H.clone() if keep_undamped else None
+    damp_percent = percdamp
+    Hinv = None
+    while 1 > damp_percent > 0:
+        try:
+            damp = damp_percent * torch.mean(torch.diag(H))
+            diag = torch.arange(cols, device=H.device)
+            H[diag, diag] += damp
+            Hinv = cholesky_inverse_hessian(H, dev=dev)
+            break
+        except torch._C._LinAlgError:
+            logging.warning("damp_percent=%.5f too low; +0.0015", damp_percent)
+            damp_percent += 0.0015
+    if Hinv is None or not (0 < damp_percent < 1):
+        raise ValueError(f"damp_percent must be in (0,1); got {damp_percent}")
+    return Hinv, dead, H_undamped
 
 
 @torch.no_grad()
 def gptq_phase1_shape_batched(
-    items: Sequence[Tuple[str, "GPTQReQuant"]],
+    items: Sequence[Tuple[str, Any]],
     *,
     blocksize: int = 128,
     percdamp: float = 0.01,
@@ -865,10 +913,17 @@ def gptq_phase1_shape_batched(
 
     Stacks ``W`` / ``Hinv`` as ``[B, out, in]`` / ``[B, in, in]`` and runs the
     column-wise GPTQ update with broadcast outer products — same structure as
-    :func:`requant_from_config_batched`. Each batch item matches serial
-    :meth:`GPTQReQuant.fasterquant` for ``groupsize=-1``, ``actorder=False``,
-    and ``use_phase1_dxxt=False`` (Cholesky/damp still per-item for bit-exact
-    retry behaviour).
+    :func:`requant_from_config_batched`. Items are plain
+    :class:`~auto_quant.kernels.gptq.GPTQ` wrappers (``requant_sweeps`` must
+    be 0: plain GPTQ never runs ReQuant) or :class:`GPTQReQuant` wrappers,
+    per-channel, no act-order, no ``dXXT``.
+
+    Every item's inverse Hessian is built exactly as a serial solve builds it
+    (:func:`_phase1_inverse_hessian`). Items sharing one ``H`` object (the
+    members of a sequential group, e.g. an expert's gate/up projections) share
+    one factorization. Against the serial column loop the outer products are
+    identical; the block tail uses ``bmm`` instead of ``mm``, which is
+    bit-identical on CPU (tested) but not guaranteed to be on CUDA.
     """
     if not items:
         return
@@ -882,71 +937,71 @@ def gptq_phase1_shape_batched(
             wr, groupsize=groupsize, actorder=actorder, static_groups=static_groups
         ):
             raise ValueError(f"linear {name!r} cannot join GPTQ Phase-1 shape batch")
+    need_requant = int(requant_sweeps) > 0
+    if need_requant and not all(isinstance(wr, GPTQReQuant) for _n, wr in items):
+        raise ValueError("plain GPTQ wrappers cannot run ReQuant (requant_sweeps > 0)")
+    defer_requant = bool(defer_requant and need_requant)
 
     B = len(items)
     wr0 = items[0][1]
     rows, cols = wr0.rows, wr0.columns
     dev = torch.device(device) if device is not None else wr0.dev
-    need_requant = int(requant_sweeps) > 0
-    defer_requant = bool(defer_requant and need_requant)
+    q0 = wr0.quantizer
+    for name, wr in items:
+        if (wr.rows, wr.columns) != (rows, cols):
+            raise ValueError(
+                f"shape mismatch in Phase-1 batch: {name} has {(wr.rows, wr.columns)}, "
+                f"expected {(rows, cols)}"
+            )
+        if (wr.quantizer.bits, bool(wr.quantizer.sym)) != (q0.bits, bool(q0.sym)):
+            raise ValueError(f"quantizer of {name!r} differs from the batch (bits / sym)")
+
+    # One inverse Hessian per distinct statistics tensor. The wrappers drop
+    # their references first so each source ``H`` is released once prepared.
+    unique_H, h_index = _unique_by_identity([wr.H for _n, wr in items])
+    for _name, wr in items:
+        wr.H = None
+        if getattr(wr, "dXXT", None) is not None:
+            wr.dXXT = None
+    Hinv_unique: List[torch.Tensor] = []
+    dead_unique: List[torch.Tensor] = []
+    H_orig_unique: List[Optional[torch.Tensor]] = []
+    for u in range(len(unique_H)):
+        Hinv_u, dead_u, H_undamped_u = _phase1_inverse_hessian(
+            unique_H[u], percdamp=float(percdamp), dev=dev, keep_undamped=need_requant
+        )
+        unique_H[u] = None
+        Hinv_unique.append(Hinv_u)
+        dead_unique.append(dead_u.to(dev))
+        # Phase-2 Hessians are parked on CPU (one copy per distinct H).
+        H_orig_unique.append(
+            H_undamped_u.detach().to("cpu").contiguous() if H_undamped_u is not None else None
+        )
+        del H_undamped_u
+    del unique_H
 
     W_list: List[torch.Tensor] = []
-    H_list: List[torch.Tensor] = []
-    for name, wr in items:
+    for b, (_name, wr) in enumerate(items):
         W = wr.layer.weight.data.to(device=dev, dtype=torch.float32).clone()
         if not wr.quantizer.ready():
             wr.quantizer.find_params(W)
-        H = wr.H
-        if H.device != dev or H.dtype != torch.float32:
-            H = H.to(device=dev, dtype=torch.float32)
-        else:
-            H = H.clone()
-        wr.H = None
-        if wr.dXXT is not None:
-            wr.dXXT = None
-        if (H == 0).all():
-            H = torch.eye(cols, device=dev, dtype=torch.float32)
-        dead = torch.diag(H) == 0
-        H[dead, dead] = 1
-        W[:, dead] = 0
-        if W.shape != (rows, cols):
-            raise ValueError(
-                f"shape mismatch in Phase-1 batch: {name} has {tuple(W.shape)}, "
-                f"expected {(rows, cols)}"
-            )
+        # Same entries as ``W[:, dead] = 0``.
+        W.masked_fill_(dead_unique[h_index[b]].unsqueeze(0), 0)
         W_list.append(W)
-        H_list.append(H)
-
     W = torch.stack(W_list, dim=0)  # [B, n, d]
-    H_stack = torch.stack(H_list, dim=0)  # [B, d, d]
-    del W_list, H_list
+    del W_list, dead_unique
 
-    H_undamped = H_stack.clone() if need_requant else None
+    # [B, d, d] on the factorization's device; shared factors are expanded
+    # into the same contiguous layout a per-item stack would have.
+    if len(Hinv_unique) == B:
+        Hinv = torch.stack(Hinv_unique, dim=0)
+    else:
+        stacked = torch.stack(Hinv_unique, dim=0)
+        Hinv = stacked.index_select(0, torch.tensor(h_index, device=stacked.device))
+        del stacked
+    del Hinv_unique
+
     W_orig = W.clone() if need_requant else None
-
-    # Per-item damp + Cholesky so retry behaviour matches serial fasterquant.
-    Hinv_list: List[torch.Tensor] = []
-    for b in range(B):
-        Hb = H_stack[b].clone()
-        damp_percent = float(percdamp)
-        Hinv_b = None
-        while 1 > damp_percent > 0:
-            try:
-                damp = damp_percent * torch.mean(torch.diag(Hb))
-                diag = torch.arange(cols, device=Hb.device)
-                Hb[diag, diag] += damp
-                Hinv_b = cholesky_inverse_hessian(Hb, dev=dev)
-                break
-            except torch._C._LinAlgError:
-                logging.warning("damp_percent=%.5f too low; +0.0015", damp_percent)
-                damp_percent += 0.0015
-                Hb = H_stack[b].clone()
-        if Hinv_b is None or not (0 < damp_percent < 1):
-            raise ValueError(f"damp_percent must be in (0,1); got {damp_percent}")
-        Hinv_list.append(Hinv_b)
-    del H_stack
-    Hinv = torch.stack(Hinv_list, dim=0)  # [B, d, d]
-    del Hinv_list
 
     Q = torch.zeros_like(W)
     # Stack per-channel scales once so the column loop stays on-GPU (no Python
@@ -965,8 +1020,8 @@ def gptq_phase1_shape_batched(
         ],
         dim=0,
     )
-    maxq = items[0][1].quantizer.maxq.to(device=dev, dtype=torch.float32)
-    sym0 = bool(items[0][1].quantizer.sym)
+    maxq = q0.maxq.to(device=dev, dtype=torch.float32)
+    sym0 = bool(q0.sym)
     if need_requant:
         W_int = torch.zeros_like(W)
         Scale = torch.zeros_like(W)
@@ -1022,6 +1077,13 @@ def gptq_phase1_shape_batched(
             W_int[:, :, i1:i2] = W_int1
             Scale[:, :, i1:i2] = Scale1
             Zero[:, :, i1:i2] = Zero1
+    del Hinv
+
+    if not need_requant or defer_requant:
+        # One host sync for the whole batch instead of one per item.
+        if torch.isnan(Q).any():
+            bad = [name for b, (name, _wr) in enumerate(items) if torch.isnan(Q[b]).any()]
+            raise ValueError(f"NaN in weights after batched GPTQ Phase-1 ({bad})")
 
     if need_requant:
         rq_cfg = ReQuantConfig(
@@ -1033,9 +1095,9 @@ def gptq_phase1_shape_batched(
             early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
         )
         for b, (name, wr) in enumerate(items):
-            assert H_undamped is not None and W_orig is not None
+            assert W_orig is not None
             assert W_int is not None and Scale is not None and Zero is not None
-            H_orig = H_undamped[b].detach().to("cpu").contiguous()
+            H_orig = H_orig_unique[h_index[b]]
             if defer_requant:
                 wr._pending_requant = _RequantJob(
                     name=name or "linear",
@@ -1073,32 +1135,39 @@ def gptq_phase1_shape_batched(
                     n_improved,
                 )
                 wr.layer.weight.data = Q_b.to(wr.layer.weight.data.dtype)
+                if torch.isnan(wr.layer.weight.data).any():
+                    raise ValueError(f"NaN in weights after batched GPTQ Phase-1 ({name})")
     else:
         for b, (_name, wr) in enumerate(items):
             wr.layer.weight.data = Q[b].to(wr.layer.weight.data.dtype)
 
-    for _name, wr in items:
-        if torch.any(torch.isnan(wr.layer.weight.data)):
-            raise ValueError(f"NaN in weights after batched GPTQ Phase-1 ({_name})")
+
+def _shape_batch_groupsize(config) -> int:
+    gs = getattr(config, "group_size", -1)
+    return -1 if gs is None or gs <= 0 else int(gs)
 
 
 def _execute_gptq_phase1_shape_batched(
-    items: Sequence[Tuple[str, "GPTQReQuant"]],
+    items: Sequence[Tuple[str, Any]],
     *,
     config,
     defer_requant: bool,
     workers: Any,
     device: torch.device,
 ) -> bool:
-    """Group owned GPTQReQuant linears by shape and run Phase-1 batched.
+    """Group owned GPTQ / GPTQReQuant linears by shape and run Phase-1 batched.
 
     Returns ``False`` when the set cannot be shape-batched (caller should fall
     back to ThreadPool / serial). ``workers`` is the raw ``solve_intra_parallel``
     preference; ``0``/``auto`` = all same-shaped jobs on this rank.
+
+    The wrapper type decides Phase-2: ``GPTQReQuant`` items take
+    ``config.requant`` sweeps; plain ``GPTQ`` items never run ReQuant, whatever
+    ``config.requant`` holds. Mixed sets are not batched.
     """
     if not items:
         return True
-    groupsize = int(getattr(config, "group_size", -1))
+    groupsize = _shape_batch_groupsize(config)
     actorder = bool(getattr(config, "act_order", False))
     static_groups = bool(getattr(config, "static_groups", False))
     for name, wr in items:
@@ -1109,6 +1178,12 @@ def _execute_gptq_phase1_shape_batched(
             static_groups=static_groups,
         ):
             return False
+    if all(isinstance(wr, GPTQReQuant) for _n, wr in items):
+        rq = getattr(config, "requant", None)
+    elif all(isinstance(wr, GPTQ) for _n, wr in items):
+        rq = None
+    else:
+        return False
 
     probe = distributed.resolve_solve_intra_parallel(
         workers, len(items), cap=None
@@ -1120,7 +1195,6 @@ def _execute_gptq_phase1_shape_batched(
     for name, wr in items:
         groups[(wr.rows, wr.columns)].append((name, wr))
 
-    rq = getattr(config, "requant", None)
     common = dict(
         blocksize=getattr(config, "block_size", 128),
         percdamp=getattr(config, "damp_percent", 0.01),
@@ -1144,8 +1218,9 @@ def _execute_gptq_phase1_shape_batched(
             workers, len(group_items), cap=None
         )
         logger.info(
-            "gptq Phase-1 shape-batched: %d linears shape=(%d, %d) on %s "
+            "gptq Phase-1 shape-batched%s: %d linears shape=(%d, %d) on %s "
             "(batch_size=%d)",
+            "" if rq is not None else " (plain)",
             len(group_items),
             rows,
             cols,

@@ -319,6 +319,9 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `AUTOQUANT_ACT_STAGE_BYTES` | `64 MiB` | Host staging buffer for writing / restoring activation banks (at least one calibration window) |
 | `AUTOQUANT_CKPT_FSYNC` | `1` | Flush committed layer / activation files and the manifest to stable storage (`0`: faster, a power loss may lose the newest boundary) |
 | `AUTOQUANT_REQUANT_CHUNK_BYTES` | unset | Cap on one shape-batched ReQuant chunk's estimated peak device bytes: stacked inputs, distinct Hessians and solve workspaces (does not change results) |
+| `AUTOQUANT_GPTQ_SHARE_HESSIAN` | `1` | Plain GPTQ: one Hessian per sequential group (q/k/v, gate/up; members must read one input, checked at run time). `0`: one Hessian per linear (same result, more work) |
+| `AUTOQUANT_STATS_EARLY_STOP` | `1` | GPTQ family: statistics-only block forwards stop once their hooked linears have fired (not for routed-expert stages; same result). `0`: always run the whole block |
+| `AUTOQUANT_STAGE_TIMING_SYNC` | `0` | `1`: synchronize the GPU at every calibration stage boundary so the per-layer stage times are exact (slower) |
 | `AUTOQUANT_DATASET_REVISIONS` | unset | Hub revision per corpus, e.g. `wikitext2=<commit>,ultrachat_2k=<tag>` (calibration and eval loads) |
 | `AUTOQUANT_RANK_LOG_DIR` | `/tmp` | Per-rank log files under torchrun |
 | `AUTOQUANT_DATA_ROOT` | `~/dataset` | Offline dataset mirrors root (default: `/home/mayongge/dataset` when present) |
@@ -345,7 +348,7 @@ device_map: "0,1,2,3,4,5,6,7"
 acts_device: auto          # auto|cpu|cuda — where inps/fp_inps (+ FP cache) live
 hessian_device: auto       # auto|cpu|cuda — where H/dXXT + Cholesky/P live
 expert_parallel_solve: auto  # false|true|auto — shard quantization solve by expert under torchrun
-solve_intra_parallel: 0     # 1=serial, N>1=width; 0=auto — ReQuant: all same-shape jobs on rank; GPTQ/GPTAQ: min(8, n_jobs)
+solve_intra_parallel: 0     # 1=serial, N>1=width; 0=auto — ReQuant / per-channel GPTQ experts: all same-shape linears on rank (shape-batched); grouped / act-order GPTQ: min(16, n_groups) threads
 eval_ppl: true
 
 quant:

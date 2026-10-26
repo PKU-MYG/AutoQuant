@@ -23,9 +23,7 @@ class GPTQ:
     def __init__(self, layer):
         self.layer = layer
         self.dev = self.layer.weight.device
-        W = layer.weight.data.clone()
-        self.rows = W.shape[0]
-        self.columns = W.shape[1]
+        self.rows, self.columns = layer.weight.shape
         hdev = hessian_storage_device(self.columns, self.dev)
         self.H = torch.zeros((self.columns, self.columns), device=hdev)
         self.nsamples = 0
@@ -45,17 +43,20 @@ class GPTQ:
     ):
         W = self.layer.weight.data.clone()
         W = W.float()
-        Scale = self.layer.weight.data.clone()
-        Scale = Scale.float()
-        W_int = self.layer.weight.data.clone()
-        W_int = W_int.float()
+        # Per-column scales / codes are only consumed by grouped solves and
+        # ``export_to_et``; per-channel solves skip their bookkeeping.
+        track_scale = groupsize != -1 or export_to_et
+        Scale = torch.zeros_like(W) if track_scale else None
+        W_int = torch.zeros_like(W) if export_to_et else None
         # Grouped solves refit the quantizer per group; keep every group's zero.
-        Zero = torch.zeros_like(Scale) if groupsize != -1 else None
+        Zero = torch.zeros_like(W) if groupsize != -1 else None
 
         if not self.quantizer.ready():
             self.quantizer.find_params(W)
 
-        H = self.H
+        # ``H`` can be shared by the members of a sequential group (identical
+        # inputs); damping and the dead-column fix below must stay local.
+        H = self.H.clone()
         del self.H
         if (H == 0).all():  # Fall back to RTN if no calibration data is provided
             H = torch.eye(self.columns, device=H.device, dtype=H.dtype)
@@ -76,7 +77,6 @@ class GPTQ:
             H = H[perm][:, perm]
             invperm = torch.argsort(perm)
 
-        Losses = torch.zeros_like(W)
         Q = torch.zeros_like(W)
 
         damp_percent = percdamp
@@ -107,11 +107,10 @@ class GPTQ:
 
             W1 = W[:, i1:i2].clone()
             Q1 = torch.zeros_like(W1)
-            W_int1 = torch.zeros_like(W1)
-            Scale1 = torch.zeros_like(W1).to(Scale.dtype)
-            Zero1 = torch.zeros_like(Scale1) if Zero is not None else None
+            W_int1 = torch.zeros_like(W1) if W_int is not None else None
+            Scale1 = torch.zeros_like(W1) if Scale is not None else None
+            Zero1 = torch.zeros_like(W1) if Zero is not None else None
             Err1 = torch.zeros_like(W1)
-            Losses1 = torch.zeros_like(W1)
             Hinv1 = hessian_block_on_dev(Hinv[i1:i2, i1:i2], self.dev)
 
             for i in range(count):
@@ -133,23 +132,24 @@ class GPTQ:
                 q, int_weight, scale = self.quantizer.fake_quantize(w.unsqueeze(1))
                 Q1[:, i] = q.flatten()
                 q = q.flatten()
-                W_int1[:, i] = int_weight.flatten()
-                Scale1[:, i] = scale.flatten()
+                if W_int1 is not None:
+                    W_int1[:, i] = int_weight.flatten()
+                if Scale1 is not None:
+                    Scale1[:, i] = scale.flatten()
                 if Zero1 is not None:
                     Zero1[:, i] = self.quantizer.zero.to(scale).expand_as(scale).flatten()
-
-                Losses1[:, i] = (w - q) ** 2 / d**2
 
                 err1 = (w - q) / d
                 W1[:, i:] -= err1.unsqueeze(1).matmul(Hinv1[i, i:].unsqueeze(0))
                 Err1[:, i] = err1
 
             Q[:, i1:i2] = Q1
-            W_int[:, i1:i2] = W_int1
-            Scale[:, i1:i2] = Scale1
+            if W_int is not None:
+                W_int[:, i1:i2] = W_int1
+            if Scale is not None:
+                Scale[:, i1:i2] = Scale1
             if Zero is not None:
                 Zero[:, i1:i2] = Zero1
-            Losses[:, i1:i2] = Losses1 / 2
 
             W[:, i2:] -= Err1.matmul(hessian_block_on_dev(Hinv[i1:i2, i2:], self.dev))
 
@@ -195,4 +195,3 @@ class GPTQ:
     def free(self):
         # Drop refs only; gc / empty_cache belong at layer or stage boundaries.
         self.H = None
-        self.Losses = None
