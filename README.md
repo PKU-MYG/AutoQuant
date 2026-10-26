@@ -329,6 +329,7 @@ calibration:
 - `lm_head`
 - MoE routers: `mlp.gate`, `mlp.shared_expert_gate`
 - Norms, embeddings, SSM `conv1d`, vision / MTP modules
+  (`Qwen3_5ForConditionalGeneration` keeps `mtp.*` and `mtp_logits`; MoE MTP tensors are copied through on export)
 - Anything matching `quant.ignore_layers`
 
 **MoE / ReQuant specifics**

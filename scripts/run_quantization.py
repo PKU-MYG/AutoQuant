@@ -279,6 +279,14 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument("--awq-n-grid", type=int, default=20, help="AWQ scaling-ratio grid-search points.")
     parser.add_argument("--requant", action="store_true", help="Enable ReQuant phase-2 refinement.")
+    parser.add_argument(
+        "--a-bits",
+        type=int,
+        default=16,
+        help="Activation bits. ReQuant always collects dXXT; <16 enables real ActQuant.",
+    )
+    parser.add_argument("--a-asym", action="store_true", default=True)
+    parser.add_argument("--a-clip-ratio", type=float, default=0.9)
     parser.add_argument("--alpha", type=float, default=0.25, help="GPTAQ phase-1 correction strength.")
     parser.add_argument("--requant-sweeps", type=int, default=4)
     parser.add_argument("--requant-candidates", type=int, default=2)
@@ -392,6 +400,9 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "act_order": e.quant.act_order,
         "clip_scale_search": e.quant.clip_scale_search,
         "clip_scale_search_chunk": getattr(e.quant, "clip_scale_search_chunk", 16),
+        "a_bits": getattr(e.quant, "a_bits", 16),
+        "a_asym": getattr(e.quant, "a_asym", True),
+        "a_clip_ratio": getattr(e.quant, "a_clip_ratio", 0.9),
         "requant": e.quant.use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
@@ -442,6 +453,9 @@ def _experiment_from_args(args: argparse.Namespace):
         "sym": not args.w_asym,
         "act_order": args.act_order,
         "clip_scale_search": args.clip_scale_search,
+        "a_bits": getattr(args, "a_bits", 16),
+        "a_asym": getattr(args, "a_asym", True),
+        "a_clip_ratio": getattr(args, "a_clip_ratio", 0.9),
         "use_requant": args.requant,
         "requant": {
             "num_sweeps": args.requant_sweeps,
@@ -529,6 +543,9 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         group_size=args.group_size,
         act_order=args.act_order,
         clip_scale_search=args.clip_scale_search,
+        a_bits=getattr(args, "a_bits", 16),
+        a_asym=getattr(args, "a_asym", True),
+        a_clip_ratio=getattr(args, "a_clip_ratio", 0.9),
         use_requant=args.requant,
         requant=requant,
         rotation=rotation,
@@ -743,6 +760,23 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
         assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
         tokenizer.save_pretrained(out_dir)
+        import json as _json
+
+        (out_dir / "quant_config.json").write_text(
+            _json.dumps(
+                {
+                    "bits": args.bits,
+                    "algorithm": args.algorithm,
+                    "a_bits": int(getattr(args, "a_bits", 16)),
+                    "a_asym": bool(getattr(args, "a_asym", True)),
+                    "a_clip_ratio": float(getattr(args, "a_clip_ratio", 0.9)),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
     else:
         quant.export(str(out_dir))
         tokenizer.save_pretrained(out_dir)
@@ -817,6 +851,14 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
             n = wrap_online_hadamard_for_inference(model)
             print(f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval")
+        if int(getattr(args, "a_bits", 16)) < 16:
+            from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+
+            n_aq = wrap_actquant_for_inference(model, args)
+            print(
+                f"[Info] restored ActQuant on {n_aq} linears for PPL eval "
+                f"(a_bits={args.a_bits})"
+            )
 
         eval_seqlen = int(getattr(args, "eval_seq_len", 2048) or 2048)
         ppl = eval_wikitext2_ppl(

@@ -78,6 +78,9 @@ def main() -> None:
     )
 
     print(f"[Info] loading {args.pretrained_model} on {device}")
+    from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
+
+    install_qwen35_mtp_support()
     moe_patched = patch_fused_moe_loading(args.pretrained_model)
     model = AutoModelForCausalLM.from_pretrained(
         args.pretrained_model,

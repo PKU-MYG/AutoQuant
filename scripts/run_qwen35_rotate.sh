@@ -6,6 +6,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Load this checkout before any other editable AutoQuant installation.
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+
 export AUTOQUANT_ACT_KEEP="${AUTOQUANT_ACT_KEEP:-50}"
 export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 # Avoid 4×nproc OpenMP oversubscription on AutoDL (nproc often = CPU count).

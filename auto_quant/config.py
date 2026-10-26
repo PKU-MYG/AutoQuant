@@ -276,6 +276,20 @@ class QuantConfig(BaseConfig):
     static_groups: bool = False
     """Precompute group quant params before the GPTQ loop."""
 
+    a_bits: int = 16
+    """Activation bit-width. ``>=16`` makes ActQuant identity (W4A16).
+    ReQuant still collects ``dXXT``: A16 is two-stream residual
+    (``fp_inps`` vs ``inps``); ``<16`` is same-residual act-quant."""
+
+    a_asym: bool = True
+    """Asymmetric per-token activation quantization."""
+
+    a_clip_ratio: float = 0.9
+    """Clip ratio for per-token activation ranges (ReQuant default 0.9)."""
+
+    a_groupsize: int = -1
+    """Activation group size; ``-1`` is per-token."""
+
     use_requant: bool = False
     """Enable the phase-2 ReQuant refinement."""
 

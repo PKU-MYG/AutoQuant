@@ -38,6 +38,10 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
         torch.save(model.state_dict(), output_path / "pytorch_model.bin")
 
+    from auto_quant.modeling.qwen35_mtp import preserve_source_mtp_weights
+
+    preserve_source_mtp_weights(model, output_path)
+
     (output_path / "quant_config.json").write_text(_format_quant_config(format, quant_config), encoding="utf-8")
     _maybe_save_spinquant_config(model, output_path)
 
@@ -51,6 +55,9 @@ def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
         "group_size": quant_config.group_size,
         "sym": quant_config.sym,
         "algorithm": quant_config.algorithm,
+        "a_bits": int(getattr(quant_config, "a_bits", 16)),
+        "a_asym": bool(getattr(quant_config, "a_asym", True)),
+        "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 

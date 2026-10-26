@@ -1,0 +1,51 @@
+# Qwen3-8B W4A16: QuaRot + GPTQ + ReQuant, aligned with ReQuant-repo A16.
+# ActQuant is identity; Phase-2 dXXT is two-stream residual (fp_inps vs inps).
+# Use a fresh output_dir — do not resume H-only layer_*.pt from earlier runs.
+# disk-layerwise is required with rotate + torchrun.
+#
+#   cd /home/mayongge/AutoQuant
+#   mkdir -p outputs/Qwen3-8B/w4a16-quarot-gptq-requant-dxxt
+#   python -m torch.distributed.run --nproc_per_node=4 scripts/run_quantization.py \
+#     --config configs/qwen3/qwen3-8b-gptq-requant-rotate.yaml
+run_name: qwen3-8b-w4a16-quarot-gptq-requant-dxxt
+pretrained_model: /share/models/Qwen3-8B
+dataset_root: /home/mayongge/dataset
+output_dir: outputs/Qwen3-8B/w4a16-quarot-gptq-requant-dxxt
+backend: standalone
+device_map: "0,1,2,3"
+
+acts_device: cpu
+hessian_device: auto
+disk_layerwise: true
+eval_ppl: true
+eval_seqlen: 2048
+eval_max_batches: 512
+
+quant:
+  algorithm: gptq
+  bits: 4
+  group_size: -1
+  sym: false
+  act_order: true
+  clip_scale_search: true
+  a_bits: 16
+  a_asym: true
+  a_clip_ratio: 0.9
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+    beta: 0.25
+    min_gain_eps: 0.2
+  rotation:
+    enabled: true
+    mode: quarot
+    online_compensation: true
+    # false = untie lm_head + full QuaRot (LN fusion + R1 + R2). Do NOT set true
+    # unless you intentionally want tie-gating (R1 skipped, R2 only).
+    tie_gating: false
+
+calibration:
+  dataset: neuralmagic
+  nsamples: 512
+  seqlen: 2048

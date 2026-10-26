@@ -27,6 +27,7 @@ from auto_quant.kernels.hessian import (
     hessian_storage_device,
     hessian_workspace_on_cpu,
 )
+from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.quant_primitives import asym_dequant, sym_dequant
 
 logger = logging.getLogger("auto_quant")
@@ -58,7 +59,9 @@ class FPInputsCache:
             mod = full.get(name, full.get(name + ".module", None))
             if mod is None:
                 continue
-            weight_mod = getattr(mod, "module", mod)
+            from auto_quant.algorithms.quantization.act import unwrap_weight_module
+
+            weight_mod = unwrap_weight_module(mod)
             if weight_mod is None:
                 continue
             self.handles.append(
@@ -593,7 +596,7 @@ def gptq_phase1_supports_shape_batch(
     Requires per-channel ``groupsize=-1``, no act-order, and no GPTAQ Phase-1
     ``P`` correction (routed MoE experts already disable ``dXXT`` / Phase-1 P).
     """
-    if not isinstance(wrapper, GPTQReQuant):
+    if not isinstance(wrapper, (GPTQ, GPTQReQuant)):
         return False
     if groupsize != -1 or actorder or static_groups:
         return False
@@ -648,7 +651,9 @@ def gptq_phase1_shape_batched(
     wr0 = items[0][1]
     rows, cols = wr0.rows, wr0.columns
     dev = torch.device(device) if device is not None else wr0.dev
-    need_requant = int(requant_sweeps) > 0
+    need_requant = int(requant_sweeps) > 0 and all(
+        isinstance(wr, GPTQReQuant) for _name, wr in items
+    )
     defer_requant = bool(defer_requant and need_requant)
 
     W_list: List[torch.Tensor] = []
@@ -663,7 +668,7 @@ def gptq_phase1_shape_batched(
         else:
             H = H.clone()
         wr.H = None
-        if wr.dXXT is not None:
+        if getattr(wr, "dXXT", None) is not None:
             wr.dXXT = None
         if (H == 0).all():
             H = torch.eye(cols, device=dev, dtype=torch.float32)
@@ -701,7 +706,8 @@ def gptq_phase1_shape_batched(
             except torch._C._LinAlgError:
                 logging.warning("damp_percent=%.5f too low; +0.0015", damp_percent)
                 damp_percent += 0.0015
-                Hb = H_stack[b].clone()
+                if isinstance(items[b][1], GPTQReQuant):
+                    Hb = H_stack[b].clone()
         if Hinv_b is None or not (0 < damp_percent < 1):
             raise ValueError(f"damp_percent must be in (0,1); got {damp_percent}")
         Hinv_list.append(Hinv_b)
@@ -851,7 +857,7 @@ def _execute_gptq_phase1_shape_batched(
     workers: Any,
     device: torch.device,
 ) -> bool:
-    """Group owned GPTQReQuant linears by shape and run Phase-1 batched.
+    """Group owned GPTQ / GPTQReQuant linears by shape for batched Phase-1.
 
     Returns ``False`` when the set cannot be shape-batched (caller should fall
     back to ThreadPool / serial). ``workers`` is the raw ``solve_intra_parallel``
@@ -924,12 +930,13 @@ def _execute_gptq_phase1_shape_batched(
 class GPTQReQuant:
     """Phase-1 quantiser + optional Phase-2 coordinate descent (``requant``).
 
-    ``use_dxxt`` controls whether ``dXXT=(FP_X-Q_X)*X_q^T`` is accumulated for
-    Phase-2 ReQuant. ``use_phase1_dxxt`` controls whether GPTAQ's Phase-1
-    ``P = alpha*(dXXT*Hinv^T).triu(1)*Hinv`` correction is applied.
+    ``use_dxxt`` / ``use_phase1_dxxt`` control GPTAQ Phase-1
+    ``P = alpha*(dXXT*Hinv^T).triu(1)*Hinv``. They do not feed Phase-2.
 
-    Phase-2 uses :func:`requant_from_config`; when ``dXXT=None`` the beta-scaled
-    cross term is skipped.
+    Phase-2 uses :func:`requant_from_config`. ``use_phase2_dxxt`` is set
+    whenever ReQuant is on and Phase-1 did not already consume ``dXXT``
+    (GPTQ+ReQuant). At ``a_bits < 16`` this is the same-residual act-quant
+    term; at A16 AQ is identity and ``dXXT`` is two-stream residual.
     """
 
     def __init__(
@@ -937,12 +944,14 @@ class GPTQReQuant:
         layer,
         use_dxxt: bool = True,
         use_phase1_dxxt: Optional[bool] = None,
+        use_phase2_dxxt: bool = False,
     ):
         self.layer = layer
         self.dev = layer.weight.device
         self.rows, self.columns = layer.weight.shape
         self.use_dxxt = use_dxxt
         self.use_phase1_dxxt = use_dxxt if use_phase1_dxxt is None else use_phase1_dxxt
+        self.use_phase2_dxxt = bool(use_phase2_dxxt)
         hdev = hessian_storage_device(self.columns, self.dev)
         self.H = torch.zeros((self.columns, self.columns), device=hdev)
         self.dXXT = (
@@ -1052,8 +1061,10 @@ class GPTQReQuant:
         if not (0 < damp_percent < 1):
             raise ValueError(f"damp_percent must be in (0,1); got {damp_percent}")
 
+        dXXT_saved = None
         if self.use_dxxt:
-            dXXT_saved = self.dXXT.clone() if need_requant else None
+            if need_requant and self.use_phase2_dxxt:
+                dXXT_saved = self.dXXT.clone()
             if self.use_phase1_dxxt:
                 dXXT = self.dXXT
                 if hessian_workspace_on_cpu(self.columns, self.dev) and dXXT.is_cuda:
@@ -1066,12 +1077,7 @@ class GPTQReQuant:
                 P = None
             del self.dXXT
         else:
-            dXXT_saved = None
             P = None
-
-        has_dXXT_correction = (
-            need_requant and dXXT_saved is not None and not (dXXT_saved == 0).all()
-        )
 
         if need_requant:
             W_int = torch.zeros_like(W)
@@ -1121,8 +1127,9 @@ class GPTQReQuant:
                             idx = perm[idx]
                         self.quantizer = groups[idx // groupsize]
 
-                q = self.quantizer.quantize(w.unsqueeze(1)).flatten()
-                Q1[:, i] = q
+                q, iw, sc = self.quantizer.fake_quantize(w.unsqueeze(1))
+                Q1[:, i] = q.flatten()
+                q = q.flatten()
 
                 err1 = (w - q) / d
                 update = err1.unsqueeze(1) @ Hinv1[i, i:].unsqueeze(0)
@@ -1132,7 +1139,6 @@ class GPTQReQuant:
                 Err1[:, i] = err1
 
                 if need_requant:
-                    _, iw, sc = self.quantizer.fake_quantize(w.unsqueeze(1))
                     W_int1[:, i] = iw.flatten()
                     Scale1[:, i] = sc.flatten()
                     zbuf = self.quantizer.zero.to(w.device)
@@ -1157,9 +1163,12 @@ class GPTQReQuant:
             # Park Phase-2 Hessians on CPU between Phase-1 sync and ReQuant.
             H_orig = H_undamped.detach().to("cpu").contiguous()
             del H_undamped
+            use_phase2_dxxt = bool(self.use_phase2_dxxt and dXXT_saved is not None)
+            dXXT_refine = (
+                dXXT_saved.detach().to("cpu").contiguous() if use_phase2_dxxt else None
+            )
             if dXXT_saved is not None:
-                dXXT_saved = dXXT_saved.detach().to("cpu").contiguous()
-            dXXT_refine = dXXT_saved if has_dXXT_correction else None
+                del dXXT_saved
             rq_cfg = ReQuantConfig(
                 num_sweeps=requant_sweeps,
                 num_candidates=requant_candidates,
@@ -1191,8 +1200,6 @@ class GPTQReQuant:
                 if actorder:
                     Q = Q[:, invperm]
                 del W_orig, W_int, Scale, Zero, H_orig
-                if dXXT_saved is not None:
-                    del dXXT_saved
             else:
                 eps_mean = (
                     float(requant_min_gain_eps)
@@ -1209,7 +1216,7 @@ class GPTQReQuant:
                     "gptaq" if self.use_phase1_dxxt else "gptq",
                     requant_sweeps, requant_candidates, alpha, rq_cfg.beta,
                     requant_anchor_lambda, requant_min_gain_eps, eps_mean,
-                    requant_early_stop_consecutive_cols, has_dXXT_correction,
+                    requant_early_stop_consecutive_cols, use_phase2_dxxt,
                 )
                 Q, W_int, n_improved = requant_from_config(
                     W_orig, Q, W_int, Scale, Zero, H_orig, dXXT_refine,
@@ -1222,8 +1229,6 @@ class GPTQReQuant:
                     Scale = Scale[:, invperm]
                     Zero = Zero[:, invperm]
                 del W_orig, H_orig
-                if dXXT_saved is not None:
-                    del dXXT_saved
         elif actorder:
             Q = Q[:, invperm]
 

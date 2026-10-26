@@ -16,6 +16,14 @@ from typing import Optional, Sequence
 import torch
 import torch.nn as nn
 
+from auto_quant.algorithms.quantization.act import (
+    configure_block_actquant,
+    disable_act_quant,
+    enable_act_quant,
+    unwrap_block_actquant,
+    unwrap_weight_module,
+    wrap_block_actquant,
+)
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
@@ -440,6 +448,9 @@ def _warn_fused_experts(analyzer) -> None:
 def _skip(name: str, config) -> bool:
     if "lm_head" in name:
         return True
+    # Qwen3.5 multi-token head stays full precision and is exported as ``mtp.*``.
+    if name.startswith("mtp.") or ".mtp." in name:
+        return True
     # MoE router / gating linears (e.g. ``mlp.gate``, ``block_sparse_moe.gate``,
     # Qwen2-MoE ``mlp.shared_expert_gate``) are tiny and accuracy-critical; keep
     # them in full precision like the reference recipes do.
@@ -657,6 +668,14 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
     return q
 
 
+def _static_groups(config) -> bool:
+    if getattr(config, "static_groups", False):
+        return True
+    # ReQuant DP: static_groups follows act_order when group quantization is on.
+    # group_size=-1 must stay false (range(..., -1) would skip all groups).
+    return bool(getattr(config, "act_order", False) and _group_size(config) != -1)
+
+
 def _fasterquant(
     wrapper,
     config,
@@ -669,7 +688,7 @@ def _fasterquant(
         percdamp=getattr(config, "damp_percent", 0.01),
         groupsize=_group_size(config),
         actorder=getattr(config, "act_order", False),
-        static_groups=getattr(config, "static_groups", False),
+        static_groups=_static_groups(config),
     )
     if isinstance(wrapper, GPTQReQuant):
         rq = config.requant
@@ -739,7 +758,7 @@ def _run_owned_fasterquant_parallel(
 
     # Shape-batched GPTQ Phase-1 (matrix parallel / batch-dim), same idea as
     # ReQuant's ``requant_from_config_batched``.
-    if all(isinstance(wr, GPTQReQuant) for _n, wr in flat):
+    if all(isinstance(wr, (GPTQ, GPTQReQuant)) for _n, wr in flat):
         if _execute_gptq_phase1_shape_batched(
             flat,  # type: ignore[arg-type]
             config=config,
@@ -990,8 +1009,14 @@ def run_gptq_family(
 
     use_requant = bool(getattr(config, "use_requant", False))
     use_phase1_dxxt = config.algorithm == "gptaq"
+    a_bits = int(getattr(config, "a_bits", 16))
+    # ReQuant repo: collect_dxxt = use_phase1_dxxt or use_requant (no a_bits
+    # gate). Disable AQ → cache X_fp on fp_inps; enable AQ → H/dXXT on inps.
+    # A4: AQ is real fake-quant (same residual when both passes share X).
+    # A16: AQ is identity, so after layer 0 dXXT is two-stream residual.
     collect_dxxt = use_phase1_dxxt or use_requant
     needs_fp = collect_dxxt
+    use_phase2_dxxt = bool(use_requant and not use_phase1_dxxt)
 
     use_cache = getattr(model.config, "use_cache", None)
     model.config.use_cache = False
@@ -1021,6 +1046,19 @@ def run_gptq_family(
             dpc.rank, dpc.world_size, len(local_js), nsamples,
         )
     fp_inps = inps.clone() if needs_fp else None
+    if dpc.is_main:
+        if a_bits < 16 and use_requant:
+            dxxt_kind = "same-residual AQ"
+        elif use_requant:
+            dxxt_kind = "A16 two-stream residual"
+        elif collect_dxxt:
+            dxxt_kind = "GPTAQ phase-1 two-stream"
+        else:
+            dxxt_kind = "off"
+        logger.info(
+            "ReQuant alignment: collect_dxxt=%s phase2_dxxt=%s a_bits=%d (%s)",
+            collect_dxxt, use_phase2_dxxt, a_bits, dxxt_kind,
+        )
 
     n_layers = len(layers)
     start_layer = 0
@@ -1045,12 +1083,28 @@ def run_gptq_family(
             layer = disk_ctx.load_block(layers, i, dev)
         else:
             layer = layers[i].to(dev)
+        if use_requant:
+            n_aq = wrap_block_actquant(layer)
+            configure_block_actquant(
+                layer,
+                a_bits=a_bits,
+                a_asym=bool(getattr(config, "a_asym", True)),
+                a_clip_ratio=float(getattr(config, "a_clip_ratio", 0.9)),
+                a_groupsize=int(getattr(config, "a_groupsize", -1)),
+            )
+            if dpc.is_main and n_aq:
+                logger.info(
+                    "layer %d: wrapped %d linears with ActQuant (a_bits=%d%s)",
+                    i, n_aq, a_bits,
+                    ", identity" if a_bits >= 16 else "",
+                )
         full = analyzer.find_block_linears(layer)
         sequential = analyzer.get_sequential_groups(layer)
         block_kwargs = ctx.kwargs(i)
 
         fp_cache = None
         if needs_fp:
+            bits_config = disable_act_quant(layer) if use_requant else None
             fp_cache = _capture_fp_block_inputs(
                 layer,
                 full,
@@ -1062,6 +1116,8 @@ def run_gptq_family(
                 dev,
                 plan.inps_device,
             )
+            if bits_config is not None:
+                enable_act_quant(layer, bits_config)
 
         filtered_sequential = []
         for names in sequential:
@@ -1077,7 +1133,10 @@ def run_gptq_family(
                 mod = full[name]
                 if use_requant:
                     wrappers[name] = GPTQReQuant(
-                        mod, use_dxxt=name_collect_dxxt, use_phase1_dxxt=name_phase1_dxxt
+                        mod,
+                        use_dxxt=name_collect_dxxt,
+                        use_phase1_dxxt=name_phase1_dxxt,
+                        use_phase2_dxxt=use_phase2_dxxt and name_collect_dxxt,
                     )
                 elif name_phase1_dxxt:
                     wrappers[name] = GPTAQ(mod)
@@ -1097,12 +1156,19 @@ def run_gptq_family(
 
                 return tmp
 
+            def _weight_module(name):
+                return unwrap_weight_module(full[name])
+
             handles = []
             if shared:
-                handles.append(full[names[0]].register_forward_hook(_hook(names[0])))
+                handles.append(
+                    _weight_module(names[0]).register_forward_hook(_hook(names[0]))
+                )
             else:
                 for name in names:
-                    handles.append(full[name].register_forward_hook(_hook(name)))
+                    handles.append(
+                        _weight_module(name).register_forward_hook(_hook(name))
+                    )
             return handles
 
         def _merge_group_hessians(names, wrappers, shared, name_collect_dxxt):
@@ -1330,6 +1396,8 @@ def run_gptq_family(
             layer, inps, local_js, ctx, i, dev, update=True
         )
 
+        if use_requant:
+            unwrap_block_actquant(layer)
         if fp_cache is not None:
             fp_cache.clear_cache()
         if disk_ctx is not None:
@@ -1507,23 +1575,13 @@ def run_rtn(
         full = analyzer.find_block_linears(layer)
         sequential = analyzer.get_sequential_groups(layer)
 
-        fp_cache = None
         fp_weights = None
         block_kwargs = None
         if use_requant:
             block_kwargs = ctx.kwargs(i)
             _t = time.time()
-            fp_cache = _capture_fp_block_inputs(
-                layer,
-                full,
-                sequential,
-                fp_inps,
-                local_js,
-                ctx,
-                i,
-                dev,
-                plan.inps_device,
-            )
+            # Two-stream residual dXXT is not a same-residual act-quant cross
+            # term. Skip the extra FP block forward; Phase-2 is H-only.
             fp_weights = _clone_requant_fp_weights(
                 full,
                 i,
@@ -1581,12 +1639,11 @@ def run_rtn(
                 dev_kwargs.get("position_embeddings"), rq_args, dev,
                 input_indices=local_js,
                 group=dpc.group,
-                fp_inputs_cache=fp_cache.fp_cache,
+                fp_inputs_cache=None,
                 expert_parallel_solve=ep_solve,
                 forward_batch_size=ctx.batch_size,
                 context_batch_size=ctx.batch_size,
             )
-            fp_cache.clear_cache()
             for name in sync_names:
                 q_key = qkeys_by_name[name]
                 quantizers[q_key] = quantizers[q_key].cpu()

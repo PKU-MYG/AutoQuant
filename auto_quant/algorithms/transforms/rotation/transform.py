@@ -495,6 +495,11 @@ class StreamingRotation:
                     head = analyzer.get_lm_head()
                     _staged(head, device, lambda: _rotate_in_place_input(head, R1))
         self._non_block_done = True
+        if not self.skip_r1 and getattr(analyzer.model, "mtp", None) is not None:
+            logger.warning(
+                "Qwen3.5 MTP weights stay in the original full-precision basis. "
+                "Multi-token logits match the official head when residual rotation is off."
+            )
         logger.info(
             "Streaming rotation: non-block transform done (skip_r1=%s, online=%s).",
             self.skip_r1, self.rotate_down,

@@ -110,9 +110,17 @@ class ModelAnalyzer:
 
     @staticmethod
     def find_block_linears(block: nn.Module) -> dict[str, nn.Linear]:
-        out: dict[str, nn.Linear] = {}
+        from auto_quant.algorithms.quantization.act import ActQuantWrapper
+        from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+            OnlineHadamardLinear,
+        )
+
+        wrappers = (ActQuantWrapper, OnlineHadamardLinear)
+        out: dict[str, nn.Module] = {}
         for name, module in block.named_modules():
-            if isinstance(module, nn.Linear):
+            if name.endswith(".module"):
+                continue
+            if isinstance(module, wrappers) or isinstance(module, nn.Linear):
                 out[name] = module
         return out
 
