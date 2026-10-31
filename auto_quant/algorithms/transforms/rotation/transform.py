@@ -196,7 +196,8 @@ def _rotate_model(
     *,
     skip_r1: bool = False,
     compute_devices=None,
-) -> None:
+):
+    """Rotate every block (and embed/head unless ``skip_r1``); returns R1 (fp64, CPU)."""
     import threading
 
     import torch
@@ -302,7 +303,7 @@ def _rotate_model(
         R1_dev = R1_cpu.to(device)
         for plan in plans:
             _staged(plan["block"], device, lambda p=plan: _apply_one(p, device, R1_dev))
-        return
+        return R1_cpu
 
     # Multi-GPU: one worker thread per GPU, blocks assigned round-robin. Each
     # block is rotated on its GPU independently (weights mutated in place; R1/R2
@@ -329,6 +330,20 @@ def _rotate_model(
         th.join()
     if errors:
         raise errors[0]
+    return R1_cpu
+
+
+def _rotate_mtp_head(model, config: RotationConfig, R1, head_scale, device) -> None:
+    """Adapt a Qwen3.5 MTP head to the R1 / final-norm fusion of the main model."""
+    from auto_quant.modeling.qwen35_mtp import rotate_qwen35_mtp
+
+    rotate_qwen35_mtp(
+        model,
+        head_rotation=R1 if config.rotate_head else None,
+        head_scale=head_scale,
+        embed_rotation=R1 if config.rotate_embeddings else None,
+        device=device,
+    )
 
 
 def _wrap_down_proj_online_hadamard(analyzer) -> int:
@@ -466,7 +481,7 @@ class StreamingRotation:
             torch.random.set_rng_state(rng_state)
 
     def apply_non_block(self, device) -> None:
-        """Fuse final norm into lm_head and R1-rotate embed / head (once)."""
+        """Fuse final norm into lm_head, R1-rotate embed / head and adapt an MTP head (once)."""
         import torch
 
         if self._non_block_done:
@@ -485,8 +500,11 @@ class StreamingRotation:
                     head.weight = torch.nn.Parameter(head.weight.data.clone())
                     analyzer.model.config.tie_word_embeddings = False
                     logger.info("Untied lm_head from embeddings to enable rotation.")
+                head_scale = None
                 if config.fuse_layer_norms:
-                    _fuse_ln_linears(analyzer.get_norm_before_head(), [analyzer.get_lm_head()])
+                    norm = analyzer.get_norm_before_head()
+                    head_scale = rms_norm_scale(norm).clone()
+                    _fuse_ln_linears(norm, [analyzer.get_lm_head()])
                 R1 = self.R1.to(device)
                 if config.rotate_embeddings:
                     emb = analyzer.get_embed_layer()
@@ -494,12 +512,8 @@ class StreamingRotation:
                 if config.rotate_head:
                     head = analyzer.get_lm_head()
                     _staged(head, device, lambda: _rotate_in_place_input(head, R1))
+                _rotate_mtp_head(analyzer.model, config, self.R1, head_scale, device)
         self._non_block_done = True
-        if not self.skip_r1 and getattr(analyzer.model, "mtp", None) is not None:
-            logger.warning(
-                "Qwen3.5 MTP weights stay in the original full-precision basis. "
-                "Multi-token logits match the official head when residual rotation is off."
-            )
         logger.info(
             "Streaming rotation: non-block transform done (skip_r1=%s, online=%s).",
             self.skip_r1, self.rotate_down,
@@ -681,6 +695,7 @@ class RotationTransform:
         # rotation (embed/head/attn-mlp in&out), keeping only the R2 (OV) rotation
         # + down_proj online Hadamard, so the same rotated model is quantized.
         tie_gated = bool(self.config.tie_gating and analyzer.tie_word_embeddings)
+        head_scale = None
         with torch.no_grad():
             if tie_gated:
                 logger.info(
@@ -697,12 +712,13 @@ class RotationTransform:
                     logger.info("Untied lm_head from embeddings to enable rotation.")
 
                 if self.config.fuse_layer_norms:
+                    head_scale = rms_norm_scale(analyzer.get_norm_before_head()).clone()
                     _fuse_layer_norms(analyzer)
 
             rng_state = torch.random.get_rng_state()
             torch.manual_seed(self.config.seed)
             try:
-                _rotate_model(
+                R1 = _rotate_model(
                     analyzer,
                     self.config,
                     dev,
@@ -711,6 +727,8 @@ class RotationTransform:
                 )
             finally:
                 torch.random.set_rng_state(rng_state)
+            if not tie_gated:
+                _rotate_mtp_head(model, self.config, R1, head_scale, dev)
             n = _wrap_down_proj_online_hadamard(analyzer) if self.config.online_compensation else 0
         logger.info(
             "Applied QuaRot rotation (mode=%s) + online Hadamard on %d down_proj layers.",
@@ -733,6 +751,10 @@ class RotationTransform:
 
         analyzer = ModelAnalyzer(model)
         _assert_spinquant_supported(analyzer)
+        if getattr(model, "mtp", None) is not None:
+            raise NotImplementedError(
+                "SpinQuant does not adapt the Qwen3.5 MTP head to its rotations; use mode='quarot'."
+            )
 
         sq_cfg = rotation_config_to_spinquant_config(self.config, device=device)
         logger.info(

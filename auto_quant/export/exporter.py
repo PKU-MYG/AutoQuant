@@ -15,6 +15,10 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
     Unwraps any :class:`OnlineHadamardLinear` wrappers first so checkpoints use
     ``down_proj.weight`` (not ``down_proj.module.weight``). Reloading for
     rotated models must call ``wrap_online_hadamard_for_inference``.
+
+    Qwen3.5 keeps its MTP head (rotation adapter flagged in the config) and,
+    when exported from the text-only class, the composite source config and
+    vision tensors (see :mod:`auto_quant.modeling.qwen35_mtp`).
     """
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -31,6 +35,13 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
             "Unwrapped %d OnlineHadamardLinear modules before export.", n_unwrapped
         )
 
+    from auto_quant.modeling.qwen35_mtp import (
+        preserve_source_mtp_weights,
+        restore_qwen35_source_layout,
+        sync_mtp_rotation_config,
+    )
+
+    sync_mtp_rotation_config(model)
     if hasattr(model, "save_pretrained"):
         model.save_pretrained(output_path)
     else:
@@ -38,9 +49,8 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
         torch.save(model.state_dict(), output_path / "pytorch_model.bin")
 
-    from auto_quant.modeling.qwen35_mtp import preserve_source_mtp_weights
-
     preserve_source_mtp_weights(model, output_path)
+    restore_qwen35_source_layout(model, output_path)
 
     (output_path / "quant_config.json").write_text(_format_quant_config(format, quant_config), encoding="utf-8")
     _maybe_save_spinquant_config(model, output_path)

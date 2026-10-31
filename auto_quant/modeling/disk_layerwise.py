@@ -168,10 +168,16 @@ def _sampled_file_digest(path: Path) -> str:
 
 
 def build_meta_model(model_path: str | Path, dtype: torch.dtype = torch.bfloat16):
-    """Build the causal-LM skeleton on the ``meta`` device (no weights loaded)."""
+    """Build the causal-LM skeleton on the ``meta`` device (no weights loaded).
+
+    Qwen3.5 builds the text-only class (no vision tower) with its MTP head.
+    """
     from accelerate import init_empty_weights
     from transformers import AutoConfig, AutoModelForCausalLM
 
+    from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
+
+    install_qwen35_mtp_support()
     config = AutoConfig.from_pretrained(str(model_path), trust_remote_code=True)
     with init_empty_weights():
         model = AutoModelForCausalLM.from_config(config, dtype=dtype)
@@ -316,6 +322,11 @@ def hydrate_non_block_modules_(
 
     if hasattr(model, "tie_weights"):
         model.tie_weights()
+
+    mtp = getattr(model, "mtp", None)
+    if mtp is not None and any(p.is_meta for p in mtp.parameters()):
+        logger.warning("%s has no complete mtp.* weights; dropping the MTP head.", loader.model_dir)
+        model.mtp = None
 
     missing = [
         n for n, p in model.named_parameters()
@@ -1066,9 +1077,12 @@ def save_rotated_non_block(
     """Persist rotated embed / norm / lm_head (everything outside decoder blocks).
 
     ``assemble_hf_checkpoint`` prefers this file over the source checkpoint for
-    matching keys so streaming rotation survives export.
+    matching keys so streaming rotation survives export. ``mtp`` records
+    whether the model held an MTP head (all its ``mtp.*`` tensors are here,
+    never refilled from the source) and whether it was rotation-adapted.
     """
     from auto_quant.modeling.analyzer import ModelAnalyzer
+    from auto_quant.modeling.qwen35_mtp import mtp_rotation_adapted
 
     save_dir = Path(save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
@@ -1085,7 +1099,11 @@ def save_rotated_non_block(
         state[ckpt_key] = param.detach().to("cpu").contiguous()
     path = save_dir / "non_block.pt"
     tmp = save_dir / ".non_block.pt.tmp"
-    torch.save({"state_dict": state}, tmp)
+    mtp = {
+        "attached": getattr(model, "mtp", None) is not None,
+        "rotation_adapter": mtp_rotation_adapted(model),
+    }
+    torch.save({"state_dict": state, "mtp": mtp}, tmp)
     os.replace(tmp, path)
     logger.info("Saved rotated non-block tensors (%d) -> %s", len(state), path)
     return path
@@ -1208,9 +1226,11 @@ def assemble_hf_checkpoint(
     re-fused into the checkpoint's stacked format); every other tensor
     (embeddings, norm, lm_head, vision / MTP towers of multimodal
     checkpoints, block tensors the in-memory model never held, ...) is copied
-    from ``non_block.pt`` when present (rotated embed/head), otherwise
-    verbatim from the source shards. Aux files (config/tokenizer/...) are
-    copied as-is.
+    from ``non_block.pt`` when present (rotated embed/head, adapted MTP head),
+    otherwise verbatim from the source shards. An MTP head saved in
+    ``non_block.pt`` is never refilled from the source. Aux files
+    (config/tokenizer/...) are copied as-is; ``config.json`` additionally
+    records the MTP rotation adapter.
     """
     model_path = Path(model_path)
     layers_dir = Path(layers_dir)
@@ -1240,9 +1260,18 @@ def assemble_hf_checkpoint(
 
     non_block_path = layers_dir / "non_block.pt"
     non_block: dict[str, torch.Tensor] = {}
+    mtp_meta: dict = {}
     if non_block_path.is_file():
-        non_block = torch.load(non_block_path, map_location="cpu", weights_only=False)["state_dict"]
+        payload = torch.load(non_block_path, map_location="cpu", weights_only=False)
+        non_block = payload["state_dict"]
+        mtp_meta = payload.get("mtp") or {}
         logger.info("Using rotated non-block tensors from %s (%d keys)", non_block_path, len(non_block))
+        if "mtp" not in payload and any(k.startswith("mtp.") for k in loader.weight_map):
+            logger.warning(
+                "%s predates MTP rotation support: mtp.* tensors are copied from the source "
+                "and do not match a residual-rotated model. Resume the run to regenerate it.",
+                non_block_path,
+            )
 
     resolved_non_block: dict[str, torch.Tensor] = {}
     for key, tensor in non_block.items():
@@ -1257,6 +1286,11 @@ def assemble_hf_checkpoint(
             writer.add(key, resolved_non_block[key])
             emitted.add(key)
             continue
+        if mtp_meta.get("attached") and key.startswith("mtp."):
+            raise RuntimeError(
+                f"{non_block_path} holds the MTP head but not '{key}'; refusing to fall back to "
+                "the source tensor, which does not match the adapted head."
+            )
         writer.add(key, loader.load(key, device="cpu"))
 
     # Untied lm_head (or other extras) present only in non_block.
@@ -1266,7 +1300,7 @@ def assemble_hf_checkpoint(
         resolved = loader.resolve(key) or key
         if resolved in emitted:
             continue
-        if resolved in loader.weight_map or key.endswith("lm_head.weight"):
+        if resolved in loader.weight_map or key.endswith("lm_head.weight") or key.startswith("mtp."):
             writer.add(resolved if resolved in loader.weight_map else key, tensor)
             emitted.add(resolved)
 
@@ -1286,4 +1320,10 @@ def assemble_hf_checkpoint(
         if target.resolve() == item.resolve():
             continue
         shutil.copy2(item, target)
+    if mtp_meta.get("rotation_adapter"):
+        from auto_quant.modeling.qwen35_mtp import set_rotation_flag_in_config_dict
+
+        config_path = out_dir / "config.json"
+        config = set_rotation_flag_in_config_dict(json.loads(config_path.read_text(encoding="utf-8")))
+        config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     logger.info("Assembled quantized HF checkpoint at %s", out_dir)

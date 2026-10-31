@@ -7,6 +7,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -121,10 +122,30 @@ def test_preserve_copies_moe_mtp_keys():
         assert n == 1
         index = json.loads(open(os.path.join(dst, "model.safetensors.index.json"), encoding="utf-8").read())
         assert index["weight_map"]["mtp.layers.0.mlp.experts.0.gate_proj.weight"] == "mtp.safetensors"
-        assert index["weight_map"]["lm_head.weight"] == "model.safetensors"
+        # A lone model.safetensors is renamed: HF ignores the index next to it.
+        assert index["weight_map"]["lm_head.weight"] == "model-00001-of-00001.safetensors"
+        assert not os.path.exists(os.path.join(dst, "model.safetensors"))
+
+
+def test_preserve_refuses_source_tensors_for_attached_mtp():
+    """An attached (possibly adapted) MTP head is never refilled from the source."""
+    with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
+        save_file({"mtp.fc.weight": torch.ones(4, 8)}, os.path.join(src, "model.safetensors"))
+        save_file({"lm_head.weight": torch.zeros(4, 4)}, os.path.join(dst, "model.safetensors"))
+
+        class _Cfg:
+            _name_or_path = src
+
+        class _Model:
+            config = _Cfg()
+            mtp = torch.nn.Linear(8, 4)
+
+        with pytest.raises(RuntimeError, match="attached MTP head"):
+            preserve_source_mtp_weights(_Model(), dst)
 
 
 if __name__ == "__main__":
     test_mtp_roundtrip_and_logits()
     test_preserve_copies_moe_mtp_keys()
+    test_preserve_refuses_source_tensors_for_attached_mtp()
     print("qwen35 mtp checks passed")
