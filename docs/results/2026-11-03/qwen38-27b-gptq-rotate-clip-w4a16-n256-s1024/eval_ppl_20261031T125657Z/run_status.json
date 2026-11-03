@@ -1,0 +1,20 @@
+{
+  "status": "completed",
+  "output_dir": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z",
+  "backend": "hf/pytorch",
+  "reference_ppl_dir": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z",
+  "source_quantization": {
+    "algorithm": "gptq",
+    "rotate": true,
+    "requant": false,
+    "clip_scale_search": true
+  },
+  "created_at_utc": "2026-10-31T12:56:57.670279+00:00",
+  "started_at_utc": "2026-10-31T12:57:13.423660+00:00",
+  "pid": 2069432,
+  "returncode": 0,
+  "eval_finished_at_utc": "2026-10-31T13:01:23.479170+00:00",
+  "ppl": 7.3071208000183105,
+  "content_verified": true,
+  "finished_at_utc": "2026-10-31T13:01:38.954283+00:00"
+}

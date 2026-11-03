@@ -1,0 +1,19 @@
+{
+  "schema": "autoquant-results-publication-validation-v1",
+  "validated_at_utc": "2026-11-03T10:45:24.081332+00:00",
+  "status": "passed",
+  "checks": {
+    "complete_qa_runs": 9,
+    "qa_metric_cells": 99,
+    "ceval_metric_cells": 468,
+    "secondary_metric_rows": 90,
+    "ppl_records": 8,
+    "performance_metric_cells": 36,
+    "clip_search_enabled_quantization_runs": 6,
+    "quantization_overview_rows": 6,
+    "archive_files_verified": 148,
+    "gzip_logs_verified": 17,
+    "json_files_parsed": 111
+  },
+  "scope": "Published report tables, saved JSON and YAML, completed QA coverage, archive content hashes and lossless decompression; no experiments rerun."
+}

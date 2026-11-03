@@ -1,0 +1,9 @@
+{
+  "validated": true,
+  "baseline": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z",
+  "task_protocol_equal": true,
+  "full_coverage_equal": true,
+  "online_rotation_restored_on_all_ranks": true,
+  "full_checkpoint_content_unchanged": true,
+  "acc_avg": 70.26
+}

@@ -1,0 +1,21 @@
+{
+  "pretrained_model": "/mdata/llm/models/Qwen3.5-35B-A3B",
+  "quantized_model_dir": "/mdata/mayongge/AutoQuant/outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": false,
+  "clip_scale_search": true,
+  "rotate": true,
+  "requant": false,
+  "n_samples": 256,
+  "seq_len": 1024,
+  "tokens_cache": null,
+  "dataset_root": "/mdata/mayongge/dataset/datasets",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 31030,
+  "elapsed_min": 22.376571603616078,
+  "disk_layerwise": true
+}

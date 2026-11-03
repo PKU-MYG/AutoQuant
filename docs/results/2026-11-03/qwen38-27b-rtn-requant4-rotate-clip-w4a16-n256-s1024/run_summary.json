@@ -1,0 +1,21 @@
+{
+  "pretrained_model": "/mdata/llm/models/Qwen3.8-27B",
+  "quantized_model_dir": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024",
+  "algorithm": "rtn",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": true,
+  "requant": true,
+  "n_samples": 256,
+  "seq_len": 1024,
+  "tokens_cache": "/mdata/mayongge/dataset/datasets/cache/tokens/Qwen3.8-27B-neuralmagic_s256_blk1024.pt",
+  "dataset_root": "/mdata/mayongge/dataset/datasets",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 496,
+  "elapsed_min": 173.22490993738174,
+  "disk_layerwise": true
+}

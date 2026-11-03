@@ -1,0 +1,1194 @@
+{
+  "schema": "autoquant-qa-v1",
+  "backend": "vllm",
+  "tasks": {
+    "arc_challenge": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.590443686006826,
+      "percent": 59.04,
+      "stderr": 0.014370358632472435,
+      "metrics": {
+        "acc,none": 0.5699658703071673,
+        "acc_stderr,none": 0.01446763155913798,
+        "acc_norm,none": 0.590443686006826,
+        "acc_norm_stderr,none": 0.014370358632472435
+      },
+      "examples": {
+        "original": 1172,
+        "effective": 1172
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "arc_easy": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.7542087542087542,
+      "percent": 75.42,
+      "stderr": 0.00883480936639149,
+      "metrics": {
+        "acc,none": 0.8232323232323232,
+        "acc_stderr,none": 0.007827639698505234,
+        "acc_norm,none": 0.7542087542087542,
+        "acc_norm_stderr,none": 0.00883480936639149
+      },
+      "examples": {
+        "original": 2376,
+        "effective": 2376
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "boolq": {
+      "status": "completed",
+      "metric": "acc,none",
+      "value": 0.8571865443425076,
+      "percent": 85.72,
+      "stderr": 0.006119483613869245,
+      "metrics": {
+        "acc,none": 0.8571865443425076,
+        "acc_stderr,none": 0.006119483613869245
+      },
+      "examples": {
+        "original": 3270,
+        "effective": 3270
+      },
+      "n_shot": 0,
+      "version": 2.0,
+      "higher_is_better": {
+        "acc": true
+      }
+    },
+    "ceval-valid": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.7213967310549777,
+      "percent": 72.14,
+      "stderr": 0.011807024854556975,
+      "metrics": {
+        "acc,none": 0.7213967310549777,
+        "acc_stderr,none": 0.011807024854556975,
+        "acc_norm,none": 0.7213967310549777,
+        "acc_norm_stderr,none": 0.011807024854556975
+      },
+      "examples": {
+        "original": 1346,
+        "effective": 1346
+      },
+      "n_shot": 0,
+      "version": "2.0",
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      },
+      "subtasks": {
+        "ceval-valid_computer_network": {
+          "acc,none": 0.7368421052631579,
+          "acc_stderr,none": 0.10379087338771255,
+          "acc_norm,none": 0.7368421052631579,
+          "acc_norm_stderr,none": 0.10379087338771255
+        },
+        "ceval-valid_operating_system": {
+          "acc,none": 0.7894736842105263,
+          "acc_stderr,none": 0.0960916767552923,
+          "acc_norm,none": 0.7894736842105263,
+          "acc_norm_stderr,none": 0.0960916767552923
+        },
+        "ceval-valid_computer_architecture": {
+          "acc,none": 0.9047619047619048,
+          "acc_stderr,none": 0.06563832739090582,
+          "acc_norm,none": 0.9047619047619048,
+          "acc_norm_stderr,none": 0.06563832739090582
+        },
+        "ceval-valid_college_programming": {
+          "acc,none": 0.7297297297297297,
+          "acc_stderr,none": 0.07401656182502248,
+          "acc_norm,none": 0.7297297297297297,
+          "acc_norm_stderr,none": 0.07401656182502248
+        },
+        "ceval-valid_college_physics": {
+          "acc,none": 0.8421052631578947,
+          "acc_stderr,none": 0.08594700851870798,
+          "acc_norm,none": 0.8421052631578947,
+          "acc_norm_stderr,none": 0.08594700851870798
+        },
+        "ceval-valid_college_chemistry": {
+          "acc,none": 0.6666666666666666,
+          "acc_stderr,none": 0.09829463743659807,
+          "acc_norm,none": 0.6666666666666666,
+          "acc_norm_stderr,none": 0.09829463743659807
+        },
+        "ceval-valid_advanced_mathematics": {
+          "acc,none": 0.42105263157894735,
+          "acc_stderr,none": 0.11637279966159299,
+          "acc_norm,none": 0.42105263157894735,
+          "acc_norm_stderr,none": 0.11637279966159299
+        },
+        "ceval-valid_probability_and_statistics": {
+          "acc,none": 0.7777777777777778,
+          "acc_stderr,none": 0.1008316903303367,
+          "acc_norm,none": 0.7777777777777778,
+          "acc_norm_stderr,none": 0.1008316903303367
+        },
+        "ceval-valid_discrete_mathematics": {
+          "acc,none": 0.625,
+          "acc_stderr,none": 0.125,
+          "acc_norm,none": 0.625,
+          "acc_norm_stderr,none": 0.125
+        },
+        "ceval-valid_electrical_engineer": {
+          "acc,none": 0.4864864864864865,
+          "acc_stderr,none": 0.08330289193201319,
+          "acc_norm,none": 0.4864864864864865,
+          "acc_norm_stderr,none": 0.08330289193201319
+        },
+        "ceval-valid_metrology_engineer": {
+          "acc,none": 0.7083333333333334,
+          "acc_stderr,none": 0.09477598811252415,
+          "acc_norm,none": 0.7083333333333334,
+          "acc_norm_stderr,none": 0.09477598811252415
+        },
+        "ceval-valid_high_school_mathematics": {
+          "acc,none": 0.3888888888888889,
+          "acc_stderr,none": 0.11823563735376173,
+          "acc_norm,none": 0.3888888888888889,
+          "acc_norm_stderr,none": 0.11823563735376173
+        },
+        "ceval-valid_high_school_physics": {
+          "acc,none": 0.8421052631578947,
+          "acc_stderr,none": 0.08594700851870798,
+          "acc_norm,none": 0.8421052631578947,
+          "acc_norm_stderr,none": 0.08594700851870798
+        },
+        "ceval-valid_high_school_chemistry": {
+          "acc,none": 0.7894736842105263,
+          "acc_stderr,none": 0.0960916767552923,
+          "acc_norm,none": 0.7894736842105263,
+          "acc_norm_stderr,none": 0.0960916767552923
+        },
+        "ceval-valid_high_school_biology": {
+          "acc,none": 1.0,
+          "acc_stderr,none": 0.0,
+          "acc_norm,none": 1.0,
+          "acc_norm_stderr,none": 0.0
+        },
+        "ceval-valid_middle_school_mathematics": {
+          "acc,none": 0.9473684210526315,
+          "acc_stderr,none": 0.0526315789473684,
+          "acc_norm,none": 0.9473684210526315,
+          "acc_norm_stderr,none": 0.0526315789473684
+        },
+        "ceval-valid_middle_school_biology": {
+          "acc,none": 0.9047619047619048,
+          "acc_stderr,none": 0.06563832739090583,
+          "acc_norm,none": 0.9047619047619048,
+          "acc_norm_stderr,none": 0.06563832739090583
+        },
+        "ceval-valid_middle_school_physics": {
+          "acc,none": 0.9473684210526315,
+          "acc_stderr,none": 0.0526315789473684,
+          "acc_norm,none": 0.9473684210526315,
+          "acc_norm_stderr,none": 0.0526315789473684
+        },
+        "ceval-valid_middle_school_chemistry": {
+          "acc,none": 1.0,
+          "acc_stderr,none": 0.0,
+          "acc_norm,none": 1.0,
+          "acc_norm_stderr,none": 0.0
+        },
+        "ceval-valid_veterinary_medicine": {
+          "acc,none": 0.8260869565217391,
+          "acc_stderr,none": 0.08081046758996391,
+          "acc_norm,none": 0.8260869565217391,
+          "acc_norm_stderr,none": 0.08081046758996391
+        },
+        "ceval-valid_college_economics": {
+          "acc,none": 0.5636363636363636,
+          "acc_stderr,none": 0.06748805288278813,
+          "acc_norm,none": 0.5636363636363636,
+          "acc_norm_stderr,none": 0.06748805288278813
+        },
+        "ceval-valid_business_administration": {
+          "acc,none": 0.5454545454545454,
+          "acc_stderr,none": 0.08802234877744129,
+          "acc_norm,none": 0.5454545454545454,
+          "acc_norm_stderr,none": 0.08802234877744129
+        },
+        "ceval-valid_marxism": {
+          "acc,none": 0.631578947368421,
+          "acc_stderr,none": 0.11369720523522561,
+          "acc_norm,none": 0.631578947368421,
+          "acc_norm_stderr,none": 0.11369720523522561
+        },
+        "ceval-valid_mao_zedong_thought": {
+          "acc,none": 0.875,
+          "acc_stderr,none": 0.06895966054592131,
+          "acc_norm,none": 0.875,
+          "acc_norm_stderr,none": 0.06895966054592131
+        },
+        "ceval-valid_education_science": {
+          "acc,none": 0.7241379310344828,
+          "acc_stderr,none": 0.08446516354424752,
+          "acc_norm,none": 0.7241379310344828,
+          "acc_norm_stderr,none": 0.08446516354424752
+        },
+        "ceval-valid_teacher_qualification": {
+          "acc,none": 0.7727272727272727,
+          "acc_stderr,none": 0.06390760676613885,
+          "acc_norm,none": 0.7727272727272727,
+          "acc_norm_stderr,none": 0.06390760676613885
+        },
+        "ceval-valid_high_school_politics": {
+          "acc,none": 0.7894736842105263,
+          "acc_stderr,none": 0.0960916767552923,
+          "acc_norm,none": 0.7894736842105263,
+          "acc_norm_stderr,none": 0.0960916767552923
+        },
+        "ceval-valid_high_school_geography": {
+          "acc,none": 0.7894736842105263,
+          "acc_stderr,none": 0.09609167675529229,
+          "acc_norm,none": 0.7894736842105263,
+          "acc_norm_stderr,none": 0.09609167675529229
+        },
+        "ceval-valid_middle_school_politics": {
+          "acc,none": 1.0,
+          "acc_stderr,none": 0.0,
+          "acc_norm,none": 1.0,
+          "acc_norm_stderr,none": 0.0
+        },
+        "ceval-valid_middle_school_geography": {
+          "acc,none": 0.75,
+          "acc_stderr,none": 0.1305582419667734,
+          "acc_norm,none": 0.75,
+          "acc_norm_stderr,none": 0.1305582419667734
+        },
+        "ceval-valid_modern_chinese_history": {
+          "acc,none": 0.6086956521739131,
+          "acc_stderr,none": 0.10405096111532161,
+          "acc_norm,none": 0.6086956521739131,
+          "acc_norm_stderr,none": 0.10405096111532161
+        },
+        "ceval-valid_ideological_and_moral_cultivation": {
+          "acc,none": 0.8947368421052632,
+          "acc_stderr,none": 0.07233518641434492,
+          "acc_norm,none": 0.8947368421052632,
+          "acc_norm_stderr,none": 0.07233518641434492
+        },
+        "ceval-valid_logic": {
+          "acc,none": 0.5454545454545454,
+          "acc_stderr,none": 0.10865714630312667,
+          "acc_norm,none": 0.5454545454545454,
+          "acc_norm_stderr,none": 0.10865714630312667
+        },
+        "ceval-valid_law": {
+          "acc,none": 0.5833333333333334,
+          "acc_stderr,none": 0.10279899245732686,
+          "acc_norm,none": 0.5833333333333334,
+          "acc_norm_stderr,none": 0.10279899245732686
+        },
+        "ceval-valid_chinese_language_and_literature": {
+          "acc,none": 0.6956521739130435,
+          "acc_stderr,none": 0.09810018692482896,
+          "acc_norm,none": 0.6956521739130435,
+          "acc_norm_stderr,none": 0.09810018692482896
+        },
+        "ceval-valid_art_studies": {
+          "acc,none": 0.7272727272727273,
+          "acc_stderr,none": 0.0787295821622217,
+          "acc_norm,none": 0.7272727272727273,
+          "acc_norm_stderr,none": 0.0787295821622217
+        },
+        "ceval-valid_professional_tour_guide": {
+          "acc,none": 0.896551724137931,
+          "acc_stderr,none": 0.05755330761353655,
+          "acc_norm,none": 0.896551724137931,
+          "acc_norm_stderr,none": 0.05755330761353655
+        },
+        "ceval-valid_legal_professional": {
+          "acc,none": 0.5217391304347826,
+          "acc_stderr,none": 0.10649955403405122,
+          "acc_norm,none": 0.5217391304347826,
+          "acc_norm_stderr,none": 0.10649955403405122
+        },
+        "ceval-valid_high_school_chinese": {
+          "acc,none": 0.631578947368421,
+          "acc_stderr,none": 0.11369720523522563,
+          "acc_norm,none": 0.631578947368421,
+          "acc_norm_stderr,none": 0.11369720523522563
+        },
+        "ceval-valid_high_school_history": {
+          "acc,none": 0.85,
+          "acc_stderr,none": 0.08191780219091252,
+          "acc_norm,none": 0.85,
+          "acc_norm_stderr,none": 0.08191780219091252
+        },
+        "ceval-valid_middle_school_history": {
+          "acc,none": 0.7727272727272727,
+          "acc_stderr,none": 0.09144861547306327,
+          "acc_norm,none": 0.7727272727272727,
+          "acc_norm_stderr,none": 0.09144861547306327
+        },
+        "ceval-valid_civil_servant": {
+          "acc,none": 0.6808510638297872,
+          "acc_stderr,none": 0.0687296045180637,
+          "acc_norm,none": 0.6808510638297872,
+          "acc_norm_stderr,none": 0.0687296045180637
+        },
+        "ceval-valid_sports_science": {
+          "acc,none": 0.8421052631578947,
+          "acc_stderr,none": 0.08594700851870798,
+          "acc_norm,none": 0.8421052631578947,
+          "acc_norm_stderr,none": 0.08594700851870798
+        },
+        "ceval-valid_plant_protection": {
+          "acc,none": 0.9545454545454546,
+          "acc_stderr,none": 0.045454545454545456,
+          "acc_norm,none": 0.9545454545454546,
+          "acc_norm_stderr,none": 0.045454545454545456
+        },
+        "ceval-valid_basic_medicine": {
+          "acc,none": 0.7368421052631579,
+          "acc_stderr,none": 0.10379087338771255,
+          "acc_norm,none": 0.7368421052631579,
+          "acc_norm_stderr,none": 0.10379087338771255
+        },
+        "ceval-valid_clinical_medicine": {
+          "acc,none": 0.5454545454545454,
+          "acc_stderr,none": 0.10865714630312667,
+          "acc_norm,none": 0.5454545454545454,
+          "acc_norm_stderr,none": 0.10865714630312667
+        },
+        "ceval-valid_urban_and_rural_planner": {
+          "acc,none": 0.6086956521739131,
+          "acc_stderr,none": 0.07275304578557182,
+          "acc_norm,none": 0.6086956521739131,
+          "acc_norm_stderr,none": 0.07275304578557182
+        },
+        "ceval-valid_accountant": {
+          "acc,none": 0.6530612244897959,
+          "acc_stderr,none": 0.06870411522695292,
+          "acc_norm,none": 0.6530612244897959,
+          "acc_norm_stderr,none": 0.06870411522695292
+        },
+        "ceval-valid_fire_engineer": {
+          "acc,none": 0.5806451612903226,
+          "acc_stderr,none": 0.09009187125012223,
+          "acc_norm,none": 0.5806451612903226,
+          "acc_norm_stderr,none": 0.09009187125012223
+        },
+        "ceval-valid_environmental_impact_assessment_engineer": {
+          "acc,none": 0.8064516129032258,
+          "acc_stderr,none": 0.07213122508063838,
+          "acc_norm,none": 0.8064516129032258,
+          "acc_norm_stderr,none": 0.07213122508063838
+        },
+        "ceval-valid_tax_accountant": {
+          "acc,none": 0.6122448979591837,
+          "acc_stderr,none": 0.07032677934739909,
+          "acc_norm,none": 0.6122448979591837,
+          "acc_norm_stderr,none": 0.07032677934739909
+        },
+        "ceval-valid_physician": {
+          "acc,none": 0.8163265306122449,
+          "acc_stderr,none": 0.05589005688828228,
+          "acc_norm,none": 0.8163265306122449,
+          "acc_norm_stderr,none": 0.05589005688828228
+        }
+      }
+    },
+    "hellaswag": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.8221469826727743,
+      "percent": 82.21,
+      "stderr": 0.003816074712060523,
+      "metrics": {
+        "acc,none": 0.6336387173869747,
+        "acc_stderr,none": 0.004808251269682459,
+        "acc_norm,none": 0.8221469826727743,
+        "acc_norm_stderr,none": 0.003816074712060523
+      },
+      "examples": {
+        "original": 10042,
+        "effective": 10042
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "lambada_openai": {
+      "status": "completed",
+      "metric": "acc,none",
+      "value": 0.7337473316514652,
+      "percent": 73.37,
+      "stderr": 0.0061578956434008274,
+      "metrics": {
+        "perplexity,none": 3.4636300878808512,
+        "perplexity_stderr,none": 0.0756583006033866,
+        "acc,none": 0.7337473316514652,
+        "acc_stderr,none": 0.0061578956434008274
+      },
+      "examples": {
+        "original": 5153,
+        "effective": 5153
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "perplexity": false,
+        "acc": true
+      }
+    },
+    "openbookqa": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.446,
+      "percent": 44.6,
+      "stderr": 0.022252153078595897,
+      "metrics": {
+        "acc,none": 0.338,
+        "acc_stderr,none": 0.02117566569520941,
+        "acc_norm,none": 0.446,
+        "acc_norm_stderr,none": 0.022252153078595897
+      },
+      "examples": {
+        "original": 500,
+        "effective": 500
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "piqa": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.8128400435255713,
+      "percent": 81.28,
+      "stderr": 0.009100273290473554,
+      "metrics": {
+        "acc,none": 0.8101196953210011,
+        "acc_stderr,none": 0.009150819250948716,
+        "acc_norm,none": 0.8128400435255713,
+        "acc_norm_stderr,none": 0.009100273290473554
+      },
+      "examples": {
+        "original": 1838,
+        "effective": 1838
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "social_iqa": {
+      "status": "completed",
+      "metric": "acc,none",
+      "value": 0.5266120777891504,
+      "percent": 52.66,
+      "stderr": 0.011298033879490344,
+      "metrics": {
+        "acc,none": 0.5266120777891504,
+        "acc_stderr,none": 0.011298033879490344
+      },
+      "examples": {
+        "original": 1954,
+        "effective": 1954
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true
+      }
+    },
+    "winogrande": {
+      "status": "completed",
+      "metric": "acc,none",
+      "value": 0.7616416732438832,
+      "percent": 76.16,
+      "stderr": 0.011974948667702314,
+      "metrics": {
+        "acc,none": 0.7616416732438832,
+        "acc_stderr,none": 0.011974948667702314
+      },
+      "examples": {
+        "original": 1267,
+        "effective": 1267
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true
+      }
+    }
+  },
+  "coverage": {
+    "requested": [
+      "piqa",
+      "hellaswag",
+      "arc_easy",
+      "arc_challenge",
+      "winogrande",
+      "openbookqa",
+      "social_iqa",
+      "boolq",
+      "lambada_openai",
+      "ceval-valid"
+    ],
+    "resolved": [
+      "arc_challenge",
+      "arc_easy",
+      "boolq",
+      "ceval-valid",
+      "hellaswag",
+      "lambada_openai",
+      "openbookqa",
+      "piqa",
+      "social_iqa",
+      "winogrande"
+    ],
+    "unmatched": [],
+    "completed": [
+      "arc_challenge",
+      "arc_easy",
+      "boolq",
+      "ceval-valid",
+      "hellaswag",
+      "lambada_openai",
+      "openbookqa",
+      "piqa",
+      "social_iqa",
+      "winogrande"
+    ],
+    "failed": [],
+    "skipped": [],
+    "complete": true
+  },
+  "average": {
+    "name": "acc_avg",
+    "value": 70.26,
+    "tasks": [
+      "arc_challenge",
+      "arc_easy",
+      "boolq",
+      "ceval-valid",
+      "hellaswag",
+      "lambada_openai",
+      "openbookqa",
+      "piqa",
+      "social_iqa",
+      "winogrande"
+    ],
+    "excluded": {}
+  },
+  "accuracy": {
+    "arc_challenge": 59.04,
+    "arc_easy": 75.42,
+    "boolq": 85.72,
+    "ceval-valid": 72.14,
+    "hellaswag": 82.21,
+    "lambada_openai": 73.37,
+    "openbookqa": 44.6,
+    "piqa": 81.28,
+    "social_iqa": 52.66,
+    "winogrande": 76.16,
+    "acc_avg": 70.26
+  },
+  "task_config": {
+    "num_fewshot": 0,
+    "num_fewshot_note": "None = each task's own default (see tasks.<name>.n_shot)",
+    "limit": null,
+    "seeds": {
+      "random_seed": 0,
+      "numpy_random_seed": 0,
+      "torch_random_seed": 0,
+      "fewshot_random_seed": 0
+    },
+    "apply_chat_template": false,
+    "fewshot_as_multiturn": false,
+    "log_samples": false,
+    "include_path": "/mdata/mayongge/dataset/lm_eval_configs/tasks",
+    "lm_eval_version": "0.4.12"
+  },
+  "backend_config": {
+    "requested": {
+      "backend": "vllm",
+      "batch_size": "auto",
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": 0,
+      "seed": 0,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": 2048,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": 1,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.7,
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 2048,
+      "enforce_eager": true,
+      "engine_args": {},
+      "python": "/mdata/mayongge/.venvs/autoquant-vllm/bin/python",
+      "env": {
+        "TQDM_DISABLE": ""
+      },
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    },
+    "resolved": {
+      "backend": "vllm",
+      "batch_size": "auto",
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": 0,
+      "seed": 0,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": 2048,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": 1,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.7,
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 2048,
+      "enforce_eager": true,
+      "engine_args": {},
+      "python": "/mdata/mayongge/.venvs/autoquant-vllm/bin/python",
+      "env": {
+        "TQDM_DISABLE": ""
+      },
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    },
+    "effective": {
+      "engine_in_worker": true,
+      "quantization": null,
+      "dtype": "bfloat16",
+      "enforce_eager": true,
+      "max_model_len": 2048,
+      "enable_prefix_caching": false,
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 2048,
+      "tensor_parallel_size": 4,
+      "batch_size": "auto",
+      "data_parallel_size": 1,
+      "max_length": 2048,
+      "max_gen_toks": 256,
+      "add_bos_token": null,
+      "model_args": {
+        "model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024",
+        "revision": null,
+        "dtype": "bfloat16",
+        "tokenizer": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024",
+        "tokenizer_mode": "auto",
+        "tokenizer_revision": null,
+        "trust_remote_code": true,
+        "tensor_parallel_size": 4,
+        "max_model_len": 2048,
+        "max_num_seqs": 32,
+        "quantization": null,
+        "seed": 0,
+        "enable_lora": false,
+        "max_lora_rank": 16,
+        "gpu_memory_utilization": 0.7,
+        "enforce_eager": true,
+        "max_num_batched_tokens": 2048,
+        "limit_mm_per_prompt": {
+          "image": 0,
+          "video": 0
+        },
+        "moe_backend": "triton",
+        "worker_extension_cls": "eval.vllm_rotation.QuaRotWorkerExtension"
+      },
+      "online_hadamard": [
+        {
+          "mode": "quarot",
+          "linear_down_proj": 64,
+          "moe_blocks": 0,
+          "routed_experts": 0,
+          "tp_rank": 0,
+          "tp_size": 4,
+          "full_width_transform": true,
+          "weights_modified": false
+        },
+        {
+          "mode": "quarot",
+          "linear_down_proj": 64,
+          "moe_blocks": 0,
+          "routed_experts": 0,
+          "tp_rank": 1,
+          "tp_size": 4,
+          "full_width_transform": true,
+          "weights_modified": false
+        },
+        {
+          "mode": "quarot",
+          "linear_down_proj": 64,
+          "moe_blocks": 0,
+          "routed_experts": 0,
+          "tp_rank": 2,
+          "tp_size": 4,
+          "full_width_transform": true,
+          "weights_modified": false
+        },
+        {
+          "mode": "quarot",
+          "linear_down_proj": 64,
+          "moe_blocks": 0,
+          "routed_experts": 0,
+          "tp_rank": 3,
+          "tp_size": 4,
+          "full_width_transform": true,
+          "weights_modified": false
+        }
+      ],
+      "engine_construction": "once per replica, before the common start (part of setup_s)"
+    }
+  },
+  "performance": {
+    "durations": {
+      "setup_s": 143.4193097150419,
+      "tasks_s": 2475.070054934011,
+      "inference_s": 2277.502149377018,
+      "unfinished_tasks_s": 0,
+      "total_s": 2622.3107598479837
+    },
+    "counts": {
+      "completed_tasks": 10,
+      "examples": 28918,
+      "requests": 85505,
+      "scored_tokens": 1398377,
+      "generated_tokens": null
+    },
+    "throughput": {
+      "examples_per_s": 11.683709696358877,
+      "requests_per_s": 37.54332351492569,
+      "scored_tokens_per_s": 613.9959079215395,
+      "generated_tokens_per_s": null
+    },
+    "tasks": {
+      "arc_challenge": {
+        "examples": 1172,
+        "task_s": 96.48839813098311,
+        "inference_s": 86.03099605999887,
+        "other_s": 10.457402070984244,
+        "requests": {
+          "loglikelihood": 4687,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 4687,
+        "executed_per_replica": [
+          4687
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 4687,
+        "scored_tokens": 28423,
+        "input_tokens": 175614,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          85.51689965394326
+        ],
+        "examples_per_s": 12.146538057446126,
+        "requests_per_s": 54.48036422513625,
+        "scored_tokens_per_s": 330.38092433775284,
+        "generated_tokens_per_s": null
+      },
+      "arc_easy": {
+        "examples": 2376,
+        "task_s": 130.2452697060071,
+        "inference_s": 116.61263466498349,
+        "other_s": 13.632635041023605,
+        "requests": {
+          "loglikelihood": 9501,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 9501,
+        "executed_per_replica": [
+          9501
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 9501,
+        "scored_tokens": 42690,
+        "input_tokens": 304854,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          115.69960518099833
+        ],
+        "examples_per_s": 18.242505124087554,
+        "requests_per_s": 81.47487643423398,
+        "scored_tokens_per_s": 366.08383064703173,
+        "generated_tokens_per_s": null
+      },
+      "boolq": {
+        "examples": 3270,
+        "task_s": 379.82152825105004,
+        "inference_s": 370.11309058207553,
+        "other_s": 9.708437668974511,
+        "requests": {
+          "loglikelihood": 6540,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 6540,
+        "executed_per_replica": [
+          6540
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 6540,
+        "scored_tokens": 6540,
+        "input_tokens": 972386,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          367.62429319298826
+        ],
+        "examples_per_s": 8.609306626344342,
+        "requests_per_s": 17.67027475227792,
+        "scored_tokens_per_s": 17.67027475227792,
+        "generated_tokens_per_s": null
+      },
+      "ceval-valid": {
+        "examples": 1346,
+        "task_s": 191.54895399301313,
+        "inference_s": 180.56822445592843,
+        "other_s": 10.980729537084699,
+        "requests": {
+          "loglikelihood": 5384,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 5384,
+        "executed_per_replica": [
+          5384
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 5384,
+        "scored_tokens": 5384,
+        "input_tokens": 479640,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          179.36728654091712
+        ],
+        "examples_per_s": 7.026924302855218,
+        "requests_per_s": 29.81698477803929,
+        "scored_tokens_per_s": 29.81698477803929,
+        "generated_tokens_per_s": null
+      },
+      "hellaswag": {
+        "examples": 10042,
+        "task_s": 1213.1649622039404,
+        "inference_s": 1194.9189834760036,
+        "other_s": 18.245978727936745,
+        "requests": {
+          "loglikelihood": 40168,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 40168,
+        "executed_per_replica": [
+          40168
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 40168,
+        "scored_tokens": 1181655,
+        "input_tokens": 3162503,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          1186.3830023170449
+        ],
+        "examples_per_s": 8.277522276737068,
+        "requests_per_s": 33.615668137727475,
+        "scored_tokens_per_s": 988.8996796775135,
+        "generated_tokens_per_s": null
+      },
+      "lambada_openai": {
+        "examples": 5153,
+        "task_s": 166.72715675202198,
+        "inference_s": 150.53412485297304,
+        "other_s": 16.193031899048947,
+        "requests": {
+          "loglikelihood": 5153,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 5153,
+        "executed_per_replica": [
+          5153
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 5153,
+        "scored_tokens": 6435,
+        "input_tokens": 399206,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          149.36946186807472
+        ],
+        "examples_per_s": 30.906782676467053,
+        "requests_per_s": 34.23144091104223,
+        "scored_tokens_per_s": 42.74778231371177,
+        "generated_tokens_per_s": null
+      },
+      "openbookqa": {
+        "examples": 500,
+        "task_s": 27.716983546037227,
+        "inference_s": 16.821594865061343,
+        "other_s": 10.895388680975884,
+        "requests": {
+          "loglikelihood": 2000,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 2000,
+        "executed_per_replica": [
+          2000
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 2000,
+        "scored_tokens": 6799,
+        "input_tokens": 30191,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          16.692994127981365
+        ],
+        "examples_per_s": 18.039481070135658,
+        "requests_per_s": 118.89479065709901,
+        "scored_tokens_per_s": 404.1828408388081,
+        "generated_tokens_per_s": null
+      },
+      "piqa": {
+        "examples": 1838,
+        "task_s": 134.744951828965,
+        "inference_s": 50.82261979801115,
+        "other_s": 83.92233203095384,
+        "requests": {
+          "loglikelihood": 3676,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 3676,
+        "executed_per_replica": [
+          3676
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 3676,
+        "scored_tokens": 83437,
+        "input_tokens": 132483,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          50.47385615599342
+        ],
+        "examples_per_s": 13.640585231964888,
+        "requests_per_s": 72.32999822932887,
+        "scored_tokens_per_s": 1641.729614325493,
+        "generated_tokens_per_s": null
+      },
+      "social_iqa": {
+        "examples": 1954,
+        "task_s": 95.92994515399914,
+        "inference_s": 83.44894107792061,
+        "other_s": 12.481004076078534,
+        "requests": {
+          "loglikelihood": 5862,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 5862,
+        "executed_per_replica": [
+          5862
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 5862,
+        "scored_tokens": 22814,
+        "input_tokens": 189467,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          82.86350971995853
+        ],
+        "examples_per_s": 20.369030721983492,
+        "requests_per_s": 70.2465474609959,
+        "scored_tokens_per_s": 273.38872974670085,
+        "generated_tokens_per_s": null
+      },
+      "winogrande": {
+        "examples": 1267,
+        "task_s": 38.68190536799375,
+        "inference_s": 27.63093954406213,
+        "other_s": 11.05096582393162,
+        "requests": {
+          "loglikelihood": 2534,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 2534,
+        "executed_per_replica": [
+          2534
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 2534,
+        "scored_tokens": 14200,
+        "input_tokens": 55645,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          27.425271993968636
+        ],
+        "examples_per_s": 32.754332754465175,
+        "requests_per_s": 91.70878883648221,
+        "scored_tokens_per_s": 513.9166540955199,
+        "generated_tokens_per_s": null
+      }
+    },
+    "cache_policy": {
+      "lm_eval_response_cache": "off",
+      "lm_eval_request_cache": "off",
+      "vllm_prefix_caching": false,
+      "note": "prefix-cache hits, where vLLM serves them, are part of the measured throughput"
+    },
+    "warmup_policy": "none: every request is measured; engines are built and CUDA graphs captured before the common start",
+    "definitions": {
+      "task_s": "per task: earliest process start to latest process end of its simple_evaluate call (request building, inference, metric computation); tasks run one after another",
+      "inference_s": "per task: earliest start to latest end of the request-method calls (loglikelihood / loglikelihood_rolling / generate_until) over all replicas",
+      "examples_per_s": "completed documents (lm-eval effective sample count) / task_s",
+      "requests_per_s": "evaluator requests (one per answer choice of a multiple-choice question; repeats included) / inference_s",
+      "scored_tokens_per_s": "continuation tokens whose log-probabilities are summed (rolling windows included; counted before truncation to the context length) / inference_s",
+      "generated_tokens_per_s": "token ids the engine returned for generate_until requests / inference_s; null where the backend does not expose them (HF)",
+      "setup_s": "hf: HFLM wrapping and task indexing; vllm: worker start to the last replica's ready signal (engine construction, weight loading, KV-cache profiling, CUDA graph capture)"
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "engine_setup_s": 99.25258481700439,
+        "task_indexing_s": 41.68306231696624,
+        "executed_requests": 85505,
+        "engine_s": 2261.4161807518685
+      }
+    ]
+  },
+  "role": "quant",
+  "checkpoint": {
+    "path": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024",
+    "source": "local",
+    "role": "quant",
+    "tokenizer": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024",
+    "revision": null,
+    "restore": {
+      "rotate": true,
+      "rotation_mode": "quarot",
+      "online_compensation": true,
+      "a_bits": 16,
+      "wrappers": [
+        "online Hadamard (down_proj)"
+      ]
+    },
+    "fingerprint_sha256": "73696958b81fd679b760673f683564d04fccf12b67b0b30ec468881806d938b9",
+    "files_unchanged_during_qa": true
+  },
+  "runtime_format": {
+    "summary": "AutoQuant fake-quant W4 values stored as bfloat16; dense bfloat16 GEMMs (no low-bit kernels)",
+    "weights": "AutoQuant fake-quant W4 values stored as bfloat16",
+    "kernels": "dense bfloat16 GEMMs (no low-bit kernels)",
+    "low_bit_kernels": false,
+    "parameter_dtypes": {
+      "bfloat16": 0
+    },
+    "autoquant_quantization": {
+      "format": null,
+      "algorithm": "gptq",
+      "bits": 4,
+      "group_size": null,
+      "sym": null
+    },
+    "hf_quantization_config": null,
+    "online_hadamard_wrappers": 0,
+    "act_quant_wrappers": 0,
+    "int4_pack": {
+      "present": false,
+      "used": false,
+      "note": "packed int4 shards are a storage format here; no int4 inference kernels consume them"
+    }
+  },
+  "parallelism": {
+    "dp_mode": "replicas",
+    "replicas": 1,
+    "tp_size": 4,
+    "total_gpus": 4,
+    "worker_processes": 1,
+    "distribution": "single engine",
+    "allocation": [
+      {
+        "replica": 0,
+        "gpus": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "physical_gpus": [
+          "0",
+          "1",
+          "2",
+          "3"
+        ],
+        "environment": {
+          "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+          "CONDA_PREFIX": "/mdata/mayongge/lean-data-process/tools/micromamba",
+          "VLLM_USE_FLASHINFER_SAMPLER": "0",
+          "TOKENIZERS_PARALLELISM": "false",
+          "HF_DATASETS_TRUST_REMOTE_CODE": "1",
+          "TQDM_DISABLE": ""
+        },
+        "engine_setup_s": 99.25258481700439,
+        "executed_requests": 85505
+      }
+    ]
+  },
+  "versions": {
+    "lm_eval": "0.4.12",
+    "vllm": "0.19.1",
+    "torch": "2.10.0",
+    "transformers": "5.14.1"
+  },
+  "worker_python": {
+    "path": "/mdata/mayongge/.venvs/autoquant-vllm/bin/python",
+    "selected_by": "--qa-vllm-python"
+  },
+  "logs": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/qa_workers/quant",
+  "lm_eval_output": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/lm_eval/quant"
+}

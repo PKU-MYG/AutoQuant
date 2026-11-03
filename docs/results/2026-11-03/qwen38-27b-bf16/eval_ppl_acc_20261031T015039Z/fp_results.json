@@ -1,0 +1,16 @@
+{
+  "PPL-wikitext2": 7.049931526184082,
+  "qa": {
+    "arc_challenge": 58.7,
+    "arc_easy": 73.06,
+    "boolq": 86.57,
+    "ceval-valid": 74.96,
+    "hellaswag": 82.9,
+    "lambada_openai": 72.91,
+    "openbookqa": 46.8,
+    "piqa": 81.77,
+    "social_iqa": 53.12,
+    "winogrande": 76.01,
+    "acc_avg": 70.68
+  }
+}

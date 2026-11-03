@@ -11,6 +11,8 @@ This repository extends [AutoQuant](https://github.com/PKU-MYG/AutoQuant) with:
 
 Core numerics (weight quantizer, Hessian Cholesky, GPTQ / GPTAQ error feedback, ReQuant coordinate descent) are ported from the reference implementation and verified bit-identical in `tests/test_kernel_equivalence.py`.
 
+**Quantization results:** [Qwen3.5 / Qwen3.8 results (2026-11-03)](docs/quantization_results.md), including PPL, 10-task accuracy, evaluation settings, and [archived source records](docs/results/2026-11-03/README.md).
+
 ---
 
 ## Method overview

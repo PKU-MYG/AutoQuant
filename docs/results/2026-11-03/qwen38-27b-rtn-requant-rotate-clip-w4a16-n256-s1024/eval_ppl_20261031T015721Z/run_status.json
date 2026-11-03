@@ -1,0 +1,33 @@
+{
+  "status": "completed",
+  "queued_at_utc": "2026-10-31T01:57:21.753866+00:00",
+  "waiting_for": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/run_status.json",
+  "output_dir": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z",
+  "command": [
+    "/mdata/mayongge/miniconda3/envs/AutoQuant/bin/python",
+    "-u",
+    "-m",
+    "eval",
+    "--quant-model",
+    "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024",
+    "--dataset-root",
+    "/mdata/mayongge/dataset/datasets",
+    "--eval-mode",
+    "ppl",
+    "--eval-datasets",
+    "wikitext2",
+    "--eval-seq-len",
+    "2048",
+    "--max-batches",
+    "0",
+    "--rotate",
+    "--placement",
+    "single",
+    "--output-dir",
+    "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z"
+  ],
+  "pid": 1218346,
+  "started_at_utc": "2026-10-31T02:17:02.444640+00:00",
+  "returncode": 0,
+  "finished_at_utc": "2026-10-31T02:21:12.648040+00:00"
+}

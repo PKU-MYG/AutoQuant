@@ -1,0 +1,79 @@
+{
+  "schema": "autoquant-eval-report-v1",
+  "fp_model": null,
+  "quant_model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024",
+  "eval_mode": "ppl",
+  "modes": [
+    "ppl"
+  ],
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": null,
+  "rotate": true,
+  "eval_fp": false,
+  "auto_config": true,
+  "config": {
+    "fp_model": null,
+    "quant_model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024",
+    "dataset_root": "/mdata/mayongge/dataset/datasets",
+    "eval_datasets": [
+      "wikitext2"
+    ],
+    "eval_seq_len": 2048,
+    "max_batches": null,
+    "qa_tasks": [
+      "piqa",
+      "hellaswag",
+      "arc_easy",
+      "arc_challenge",
+      "winogrande",
+      "openbookqa",
+      "social_iqa",
+      "boolq",
+      "lambada_openai",
+      "ceval-valid"
+    ],
+    "lm_eval_batch_size": 4,
+    "qa": null,
+    "placement": "single",
+    "rotate": true,
+    "use_cache": true,
+    "eval_fp": false,
+    "ref_cache_identity": "auto",
+    "fp_model_generation": null,
+    "speed": null
+  },
+  "environment": {
+    "python": "3.11.15",
+    "torch": "2.10.0+cu128",
+    "transformers": "5.14.1",
+    "cuda_available": true,
+    "cuda_visible_devices": "0",
+    "gpus": [
+      "NVIDIA GeForce RTX 5090"
+    ]
+  },
+  "phases": {
+    "ppl": {
+      "seconds": 227.4891233444214
+    }
+  },
+  "checkpoint_config": {
+    "pretrained_model": "/mdata/llm/models/Qwen3.8-27B",
+    "rotation_mode": "quarot",
+    "online_compensation": true,
+    "a_bits": 16,
+    "a_asym": true
+  },
+  "quant": {
+    "PPL-wikitext2": 7.3071208000183105,
+    "rotation_mode": "quarot"
+  },
+  "metrics": {
+    "ppl": {
+      "wikitext2": 7.3071208000183105
+    }
+  }
+}

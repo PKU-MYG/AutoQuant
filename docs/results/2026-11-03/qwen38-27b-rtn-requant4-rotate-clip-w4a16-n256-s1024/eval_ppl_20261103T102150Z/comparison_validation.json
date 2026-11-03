@@ -1,0 +1,25 @@
+{
+  "validated": true,
+  "ppl": 7.359121322631836,
+  "same_evaluation_settings": true,
+  "same_framework_versions": true,
+  "all_64_layers": true,
+  "complete_windows": 145,
+  "sequence_length": 2048,
+  "full_file_contents_unchanged": true,
+  "rtn_quantization_settings_differ_only_in_num_sweeps": true,
+  "comparisons": {
+    "rtn_requant2": {
+      "ppl": 7.342332363128662,
+      "difference": 0.016788959503173828
+    },
+    "gptq_requant4": {
+      "ppl": 7.260281562805176,
+      "difference": 0.09883975982666016
+    },
+    "gptq_without_requant": {
+      "ppl": 7.3071208000183105,
+      "difference": 0.05200052261352539
+    }
+  }
+}

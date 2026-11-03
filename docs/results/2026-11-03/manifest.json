@@ -1,0 +1,1340 @@
+{
+  "schema": "autoquant-results-archive-v1",
+  "report": "../../quantization_results.md",
+  "reported_at_utc": "2026-11-03T10:26:45+00:00",
+  "archived_at_utc": "2026-11-03T10:43:48.693715+00:00",
+  "files": [
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "source_bytes": 8363,
+      "source_sha256": "525e2d7f30177ba00ab7c7e60f74546f8a21004f4b1a3bb0739f90f7bc75aa93",
+      "archive_bytes": 8363,
+      "archive_sha256": "525e2d7f30177ba00ab7c7e60f74546f8a21004f4b1a3bb0739f90f7bc75aa93",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "source_bytes": 1646,
+      "source_sha256": "e099a631dfd27ed42c4c140e2beaf69d1a45d8b8ef59ad6b343871d8649c83b8",
+      "archive_bytes": 1646,
+      "archive_sha256": "e099a631dfd27ed42c4c140e2beaf69d1a45d8b8ef59ad6b343871d8649c83b8",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval/eval.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval/eval.log.gz",
+      "source_bytes": 25514,
+      "source_sha256": "2b00d967c5f6a7da1209c3443910f63019b6d3044943b4c03f59fd025a2c327a",
+      "archive_bytes": 4047,
+      "archive_sha256": "82340b25fafab2e0e1fb6f1846579f177b41452df10fb6ab79f981ea89bc386b",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T045307Z/eval.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T045307Z/eval.log.gz",
+      "source_bytes": 3533,
+      "source_sha256": "26ba2d5c870899d8554021520116426eefcc75242cfaef6e4accc71cabd76882",
+      "archive_bytes": 1162,
+      "archive_sha256": "866a196c22e05bfd1eea5604b40859613a727e7e0179734adf3ec159cef27e9e",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T050548Z/eval.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T050548Z/eval.log.gz",
+      "source_bytes": 153,
+      "source_sha256": "3b0e93a90b38c8fcad898fb82741adc431f759f4b530fd37ce659007ee7c9beb",
+      "archive_bytes": 146,
+      "archive_sha256": "4253eafe7e2f73d6e5ede2c5cce4c551f0ccd3e2b1c56a84b4a7c5fa11516a96",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T051730Z/eval.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T051730Z/eval.log.gz",
+      "source_bytes": 5511,
+      "source_sha256": "356909b3133e1c3a31bdceec15bdb59c2da0795ca6258d4fe73a1593cc0c65e4",
+      "archive_bytes": 1732,
+      "archive_sha256": "cf343cdd8df4be2bc23938aceddc5af7472d26892925a2d180987018a651db47",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T054121Z/eval.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261027T054121Z/eval.log.gz",
+      "source_bytes": 59561,
+      "source_sha256": "bebf636c88afa6e5cea76f1932faa155a328322f2753ec9243db2fa37bb2c08c",
+      "archive_bytes": 9144,
+      "archive_sha256": "a2b00dc6245ee73c134fb363a90e2aa7484d9fc084fc00d9dc86cc8211c274f7",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/arc_challenge_batch8_reference.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/arc_challenge_batch8_reference.json",
+      "source_bytes": 8941,
+      "source_sha256": "3cd61d49510be18bafd86ea10081fe4ef30533ebe857393a0884475ee60ab182",
+      "archive_bytes": 8941,
+      "archive_sha256": "3cd61d49510be18bafd86ea10081fe4ef30533ebe857393a0884475ee60ab182",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/qa_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/qa_results.json",
+      "source_bytes": 31882,
+      "source_sha256": "a2069ed6e217dba88df9695f4b9e5bf2df3450fa9e67c5c00b0f707e8fe6fde9",
+      "archive_bytes": 31882,
+      "archive_sha256": "a2069ed6e217dba88df9695f4b9e5bf2df3450fa9e67c5c00b0f707e8fe6fde9",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/quant_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/quant_results.json",
+      "source_bytes": 309,
+      "source_sha256": "55a162714115696892b09d6d39af398044581e5db69e42a32d242d7d14db7e97",
+      "archive_bytes": 309,
+      "archive_sha256": "55a162714115696892b09d6d39af398044581e5db69e42a32d242d7d14db7e97",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/summary.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_hf_auto64_20261027T060542Z/summary.json",
+      "source_bytes": 36345,
+      "source_sha256": "250447a4b3760998da20dcbda32620d8da46725d18dc8c8ea945f378f301e987",
+      "archive_bytes": 36345,
+      "archive_sha256": "250447a4b3760998da20dcbda32620d8da46725d18dc8c8ea945f378f301e987",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/adapter_implementation.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "241be48c21f8c907f5105a82d9eee7ca81b4235f47054b7c167e57cf5e58218d",
+      "archive_bytes": 283,
+      "archive_sha256": "241be48c21f8c907f5105a82d9eee7ca81b4235f47054b7c167e57cf5e58218d",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/command.sh",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/command.sh",
+      "source_bytes": 1488,
+      "source_sha256": "b0842d94c8e34b9e9e34ab051476c6f619c8697f95837446af0aaa8b1e4f6df1",
+      "archive_bytes": 1488,
+      "archive_sha256": "b0842d94c8e34b9e9e34ab051476c6f619c8697f95837446af0aaa8b1e4f6df1",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/run_status.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/run_status.json",
+      "source_bytes": 1511,
+      "source_sha256": "5c61bda8538149332e8c2a3bef7f1884cd943e4897fad0e5e81809e5a3b70b9b",
+      "archive_bytes": 1511,
+      "archive_sha256": "5c61bda8538149332e8c2a3bef7f1884cd943e4897fad0e5e81809e5a3b70b9b",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/adapter_implementation.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "archive_bytes": 283,
+      "archive_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/command.sh",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/command.sh",
+      "source_bytes": 1488,
+      "source_sha256": "1788b8c6b9bd9538c78491c3f808927b64ad2d091e29dd79fcf332c1cfb36629",
+      "archive_bytes": 1488,
+      "archive_sha256": "1788b8c6b9bd9538c78491c3f808927b64ad2d091e29dd79fcf332c1cfb36629",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/qa_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/qa_results.json",
+      "source_bytes": 37630,
+      "source_sha256": "9429679d43ca50a88bf414bf17a67c05392b32d21fcd8d1eb871c0f0f4f60cb8",
+      "archive_bytes": 37630,
+      "archive_sha256": "9429679d43ca50a88bf414bf17a67c05392b32d21fcd8d1eb871c0f0f4f60cb8",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/quant_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/quant_results.json",
+      "source_bytes": 309,
+      "source_sha256": "59690cdd3cc35cc293c50defc75fcc3bda765e91c83c42f9e76cd49498a8f2ae",
+      "archive_bytes": 309,
+      "archive_sha256": "59690cdd3cc35cc293c50defc75fcc3bda765e91c83c42f9e76cd49498a8f2ae",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/run_status.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/run_status.json",
+      "source_bytes": 1572,
+      "source_sha256": "dcb92c2fe2d83948c5f9ca17ecbe931e5ed497e84a85cbe3980c8bd249c700ba",
+      "archive_bytes": 1572,
+      "archive_sha256": "dcb92c2fe2d83948c5f9ca17ecbe931e5ed497e84a85cbe3980c8bd249c700ba",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/summary.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/summary.json",
+      "source_bytes": 42576,
+      "source_sha256": "e04c3ac5d7d537c0aaee3363d2542ee47dd66ba52eaa56be94777dd8cb3aaab9",
+      "archive_bytes": 42576,
+      "archive_sha256": "e04c3ac5d7d537c0aaee3363d2542ee47dd66ba52eaa56be94777dd8cb3aaab9",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/adapter_implementation.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "archive_bytes": 283,
+      "archive_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/checkpoint_after.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/checkpoint_after.json",
+      "source_bytes": 3707,
+      "source_sha256": "4700382739e57c32a5a9de0789f9d744ccbe9a583d4ab8605ec271370368d625",
+      "archive_bytes": 3707,
+      "archive_sha256": "4700382739e57c32a5a9de0789f9d744ccbe9a583d4ab8605ec271370368d625",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/checkpoint_before.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/checkpoint_before.json",
+      "source_bytes": 3707,
+      "source_sha256": "4700382739e57c32a5a9de0789f9d744ccbe9a583d4ab8605ec271370368d625",
+      "archive_bytes": 3707,
+      "archive_sha256": "4700382739e57c32a5a9de0789f9d744ccbe9a583d4ab8605ec271370368d625",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/command.sh",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/command.sh",
+      "source_bytes": 1488,
+      "source_sha256": "d4b1eeeec34dee8095c0452ccbde626ff5c11164af2fdb343920566d930fb5d2",
+      "archive_bytes": 1488,
+      "archive_sha256": "d4b1eeeec34dee8095c0452ccbde626ff5c11164af2fdb343920566d930fb5d2",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/eval.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/eval.log.gz",
+      "source_bytes": 1758,
+      "source_sha256": "5e13aeb126975518d67e59348a093e09fb56c7c27c6e26f28610fc45b20a4071",
+      "archive_bytes": 763,
+      "archive_sha256": "e85c2bf534dd4c9bac673316c77bdde29fa51a853b76c56674d8c4fe76da0c73",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/qa_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/qa_results.json",
+      "source_bytes": 37727,
+      "source_sha256": "5b9c2dfbfb636111087ba1c708303f9133c874c0e65498369aacd95823d621cd",
+      "archive_bytes": 37727,
+      "archive_sha256": "5b9c2dfbfb636111087ba1c708303f9133c874c0e65498369aacd95823d621cd",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/quant_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/quant_results.json",
+      "source_bytes": 310,
+      "source_sha256": "2087ee2ce1381b3b7d0842fc93290d47a41aea9f82adba8e912669ea0650f1ac",
+      "archive_bytes": 310,
+      "archive_sha256": "2087ee2ce1381b3b7d0842fc93290d47a41aea9f82adba8e912669ea0650f1ac",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/run_status.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/run_status.json",
+      "source_bytes": 1739,
+      "source_sha256": "65a5c51b93534d688cc9f0415a88a7af00a4a0836f105c1da8be9302665ad341",
+      "archive_bytes": 1739,
+      "archive_sha256": "65a5c51b93534d688cc9f0415a88a7af00a4a0836f105c1da8be9302665ad341",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/summary.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T100307Z/summary.json",
+      "source_bytes": 42675,
+      "source_sha256": "a129531a4ab7c1a89f9701bdd7ea60dc2b49b976814029ed8c462ddea2eef3eb",
+      "archive_bytes": 42675,
+      "archive_sha256": "a129531a4ab7c1a89f9701bdd7ea60dc2b49b976814029ed8c462ddea2eef3eb",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl/quant_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl/quant_results.json",
+      "source_bytes": 69,
+      "source_sha256": "0d6cbacbad2607da886711d49b755c22f3ffdf18eafd85ea4d22e6564fce4a93",
+      "archive_bytes": 69,
+      "archive_sha256": "0d6cbacbad2607da886711d49b755c22f3ffdf18eafd85ea4d22e6564fce4a93",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl/summary.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl/summary.json",
+      "source_bytes": 1748,
+      "source_sha256": "d564d9e74f3f30c9bdd1120a7a9612b589b3c79e72bda7f576e27d35ed523793",
+      "archive_bytes": 1748,
+      "archive_sha256": "d564d9e74f3f30c9bdd1120a7a9612b589b3c79e72bda7f576e27d35ed523793",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_compare_20261027T012740Z/quant_results.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_compare_20261027T012740Z/quant_results.json",
+      "source_bytes": 69,
+      "source_sha256": "0d6cbacbad2607da886711d49b755c22f3ffdf18eafd85ea4d22e6564fce4a93",
+      "archive_bytes": 69,
+      "archive_sha256": "0d6cbacbad2607da886711d49b755c22f3ffdf18eafd85ea4d22e6564fce4a93",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_compare_20261027T012740Z/summary.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_compare_20261027T012740Z/summary.json",
+      "source_bytes": 1748,
+      "source_sha256": "119b49401eb93acf8dee61f2c8a428084a326108d2764e90020e1084d93e52cb",
+      "archive_bytes": 1748,
+      "archive_sha256": "119b49401eb93acf8dee61f2c8a428084a326108d2764e90020e1084d93e52cb",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/run.log",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/run.log.gz",
+      "source_bytes": 4078282,
+      "source_sha256": "36509f69cc311e6149e5ab561cc3da9f8c17979457225aa9e56e4d765d179683",
+      "archive_bytes": 74653,
+      "archive_sha256": "4a8663c61925a39451919151caf3e4c8f29abcd2de2ceab2eca9f98c27412cf8",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "archive": "qwen35-35b-gptq-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "source_bytes": 590,
+      "source_sha256": "16780d59d85dc9c885d1b009c8f5f6e4d5c0848e6f156a44fdb71a8e8f155b61",
+      "archive_bytes": 590,
+      "archive_sha256": "16780d59d85dc9c885d1b009c8f5f6e4d5c0848e6f156a44fdb71a8e8f155b61",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_acc_vllm_20261027T091044Z/fp_results.json",
+      "archive": "qwen38-27b-bf16/eval_acc_vllm_20261027T091044Z/fp_results.json",
+      "source_bytes": 281,
+      "source_sha256": "53d92fa7b8658704a37056690cb69ee8e6035c1842139f7c095d84ddbb2a64a3",
+      "archive_bytes": 281,
+      "archive_sha256": "53d92fa7b8658704a37056690cb69ee8e6035c1842139f7c095d84ddbb2a64a3",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_acc_vllm_20261027T091044Z/qa_results.json",
+      "archive": "qwen38-27b-bf16/eval_acc_vllm_20261027T091044Z/qa_results.json",
+      "source_bytes": 36633,
+      "source_sha256": "a5fb106982e6e2a731bc01f5b2e058253591146f6c622dde168200be8b3b4791",
+      "archive_bytes": 36633,
+      "archive_sha256": "a5fb106982e6e2a731bc01f5b2e058253591146f6c622dde168200be8b3b4791",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_acc_vllm_20261027T091044Z/summary.json",
+      "archive": "qwen38-27b-bf16/eval_acc_vllm_20261027T091044Z/summary.json",
+      "source_bytes": 41406,
+      "source_sha256": "9846b1066cd3c9d28325b624921c309b0dee0210240f16c770273a80aad2b056",
+      "archive_bytes": 41406,
+      "archive_sha256": "9846b1066cd3c9d28325b624921c309b0dee0210240f16c770273a80aad2b056",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/command.sh",
+      "archive": "qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/command.sh",
+      "source_bytes": 1540,
+      "source_sha256": "83831d3f2f22b82a545f61c1de5d383a365577ce7eb39cab3dd5794472941973",
+      "archive_bytes": 1540,
+      "archive_sha256": "83831d3f2f22b82a545f61c1de5d383a365577ce7eb39cab3dd5794472941973",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/eval.log",
+      "archive": "qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/eval.log.gz",
+      "source_bytes": 27877,
+      "source_sha256": "694bdb4039787e9b3be2d8ce197aa83e0eea27188fc8597d569dbed2f3a7c556",
+      "archive_bytes": 4457,
+      "archive_sha256": "0e93fb933dc03546965fa702e7541d79e8efd56d6d61c09cc47404c4dbbcb147",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/fp_results.json",
+      "archive": "qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/fp_results.json",
+      "source_bytes": 317,
+      "source_sha256": "72a26ab8a0a44e0826cf01e4149cb1e0c7648819e4bc74985301dde7d0a4b97f",
+      "archive_bytes": 317,
+      "archive_sha256": "72a26ab8a0a44e0826cf01e4149cb1e0c7648819e4bc74985301dde7d0a4b97f",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/qa_results.json",
+      "archive": "qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/qa_results.json",
+      "source_bytes": 36587,
+      "source_sha256": "a39c063f65c08b7d696e8241d42534b6b9c2a64784fbcf7c03ff80c3cc47b761",
+      "archive_bytes": 36587,
+      "archive_sha256": "a39c063f65c08b7d696e8241d42534b6b9c2a64784fbcf7c03ff80c3cc47b761",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/run_status.json",
+      "archive": "qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/run_status.json",
+      "source_bytes": 1751,
+      "source_sha256": "6ee5ce6f198391d626d7bb288fd97747d8c191a57e36d7321fd4a19cd9863e37",
+      "archive_bytes": 1751,
+      "archive_sha256": "6ee5ce6f198391d626d7bb288fd97747d8c191a57e36d7321fd4a19cd9863e37",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/summary.json",
+      "archive": "qwen38-27b-bf16/eval_ppl_acc_20261031T015039Z/summary.json",
+      "source_bytes": 41515,
+      "source_sha256": "21f7dd8cb20071f9dfa86869793566b42cf84da740c4bc70b58820d3fa54070a",
+      "archive_bytes": 41515,
+      "archive_sha256": "21f7dd8cb20071f9dfa86869793566b42cf84da740c4bc70b58820d3fa54070a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "source_bytes": 11476,
+      "source_sha256": "879a8f3a5449604d4ea4491128f02c8a3adf0d9ae16cbca02a95df9222087270",
+      "archive_bytes": 11476,
+      "archive_sha256": "879a8f3a5449604d4ea4491128f02c8a3adf0d9ae16cbca02a95df9222087270",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "source_bytes": 1660,
+      "source_sha256": "868e8d719d6ad63e77b2a1fd204fc46bb709b02ff8c877ead13a7d2e7fb09a58",
+      "archive_bytes": 1660,
+      "archive_sha256": "868e8d719d6ad63e77b2a1fd204fc46bb709b02ff8c877ead13a7d2e7fb09a58",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/adapter_implementation.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "archive_bytes": 283,
+      "archive_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/checkpoint_content_after.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/checkpoint_content_after.json",
+      "source_bytes": 5087,
+      "source_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "archive_bytes": 5087,
+      "archive_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/checkpoint_content_before.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/checkpoint_content_before.json",
+      "source_bytes": 5087,
+      "source_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "archive_bytes": 5087,
+      "archive_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/checkpoint_integrity_review.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/checkpoint_integrity_review.json",
+      "source_bytes": 158,
+      "source_sha256": "c6ecafad640179a446617d60425b77e0ff0d156478fc2a2622f71d22269c7fbf",
+      "archive_bytes": 158,
+      "archive_sha256": "c6ecafad640179a446617d60425b77e0ff0d156478fc2a2622f71d22269c7fbf",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/command.sh",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/command.sh",
+      "source_bytes": 1504,
+      "source_sha256": "4998adcf064e53a9401d231cceaf0af5ff166679ce2fc6521807805a6cf22141",
+      "archive_bytes": 1504,
+      "archive_sha256": "4998adcf064e53a9401d231cceaf0af5ff166679ce2fc6521807805a6cf22141",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/comparison_validation.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/comparison_validation.json",
+      "source_bytes": 297,
+      "source_sha256": "5c0279acd4bdeee4e64975d09e2aeefb57f25dee5c72642eb18ff610c13f11af",
+      "archive_bytes": 297,
+      "archive_sha256": "5c0279acd4bdeee4e64975d09e2aeefb57f25dee5c72642eb18ff610c13f11af",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/eval.log",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/eval.log.gz",
+      "source_bytes": 1782,
+      "source_sha256": "8cb464de3e84474285584780ee0d839bdf9eb0778e93231fc5c63b3269eb93b1",
+      "archive_bytes": 768,
+      "archive_sha256": "4b404caa6c970c8e3c5bf5f61a88cd6cba90a5b5786009ef3d28bc9c9b11b28d",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/qa_results.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/qa_results.json",
+      "source_bytes": 37689,
+      "source_sha256": "ce6cadee6056ded86e77d8abf2127bf35bc634426010955d89100af8dc48124f",
+      "archive_bytes": 37689,
+      "archive_sha256": "ce6cadee6056ded86e77d8abf2127bf35bc634426010955d89100af8dc48124f",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/quant_results.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/quant_results.json",
+      "source_bytes": 310,
+      "source_sha256": "f6e83b84ee52d02e42e57b0b4c05cc90d645a8fdfc12e13a94317ddc7563bc9c",
+      "archive_bytes": 310,
+      "archive_sha256": "f6e83b84ee52d02e42e57b0b4c05cc90d645a8fdfc12e13a94317ddc7563bc9c",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/run_status.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/run_status.json",
+      "source_bytes": 1621,
+      "source_sha256": "f5541213809740995959c1069ec2a9fa39dcdf404ac56b5a632eb392964dcedc",
+      "archive_bytes": 1621,
+      "archive_sha256": "f5541213809740995959c1069ec2a9fa39dcdf404ac56b5a632eb392964dcedc",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/summary.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/summary.json",
+      "source_bytes": 42649,
+      "source_sha256": "d36ea4174c8f8fb29a885de08baec845d01fe6079e963e34f37cf601381d0020",
+      "archive_bytes": 42649,
+      "archive_sha256": "d36ea4174c8f8fb29a885de08baec845d01fe6079e963e34f37cf601381d0020",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/checkpoint_content_after.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/checkpoint_content_after.json",
+      "source_bytes": 5087,
+      "source_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "archive_bytes": 5087,
+      "archive_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/checkpoint_content_before.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/checkpoint_content_before.json",
+      "source_bytes": 5087,
+      "source_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "archive_bytes": 5087,
+      "archive_sha256": "14134decdca33efa6b3cece3be23730311edc57120914462b8a7f7579a9d4bdc",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/command.sh",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/command.sh",
+      "source_bytes": 763,
+      "source_sha256": "284865b4d66e046a7ab82ae3a7976a7489b6d23359038717f795b180600f7c22",
+      "archive_bytes": 763,
+      "archive_sha256": "284865b4d66e046a7ab82ae3a7976a7489b6d23359038717f795b180600f7c22",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/comparison_validation.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/comparison_validation.json",
+      "source_bytes": 418,
+      "source_sha256": "1fc4bcc9ed7060120669b82261db765ac39088a49e71a2c46d4a38167c333b3b",
+      "archive_bytes": 418,
+      "archive_sha256": "1fc4bcc9ed7060120669b82261db765ac39088a49e71a2c46d4a38167c333b3b",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/quant_results.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/quant_results.json",
+      "source_bytes": 69,
+      "source_sha256": "2ad0a6abbef7bf366a4fe7f99124444fa38f678d3f19451ab3f7e3650609359e",
+      "archive_bytes": 69,
+      "archive_sha256": "2ad0a6abbef7bf366a4fe7f99124444fa38f678d3f19451ab3f7e3650609359e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/run_status.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/run_status.json",
+      "source_bytes": 775,
+      "source_sha256": "3b2e1922359dd311242d1ef3e33aa6d6c713fef1c2339a2c6a0d849312beee37",
+      "archive_bytes": 775,
+      "archive_sha256": "3b2e1922359dd311242d1ef3e33aa6d6c713fef1c2339a2c6a0d849312beee37",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/summary.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/summary.json",
+      "source_bytes": 1761,
+      "source_sha256": "b0ab09ba3abadd8f64c026325ff0de0ada1f8ae5d17a1db7d94dd1c3192555a5",
+      "archive_bytes": 1761,
+      "archive_sha256": "b0ab09ba3abadd8f64c026325ff0de0ada1f8ae5d17a1db7d94dd1c3192555a5",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/run.log",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/run.log.gz",
+      "source_bytes": 34006151,
+      "source_sha256": "7b2d8f2898c7f82bad239a5d0c577b74d9c5df345f69f275e2e0ee11f386589b",
+      "archive_bytes": 370534,
+      "archive_sha256": "e7089a9c5641bc17fa842c9efef5cf67afa4551ba4605b886aabf0538cde2349",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "archive": "qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "source_bytes": 673,
+      "source_sha256": "50b83b3c820bfea0914400c23eacfa5117d6c81887421bcbabfb7040089b1b05",
+      "archive_bytes": 673,
+      "archive_sha256": "50b83b3c820bfea0914400c23eacfa5117d6c81887421bcbabfb7040089b1b05",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "source_bytes": 11472,
+      "source_sha256": "71c92a537ea4982070b6665ec475d4cca21135eb2cd6e1100df891afdfbb7e72",
+      "archive_bytes": 11472,
+      "archive_sha256": "71c92a537ea4982070b6665ec475d4cca21135eb2cd6e1100df891afdfbb7e72",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "source_bytes": 1645,
+      "source_sha256": "31883d049c90974d6641d140c427b229b6ac6c65fabcb7a9cd2de3dd9b62d4da",
+      "archive_bytes": 1645,
+      "archive_sha256": "31883d049c90974d6641d140c427b229b6ac6c65fabcb7a9cd2de3dd9b62d4da",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/adapter_implementation.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "archive_bytes": 283,
+      "archive_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_after.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_after.json",
+      "source_bytes": 2944,
+      "source_sha256": "7660ffa257cb229db58348f6ee20f108ae69dd94ff0c0943ac4f4bc0fd03da2a",
+      "archive_bytes": 2944,
+      "archive_sha256": "7660ffa257cb229db58348f6ee20f108ae69dd94ff0c0943ac4f4bc0fd03da2a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_before.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_before.json",
+      "source_bytes": 2944,
+      "source_sha256": "ec7fada17226bb7e9514b671a5ee305982ef2569450c90af8370653bbf3b2646",
+      "archive_bytes": 2944,
+      "archive_sha256": "ec7fada17226bb7e9514b671a5ee305982ef2569450c90af8370653bbf3b2646",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_content_audit.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_content_audit.json",
+      "source_bytes": 345962,
+      "source_sha256": "e52b4ad09948ed12de8ff370fc6df0e220b24a757bcc70e49b9a8a18896b3fed",
+      "archive_bytes": 345962,
+      "archive_sha256": "e52b4ad09948ed12de8ff370fc6df0e220b24a757bcc70e49b9a8a18896b3fed",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_integrity_review.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/checkpoint_integrity_review.json",
+      "source_bytes": 1913,
+      "source_sha256": "228d5b1f3f073e42149333c84932ae8b130366af613181e62018e2557a793f04",
+      "archive_bytes": 1913,
+      "archive_sha256": "228d5b1f3f073e42149333c84932ae8b130366af613181e62018e2557a793f04",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/command.sh",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/command.sh",
+      "source_bytes": 1488,
+      "source_sha256": "56ce8b0eea0472042f63497900e7bd51efeab1dbb81a37c7ceabf6034d1aef59",
+      "archive_bytes": 1488,
+      "archive_sha256": "56ce8b0eea0472042f63497900e7bd51efeab1dbb81a37c7ceabf6034d1aef59",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/eval.log",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/eval.log.gz",
+      "source_bytes": 1758,
+      "source_sha256": "54978b285266ff44870e397c4b8f65885faa061ce8dbace61d7622b2d99f8ebb",
+      "archive_bytes": 771,
+      "archive_sha256": "5d28718d09d4bfbfae996a8ddc3a58ba74d930dfdd635342f8fffd5097829052",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/qa_results.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/qa_results.json",
+      "source_bytes": 37555,
+      "source_sha256": "287d5ef29d3d7ad13ae90322e72d8f0435a5a556419056b785cc23780bdfefcb",
+      "archive_bytes": 37555,
+      "archive_sha256": "287d5ef29d3d7ad13ae90322e72d8f0435a5a556419056b785cc23780bdfefcb",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/quant_results.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/quant_results.json",
+      "source_bytes": 310,
+      "source_sha256": "3972fca44777c883b3fa07d029888c521b24b57c81419d5c9b10917b68033436",
+      "archive_bytes": 310,
+      "archive_sha256": "3972fca44777c883b3fa07d029888c521b24b57c81419d5c9b10917b68033436",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/run_status.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/run_status.json",
+      "source_bytes": 1771,
+      "source_sha256": "1c00c61e476d61d1169f69b711219da86af82baa7f098bfeb68292db963f0c76",
+      "archive_bytes": 1771,
+      "archive_sha256": "1c00c61e476d61d1169f69b711219da86af82baa7f098bfeb68292db963f0c76",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/summary.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T105838Z/summary.json",
+      "source_bytes": 42499,
+      "source_sha256": "c9583c448a3c49c886e67c3882a766635f83bcfcb7b85de53acaa1a3670f9301",
+      "archive_bytes": 42499,
+      "archive_sha256": "c9583c448a3c49c886e67c3882a766635f83bcfcb7b85de53acaa1a3670f9301",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/checkpoint_content_after.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/checkpoint_content_after.json",
+      "source_bytes": 5079,
+      "source_sha256": "9d7bee2c6c15a387fa05edba787be40a8b922eaa766a6327e5a6a11652aa1f15",
+      "archive_bytes": 5079,
+      "archive_sha256": "9d7bee2c6c15a387fa05edba787be40a8b922eaa766a6327e5a6a11652aa1f15",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/checkpoint_content_before.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/checkpoint_content_before.json",
+      "source_bytes": 5079,
+      "source_sha256": "9d7bee2c6c15a387fa05edba787be40a8b922eaa766a6327e5a6a11652aa1f15",
+      "archive_bytes": 5079,
+      "archive_sha256": "9d7bee2c6c15a387fa05edba787be40a8b922eaa766a6327e5a6a11652aa1f15",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/command.sh",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/command.sh",
+      "source_bytes": 747,
+      "source_sha256": "dd39a43c078d3408ca52303adca822e179b46ef3132b49d8759fcc90e9abeae4",
+      "archive_bytes": 747,
+      "archive_sha256": "dd39a43c078d3408ca52303adca822e179b46ef3132b49d8759fcc90e9abeae4",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/comparison_validation.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/comparison_validation.json",
+      "source_bytes": 366,
+      "source_sha256": "f8ce888533f7eb18eedd1c0d36e7359bff0e815a6eb88c6f91b00cf6410f3a72",
+      "archive_bytes": 366,
+      "archive_sha256": "f8ce888533f7eb18eedd1c0d36e7359bff0e815a6eb88c6f91b00cf6410f3a72",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/quant_results.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/quant_results.json",
+      "source_bytes": 70,
+      "source_sha256": "5fb201d4f1055834ab4b1b1881f49c4d8189f8adf030076761cd9a2c645e4b8b",
+      "archive_bytes": 70,
+      "archive_sha256": "5fb201d4f1055834ab4b1b1881f49c4d8189f8adf030076761cd9a2c645e4b8b",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/run_status.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/run_status.json",
+      "source_bytes": 771,
+      "source_sha256": "1c845bce9d1ae7b31dc5fbef077ee4778badd653857abff9d1e194dcfe6b7301",
+      "archive_bytes": 771,
+      "archive_sha256": "1c845bce9d1ae7b31dc5fbef077ee4778badd653857abff9d1e194dcfe6b7301",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/summary.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T125657Z/summary.json",
+      "source_bytes": 1746,
+      "source_sha256": "0b630504981be2bd3063264d4b449da679e89b94b35427da1442694f0eaf664a",
+      "archive_bytes": 1746,
+      "archive_sha256": "0b630504981be2bd3063264d4b449da679e89b94b35427da1442694f0eaf664a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/run.log",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/run.log.gz",
+      "source_bytes": 4161459,
+      "source_sha256": "24f1f0a5faf007ee39fbec81ada5713dbcefba1f6aacc04e550b8df659bd4885",
+      "archive_bytes": 68537,
+      "archive_sha256": "136b5572f2c7dbff0a33c244661e0ba1bf0f02c0463d5b8adaa148e1d5999f33",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "archive": "qwen38-27b-gptq-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "source_bytes": 667,
+      "source_sha256": "ed7432127edd14d808cad23a40b11ab108a9e392d1e7d87b2a0329fc1e418cec",
+      "archive_bytes": 667,
+      "archive_sha256": "ed7432127edd14d808cad23a40b11ab108a9e392d1e7d87b2a0329fc1e418cec",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "source_bytes": 11476,
+      "source_sha256": "d2ccf47a04cfa150532dbfcee835738fd40e83704546133088134bbae68c8545",
+      "archive_bytes": 11476,
+      "archive_sha256": "d2ccf47a04cfa150532dbfcee835738fd40e83704546133088134bbae68c8545",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "source_bytes": 1656,
+      "source_sha256": "dce24c467f0ae473cbcff822709e03aa0b1744b516c5580af99d60906137c28d",
+      "archive_bytes": 1656,
+      "archive_sha256": "dce24c467f0ae473cbcff822709e03aa0b1744b516c5580af99d60906137c28d",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/command.sh",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/command.sh",
+      "source_bytes": 1113,
+      "source_sha256": "f8165576b07896207ccb88fd16c0a54950d174b83ec97568236da1ed7f2435ed",
+      "archive_bytes": 1113,
+      "archive_sha256": "f8165576b07896207ccb88fd16c0a54950d174b83ec97568236da1ed7f2435ed",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/eval.log",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/eval.log.gz",
+      "source_bytes": 153207,
+      "source_sha256": "2e84b0bde0e244096be4632efcf9b48b8a00b71ebf57eeecfd994c973f5a112a",
+      "archive_bytes": 24486,
+      "archive_sha256": "3af6a7f6841843ca588aa0f2cf036967c1df170c199d05a3b7ee95193d354158",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/qa_results.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/qa_results.json",
+      "source_bytes": 32010,
+      "source_sha256": "852b9e8aba4dddeba05cac97232f9fc55fbe5ba61f7f14dfe3cfcbad9a0bff8b",
+      "archive_bytes": 32010,
+      "archive_sha256": "852b9e8aba4dddeba05cac97232f9fc55fbe5ba61f7f14dfe3cfcbad9a0bff8b",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/quant_results.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/quant_results.json",
+      "source_bytes": 308,
+      "source_sha256": "5ee318feb38e79526c95d062dd7d001c2ec528c064a1d4f48a77ab1c95415d34",
+      "archive_bytes": 308,
+      "archive_sha256": "5ee318feb38e79526c95d062dd7d001c2ec528c064a1d4f48a77ab1c95415d34",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/run_status.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/run_status.json",
+      "source_bytes": 1264,
+      "source_sha256": "6db9356a02ca029512cff88f6624efc5ace6bba87bc77fc4066a0d62b8fa1330",
+      "archive_bytes": 1264,
+      "archive_sha256": "6db9356a02ca029512cff88f6624efc5ace6bba87bc77fc4066a0d62b8fa1330",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/summary.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_hf_20261031T033021Z/summary.json",
+      "source_bytes": 36495,
+      "source_sha256": "c8ef8e513727ad3346d97a9f315d4eedef80aa388c1c2aae7c57615de4d1d7c7",
+      "archive_bytes": 36495,
+      "archive_sha256": "c8ef8e513727ad3346d97a9f315d4eedef80aa388c1c2aae7c57615de4d1d7c7",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/adapter_implementation.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "241be48c21f8c907f5105a82d9eee7ca81b4235f47054b7c167e57cf5e58218d",
+      "archive_bytes": 283,
+      "archive_sha256": "241be48c21f8c907f5105a82d9eee7ca81b4235f47054b7c167e57cf5e58218d",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/command.sh",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/command.sh",
+      "source_bytes": 1502,
+      "source_sha256": "4a7f33d9367ad558ac7150389242d687c730a7df39891ef8fe7eb76d9c060a2f",
+      "archive_bytes": 1502,
+      "archive_sha256": "4a7f33d9367ad558ac7150389242d687c730a7df39891ef8fe7eb76d9c060a2f",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/run_status.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/run_status.json",
+      "source_bytes": 1588,
+      "source_sha256": "571ec1f40246f816723ad8f4e885db3b8854faa9de25d9c07b3713bc572191c5",
+      "archive_bytes": 1588,
+      "archive_sha256": "571ec1f40246f816723ad8f4e885db3b8854faa9de25d9c07b3713bc572191c5",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/summary.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085045Z/summary.json",
+      "source_bytes": 6054,
+      "source_sha256": "620e1920cf9e35ee0942f704175fc58a515e4c9524475091d9db448f0116ace5",
+      "archive_bytes": 6054,
+      "archive_sha256": "620e1920cf9e35ee0942f704175fc58a515e4c9524475091d9db448f0116ace5",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/adapter_implementation.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "archive_bytes": 283,
+      "archive_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/command.sh",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/command.sh",
+      "source_bytes": 1502,
+      "source_sha256": "a8f126b9ce71abf0182c385c350014ce3a46c2633fad0580266919b307271edd",
+      "archive_bytes": 1502,
+      "archive_sha256": "a8f126b9ce71abf0182c385c350014ce3a46c2633fad0580266919b307271edd",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/eval.log",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/eval.log.gz",
+      "source_bytes": 1779,
+      "source_sha256": "81b54c6c35c06afa4bd971c0e553edbc1753ab6e909b9a5a0ef89c654577b0bc",
+      "archive_bytes": 774,
+      "archive_sha256": "94d46932b7f6d738b090991ffd2794cd5bfb340265f022286c13faa9a7f966b9",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/qa_results.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/qa_results.json",
+      "source_bytes": 37712,
+      "source_sha256": "1f92c8f6138bb3ea5a1ccf2edc3a1cf69f3b4333c30ef7346c2322ca20b511bf",
+      "archive_bytes": 37712,
+      "archive_sha256": "1f92c8f6138bb3ea5a1ccf2edc3a1cf69f3b4333c30ef7346c2322ca20b511bf",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/quant_results.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/quant_results.json",
+      "source_bytes": 309,
+      "source_sha256": "c21cb29eb85225c3c210287fb591395398799dd8f8672435f535d5f7926c436c",
+      "archive_bytes": 309,
+      "archive_sha256": "c21cb29eb85225c3c210287fb591395398799dd8f8672435f535d5f7926c436c",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/run_status.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/run_status.json",
+      "source_bytes": 1591,
+      "source_sha256": "77caa4132e8790009e03c645cf3e41d8346043fb576cf32660689b9d53664280",
+      "archive_bytes": 1591,
+      "archive_sha256": "77caa4132e8790009e03c645cf3e41d8346043fb576cf32660689b9d53664280",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/summary.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261031T085756Z/summary.json",
+      "source_bytes": 42669,
+      "source_sha256": "211ce14f87d621f55471f1db006544623206fd7ca5faeee4a44c17389a79cd01",
+      "archive_bytes": 42669,
+      "archive_sha256": "211ce14f87d621f55471f1db006544623206fd7ca5faeee4a44c17389a79cd01",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/command.sh",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/command.sh",
+      "source_bytes": 761,
+      "source_sha256": "2fc2fb9f06ed5edd733ee58c15d7987248638c561b3026d550b5a7267ae64c09",
+      "archive_bytes": 761,
+      "archive_sha256": "2fc2fb9f06ed5edd733ee58c15d7987248638c561b3026d550b5a7267ae64c09",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/quant_results.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/quant_results.json",
+      "source_bytes": 69,
+      "source_sha256": "e1349cf4994029eacfb9ec6f767bc8088e30352c1f05a00d2084fe9dec07e85c",
+      "archive_bytes": 69,
+      "archive_sha256": "e1349cf4994029eacfb9ec6f767bc8088e30352c1f05a00d2084fe9dec07e85c",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/run_status.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/run_status.json",
+      "source_bytes": 1089,
+      "source_sha256": "efe5f6659373d843b1ca65af81adcc3b32958825250821b4aab55ce22fb33356",
+      "archive_bytes": 1089,
+      "archive_sha256": "efe5f6659373d843b1ca65af81adcc3b32958825250821b4aab55ce22fb33356",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/summary.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261031T015721Z/summary.json",
+      "source_bytes": 1759,
+      "source_sha256": "2c8eaa8bb78e9b6a558be870325c715f700fc1c93f97658346c3c43ceea0df81",
+      "archive_bytes": 1759,
+      "archive_sha256": "2c8eaa8bb78e9b6a558be870325c715f700fc1c93f97658346c3c43ceea0df81",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/run.log",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/run.log.gz",
+      "source_bytes": 17269186,
+      "source_sha256": "b5edac66688cd8de6684d47feaa532ba628f2f1c54e02cd5707d7fd9cc92a7bf",
+      "archive_bytes": 187602,
+      "archive_sha256": "abcb3633cc0734796554e9bd05b60b44ad9a284e4bd7db5b921a672cd0a2cd66",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "archive": "qwen38-27b-rtn-requant-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "source_bytes": 587,
+      "source_sha256": "5a65901371a30485865674cf8a43995410fdcb76978e8a8430e1239944722f56",
+      "archive_bytes": 587,
+      "archive_sha256": "5a65901371a30485865674cf8a43995410fdcb76978e8a8430e1239944722f56",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/checkpoint_manifest.json",
+      "source_bytes": 11476,
+      "source_sha256": "089231f73eaedb61aa1700b6fdd2e604f3eb33b8e92fb8476fb8bdabfbae7152",
+      "archive_bytes": 11476,
+      "archive_sha256": "089231f73eaedb61aa1700b6fdd2e604f3eb33b8e92fb8476fb8bdabfbae7152",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/config.yaml",
+      "source_bytes": 1658,
+      "source_sha256": "d532c61141402108ba9103926f998f44f8df0e29e956982dbd0a6b4af0b93254",
+      "archive_bytes": 1658,
+      "archive_sha256": "d532c61141402108ba9103926f998f44f8df0e29e956982dbd0a6b4af0b93254",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/adapter_implementation.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/adapter_implementation.json",
+      "source_bytes": 283,
+      "source_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "archive_bytes": 283,
+      "archive_sha256": "7c4ea4826d3d843ea0bc3cdf7b443104ae160260d2e57f8e2fb546061a20032e",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/checkpoint_content_before.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/checkpoint_content_before.json",
+      "source_bytes": 5087,
+      "source_sha256": "34d99cc3d8c6a181594696352d841f23a2e741ed673cb6bb604c917b9a8cc15a",
+      "archive_bytes": 5087,
+      "archive_sha256": "34d99cc3d8c6a181594696352d841f23a2e741ed673cb6bb604c917b9a8cc15a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/command.sh",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/command.sh",
+      "source_bytes": 1504,
+      "source_sha256": "f2f9f16b322d3ba440107f2bd6fe24258e33bd890b9db0ede44c3120b3033647",
+      "archive_bytes": 1504,
+      "archive_sha256": "f2f9f16b322d3ba440107f2bd6fe24258e33bd890b9db0ede44c3120b3033647",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/run_status.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/run_status.json",
+      "source_bytes": 1516,
+      "source_sha256": "bde64e941a30292cb0dc1b079cae8367b9a1420d7c93e33a1b30b032abc08690",
+      "archive_bytes": 1516,
+      "archive_sha256": "bde64e941a30292cb0dc1b079cae8367b9a1420d7c93e33a1b30b032abc08690",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/summary.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261103T102641Z/summary.json",
+      "source_bytes": 2448,
+      "source_sha256": "f9574215a6e6c8398cdf1521a1f142ffb26860202262a4efeaa65809c187a14a",
+      "archive_bytes": 2448,
+      "archive_sha256": "f9574215a6e6c8398cdf1521a1f142ffb26860202262a4efeaa65809c187a14a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/checkpoint_content_after.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/checkpoint_content_after.json",
+      "source_bytes": 5087,
+      "source_sha256": "34d99cc3d8c6a181594696352d841f23a2e741ed673cb6bb604c917b9a8cc15a",
+      "archive_bytes": 5087,
+      "archive_sha256": "34d99cc3d8c6a181594696352d841f23a2e741ed673cb6bb604c917b9a8cc15a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/checkpoint_content_before.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/checkpoint_content_before.json",
+      "source_bytes": 5087,
+      "source_sha256": "34d99cc3d8c6a181594696352d841f23a2e741ed673cb6bb604c917b9a8cc15a",
+      "archive_bytes": 5087,
+      "archive_sha256": "34d99cc3d8c6a181594696352d841f23a2e741ed673cb6bb604c917b9a8cc15a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/command.sh",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/command.sh",
+      "source_bytes": 763,
+      "source_sha256": "08196d4c3fae31ee6216ad65b7213c36325c9bef8bcbe84982930650da0c00e1",
+      "archive_bytes": 763,
+      "archive_sha256": "08196d4c3fae31ee6216ad65b7213c36325c9bef8bcbe84982930650da0c00e1",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/comparison_validation.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/comparison_validation.json",
+      "source_bytes": 642,
+      "source_sha256": "584ea53981afc1dea49fb8043c16efde0be5f78e72107d250a09aa07b3651246",
+      "archive_bytes": 642,
+      "archive_sha256": "584ea53981afc1dea49fb8043c16efde0be5f78e72107d250a09aa07b3651246",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/quant_results.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/quant_results.json",
+      "source_bytes": 69,
+      "source_sha256": "789a76230ea938e9b12491bc86426c832b38f9c0d0d53576f84faf3828d51ac2",
+      "archive_bytes": 69,
+      "archive_sha256": "789a76230ea938e9b12491bc86426c832b38f9c0d0d53576f84faf3828d51ac2",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/run_status.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/run_status.json",
+      "source_bytes": 776,
+      "source_sha256": "3df6379e8d79303711d7349139da1b7fe79c2f98551130f5b59990ff1132e5e0",
+      "archive_bytes": 776,
+      "archive_sha256": "3df6379e8d79303711d7349139da1b7fe79c2f98551130f5b59990ff1132e5e0",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/summary.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/eval_ppl_20261103T102150Z/summary.json",
+      "source_bytes": 1761,
+      "source_sha256": "d147764e7922b42fbf0b1689af808a3e657f0442341407290b2b9f1f0cd7ae0f",
+      "archive_bytes": 1761,
+      "archive_sha256": "d147764e7922b42fbf0b1689af808a3e657f0442341407290b2b9f1f0cd7ae0f",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/run.log",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/run.log.gz",
+      "source_bytes": 31371887,
+      "source_sha256": "57b682f062894af6263d6c6a18c0b979d2c9e301c6d6dc953215dd759f9613e4",
+      "archive_bytes": 318299,
+      "archive_sha256": "36b6d0c5d62d03f0cf87fb9af563efa3807e029b9d7418fdbcfd55665458a23c",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "archive": "qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024/run_summary.json",
+      "source_bytes": 672,
+      "source_sha256": "aaa8ab14dc8db82eccf29afc81dec3081d9099498d7f816ea0b18077e3e4b4f0",
+      "archive_bytes": 672,
+      "archive_sha256": "aaa8ab14dc8db82eccf29afc81dec3081d9099498d7f816ea0b18077e3e4b4f0",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/checkpoint_manifest.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/checkpoint_manifest.json",
+      "source_bytes": 11476,
+      "source_sha256": "90a572da00145e2f8c7e4e9d49f0bf4f0e6846cc4c986da13922353a91f7cff4",
+      "archive_bytes": 11476,
+      "archive_sha256": "90a572da00145e2f8c7e4e9d49f0bf4f0e6846cc4c986da13922353a91f7cff4",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/config.yaml",
+      "archive": "qwen38-27b-w4a16-rtn-requant/config.yaml",
+      "source_bytes": 1585,
+      "source_sha256": "a9dbe60e46e15a804c7a7fb55f1e97e1d0ac26a21331495144811a674b94b1c0",
+      "archive_bytes": 1585,
+      "archive_sha256": "a9dbe60e46e15a804c7a7fb55f1e97e1d0ac26a21331495144811a674b94b1c0",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T044906Z/qa_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T044906Z/qa_results.json",
+      "source_bytes": 18951,
+      "source_sha256": "2955c42d15e3f00b460699bc13bc8823c2e913b2169859fbccb1bca4fb312fa7",
+      "archive_bytes": 18951,
+      "archive_sha256": "2955c42d15e3f00b460699bc13bc8823c2e913b2169859fbccb1bca4fb312fa7",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T044906Z/quant_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T044906Z/quant_results.json",
+      "source_bytes": 43,
+      "source_sha256": "e569f5ad4a1ba8cbfd3dce8e407057ddb0de08f45d1c68251ba4676fb9143ac2",
+      "archive_bytes": 43,
+      "archive_sha256": "e569f5ad4a1ba8cbfd3dce8e407057ddb0de08f45d1c68251ba4676fb9143ac2",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T044906Z/summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T044906Z/summary.json",
+      "source_bytes": 22215,
+      "source_sha256": "51913bcba48efda26de317b69186f64f18d9b945de7db4fcfd40ee6b8d7a1e89",
+      "archive_bytes": 22215,
+      "archive_sha256": "51913bcba48efda26de317b69186f64f18d9b945de7db4fcfd40ee6b8d7a1e89",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045503Z/summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045503Z/summary.json",
+      "source_bytes": 6175,
+      "source_sha256": "ad6ba20008f6e07131d42b170c8b7b1c9b1a353593a7d85b3dda9d294f1ba73a",
+      "archive_bytes": 6175,
+      "archive_sha256": "ad6ba20008f6e07131d42b170c8b7b1c9b1a353593a7d85b3dda9d294f1ba73a",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045912Z/qa_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045912Z/qa_results.json",
+      "source_bytes": 21014,
+      "source_sha256": "7d47dc3f8d339c74f301a526962cadb3c35280b1401ed865615409641c0f5025",
+      "archive_bytes": 21014,
+      "archive_sha256": "7d47dc3f8d339c74f301a526962cadb3c35280b1401ed865615409641c0f5025",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045912Z/quant_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045912Z/quant_results.json",
+      "source_bytes": 117,
+      "source_sha256": "66dd350e22b69407dbd12fa5c11bfe6b241b9b92fcd82a1373a784b14242a727",
+      "archive_bytes": 117,
+      "archive_sha256": "66dd350e22b69407dbd12fa5c11bfe6b241b9b92fcd82a1373a784b14242a727",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045912Z/summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045912Z/summary.json",
+      "source_bytes": 24700,
+      "source_sha256": "9c405dbf63fcd4949a17106844d83510bbb7f7cb9a00b05bdad5f872b88c47cc",
+      "archive_bytes": 24700,
+      "archive_sha256": "9c405dbf63fcd4949a17106844d83510bbb7f7cb9a00b05bdad5f872b88c47cc",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T050803Z/qa_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T050803Z/qa_results.json",
+      "source_bytes": 20653,
+      "source_sha256": "d70478173c904c3c465e1eb657112a711bbc0692e7a05037fd1133cd36ffe9fe",
+      "archive_bytes": 20653,
+      "archive_sha256": "d70478173c904c3c465e1eb657112a711bbc0692e7a05037fd1133cd36ffe9fe",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T050803Z/quant_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T050803Z/quant_results.json",
+      "source_bytes": 43,
+      "source_sha256": "e569f5ad4a1ba8cbfd3dce8e407057ddb0de08f45d1c68251ba4676fb9143ac2",
+      "archive_bytes": 43,
+      "archive_sha256": "e569f5ad4a1ba8cbfd3dce8e407057ddb0de08f45d1c68251ba4676fb9143ac2",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T050803Z/summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T050803Z/summary.json",
+      "source_bytes": 24327,
+      "source_sha256": "123c8411d3a0523b919cd75449b5fc494e9cac4ceba6b2c64f7e4a1e15d116c7",
+      "archive_bytes": 24327,
+      "archive_sha256": "123c8411d3a0523b919cd75449b5fc494e9cac4ceba6b2c64f7e4a1e15d116c7",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T051347Z/qa_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T051347Z/qa_results.json",
+      "source_bytes": 37011,
+      "source_sha256": "5f18b549e234b381f18b5cf8b8a35817a3ec7cebd73a2df6254bbd3fc2882448",
+      "archive_bytes": 37011,
+      "archive_sha256": "5f18b549e234b381f18b5cf8b8a35817a3ec7cebd73a2df6254bbd3fc2882448",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T051347Z/quant_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T051347Z/quant_results.json",
+      "source_bytes": 309,
+      "source_sha256": "ef8b17b933b3983b9f3cfb52603ba4ea299cfe7bd28561e20a429191f2cc6abe",
+      "archive_bytes": 309,
+      "archive_sha256": "ef8b17b933b3983b9f3cfb52603ba4ea299cfe7bd28561e20a429191f2cc6abe",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T051347Z/summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T051347Z/summary.json",
+      "source_bytes": 42056,
+      "source_sha256": "3c7c21cb54d38fac6ddc42c4b053aa6a7ec836fc25c5b34fbad65131b59328f9",
+      "archive_bytes": 42056,
+      "archive_sha256": "3c7c21cb54d38fac6ddc42c4b053aa6a7ec836fc25c5b34fbad65131b59328f9",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_ppl_compare_20261027T012832Z/quant_results.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_ppl_compare_20261027T012832Z/quant_results.json",
+      "source_bytes": 69,
+      "source_sha256": "1a2b9c26ab012799daaf1bf698a1ad0d636f8c3b97f30faf0bfe2a3b6b2e3e5d",
+      "archive_bytes": 69,
+      "archive_sha256": "1a2b9c26ab012799daaf1bf698a1ad0d636f8c3b97f30faf0bfe2a3b6b2e3e5d",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/eval_ppl_compare_20261027T012832Z/summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/eval_ppl_compare_20261027T012832Z/summary.json",
+      "source_bytes": 1716,
+      "source_sha256": "c5536cc4a641f421add098f93e3822742c617786419e241dde45a67327294eba",
+      "archive_bytes": 1716,
+      "archive_sha256": "c5536cc4a641f421add098f93e3822742c617786419e241dde45a67327294eba",
+      "compression": null
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/quantize.log",
+      "archive": "qwen38-27b-w4a16-rtn-requant/quantize.log.gz",
+      "source_bytes": 16727854,
+      "source_sha256": "1d5836ef55ec572c227c10eada81b306996410da756020676e36c9c8d7600e83",
+      "archive_bytes": 182768,
+      "archive_sha256": "b7825ae8b5f176c9681cb632621acb88ea2a3f9c28d49f4c8de1a140ed5c15ab",
+      "compression": "gzip"
+    },
+    {
+      "source": "outputs/qwen38-27b-w4a16-rtn-requant/run_summary.json",
+      "archive": "qwen38-27b-w4a16-rtn-requant/run_summary.json",
+      "source_bytes": 539,
+      "source_sha256": "f28d1b5ea4221b6b1587947de2c68d32831082bca0a15d04dc00aa56e2ca9297",
+      "archive_bytes": 539,
+      "archive_sha256": "f28d1b5ea4221b6b1587947de2c68d32831082bca0a15d04dc00aa56e2ca9297",
+      "compression": null
+    }
+  ]
+}

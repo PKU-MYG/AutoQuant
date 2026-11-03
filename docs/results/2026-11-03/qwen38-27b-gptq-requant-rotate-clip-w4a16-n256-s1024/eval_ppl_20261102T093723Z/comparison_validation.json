@@ -1,0 +1,13 @@
+{
+  "same_evaluation_settings": true,
+  "same_framework_versions": true,
+  "all_64_layers": true,
+  "complete_windows": 145,
+  "sequence_length": 2048,
+  "full_file_contents_unchanged": true,
+  "gptq_requant4_ppl": 7.260281562805176,
+  "gptq_without_requant_ppl": 7.3071208000183105,
+  "rtn_requant2_ppl": 7.342332363128662,
+  "difference_vs_gptq": -0.046839237213134766,
+  "difference_vs_rtn": -0.08205080032348633
+}

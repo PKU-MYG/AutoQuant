@@ -1,0 +1,147 @@
+{
+  "schema": "autoquant-eval-report-v1",
+  "fp_model": null,
+  "quant_model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-w4a16-rtn-requant",
+  "eval_mode": "qa",
+  "modes": [
+    "qa"
+  ],
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": 16,
+  "rotate": false,
+  "eval_fp": false,
+  "auto_config": true,
+  "config": {
+    "fp_model": null,
+    "quant_model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-w4a16-rtn-requant",
+    "dataset_root": "/mdata/mayongge/dataset",
+    "eval_datasets": [
+      "wikitext2"
+    ],
+    "eval_seq_len": 2048,
+    "max_batches": 16,
+    "qa_tasks": [
+      "piqa",
+      "hellaswag",
+      "arc_easy",
+      "arc_challenge",
+      "winogrande",
+      "openbookqa",
+      "social_iqa",
+      "boolq",
+      "lambada_openai",
+      "ceval-valid"
+    ],
+    "lm_eval_batch_size": "auto",
+    "qa": {
+      "backend": "vllm",
+      "batch_size": null,
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": 0,
+      "seed": 0,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": 2048,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": null,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.9,
+      "max_num_seqs": 64,
+      "max_num_batched_tokens": 8192,
+      "enforce_eager": true,
+      "engine_args": {},
+      "python": "/mdata/mayongge/.venvs/autoquant-vllm/bin/python",
+      "env": {
+        "TQDM_DISABLE": ""
+      },
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    },
+    "placement": "auto",
+    "rotate": false,
+    "use_cache": true,
+    "eval_fp": false,
+    "ref_cache_identity": "auto",
+    "fp_model_generation": null,
+    "speed": null
+  },
+  "environment": {
+    "python": "3.11.15",
+    "torch": "2.10.0+cu128",
+    "transformers": "5.14.1",
+    "cuda_available": true,
+    "cuda_visible_devices": "0,1,2,3",
+    "gpus": [
+      "NVIDIA GeForce RTX 5090",
+      "NVIDIA GeForce RTX 5090",
+      "NVIDIA GeForce RTX 5090",
+      "NVIDIA GeForce RTX 5090"
+    ]
+  },
+  "phases": {
+    "qa": {
+      "seconds": 147.7665901184082,
+      "failed": true
+    }
+  },
+  "checkpoint_config": {
+    "pretrained_model": "/mdata/llm/models/Qwen3.8-27B",
+    "rotation_mode": "quarot",
+    "online_compensation": false,
+    "a_bits": 16,
+    "a_asym": true
+  },
+  "accuracy": {
+    "error": "QABackendError: vLLM accuracy worker (replica 0) failed:\nTraceback (most recent call last):\n  File \"/mdata/mayongge/AutoQuant/eval/qa_vllm_worker.py\", line 312, in main\n    run_worker(spec, store)\n  File \"/mdata/mayongge/AutoQuant/eval/qa_vllm_worker.py\", line 248, in run_worker\n    adapter = make_adapter_class(VLLM, group, meter)(**spec[\"adapter\"])\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/lm_eval/models/vllm_causallms.py\", line 146, in __init__\n    self.model = LLM(**self.model_args)  # type: ignore[invalid-argument-type]\n                 ^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/entrypoints/llm.py\", line 382, in __init__\n    self.llm_engine = LLMEngine.from_engine_args(\n                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/llm_engine.py\", line 177, in from_engine_args\n    return cls(\n           ^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/llm_engine.py\", line 111, in __init__\n    self.engine_core = EngineCoreClient.make_client(\n                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/core_client.py\", line 101, in make_client\n    return SyncMPClient(vllm_config, executor_class, log_stats)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/tracing/otel.py\", line 178, in sync_wrapper\n    return func(*args, **kwargs)\n           ^^^^^^^^^^^^^^^^^^^^^\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/core_client.py\", line 710, in __init__\n    super().__init__(\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/core_client.py\", line 535, in __init__\n    with launch_core_engines(\n  File \"/mdata/mayongge/miniconda3/envs/AutoQuant/lib/python3.11/contextlib.py\", line 144, in __exit__\n    next(self.gen)\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/utils.py\", line 998, in launch_core_engines\n    wait_for_engine_startup(\n  File \"/mdata/mayongge/.venvs/autoquant-vllm/lib/python3.11/site-packages/vllm/v1/engine/utils.py\", line 1057, in wait_for_engine_startup\n    raise RuntimeError(\nRuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}\n\nlog /mdata/mayongge/AutoQuant/outputs/qwen38-27b-w4a16-rtn-requant/eval_acc_vllm_20261027T045503Z/qa_workers/quant/replica0.log",
+    "backend": "vllm",
+    "config": {
+      "backend": "vllm",
+      "batch_size": null,
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": 0,
+      "seed": 0,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": 2048,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": null,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.9,
+      "max_num_seqs": 64,
+      "max_num_batched_tokens": 8192,
+      "enforce_eager": true,
+      "engine_args": {},
+      "python": "/mdata/mayongge/.venvs/autoquant-vllm/bin/python",
+      "env": {
+        "TQDM_DISABLE": ""
+      },
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    }
+  }
+}

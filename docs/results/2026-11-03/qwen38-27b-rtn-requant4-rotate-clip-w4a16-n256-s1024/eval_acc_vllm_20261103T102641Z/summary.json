@@ -1,0 +1,103 @@
+{
+  "schema": "autoquant-eval-report-v1",
+  "fp_model": null,
+  "quant_model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024",
+  "eval_mode": "qa",
+  "modes": [
+    "qa"
+  ],
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": 16,
+  "rotate": true,
+  "eval_fp": false,
+  "auto_config": true,
+  "config": {
+    "fp_model": null,
+    "quant_model": "/mdata/mayongge/AutoQuant/outputs/qwen38-27b-rtn-requant4-rotate-clip-w4a16-n256-s1024",
+    "dataset_root": "/mdata/mayongge/dataset",
+    "eval_datasets": [
+      "wikitext2"
+    ],
+    "eval_seq_len": 2048,
+    "max_batches": 16,
+    "qa_tasks": [
+      "piqa",
+      "hellaswag",
+      "arc_easy",
+      "arc_challenge",
+      "winogrande",
+      "openbookqa",
+      "social_iqa",
+      "boolq",
+      "lambada_openai",
+      "ceval-valid"
+    ],
+    "lm_eval_batch_size": "auto",
+    "qa": {
+      "backend": "vllm",
+      "batch_size": "auto",
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": 0,
+      "seed": 0,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": 2048,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": 1,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.7,
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 2048,
+      "enforce_eager": true,
+      "engine_args": {},
+      "python": "/mdata/mayongge/.venvs/autoquant-vllm/bin/python",
+      "env": {
+        "TQDM_DISABLE": ""
+      },
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    },
+    "placement": "auto",
+    "rotate": true,
+    "use_cache": true,
+    "eval_fp": false,
+    "ref_cache_identity": "auto",
+    "fp_model_generation": null,
+    "speed": null
+  },
+  "environment": {
+    "python": "3.11.15",
+    "torch": "2.10.0+cu128",
+    "transformers": "5.14.1",
+    "cuda_available": true,
+    "cuda_visible_devices": "0,1,2,3",
+    "gpus": [
+      "NVIDIA GeForce RTX 5090",
+      "NVIDIA GeForce RTX 5090",
+      "NVIDIA GeForce RTX 5090",
+      "NVIDIA GeForce RTX 5090"
+    ]
+  },
+  "phases": {},
+  "checkpoint_config": {
+    "pretrained_model": "/mdata/llm/models/Qwen3.8-27B",
+    "rotation_mode": "quarot",
+    "online_compensation": true,
+    "a_bits": 16,
+    "a_asym": true
+  }
+}

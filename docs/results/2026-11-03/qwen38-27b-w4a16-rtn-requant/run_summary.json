@@ -1,0 +1,21 @@
+{
+  "pretrained_model": "/mdata/llm/models/Qwen3.8-27B",
+  "quantized_model_dir": "outputs/qwen38-27b-w4a16-rtn-requant",
+  "algorithm": "rtn",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": false,
+  "requant": true,
+  "n_samples": 128,
+  "seq_len": 2048,
+  "tokens_cache": null,
+  "dataset_root": "/mdata/mayongge/dataset/datasets",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 496,
+  "elapsed_min": 92.09934140841166,
+  "disk_layerwise": true
+}
