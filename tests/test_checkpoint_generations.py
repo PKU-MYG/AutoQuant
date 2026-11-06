@@ -365,9 +365,9 @@ def test_committed_layers_serve_quantizers_from_disk(source, tmp_path):
     live_at_block_start = []
     real_open = driver._open_block
 
-    def _open(session, i):
+    def _open(session, i, **kwargs):
         live_at_block_start.append(session.quantizers.live_count())
-        return real_open(session, i)
+        return real_open(session, i, **kwargs)
 
     with patch.object(driver, "_open_block", _open):
         _, quantizers = _run(reference, src, tmp_path / "out")

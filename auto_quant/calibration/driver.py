@@ -610,9 +610,9 @@ def _solved_quantizer(wrapper, config, *, owned: bool):
         return wrapper.quantizer
     if not owned:
         receiver = _make_quantizer(config, weight_groupsize=groupsize)
-        dynamic_act_order = getattr(config, "act_order", False) and not getattr(
-            config, "static_groups", False
-        )
+        # Same static-groups rule as ``_fasterquant``: the owner's solve decides
+        # whether a ``g_idx`` exists, and the receiver must mirror that layout.
+        dynamic_act_order = getattr(config, "act_order", False) and not _static_groups(config)
         if dynamic_act_order:
             receiver.g_idx = torch.zeros(wrapper.columns, dtype=torch.long)
         return receiver
