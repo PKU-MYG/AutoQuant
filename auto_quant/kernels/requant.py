@@ -89,6 +89,19 @@ class FPInputsCache:
 
 #  Core: vectorised per-row coordinate descent (PTQ-agnostic)
 
+REQUANT_STRATEGIES = ("cyclic", "parallel_greedy")
+
+
+def normalize_requant_strategy(strategy: Any) -> str:
+    """Validate a ReQuant strategy name (``str`` or ``StrEnum``) and return it as ``str``."""
+    value = str(getattr(strategy, "value", strategy)).strip().lower()
+    if value not in REQUANT_STRATEGIES:
+        raise ValueError(
+            f"unknown ReQuant strategy {strategy!r}; expected one of {REQUANT_STRATEGIES}"
+        )
+    return value
+
+
 @dataclass
 class ReQuantConfig:
     """Hyperparameters for :func:`requant_from_config`.
@@ -96,6 +109,14 @@ class ReQuantConfig:
     ``min_gain_eps`` is the raw relative-gain coefficient. A move is accepted
     when its predicted improvement beats this fraction of the row's current
     average quadratic loss contribution.
+
+    ``strategy`` selects the descent order over the same objective:
+
+    * ``"cyclic"`` (default): sweep the columns in order; ``num_sweeps`` passes.
+    * ``"parallel_greedy"``: every step applies the best move of each row
+      (output channel) at once; ``num_sweeps * in_features`` steps at most,
+      usually far fewer since it stops once no row has an acceptable move.
+      ``early_stop_consecutive_cols`` is cyclic-only and ignored here.
     """
 
     num_sweeps: int
@@ -106,6 +127,10 @@ class ReQuantConfig:
     early_stop_consecutive_cols: int = 0
     quiet: bool = False
     """Suppress per-sweep INFO logs (used by shape-batched / bulk solves)."""
+    strategy: str = "cyclic"
+
+    def __post_init__(self) -> None:
+        self.strategy = normalize_requant_strategy(self.strategy)
 
 
 def resolve_requant_intra_parallel(pref: Any, n_jobs: int) -> int:
@@ -235,7 +260,9 @@ def _chunk_peak_bytes(jobs: Sequence[_RequantJob], device: Optional[torch.device
 
     Plus a few ``[B, out]`` / ``[B, in]`` vectors. ``device=None`` treats
     every original as resident. Allocator rounding and fragmentation are not
-    included.
+    included. ``parallel_greedy`` replaces the column-sweep phase with its own
+    working set (``den``, int8 step bounds, compaction copies and chunked
+    evaluation temporaries).
     """
     if not jobs:
         return 0
@@ -258,9 +285,19 @@ def _chunk_peak_bytes(jobs: Sequence[_RequantJob], device: Optional[torch.device
     stacking = stacked + resident_originals + lazy * len(_JOB_ELEMENT_ATTRS) * element
     cross = jobs[0].dXXT is not None and float(cfg.beta) != 0.0
     init = stacked + (3 + cross) * element * batch
-    candidates = 2 * int(cfg.num_candidates)
-    sweep = stacked - element * batch + (float(cfg.lambda_anchor) > 0) * element * batch
-    sweep += 6 * candidates * rows * itemsize * batch
+    if cfg.strategy == "parallel_greedy":
+        # ``G`` replaces ``W_orig``; plus ``den`` and the int8 step bounds, a
+        # compaction's copies of the surviving half of the working buffers,
+        # and the evaluation / gradient-update chunk temporaries.
+        bounds = rows * cols * 2 * (1 if int(cfg.num_candidates) <= 127 else 4) * batch
+        work = element * batch + bounds
+        compaction = (3 * element * batch + bounds) // 2
+        chunk = min(rows * batch, max(1, _GREEDY_EVAL_ELEMENTS // cols)) * cols * itemsize
+        sweep = stacked - element * batch + work + compaction + 4 * chunk
+    else:
+        candidates = 2 * int(cfg.num_candidates)
+        sweep = stacked - element * batch + (float(cfg.lambda_anchor) > 0) * element * batch
+        sweep += 6 * candidates * rows * itemsize * batch
     vectors = 8 * (rows + cols) * itemsize * batch
     return max(stacking, init, sweep) + vectors
 
@@ -313,6 +350,7 @@ def _job_batch_key(job: _RequantJob, device: Optional[torch.device] = None) -> t
         float(cfg.min_gain_eps),
         int(cfg.early_stop_consecutive_cols),
         job.dXXT is not None,
+        cfg.strategy,
     )
 
 
@@ -381,13 +419,18 @@ def _run_requant_jobs_batched(
         return [_run_requant_job(jobs[0], device=device)]
 
     cfg = jobs[0].cfg
-    # Early-stop / act-order invperm are per-linear; keep serial for bit-exactness.
-    if int(cfg.early_stop_consecutive_cols) > 0 or any(
-        job.invperm is not None for job in jobs
+    greedy = cfg.strategy == "parallel_greedy"
+    # Cyclic: early-stop / act-order invperm are per-linear; keep serial for
+    # bit-exactness. Greedy has no column streaks, and each row's trajectory is
+    # the same batched or not, so it batches and un-permutes per item.
+    if not greedy and (
+        int(cfg.early_stop_consecutive_cols) > 0
+        or any(job.invperm is not None for job in jobs)
     ):
         return [_run_requant_job(job, device=device) for job in jobs]
 
     min_int, max_int = jobs[0].min_int, jobs[0].max_int
+    invperms = [job.invperm for job in jobs]
     stacks = _stack_job_inputs(jobs, device)
     # ``pop`` hands the only references to the solver, which frees ``W_orig``
     # and its initialization workspaces before the column sweeps.
@@ -407,7 +450,8 @@ def _run_requant_jobs_batched(
     )
     out: List[Tuple[str, int]] = []
     for b, job in enumerate(jobs):
-        job.mod.weight.data = Q_new[b].to(job.weight_dtype)
+        Q_b = Q_new[b] if invperms[b] is None else Q_new[b][:, invperms[b].to(Q_new.device)]
+        job.mod.weight.data = Q_b.to(job.weight_dtype)
         out.append((job.name, int(n_upds[b])))
     return out
 
@@ -536,6 +580,10 @@ def requant_from_config(
     """
     if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
         return Q, W_int, 0
+    if cfg.strategy == "parallel_greedy":
+        return _requant_parallel_greedy(
+            W_orig, Q, W_int, Scale, W_zero, H_orig, dXXT, min_int, max_int, cfg
+        )
 
     _, d = Q.shape
     dev, rdtype = Q.device, Q.dtype
@@ -681,6 +729,11 @@ def requant_from_config_batched(
     if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
         B = W_orig.shape[0]
         return Q, W_int, torch.zeros(B, dtype=torch.int64, device=Q.device)
+    if cfg.strategy == "parallel_greedy":
+        return _requant_parallel_greedy_batched(
+            W_orig, Q, W_int, Scale, W_zero, H_orig, dXXT, min_int, max_int, cfg,
+            h_index=h_index, dxxt_index=dxxt_index,
+        )
     if int(cfg.early_stop_consecutive_cols) > 0:
         raise ValueError(
             "requant_from_config_batched does not support early_stop_consecutive_cols; "
@@ -790,6 +843,365 @@ def requant_from_config_batched(
     return Q, W_int, total_improved
 
 
+#  Parallel greedy coordinate descent (``ReQuantConfig.strategy="parallel_greedy"``)
+#
+# The objective decomposes over rows (output channels): ``H`` / ``dXXT`` couple
+# the columns of one row only. With the cyclic solver's half-gradient
+# ``G = (W - Q) H + beta * W dXXT`` (anchor folded in, see below), moving
+# ``Q[i, j]`` by ``k * s`` (``s = Scale[i, j]``) changes row ``i``'s objective by
+#
+#     dL(k) = k * (k * den - 2 * num),  num = G[i, j] * s,  den = s^2 * (H[j, j] + lambda)
+#
+# — exactly the cyclic ``delta_L``. It is a parabola in ``k``, so the best
+# integer step in the feasible interval ``[lo, hi]`` (``|k| <= num_candidates``
+# and the code stays on the grid) is ``clamp(round(num / den), lo, hi)``: one
+# step evaluates every coordinate at once at a cost independent of the
+# candidate count, takes each row's best column (Gauss-Southwell) and applies
+# all rows' moves together. That is exact because rows do not interact, and an
+# accepted move lowers its row's objective by ``-dL > eps_row``. ``G`` then
+# changes by one gathered ``H`` row per moved row. A row whose best move is
+# rejected never changes again (its gradient, loss and threshold stay fixed),
+# so it is retired and the working set compacted as it shrinks.
+
+_GREEDY_EVAL_ELEMENTS = 1 << 24
+"""Elements per evaluation chunk (bounds the ``[rows, in]`` temporaries)."""
+
+_GREEDY_COMPACT_FRACTION = 0.5
+"""Compact the working rows once at most this fraction of them still moves."""
+
+
+def requant_objective(
+    W_orig: torch.Tensor,
+    Q: torch.Tensor,
+    H: torch.Tensor,
+    dXXT: Optional[torch.Tensor] = None,
+    beta: float = 0.0,
+    *,
+    Q_anchor: Optional[torch.Tensor] = None,
+    lambda_anchor: float = 0.0,
+) -> torch.Tensor:
+    """Per-row objective both ReQuant strategies descend, in float64.
+
+    ``L = e^T H e + 2 beta e.(W_orig dXXT) + lambda |Q - Q_anchor|^2`` with
+    ``e = W_orig - Q`` (the solvers drop the per-row constant). Tensors are
+    ``[..., out, in]``; ``H`` / ``dXXT`` are ``[..., in, in]``. For checks and
+    benchmarks, not for the solve.
+    """
+    dev = W_orig.device if W_orig.device.type != "mps" else torch.device("cpu")
+    W = W_orig.to(device=dev, dtype=torch.float64)
+    E = W - Q.to(device=dev, dtype=torch.float64)
+    L = ((E @ H.to(device=dev, dtype=torch.float64)) * E).sum(dim=-1)
+    if dXXT is not None and beta != 0.0:
+        L = L + 2.0 * beta * (E * (W @ dXXT.to(device=dev, dtype=torch.float64))).sum(dim=-1)
+    if Q_anchor is not None and lambda_anchor > 0:
+        dQ = Q.to(device=dev, dtype=torch.float64) - Q_anchor.to(device=dev, dtype=torch.float64)
+        L = L + lambda_anchor * dQ.pow(2).sum(dim=-1)
+    return L
+
+
+def _greedy_move_bounds(z, min_int: int, max_int: int, K: int, dtype: torch.dtype):
+    """Feasible integer steps ``[lo, hi]`` of codes ``z``: ``|k| <= K``, ``z + k`` on the grid.
+
+    The cyclic candidate filter as an interval; a code with no feasible step
+    gets ``lo = hi = 0`` and never moves.
+    """
+    lo = torch.clamp(min_int - z, min=-K)
+    hi = torch.clamp(max_int - z, max=K)
+    empty = lo > hi
+    return lo.masked_fill_(empty, 0).to(dtype), hi.masked_fill_(empty, 0).to(dtype)
+
+
+def _greedy_best_moves_chunk(G, S, den, lo, hi, K: int, den_positive: bool):
+    num = G * S
+    step = num / den
+    if not den_positive:
+        # Flat directions (den == 0): dL is linear in k, so the best step is
+        # the interval end in the descent direction (none when num == 0).
+        step = torch.where(den > 0, step, torch.sign(num) * (K + 1))
+    step.round_().clamp_(lo, hi)
+    gain = step * den
+    gain.sub_(num, alpha=2.0).mul_(step)
+    best_gain, col = gain.min(dim=1)
+    return best_gain, col, step.gather(1, col.unsqueeze(1)).squeeze(1)
+
+
+def _greedy_best_moves(G, S, den, lo, hi, *, K: int, den_positive: bool, chunk_rows: int):
+    """Best move of every row as ``(gain, column, integer step)``; ``gain >= 0``: none improves."""
+    rows = G.shape[0]
+    if rows <= chunk_rows:
+        return _greedy_best_moves_chunk(G, S, den, lo, hi, K, den_positive)
+    parts = [
+        _greedy_best_moves_chunk(
+            G[i:i + chunk_rows], S[i:i + chunk_rows], den[i:i + chunk_rows],
+            lo[i:i + chunk_rows], hi[i:i + chunk_rows], K, den_positive,
+        )
+        for i in range(0, rows, chunk_rows)
+    ]
+    return tuple(torch.cat(p) for p in zip(*parts))
+
+
+def _greedy_apply_gradient(G, local, H_flat, h_rows, dq, chunk_rows: int) -> None:
+    """``G[local] -= dq[:, None] * H_flat[h_rows]`` (``local=None``: every row of ``G``).
+
+    Both forms round the update identically, so a row's trajectory does not
+    depend on which other rows share its working set (batched == serial).
+    """
+    n = dq.shape[0]
+    for i in range(0, n, chunk_rows):
+        j = min(n, i + chunk_rows)
+        update = H_flat.index_select(0, h_rows[i:j]).mul_(dq[i:j, None])
+        if local is None:
+            G[i:j].sub_(update)
+        else:
+            G.index_add_(0, local[i:j], update, alpha=-1.0)
+
+
+@torch.no_grad()
+def _parallel_greedy_rows(
+    Q: torch.Tensor,
+    W_int: torch.Tensor,
+    Scale: torch.Tensor,
+    W_zero: torch.Tensor,
+    G: torch.Tensor,
+    L_row: torch.Tensor,
+    H: torch.Tensor,
+    row_h: Optional[torch.Tensor],
+    min_int: int,
+    max_int: int,
+    cfg: ReQuantConfig,
+    *,
+    max_steps: Optional[int] = None,
+    stats: Optional[dict] = None,
+) -> Tuple[torch.Tensor, int]:
+    """Row-parallel greedy descent on ``[R, in]`` rows.
+
+    ``Q`` / ``W_int`` are written in place at accepted moves. ``G`` (half
+    gradient) and ``L_row`` (tracked row objective) are consumed as
+    workspaces. ``H`` is ``[U, in, in]``; row ``r`` uses ``H[row_h[r]]``
+    (``row_h=None`` when ``U == 1``). Runs until no row has a move beating its
+    threshold, or ``num_sweeps * in`` steps (each row moves at most once per
+    step, so at most as often as ``num_sweeps`` cyclic sweeps could move it).
+    Returns ``(n_updates[R], steps)``.
+    """
+    R, d = G.shape
+    dev, rdtype = G.device, G.dtype
+    n_updates = torch.zeros(R, dtype=torch.int64, device=dev)
+    K = int(cfg.num_candidates)
+    budget = int(cfg.num_sweeps) * d
+    if max_steps is not None:
+        budget = min(budget, int(max_steps))
+    if R == 0 or d == 0 or budget <= 0:
+        return n_updates, 0
+    lam = float(cfg.lambda_anchor)
+    min_gain_eps = float(cfg.min_gain_eps)
+    chunk_rows = max(1, _GREEDY_EVAL_ELEMENTS // d)
+    bound_dtype = torch.int8 if K <= 127 else torch.int32
+
+    H_flat = H.reshape(-1, d)
+    h_eff = H.diagonal(dim1=-2, dim2=-1)
+    if lam > 0:
+        # Anchor penalty lambda*|Q - Q_anchor|^2 (zero at the start): adds
+        # lambda to the curvature and -lambda*(Q - Q_anchor) to G, kept in G.
+        h_eff = h_eff + lam
+
+    # Working set: global row ids still descending and their buffers.
+    rows = torch.arange(R, device=dev)
+    h_base = None if row_h is None else row_h * d
+    S = Scale
+    den = torch.empty((R, d), dtype=rdtype, device=dev)
+    lo = torch.empty((R, d), dtype=bound_dtype, device=dev)
+    hi = torch.empty_like(lo)
+    for i in range(0, R, chunk_rows):
+        j = min(R, i + chunk_rows)
+        h = h_eff[0] if row_h is None else h_eff[row_h[i:j]]
+        torch.mul(S[i:j], S[i:j], out=den[i:j])
+        den[i:j].mul_(h)
+        lo[i:j], hi[i:j] = _greedy_move_bounds(W_int[i:j], min_int, max_int, K, bound_dtype)
+    den_positive = bool((den > 0).all())
+
+    steps = compactions = 0
+    converged = False
+    while steps < budget:
+        gain, col, step = _greedy_best_moves(
+            G, S, den, lo, hi, K=K, den_positive=den_positive, chunk_rows=chunk_rows
+        )
+        accept = gain < -(min_gain_eps * (L_row / d))
+        moved = accept.nonzero().squeeze(1)
+        n_moved = int(moved.numel())
+        if n_moved == 0:
+            converged = True
+            break
+        steps += 1
+        n_work = int(rows.numel())
+        if n_moved < n_work:
+            local = moved
+            col, step, gain = col[moved], step[moved], gain[moved]
+            g_rows = rows[moved]
+        else:
+            local, g_rows = None, rows
+
+        s_sel = Scale[g_rows, col]
+        z = W_int[g_rows, col] + step.to(W_int.dtype)
+        W_int[g_rows, col] = z
+        Q[g_rows, col] = (z.to(rdtype) - W_zero[g_rows, col].to(rdtype)) * s_sel
+        dq = step * s_sel
+        if h_base is None:
+            h_rows = col
+        else:
+            h_rows = (h_base if local is None else h_base[local]) + col
+        _greedy_apply_gradient(G, local, H_flat, h_rows, dq, chunk_rows)
+        r = torch.arange(n_work, device=dev) if local is None else local
+        if lam > 0:
+            G[r, col] -= lam * dq
+        lo[r, col], hi[r, col] = _greedy_move_bounds(z, min_int, max_int, K, bound_dtype)
+        L_row[r] = (L_row[r] + gain).clamp_min_(1e-12)
+        n_updates[g_rows] += 1
+
+        if local is not None and n_moved <= _GREEDY_COMPACT_FRACTION * n_work:
+            rows, G, S, den, lo, hi, L_row = (
+                t[local] for t in (rows, G, S, den, lo, hi, L_row)
+            )
+            if h_base is not None:
+                h_base = h_base[local]
+            compactions += 1
+
+    if stats is not None:
+        stats.update(steps=steps, converged=converged, compactions=compactions)
+    return n_updates, steps
+
+
+def _requant_parallel_greedy(
+    W_orig: torch.Tensor,
+    Q: torch.Tensor,
+    W_int: torch.Tensor,
+    Scale: torch.Tensor,
+    W_zero: torch.Tensor,
+    H_orig: torch.Tensor,
+    dXXT: Optional[torch.Tensor],
+    min_int: int,
+    max_int: int,
+    cfg: ReQuantConfig,
+    *,
+    max_steps: Optional[int] = None,
+    stats: Optional[dict] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """``strategy="parallel_greedy"`` form of :func:`requant_from_config` (same contract)."""
+    _, d = Q.shape
+    dev, rdtype = Q.device, Q.dtype
+    if H_orig.device != dev or H_orig.dtype != rdtype:
+        H_orig = H_orig.to(device=dev, dtype=rdtype)
+    if dXXT is not None and (dXXT.device != dev or dXXT.dtype != rdtype):
+        dXXT = dXXT.to(device=dev, dtype=rdtype)
+    if W_orig.device != dev or W_orig.dtype != rdtype:
+        W_orig = W_orig.to(device=dev, dtype=rdtype)
+    beta = float(cfg.beta)
+
+    E = W_orig - Q
+    G = E @ H_orig
+    L_row = (G * E).sum(dim=1)
+    if dXXT is not None and beta != 0.0:
+        WB = W_orig @ dXXT
+        G.add_(beta * WB)
+        L_row.add_(2.0 * beta * (E * WB).sum(dim=1))
+        del WB
+    L_row.clamp_min_(1e-12)
+    del E, W_orig, dXXT
+
+    n_updates, steps = _parallel_greedy_rows(
+        Q, W_int, Scale, W_zero, G, L_row, H_orig.unsqueeze(0), None, min_int, max_int, cfg,
+        max_steps=max_steps, stats=stats,
+    )
+    total = int(n_updates.sum().item())
+    if not cfg.quiet:
+        logger.debug("  requant parallel_greedy: %d updates in %d steps", total, steps)
+    return Q, W_int, total
+
+
+def _requant_parallel_greedy_batched(
+    W_orig: torch.Tensor,
+    Q: torch.Tensor,
+    W_int: torch.Tensor,
+    Scale: torch.Tensor,
+    W_zero: torch.Tensor,
+    H_orig: torch.Tensor,
+    dXXT: Optional[torch.Tensor],
+    min_int: int,
+    max_int: int,
+    cfg: ReQuantConfig,
+    *,
+    h_index: Optional[torch.Tensor] = None,
+    dxxt_index: Optional[torch.Tensor] = None,
+    max_steps: Optional[int] = None,
+    stats: Optional[dict] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``strategy="parallel_greedy"`` form of :func:`requant_from_config_batched`.
+
+    All ``B * out`` rows form one working set (rows of different linears are
+    as independent as rows of one), each addressing its linear's ``H``. Every
+    row follows the same trajectory as in a per-linear solve.
+    """
+    B, n, d = Q.shape
+    dev, rdtype = Q.device, Q.dtype
+    if H_orig.device != dev or H_orig.dtype != rdtype:
+        H_orig = H_orig.to(device=dev, dtype=rdtype)
+    if dXXT is not None and (dXXT.device != dev or dXXT.dtype != rdtype):
+        dXXT = dXXT.to(device=dev, dtype=rdtype)
+    if W_orig.device != dev or W_orig.dtype != rdtype:
+        W_orig = W_orig.to(device=dev, dtype=rdtype)
+    beta = float(cfg.beta)
+
+    h_of = h_index.tolist() if h_index is not None else range(B)
+    d_of = dxxt_index.tolist() if dxxt_index is not None else range(B)
+    E = W_orig - Q
+    # Per-item products, as in the cyclic batched solve (match a serial ``E @ H``).
+    G = torch.empty_like(E)
+    for b in range(B):
+        torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
+    L_row = (G * E).sum(dim=2)
+    if dXXT is not None and beta != 0.0:
+        WB = torch.empty_like(E)
+        for b in range(B):
+            torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
+        G.add_(beta * WB)
+        L_row.add_(2.0 * beta * (E * WB).sum(dim=2))
+        del WB
+    L_row.clamp_min_(1e-12)
+    del E, W_orig, dXXT
+
+    if not Q.is_contiguous():
+        Q = Q.contiguous()
+    if not W_int.is_contiguous():
+        W_int = W_int.contiguous()
+    if H_orig.shape[0] == 1:
+        row_h = None
+    elif h_index is not None:
+        row_h = h_index.to(device=dev, dtype=torch.long).repeat_interleave(n)
+    else:
+        row_h = torch.arange(B, device=dev).repeat_interleave(n)
+    n_rows, steps = _parallel_greedy_rows(
+        Q.view(B * n, d),
+        W_int.view(B * n, d),
+        Scale.reshape(B * n, d),
+        W_zero.reshape(B * n, d),
+        G.view(B * n, d),
+        L_row.view(B * n),
+        H_orig,
+        row_h,
+        min_int,
+        max_int,
+        cfg,
+        max_steps=max_steps,
+        stats=stats,
+    )
+    n_updates = n_rows.view(B, n).sum(dim=1)
+    if not cfg.quiet:
+        logger.debug(
+            "  requant parallel_greedy batched: %d updates across %d linears in %d steps",
+            int(n_updates.sum().item()), B, steps,
+        )
+    return Q, W_int, n_updates
+
+
 def requant(
     W_orig: torch.Tensor,
     Q: torch.Tensor,
@@ -806,6 +1218,7 @@ def requant(
     lambda_anchor: float = 0.0,
     min_gain_eps: float = 0.0,
     early_stop_consecutive_cols: int = 0,
+    strategy: str = "cyclic",
 ):
     """Same as :func:`requant_from_config` with flat hyperparameters."""
     cfg = ReQuantConfig(
@@ -815,6 +1228,7 @@ def requant(
         lambda_anchor=lambda_anchor,
         min_gain_eps=min_gain_eps,
         early_stop_consecutive_cols=early_stop_consecutive_cols,
+        strategy=strategy,
     )
     return requant_from_config(
         W_orig, Q, W_int, Scale, W_zero, H_orig, dXXT, min_int, max_int, cfg,
@@ -910,6 +1324,7 @@ def gptq_phase1_shape_batched(
     requant_min_gain_eps: float = 0.2,
     requant_early_stop_consecutive_cols: int = 0,
     device: Optional[torch.device] = None,
+    requant_strategy: str = "cyclic",
 ) -> None:
     """GPTQ Phase-1 for independent same-shaped linears on a batch dim.
 
@@ -1095,6 +1510,7 @@ def gptq_phase1_shape_batched(
             lambda_anchor=requant_anchor_lambda,
             min_gain_eps=requant_min_gain_eps,
             early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
+            strategy=requant_strategy,
         )
         for b, (name, wr) in enumerate(items):
             assert W_orig is not None
@@ -1212,6 +1628,7 @@ def _execute_gptq_phase1_shape_batched(
         requant_early_stop_consecutive_cols=(
             getattr(rq, "early_stop_consecutive_cols", 0) if rq is not None else 0
         ),
+        requant_strategy=getattr(rq, "strategy", "cyclic") if rq is not None else "cyclic",
         device=device,
     )
 
@@ -1300,6 +1717,7 @@ class GPTQReQuant:
         requant_early_stop_consecutive_cols=0,
         defer_requant: bool = False,
         linear_name: str = "",
+        requant_strategy: str = "cyclic",
         **extra_kwargs,
     ):
         if extra_kwargs:
@@ -1500,6 +1918,7 @@ class GPTQReQuant:
                 lambda_anchor=requant_anchor_lambda,
                 min_gain_eps=requant_min_gain_eps,
                 early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
+                strategy=requant_strategy,
             )
             job_invperm = invperm.detach().cpu() if actorder else None
             if defer_requant:
@@ -1535,9 +1954,9 @@ class GPTQReQuant:
                     )
                 )
                 logging.debug(
-                    "Phase-2 requant: mode=%s sweeps=%d cand=%d alpha=%.3f beta=%.3f "
-                    "anchor=%.4g eps_raw=%.4g eps_lrow_mean=%.4g early=%d dXXT=%s",
-                    "gptaq" if self.use_phase1_dxxt else "gptq",
+                    "Phase-2 requant: mode=%s strategy=%s sweeps=%d cand=%d alpha=%.3f "
+                    "beta=%.3f anchor=%.4g eps_raw=%.4g eps_lrow_mean=%.4g early=%d dXXT=%s",
+                    "gptaq" if self.use_phase1_dxxt else "gptq", rq_cfg.strategy,
                     requant_sweeps, requant_candidates, alpha, rq_cfg.beta,
                     requant_anchor_lambda, requant_min_gain_eps, eps_mean,
                     requant_early_stop_consecutive_cols, use_phase2_dxxt,
@@ -1809,6 +2228,7 @@ def requant_layer(
     early_stop_cols = int(
         getattr(args, "requant_early_stop_consecutive_cols", 0) or 0
     )
+    strategy = normalize_requant_strategy(getattr(args, "requant_strategy", "cyclic"))
 
     # Packed DP merge: one all_reduce per Hessian shape (not per expert group).
     merge_entries = []
@@ -1887,6 +2307,7 @@ def requant_layer(
                 min_gain_eps=min_gain_eps,
                 early_stop_consecutive_cols=early_stop_cols,
                 quiet=False,
+                strategy=strategy,
             )
             # Per-linear inputs are built when the job's chunk is solved, so
             # only that chunk's copies exist on the device at once.

@@ -588,6 +588,7 @@ def _fasterquant(
             requant_early_stop_consecutive_cols=rq.early_stop_consecutive_cols,
             defer_requant=defer_requant,
             linear_name=linear_name,
+            requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         )
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
@@ -864,6 +865,11 @@ def _config_fingerprint(config) -> str:
         payload = dataclasses.asdict(config)
     else:
         payload = dict(vars(config))
+    requant = payload.get("requant")
+    if isinstance(requant, dict) and str(requant.get("strategy", "cyclic")) == "cyclic":
+        # Added after checkpoints existed: at its default the fingerprint stays
+        # what it was, so runs started before the field can still resume.
+        requant.pop("strategy", None)
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -2039,6 +2045,7 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_beta=rq.beta,
         requant_min_gain_eps=rq.min_gain_eps,
         requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
+        requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )

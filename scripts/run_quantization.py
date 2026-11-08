@@ -293,6 +293,14 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--requant-beta", type=float, default=0.25)
     parser.add_argument("--requant-min-gain-eps", type=float, default=0.2)
     parser.add_argument(
+        "--requant-strategy",
+        choices=("cyclic", "parallel_greedy"),
+        default="cyclic",
+        help="ReQuant descent order: 'cyclic' sweeps columns --requant-sweeps times; "
+        "'parallel_greedy' applies every output channel's best move per step until "
+        "none improves (at most --requant-sweeps * in_features steps).",
+    )
+    parser.add_argument(
         "--solve-intra-parallel",
         type=int,
         default=1,
@@ -422,6 +430,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "requant_candidates": e.quant.requant.num_candidates,
         "requant_beta": e.quant.requant.beta,
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
+        "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
@@ -463,6 +472,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "num_candidates": args.requant_candidates,
             "beta": args.requant_beta,
             "min_gain_eps": args.requant_min_gain_eps,
+            "strategy": getattr(args, "requant_strategy", "cyclic"),
         },
         "rotation": {
             "enabled": args.rotate,
@@ -537,6 +547,7 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         num_candidates=args.requant_candidates,
         beta=args.requant_beta,
         min_gain_eps=args.requant_min_gain_eps,
+        strategy=getattr(args, "requant_strategy", "cyclic"),
     )
     common = dict(
         bits=args.bits,
@@ -931,7 +942,9 @@ def main() -> None:
         print(f"[Info] tokens_cache={cache_path or args.tokens_cache or 'auto'}")
         print(
             f"[Info] algorithm={args.algorithm} W{args.bits} rotate={int(args.rotate)} "
-            f"requant={int(args.requant)} n_samples={args.n_samples} seq_len={args.seq_len}"
+            f"requant={int(args.requant)}"
+            + (f" requant_strategy={args.requant_strategy}" if args.requant else "")
+            + f" n_samples={args.n_samples} seq_len={args.seq_len}"
         )
 
     run_summary = _run_standalone(args, out_dir, model_name, cache_path)

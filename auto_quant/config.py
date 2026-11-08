@@ -19,6 +19,7 @@ __all__ = [
     "StrEnum",
     "BaseConfig",
     "Algorithm",
+    "ReQuantStrategy",
     "ReQuantHParams",
     "QuantConfig",
     "CalibrationConfig",
@@ -52,6 +53,16 @@ class Algorithm(StrEnum):
 
     requant = "requant"
     """RTN+ReQuant selector; the CLI normalizes this to ``rtn`` + ``use_requant``."""
+
+
+class ReQuantStrategy(StrEnum):
+    """Order in which ReQuant applies integer moves (same objective either way)."""
+
+    cyclic = "cyclic"
+    """Sweep the columns in order, ``num_sweeps`` times (original)."""
+
+    parallel_greedy = "parallel_greedy"
+    """Each step applies every output channel's best move at once, until none improves."""
 
 
 class BaseConfig:
@@ -225,7 +236,11 @@ class ReQuantHParams(BaseConfig):
     """Relative-gain threshold a move must clear to be accepted."""
 
     early_stop_consecutive_cols: int = 0
-    """Stop after this many consecutive no-improvement columns (0 disables)."""
+    """Stop after this many consecutive no-improvement columns (0 disables; cyclic only)."""
+
+    strategy: ReQuantStrategy = ReQuantStrategy.cyclic
+    """``cyclic`` or ``parallel_greedy``. Greedy runs at most ``num_sweeps * in_features``
+    steps and stops once no output channel has an acceptable move."""
 
 
 @dataclass

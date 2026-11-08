@@ -26,6 +26,8 @@ PTQ in AutoQuant is a **two-stage** pipeline when ReQuant is enabled:
 
 ReQuant reuses phase-1 scales/zero-points and only refines **integer weight codes** — it does not re-search scale. See the ReQuant repository for the full objective and acceptance rule.
 
+Two descent orders share that objective (`quant.requant.strategy`): `cyclic` (default) sweeps the columns `num_sweeps` times; `parallel_greedy` evaluates every coordinate's best integer step in closed form, applies the best move of every output channel at once (channels are independent), updates the gradient incrementally, and stops when no channel has an acceptable move (`num_sweeps * in_features` steps at most). `scripts/bench_requant_strategies.py` compares them.
+
 **Recommended for Qwen3.5-35B-A3B:** `RTN + ReQuant`, no rotation (`configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml`). GPTQ / GPTAQ block drivers do not yet support hybrid Qwen3.5 decoders.
 
 ---
@@ -299,6 +301,7 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--config` | — | YAML preset under `configs/` |
 | `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
 | `--requant` | off | Enable ReQuant phase-2 |
+| `--requant-strategy` | `cyclic` | `cyclic` (column sweeps) or `parallel_greedy` (every output channel applies its best move per step until none improves; YAML: `quant.requant.strategy`) |
 | `--clip-scale-search` / `--no-clip-scale-search` | on | Clip-based per-channel scale search (phase-1; YAML: `quant.clip_scale_search`) |
 | `--bits` | 4 | Weight bit width |
 | `--group-size` | `-1` | `-1` = per-output-channel; `128` = group-wise |
@@ -361,6 +364,7 @@ quant:
   requant:
     num_sweeps: 2
     num_candidates: 2
+    # strategy: parallel_greedy   # optional; default cyclic
   rotation:
     enabled: false
 
