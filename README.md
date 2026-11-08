@@ -28,6 +28,8 @@ ReQuant reuses phase-1 scales/zero-points and only refines **integer weight code
 
 Two descent orders share that objective (`quant.requant.strategy`): `cyclic` (default) sweeps the columns `num_sweeps` times; `parallel_greedy` evaluates every coordinate's best integer step in closed form, applies the best move of every output channel at once (channels are independent), updates the gradient incrementally, and stops when no channel has an acceptable move (`num_sweeps * in_features` steps at most). `scripts/bench_requant_strategies.py` compares them.
 
+**Q/K refinement of a saved checkpoint** (`scripts/refine_qk_checkpoint.py`, `auto_quant/kernels/qk_refine.py`): refines only the `q_proj` / `k_proj` codes of a checkpoint quantized with `--disk-layerwise` (its `quantizers.pt` holds the fixed grid). `--mode independent` runs the original ReQuant Phase-2 on each projection. `--mode alternating` scores every integer move by its effect on the joint pre-softmax logits `q̂·k̂` against the teacher's (causal mask, GQA, bias, RoPE and Qwen3 Q/K RMSNorm included). Each round sweeps Q with K fixed, then K with the updated Q, using running sums instead of a `T×T` score matrix. `scripts/eval_qk_checkpoint.py` reports wikitext-2 PPL and the held-out q/k logit MSE.
+
 **Recommended for Qwen3.5-35B-A3B:** `RTN + ReQuant`, no rotation (`configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml`). GPTQ / GPTAQ block drivers do not yet support hybrid Qwen3.5 decoders.
 
 ---
