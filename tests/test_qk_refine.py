@@ -249,7 +249,7 @@ def test_every_move_matches_direct_qk_recomputation(case):
     trace = []
     rec = _Recorder(P, q, k)
     out = alternating_qk_refine(q, k, calib, min_int=P.min_int, max_int=P.max_int, radius=radius,
-                                rounds=rounds, block=2, dtype=DT, trace=trace, callback=rec)
+                                rounds=rounds, block=2, dtype=DT, trace=trace, callback=rec, objective="logit")
     assert len(out["rounds"]) == o_rounds
     impl = _split_trace(trace, P, 2 * o_rounds)
     oracle = {e[:4]: e[4:] for e in _split_trace(o_trace, P, 2 * o_rounds)}
@@ -286,7 +286,7 @@ def test_hand_checked_sign_restores_all_visible_logits():
     ref = X.view(1, 2, 1, 1)
     trace = []
     alternating_qk_refine(q, k, QKCalibration(X, ref, ref), min_int=0, max_int=15, radius=2, rounds=2,
-                          dtype=DT, trace=trace)
+                          dtype=DT, trace=trace, objective="logit")
     side, row, col, m, dF, acc = trace[0]
     assert (side, m, acc) == ("q", 1, True)
     assert dF == pytest.approx(-0.12, abs=1e-12)
@@ -299,11 +299,12 @@ def test_hand_checked_sign_restores_all_visible_logits():
 def test_production_precision_tracks_the_fp64_objective():
     P = _make_problem(seed=5, S=3, T=10, d=12, h=8, Hq=4, Hk=2, bits=4, group=4)
     q64, k64, c64 = _sides(P)
-    out64 = alternating_qk_refine(q64, k64, c64, min_int=P.min_int, max_int=P.max_int, radius=2, rounds=3, dtype=DT)
+    out64 = alternating_qk_refine(q64, k64, c64, min_int=P.min_int, max_int=P.max_int, radius=2, rounds=3, dtype=DT,
+                                  objective="logit")
     q32, k32, c32 = _sides(P, torch.float32)
     rec = _Recorder(P, q32, k32)
     out32 = alternating_qk_refine(q32, k32, c32, min_int=P.min_int, max_int=P.max_int, radius=2, rounds=3,
-                                  dtype=torch.float32, callback=rec)
+                                  dtype=torch.float32, callback=rec, objective="logit")
     F0 = _direct_F(P, P.q_codes, P.k_codes)
     Fs = [F0] + rec.sweep_F
     preds = [v for r in out32["rounds"] for v in (r["q_pred_dF"], r["k_pred_dF"])]
@@ -331,7 +332,7 @@ def test_accelerator_matches_cpu_in_production_precision(case):
             side.bias, side.norm_weight = mv(side.bias), mv(side.norm_weight)
         calib = QKCalibration(mv(calib.X), mv(calib.q_ref), mv(calib.k_ref), mv(calib.cos), mv(calib.sin))
         alternating_qk_refine(q, k, calib, min_int=P.min_int, max_int=P.max_int, radius=2, rounds=2,
-                              dtype=torch.float32)
+                              dtype=torch.float32, objective="logit")
         finals[dev] = _direct_F(P, q.W_int.cpu().double(), k.W_int.cpu().double())
     F0 = _direct_F(P, P.q_codes, P.k_codes)
     assert finals[_ACCEL[0]] < F0

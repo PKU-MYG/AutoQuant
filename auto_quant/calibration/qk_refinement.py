@@ -12,7 +12,18 @@ modes; every other tensor is copied unchanged:
   ``H = (2/N) X X'`` of the inputs the quantized layer receives, the
   activation-mismatch term ``dXXT``, act-order column order.
 * ``alternating`` — :func:`~auto_quant.kernels.qk_refine.alternating_qk_refine`
-  on the joint pre-softmax logits against the teacher's ``q``/``k``.
+  jointly on ``q``/``k`` against the teacher. ``objective="attention_kl"``
+  (default) is the full teacher-to-student attention KL over every visible
+  key; with ``acceptance="scalar"`` (default) every proposed code is verified
+  exactly against the latest committed state and committed alone on a strict
+  decrease (``"block"``: one endpoint check per proposed block). Legacy
+  objectives run only when named: ``teacher_topk_kl_surrogate`` (second-order
+  attention KL over the teacher's top-k keys, plus a projection-preserving
+  term) and ``logit`` (the original raw pre-softmax logit MSE). The ambiguous
+  alias ``softmax`` is rejected. With ``guard`` (default for the legacy
+  objectives only) every sweep is kept only if the attention block's output
+  error on the calibration windows (the module's own forward: student q/k/v/o
+  vs the FP teacher) does not increase.
 
 Calibration windows come from the pipeline's loader. Teacher (full
 precision) and student (quantized, refined so far) hidden states are carried
@@ -23,7 +34,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
 import shutil
+import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -33,14 +46,23 @@ from typing import Callable, Dict, Optional
 import torch
 
 from auto_quant.calibration.data import get_calibration_batches
-from auto_quant.calibration.driver import _capture_block_inputs
+from auto_quant.calibration.driver import _build_block_context, _capture_block_inputs
+from auto_quant.calibration.qk_phase2 import (
+    AttentionOutputGuard,
+    _square_sum,
+    module_attention,
+    side_on_grid,
+)
+from auto_quant.calibration.qk_phase2 import attention_output as _chunked_output
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import (
+    DEFAULT_QK_OBJECTIVE,
     QKCalibration,
     QKSide,
     alternating_qk_refine,
     normalize_qk_mode,
     qk_logit_loss,
+    resolve_qk_objective,
     rotate_half_rope,
 )
 from auto_quant.kernels.requant import ReQuantConfig, _recover_w_int, requant_from_config
@@ -63,11 +85,90 @@ class QKRefineSettings:
     """``independent`` only: sweep columns by descending ``diag(H)`` like the pipeline's jobs."""
     block: int = 64
     """``alternating`` only: column block of the exact intra-block refresh."""
+    objective: str = DEFAULT_QK_OBJECTIVE
+    """``alternating`` only: ``attention_kl`` (default, full KL), ``attention_prob_mse``, or the legacy
+    ``teacher_topk_kl_surrogate`` / ``logit``. ``softmax`` is rejected as ambiguous."""
+    topk: Optional[int] = None
+    """``alternating`` + ``teacher_topk_kl_surrogate`` only: teacher keys kept per query (``None``: 32)."""
+    temperature: Optional[float] = None
+    """``alternating`` + ``teacher_topk_kl_surrogate`` only: flattening of the teacher weights within
+    the top-k (``inf``: uniform; ``None``: 1)."""
+    proj_weight: float = 0.0
+    """``alternating`` + legacy objective: projection-preserving weight (relative to the attention term's curvature)."""
+    guard: Optional[bool] = None
+    """``alternating`` only: roll back sweeps that raise the calibration attention-output error
+    (``None``: off for the full objectives, on for the legacy ones)."""
+    acceptance: Optional[str] = None
+    """``alternating`` + full objective: ``scalar`` (``None``; commit one verified code at a time) or ``block``."""
     nsamples: int = 128
     seqlen: int = 2048
     seed: int = 0
     dataset: str = "wikitext2"
     dataset_root: Optional[str] = None
+    tile: int = 32
+    max_displacement: Optional[int] = None
+    proposal_budget: int = 0
+    exact_budget: int = 0
+    diagnostic_limit: int = 0
+    near_zero: float = 1e-10
+    accept_atol: float = 1e-12
+    calibration_file: Optional[str] = None
+
+
+def token_windows_sha256(windows) -> str:
+    digest = hashlib.sha256()
+    for window in windows:
+        digest.update(str(tuple(window.shape)).encode())
+        digest.update(window.detach().cpu().to(torch.int64).contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def runtime_metadata(device):
+    import transformers
+    dev = torch.device(device)
+    hardware = torch.cuda.get_device_name(dev) if dev.type == "cuda" else platform.processor() or platform.machine()
+    if dev.type == "mps":
+        try:
+            hardware = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True,
+                                               stderr=subprocess.DEVNULL).strip() + " (MPS)"
+        except (OSError, subprocess.CalledProcessError):
+            hardware = "Apple GPU (MPS)"
+    return dict(hardware=hardware, platform=platform.platform(), torch=torch.__version__,
+                transformers=transformers.__version__, torch_threads=torch.get_num_threads(),
+                float32_matmul_precision=torch.get_float32_matmul_precision())
+
+
+def _capture_streams(model, analyzer, batches, seqlen, device, saved):
+    """Capture each model's OWN pre-block inputs, including saved embeddings."""
+    teacher, args, kwargs = _capture_block_inputs(model, analyzer, batches, seqlen, device)
+    pre_ids = {id(p) for module in analyzer.get_pre_block_modules() for p in module.parameters()}
+    restored = []
+    try:
+        for name, param in model.named_parameters():
+            if id(param) in pre_ids and name in saved:
+                restored.append((param, param.data))
+                param.data = saved[name].to(device=param.device, dtype=param.dtype)
+        student, student_args, student_kwargs = _capture_block_inputs(model, analyzer, batches, seqlen, device)
+    finally:
+        for param, original in restored:
+            param.data = original
+    # The checkpoint is of the same architecture/configuration; token positions
+    # and masks are determined by the shared windows, not their embeddings.
+    for key in ("position_embeddings", "attention_mask"):
+        left, right = kwargs.get(key), student_kwargs.get(key)
+        if torch.is_tensor(left) and not torch.equal(left, right):
+            raise ValueError(f"teacher and student {key} differ")
+        if isinstance(left, tuple) and any(not torch.equal(a, b) for a, b in zip(left, right)):
+            raise ValueError(f"teacher and student {key} differ")
+    context = _build_block_context(model, analyzer, batches, device, args, kwargs)
+    return teacher, student, context
+
+
+def attention_calibration(attn, X, q_ref, k_ref, cos, sin, mask=None):
+    return QKCalibration(X, q_ref, k_ref, cos, sin,
+                         window=getattr(attn, "sliding_window", None),
+                         scaling=float(getattr(attn, "scaling", attn.head_dim ** -0.5)),
+                         attention_mask=mask)
 
 
 def _sync(device: torch.device) -> None:
@@ -196,15 +297,28 @@ def qk_vectors(attn, X: torch.Tensor, cos, sin):
     k = attn.k_proj(X).view(S, T, -1, h)
     if getattr(attn, "q_norm", None) is not None:
         q = attn.q_norm(q)
+    if getattr(attn, "k_norm", None) is not None:
         k = attn.k_norm(k)
     return rotate_half_rope(q, cos, sin), rotate_half_rope(k, cos, sin)
 
 
-def logit_error(attn, X, cos, sin, q_ref, k_ref) -> tuple[float, int]:
+def logit_error(attn, X, cos, sin, q_ref, k_ref, attention_mask=None) -> tuple[float, int]:
     """Direct ``(F, pairs)`` of the module's current q/k against the teacher."""
     q, k = qk_vectors(attn, X, cos, sin)
     hm = lambda t: t.permute(2, 0, 1, 3)  # noqa: E731
-    return qk_logit_loss(hm(q), hm(k), hm(q_ref), hm(k_ref))
+    from auto_quant.kernels.qk_attention import attention_metrics
+    metrics = attention_metrics(hm(q), hm(k), hm(q_ref), hm(k_ref),
+                                attention_calibration(attn, X, q_ref, k_ref, cos, sin, attention_mask))
+    # Preserve the original F/(h*pairs) reporting convention.
+    return metrics["logit_mse"] * metrics["pairs"] * attn.head_dim, metrics["pairs"]
+
+
+def module_attention_metrics(attn, X, cos, sin, q_ref, k_ref, mask, *, tile):
+    from auto_quant.kernels.qk_attention import attention_metrics
+    q, k = qk_vectors(attn, X, cos, sin)
+    hm = lambda x: x.permute(2, 0, 1, 3)
+    return attention_metrics(hm(q), hm(k), hm(q_ref), hm(k_ref),
+                             attention_calibration(attn, X, q_ref, k_ref, cos, sin, mask), tile=tile)
 
 
 @torch.no_grad()
@@ -221,41 +335,40 @@ def check_attention_mapping(attn, X, cos, sin, attention_mask) -> float:
     rep = Hq // k.shape[2]
     k = k.repeat_interleave(rep, dim=2)
     v = v.repeat_interleave(rep, dim=2)
-    logits = torch.einsum("bthd,buhd->bhtu", q, k) * h**-0.5
-    causal = torch.ones(T, T, dtype=torch.bool, device=X.device).tril()
-    probs = logits.masked_fill(~causal, float("-inf")).softmax(-1)
+    from auto_quant.kernels.qk_attention import masked_log_probs, visible_mask
+    logits = torch.einsum("bthd,buhd->bhtu", q, k) * float(getattr(attn, "scaling", h**-0.5))
+    calib = attention_calibration(attn, X, q, k, cos, sin, attention_mask)
+    probs = torch.zeros_like(logits)
+    for head in range(Hq):
+        visible, bias = visible_mask(calib, 0, head, 0, T, device=X.device, dtype=X.dtype)
+        probs[0, head] = masked_log_probs(logits[0, head] + bias, visible)[1]
     out = torch.einsum("bhtu,buhd->bthd", probs, v).reshape(1, T, Hq * h)
     out = attn.o_proj(out)
     return float((out - ref).abs().max() / ref.abs().max())
 
 
+def _module_forward(attn, cos, sin, attention_mask):
+    return module_attention(attn, lambda _B: {"position_embeddings": (cos, sin), "attention_mask": attention_mask})
+
+
+@torch.no_grad()
+def attention_output(attn, X, cos, sin, attention_mask, chunk: int = 8) -> torch.Tensor:
+    """The attention block's output (after ``o_proj``) for windows ``X`` ``[S, T, d]``, via the module."""
+    return _chunked_output(_module_forward(attn, cos, sin, attention_mask), X, chunk=chunk)
+
+
+def AttentionGuard(attn, X, cos, sin, attention_mask, target, sides) -> AttentionOutputGuard:
+    """:class:`~auto_quant.calibration.qk_phase2.AttentionOutputGuard` of ``attn``'s q / k projections."""
+    return AttentionOutputGuard(_module_forward(attn, cos, sin, attention_mask), (attn.q_proj, attn.k_proj),
+                                sides, X, target)
+
+
 def _side_from_checkpoint(linear, quantizer, W_saved, n_heads, head_dim, norm, device):
     """Codes / expanded grid of one projection; checks they reproduce the saved weight."""
-    W = W_saved.to(device=device, dtype=torch.float32)
-    W_int = _recover_w_int(W, quantizer)
-    scale, zero = quantizer.expanded_params(W.shape[1], device=device)
-    scale = scale.float().expand_as(W).contiguous()
-    maxq = int(quantizer.maxq.item())
-    if quantizer.sym:
-        zero = torch.zeros_like(W)
-        bounds = (-(maxq + 1), maxq)
-    else:
-        zero = zero.float().expand_as(W).contiguous()
-        bounds = (0, maxq)
-    side = QKSide(
-        W_int, scale, zero, n_heads, head_dim,
-        bias=None if linear.bias is None else linear.bias.detach().float(),
-        norm_weight=None if norm is None else norm.weight.detach().float(),
-        norm_eps=float(getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))) if norm is not None else 1e-6,
-    )
-    rebuilt = side.dequant(torch.float32).to(W_saved.dtype)
-    mismatched = int((rebuilt.cpu() != W_saved).sum())
-    if mismatched:
-        raise ValueError(
-            f"{mismatched} weights are not reproduced by the persisted quantizer grid; "
-            "the checkpoint and quantizers.pt do not belong together"
-        )
-    return side, bounds
+    try:
+        return side_on_grid(W_saved, quantizer, n_heads, head_dim, bias=linear.bias, norm=norm, device=device)
+    except ValueError as exc:
+        raise ValueError(f"{exc} (the checkpoint and quantizers.pt do not belong together)") from exc
 
 
 def _independent_requant(side: QKSide, W_fp, H, dXXT, bounds, s: QKRefineSettings) -> int:
@@ -309,6 +422,15 @@ def refine_checkpoint(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     mode = normalize_qk_mode(settings.mode)
+    # Objective options apply to the joint solver only; resolve (and reject
+    # conflicting ones) before loading anything.
+    options = resolve_qk_objective(
+        settings.objective, topk=settings.topk, temperature=settings.temperature,
+        proj_weight=settings.proj_weight, guard=settings.guard, acceptance=settings.acceptance,
+    ) if mode == "alternating" else None
+    objective = options.objective if options is not None else None
+    full_objective = options is not None and options.full
+    label = objective if options is not None else "independent_requant"
     dev = torch.device(device)
     tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
     model = AutoModelForCausalLM.from_pretrained(fp_model_path, dtype=torch.float32)
@@ -317,10 +439,16 @@ def refine_checkpoint(
     analyzer = ModelAnalyzer(model)
     quantizers = load_quantizers(ckpt_dir)
     saved = load_checkpoint_tensors(ckpt_dir)
-    batches = get_calibration_batches(
-        tokenizer, nsamples=settings.nsamples, seqlen=settings.seqlen, seed=settings.seed,
-        dataset=settings.dataset, dataset_root=settings.dataset_root,
-    )
+    if settings.calibration_file:
+        tokens = torch.load(settings.calibration_file, map_location="cpu", weights_only=True)
+        if not torch.is_tensor(tokens) or tokens.ndim != 2 or tokens.shape != (settings.nsamples, settings.seqlen):
+            raise ValueError("calibration-file must contain an [n_samples, seq_len] integer token tensor")
+        batches = list(tokens.to(torch.int64).split(1))
+    else:
+        batches = get_calibration_batches(
+            tokenizer, nsamples=settings.nsamples, seqlen=settings.seqlen, seed=settings.seed,
+            dataset=settings.dataset, dataset_root=settings.dataset_root,
+        )
     cfg = model.config
     n_heads, n_kv = int(cfg.num_attention_heads), int(cfg.num_key_value_heads)
     layers = analyzer.get_layers()
@@ -330,26 +458,29 @@ def refine_checkpoint(
     mem = PeakMemory(dev, mem_poll_s)
     mem.start()
     timer.start()
-    inps, args, kwargs = _capture_block_inputs(model, analyzer, batches, settings.seqlen, dev)
-    cos, sin = kwargs["position_embeddings"]
-    cos, sin = cos.float(), sin.float()
-    hs_t = inps
-    hs_s = inps.clone()
+    hs_t, hs_s, context = _capture_streams(model, analyzer, batches, settings.seqlen, dev, saved)
+    args, kwargs = context.resized(0, 1)
+    inps = hs_t
+    cos, sin = kwargs.get("position_embeddings", (None, None))
+    cos, sin = (None if x is None else x.float() for x in (cos, sin))
     timer.lap("capture")
 
     per_layer = []
     updates: Dict[str, torch.Tensor] = {}
     for li in range(n_layers):
+        args, kwargs = context.resized(li, 1)
         layer = layers[li]
         prefix = f"{analyzer.block_path}.{li}."
         layer.to(dev)
         attn = layer.self_attn
         X_t = layer.input_layernorm(hs_t)
         q_ref, k_ref = qk_vectors(attn, X_t, cos, sin)
+        guarded = options is not None and options.guard
+        O_t = attention_output(attn, X_t, cos, sin, kwargs.get("attention_mask")) if guarded else None
         timer.lap("statistics" if mode == "alternating" else "measure")
-        if li == 0:
+        if li == 0 or full_objective:
             rel = check_attention_mapping(attn, X_t[:1], cos, sin, kwargs.get("attention_mask"))
-            log(f"attention mapping check (layer 0, teacher): max rel err {rel:.2e}")
+            log(f"attention mapping check (layer {li}, teacher): max rel err {rel:.2e}")
             if rel > 1e-3:
                 raise RuntimeError(f"q/k extraction does not reproduce the attention module (rel err {rel:.2e})")
             timer.lap("measure")
@@ -371,18 +502,46 @@ def refine_checkpoint(
         k_side, _ = _side_from_checkpoint(
             attn.k_proj, quantizers[names["k"]], saved[names["k"] + ".weight"], n_kv, attn.head_dim,
             getattr(attn, "k_norm", None), dev)
+        if full_objective:
+            q_side.storage_dtype = saved[names["q"] + ".weight"].dtype
+            k_side.storage_dtype = saved[names["k"] + ".weight"].dtype
         timer.lap("statistics")
-        F0, pairs = logit_error(attn, X_s, cos, sin, q_ref, k_ref)
+        F0, pairs = logit_error(attn, X_s, cos, sin, q_ref, k_ref, kwargs.get("attention_mask"))
         timer.lap("measure")
 
-        record = dict(layer=li)
+        record = dict(layer=li, objective=label)
+        if full_objective:
+            module_before = module_attention_metrics(attn, X_s, cos, sin, q_ref, k_ref,
+                                                     kwargs.get("attention_mask"), tile=settings.tile)
+            timer.lap("exact_module_verification")
         if mode == "alternating":
+            guard = None
+            if guarded:
+                guard = AttentionGuard(attn, X_s, cos, sin, kwargs.get("attention_mask"), O_t, (q_side, k_side))
+                timer.lap("guard")
             res = alternating_qk_refine(
-                q_side, k_side, QKCalibration(X_s, q_ref, k_ref, cos, sin),
+                q_side, k_side, attention_calibration(attn, X_s, q_ref, k_ref, cos, sin, kwargs.get("attention_mask")),
                 min_int=bounds[0], max_int=bounds[1], radius=settings.radius, rounds=settings.rounds,
-                block=settings.block, mem_probe=mem.probe,
+                block=settings.block, mem_probe=mem.probe, objective=options.objective, topk=options.topk,
+                temperature=options.temperature, proj_weight=options.proj_weight, guard=guard,
+                acceptance=options.acceptance,
+                tile=settings.tile, max_displacement=settings.max_displacement,
+                proposal_budget=settings.proposal_budget, exact_budget=settings.exact_budget,
+                proposal_seed=settings.seed, diagnostic_limit=settings.diagnostic_limit,
+                near_zero=settings.near_zero, accept_atol=settings.accept_atol,
             )
             record.update(rounds=res["rounds"], kernel_time=res["timers"])
+            for key in ("objective_before", "objective_after", "initial_metrics", "final_metrics", "counts",
+                        "proxy_accuracy", "proposal_diagnostics", "max_displacement", "acceptance_probability_dtype", "code_changes",
+                        "acceptance", "commit_granularity", "committed_updates", "rolled_back_sweeps",
+                        "strict_descent_every_code"):
+                if key in res:
+                    record[key] = res[key]
+            if "teacher_mass" in res:
+                record["teacher_mass"] = res["teacher_mass"]
+            if guard is not None:
+                record.update(attn_out_err_before=guard.start, attn_out_err_after=guard.best, guard=guard.log)
+                del O_t
             timer.lap("refine")
         else:
             d = X_s.shape[-1]
@@ -397,13 +556,31 @@ def refine_checkpoint(
             del H, dXXT
             timer.lap("refine")
 
-        dtype_saved = saved[names["q"] + ".weight"].dtype
         for side, name, lin in ((q_side, names["q"], attn.q_proj), (k_side, names["k"], attn.k_proj)):
+            dtype_saved = saved[name + ".weight"].dtype
             W_new = side.dequant(torch.float32).to(dtype_saved)
             lin.weight.data.copy_(W_new.float())
             updates[name + ".weight"] = W_new.cpu()
         timer.lap("refine")
-        F1, _ = logit_error(attn, X_s, cos, sin, q_ref, k_ref)
+        if full_objective:
+            module_after = module_attention_metrics(attn, X_s, cos, sin, q_ref, k_ref,
+                                                    kwargs.get("attention_mask"), tile=settings.tile)
+            # Final safeguard for implementation-specific matmul/norm rounding:
+            # score the module with exactly the weights that will be serialized.
+            value = module_after[objective]
+            changed = any(not torch.equal(updates[name + ".weight"], saved[name + ".weight"])
+                          for name in names.values())
+            kept = not changed or (torch.isfinite(torch.tensor(value)).item() and
+                                   value < module_before[objective] - settings.accept_atol)
+            if not kept:
+                for name, lin in ((names["q"], attn.q_proj), (names["k"], attn.k_proj)):
+                    updates[name + ".weight"] = saved[name + ".weight"].clone()
+                    lin.weight.data.copy_(saved[name + ".weight"].to(dev, torch.float32))
+                module_after = module_before
+            record.update(module_objective_before=module_before[objective],
+                          module_objective_after=module_after[objective], module_verification_kept=kept)
+            timer.lap("exact_module_verification")
+        F1, _ = logit_error(attn, X_s, cos, sin, q_ref, k_ref, kwargs.get("attention_mask"))
         timer.lap("measure")
         h = attn.head_dim
         record.update(calib_logit_mse_before=F0 / (h * pairs), calib_logit_mse_after=F1 / (h * pairs),
@@ -414,16 +591,23 @@ def refine_checkpoint(
         layer.to("cpu")
         mem.probe()
         per_layer.append(record)
+        guard_txt = ""
+        if "attn_out_err_before" in record:
+            rolled = sum(1 for g in record["guard"] if not g["kept"])
+            guard_txt = (f" | attn out err {record['attn_out_err_before']:.5e} -> {record['attn_out_err_after']:.5e}"
+                         f" ({rolled} sweep(s) rolled back)")
         log(f"layer {li:2d}: calib logit MSE {record['calib_logit_mse_before']:.5e} -> "
             f"{record['calib_logit_mse_after']:.5e} | "
             + (" ".join(f"r{r['round']}:q{r['q_moves']}/k{r['k_moves']}" for r in record["rounds"])
                if mode == "alternating" else f"q{record['q_moves']} k{record['k_moves']} moves")
-            + f" | {timer.timed_total:.1f}s")
+            + guard_txt + f" | {timer.timed_total:.1f}s")
     timer.lap("student_forward")
     mem.stop()
 
     result = dict(
         mode=mode,
+        objective=label,
+        objective_options=asdict(options) if options is not None else None,
         settings=asdict(settings),
         device=str(dev),
         source_checkpoint=str(ckpt_dir),
@@ -431,11 +615,15 @@ def refine_checkpoint(
         layers_refined=n_layers,
         refinement_wall_s=timer.timed_total,
         phase_s=dict(timer.totals),
-        peak_allocated_bytes=mem.peak,
+        peak_allocated_bytes=mem.peak if dev.type != "cpu" else None,
         start_allocated_bytes=mem.start_bytes,
         peak_method="cuda max_memory_allocated" if dev.type == "cuda" else
-        f"mps current_allocated_memory sampled every {mem_poll_s * 1e3:.0f} ms + probes",
+        (f"mps current_allocated_memory sampled every {mem_poll_s * 1e3:.0f} ms + probes" if dev.type == "mps"
+         else "not applicable: CPU run; no accelerator memory measured"),
         calibration_tokens=int(inps.shape[0] * inps.shape[1]),
+        calibration_sha256=token_windows_sha256(batches),
+        solver_dtype="float32",
+        runtime=runtime_metadata(dev),
         per_layer=per_layer,
     )
     if out_dir is not None:
@@ -487,11 +675,13 @@ def heldout_logit_mse(fp_model_path: str, ckpt_dir: str, windows, device: str) -
     analyzer = ModelAnalyzer(model)
     saved = load_checkpoint_tensors(ckpt_dir)
     seqlen = int(windows[0].shape[1])
-    inps, args, kwargs = _capture_block_inputs(model, analyzer, windows, seqlen, dev)
-    cos, sin = (t.float() for t in kwargs["position_embeddings"])
-    hs_t, hs_s = inps, inps.clone()
+    hs_t, hs_s, context = _capture_streams(model, analyzer, windows, seqlen, dev, saved)
+    args, kwargs = context.resized(0, 1)
+    inps = hs_t
+    cos, sin = (None if t is None else t.float() for t in kwargs.get("position_embeddings", (None, None)))
     per_layer, F_sum, pair_sum = [], 0.0, 0
     for li, layer in enumerate(analyzer.get_layers()):
+        args, kwargs = context.resized(li, 1)
         prefix = f"{analyzer.block_path}.{li}."
         layer.to(dev)
         attn = layer.self_attn
@@ -500,11 +690,116 @@ def heldout_logit_mse(fp_model_path: str, ckpt_dir: str, windows, device: str) -
         for name, param in layer.named_parameters():
             if prefix + name in saved:
                 param.data.copy_(saved[prefix + name].to(dev, torch.float32))
-        F, pairs = logit_error(attn, layer.input_layernorm(hs_s), cos, sin, q_ref, k_ref)
+        F, pairs = logit_error(attn, layer.input_layernorm(hs_s), cos, sin, q_ref, k_ref, kwargs.get("attention_mask"))
         _forward_all(layer, hs_s, args, kwargs, dev)
         layer.to("cpu")
         per_layer.append(F / (attn.head_dim * pairs))
         F_sum += F / attn.head_dim
         pair_sum += pairs
     return dict(heldout_logit_mse=F_sum / pair_sum, per_layer=per_layer,
+                heldout_tokens=int(inps.shape[0] * inps.shape[1]))
+
+
+@torch.no_grad()
+def _attention_divergence(q_s, k_s, q_t, k_t) -> tuple[float, float, int, int]:
+    """``(sum KL(p* || p) over queries, sum scaled-logit sq. error over visible pairs, queries, pairs)``.
+
+    Inputs ``[S, T, heads, h]`` as :func:`qk_vectors` returns them; causal, no padding.
+    """
+    S, T, Hq, h = q_s.shape
+    rep = Hq // k_s.shape[2]
+    mask = torch.ones(T, T, dtype=torch.bool, device=q_s.device).tril()
+    kl = mse = 0.0
+    for s in range(S):
+        def logits(q, k):
+            return torch.einsum("thd,uhd->htu", q[s], k[s].repeat_interleave(rep, 1)) * h ** -0.5
+
+        zs, zt = logits(q_s, k_s), logits(q_t, k_t)
+        mse += float(((zs - zt).square() * mask).sum())
+        lps = zs.masked_fill(~mask, float("-inf")).log_softmax(-1)
+        lpt = zt.masked_fill(~mask, float("-inf")).log_softmax(-1)
+        kl += float(torch.where(mask, lpt.exp() * (lpt - lps), torch.zeros_like(lpt)).sum())
+    return kl, mse, S * T * Hq, S * int(mask.sum()) * Hq
+
+
+@torch.no_grad()
+def heldout_attention_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str, *, tile=32,
+                             max_layers=None) -> dict:
+    """Per-layer attention fidelity of ``ckpt_dir`` vs the FP model on held-out windows.
+
+    Teacher and student hidden states are propagated block by block, each
+    through its own weights. Per layer: scaled-logit MSE per visible pair (the
+    original refinement objective), mean ``KL(p* || p)`` per query and head,
+    and the attention block's output error ``||O - O*||^2 / ||O*||^2``.
+    """
+    from transformers import AutoModelForCausalLM
+
+    dev = torch.device(device)
+    model = AutoModelForCausalLM.from_pretrained(fp_model_path, dtype=torch.float32)
+    model.eval()
+    model.config.use_cache = False
+    analyzer = ModelAnalyzer(model)
+    saved = load_checkpoint_tensors(ckpt_dir)
+    seqlen = int(windows[0].shape[1])
+    hs_t, hs_s, context = _capture_streams(model, analyzer, windows, seqlen, dev, saved)
+    args, kwargs = context.resized(0, 1)
+    inps = hs_t
+    cos, sin = (None if t is None else t.float() for t in kwargs.get("position_embeddings", (None, None)))
+    mask = kwargs.get("attention_mask")
+    from auto_quant.kernels.qk_attention import attention_metrics
+    logit, kls, outs, prob_mses, layer_sums = [], [], [], [], []
+    total_kl = total_mse = total_logit = total_out_error = total_out_reference = 0.0
+    total_rows = total_pairs = 0
+    for li, layer in enumerate(analyzer.get_layers()):
+        if max_layers is not None and li >= max_layers:
+            break
+        args, kwargs = context.resized(li, 1)
+        mask = kwargs.get("attention_mask")
+        prefix = f"{analyzer.block_path}.{li}."
+        layer.to(dev)
+        attn = layer.self_attn
+        X_t = layer.input_layernorm(hs_t)
+        q_t, k_t = qk_vectors(attn, X_t, cos, sin)
+        O_t = attention_output(attn, X_t, cos, sin, mask)
+        del X_t
+        _forward_all(layer, hs_t, args, kwargs, dev)
+        for name, param in layer.named_parameters():
+            if prefix + name in saved:
+                param.data.copy_(saved[prefix + name].to(dev, torch.float32))
+        X_s = layer.input_layernorm(hs_s)
+        q_s, k_s = qk_vectors(attn, X_s, cos, sin)
+        O_s = attention_output(attn, X_s, cos, sin, mask)
+        hm = lambda x: x.permute(2, 0, 1, 3)
+        metrics = attention_metrics(hm(q_s), hm(k_s), hm(q_t), hm(k_t),
+                                    attention_calibration(attn, X_s, q_t, k_t, cos, sin, mask), tile=tile)
+        error, reference = _square_sum(O_s - O_t), _square_sum(O_t)
+        if reference <= 0:
+            raise ValueError("teacher attention output has zero energy; relative error is undefined")
+        logit.append(metrics["logit_mse"])
+        kls.append(metrics["attention_kl"])
+        prob_mses.append(metrics["attention_prob_mse"])
+        outs.append(error / reference)
+        layer_sums.append(dict(output_error_squared_sum=error, teacher_output_squared_sum=reference,
+                               valid_query_head_rows=metrics["rows"], visible_pairs=metrics["pairs"]))
+        total_kl += metrics["attention_kl"] * metrics["rows"]
+        total_mse += metrics["attention_prob_mse"] * metrics["rows"]
+        total_logit += metrics["logit_mse"] * metrics["pairs"]
+        total_rows += metrics["rows"]
+        total_pairs += metrics["pairs"]
+        total_out_error += error
+        total_out_reference += reference
+        del X_s, q_s, k_s, q_t, k_t, O_s, O_t
+        _forward_all(layer, hs_s, args, kwargs, dev)
+        layer.to("cpu")
+    n = len(kls)
+    return dict(per_layer_logit_mse=logit, per_layer_kl=kls, per_layer_attn_out_err=outs,
+                per_layer_prob_mse=prob_mses, per_layer_sums=layer_sums,
+                heldout_attention_kl=total_kl / total_rows,
+                heldout_attention_prob_mse=total_mse / total_rows,
+                heldout_attention_output_relative_squared_error=total_out_error / total_out_reference,
+                heldout_logit_mse=total_logit / total_pairs,
+                output_metric="sum_layer,window,token,channel ||student_attn_after_WO - teacher_attn_after_WO||^2 / "
+                              "sum_layer,window,token,channel ||teacher_attn_after_WO||^2; own inputs, V and WO",
+                mean_kl=sum(kls) / n, mean_attn_out_err=sum(outs) / n, max_kl=max(kls),
+                heldout_sha256=token_windows_sha256(windows),
                 heldout_tokens=int(inps.shape[0] * inps.shape[1]))

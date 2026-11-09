@@ -37,6 +37,37 @@ Per-head Q/K RMSNorm (Qwen3 ``q_norm`` / ``k_norm``) is supported through the
 exact scalar scorer of the normalized row (:class:`_NormedRowState`); it is
 O(tokens) per candidate and column with no block shortcut (the row objective
 is not quadratic), so it is much slower than the linear path.
+
+The default objective of :func:`alternating_qk_refine` is ``attention_kl``,
+the full teacher-to-student attention KL over every visible key, solved in
+:mod:`auto_quant.kernels.qk_attention`. The raw logit error above
+(``objective="logit"``) and the surrogate below are legacy objectives that run
+only when named explicitly.
+
+``objective="teacher_topk_kl_surrogate"`` (formerly the ambiguous alias
+``softmax``, which is now rejected) replaces the raw logit error by a
+softmax-aware surrogate: the second-order expansion of ``KL(p* || softmax)``
+at the teacher,
+
+    F = (1/h) sum_heads sum_t sum_{u in U(t)} p*_tu (delta_tu - dbar_t)^2,
+    dbar_t = sum_u p*_tu delta_tu / sum_u p*_tu,
+
+over each query's top-``topk`` teacher keys ``U(t)``. Per-query constant
+errors (which the softmax ignores, and which dominate the raw error when q/k
+carry large biases) cost nothing, and errors count by the teacher's
+attention. ``temperature`` flattens the weights within ``U(t)`` (``inf``:
+uniform, i.e. row-centred error over the top-k keys). The Q sweep is exact
+per query (per-head curvature). For the K sweep the centring couples the keys
+of a query, and the token-diagonal curvature ``sum_t p*_tu (q_t . d_u)^2``
+majorizes it: every accepted K move still lowers ``F`` by at least its
+predicted amount (``q`` / ``k`` sweep predictions: exact / upper bound).
+
+``proj_weight`` adds a projection-preserving term to either objective,
+``mu * kappa_i * sum_t (raw_ti - raw*_ti)^2`` per row ``i`` of the active
+side, where ``kappa_i`` is the mean curvature of the attention term along that
+row (so ``mu`` is dimensionless). ``guard(side)`` is called after every sweep
+that moved codes and returns whether to keep it; a rejected sweep is rolled
+back.
 """
 
 from __future__ import annotations
@@ -49,6 +80,27 @@ import numpy as np
 import torch
 
 QK_MODES = ("independent", "alternating")
+#: Full teacher-to-student attention objectives (every visible key, exact acceptance).
+FULL_QK_OBJECTIVES = ("attention_kl", "attention_prob_mse")
+#: Every selectable objective. The default comes first; the legacy ones need explicit selection.
+QK_OBJECTIVES = (*FULL_QK_OBJECTIVES, "teacher_topk_kl_surrogate", "logit")
+DEFAULT_QK_OBJECTIVE = "attention_kl"
+#: Acceptance granularity of the full objectives: verify and commit one code
+#: at a time (strict descent at every committed code) or a whole block at once.
+QK_ACCEPTANCE = ("scalar", "block")
+DEFAULT_QK_ACCEPTANCE = "scalar"
+#: Values the legacy teacher-top-k surrogate uses when ``topk`` / ``temperature`` are unset.
+SURROGATE_TOPK, SURROGATE_TEMPERATURE = 32, 1.0
+_AMBIGUOUS_SOFTMAX = (
+    "Q/K objective 'softmax' is an ambiguous legacy alias: it named the teacher-top-k quadratic "
+    "surrogate, not a full softmax objective. Select 'teacher_topk_kl_surrogate' to run that "
+    "surrogate, or 'attention_kl' (the default) for the full teacher-to-student attention KL."
+)
+
+
+def qk_objective_label(objective) -> str:
+    """Result label of ``objective`` (the canonical, unambiguous name)."""
+    return normalize_qk_objective(objective)
 
 
 def normalize_qk_mode(mode) -> str:
@@ -56,6 +108,90 @@ def normalize_qk_mode(mode) -> str:
     if value not in QK_MODES:
         raise ValueError(f"unknown Q/K refinement mode {value!r}; expected one of {QK_MODES}")
     return value
+
+
+def normalize_qk_objective(objective) -> str:
+    """Canonical objective name; ``None`` selects the default (``attention_kl``).
+
+    The old ``softmax`` alias is rejected rather than reinterpreted, so a
+    configuration written for the legacy surrogate cannot silently switch
+    objective in either direction.
+    """
+    value = DEFAULT_QK_OBJECTIVE if objective is None else str(getattr(objective, "value", objective))
+    if value == "softmax":
+        raise ValueError(_AMBIGUOUS_SOFTMAX)
+    if value not in QK_OBJECTIVES:
+        raise ValueError(f"unknown Q/K objective {value!r}; expected one of {QK_OBJECTIVES}")
+    return value
+
+
+@dataclass(frozen=True)
+class QKObjectiveOptions:
+    """Resolved objective options of the joint (``alternating``) solver.
+
+    ``topk`` / ``temperature`` are set only for ``teacher_topk_kl_surrogate``
+    and ``acceptance`` only for the full objectives. ``guard`` is the legacy
+    attention-output sweep rollback.
+    """
+
+    objective: str
+    topk: Optional[int]
+    temperature: Optional[float]
+    proj_weight: float
+    guard: bool
+    acceptance: Optional[str]
+
+    @property
+    def full(self) -> bool:
+        return self.objective in FULL_QK_OBJECTIVES
+
+
+def resolve_qk_objective(objective=None, *, topk=None, temperature=None, proj_weight=0.0, guard=None,
+                         acceptance=None) -> QKObjectiveOptions:
+    """Validate the joint solver's objective options and fill in the objective's defaults.
+
+    ``None`` means "not given". Options that do not apply to the selected
+    objective raise instead of being ignored. In particular, ``topk`` /
+    ``temperature`` with a full objective neither switch the objective to the
+    top-k surrogate nor pass silently. Defaults:
+
+    * full objectives: ``acceptance="scalar"``, no guard;
+    * ``teacher_topk_kl_surrogate``: ``topk=32``, ``temperature=1``, guard;
+    * ``logit``: guard.
+    """
+    objective = normalize_qk_objective(objective)
+    proj_weight = 0.0 if proj_weight is None else float(proj_weight)
+    if not proj_weight >= 0:
+        raise ValueError(f"proj_weight must be >= 0; got {proj_weight}")
+    full = objective in FULL_QK_OBJECTIVES
+    if objective == "teacher_topk_kl_surrogate":
+        topk = SURROGATE_TOPK if topk is None else int(topk)
+        temperature = SURROGATE_TEMPERATURE if temperature is None else float(temperature)
+        if topk < 1 or not temperature > 0:
+            raise ValueError(f"teacher_topk_kl_surrogate needs topk >= 1 and temperature > 0; "
+                             f"got topk={topk}, temperature={temperature}")
+    else:
+        given = [name for name, value in (("topk", topk), ("temperature", temperature)) if value is not None]
+        if given:
+            what = "uses every visible key" if full else "has no teacher top-k"
+            raise ValueError(
+                f"{' and '.join(given)} configure only the legacy teacher_topk_kl_surrogate objective; "
+                f"objective {objective!r} {what}. Remove them, or select "
+                "objective 'teacher_topk_kl_surrogate' explicitly."
+            )
+    if full:
+        if proj_weight:
+            raise ValueError(f"objective {objective!r} has no projection term; proj_weight must be 0")
+        acceptance = DEFAULT_QK_ACCEPTANCE if acceptance is None else str(getattr(acceptance, "value", acceptance))
+        if acceptance not in QK_ACCEPTANCE:
+            raise ValueError(f"unknown acceptance {acceptance!r}; expected one of {QK_ACCEPTANCE}")
+        guard = False if guard is None else bool(guard)
+    else:
+        if acceptance is not None:
+            raise ValueError(f"acceptance applies only to the full objectives {FULL_QK_OBJECTIVES}; "
+                             f"objective {objective!r} has its own acceptance rule")
+        guard = True if guard is None else bool(guard)
+    return QKObjectiveOptions(objective, topk, temperature, proj_weight, guard, acceptance)
 
 
 @dataclass
@@ -76,9 +212,11 @@ class QKSide:
     bias: Optional[torch.Tensor] = None
     norm_weight: Optional[torch.Tensor] = None
     norm_eps: float = 1e-6
+    storage_dtype: Optional[torch.dtype] = None
 
     def dequant(self, dtype: torch.dtype) -> torch.Tensor:
-        return (self.W_int.to(dtype) - self.zero.to(dtype)) * self.scale.to(dtype)
+        weight = (self.W_int.to(dtype) - self.zero.to(dtype)) * self.scale.to(dtype)
+        return weight if self.storage_dtype is None else weight.to(self.storage_dtype).to(dtype)
 
 
 @dataclass
@@ -100,6 +238,8 @@ class QKCalibration:
     sin: Optional[torch.Tensor] = None
     valid: Optional[torch.Tensor] = None
     window: Optional[int] = None
+    scaling: Optional[float] = None
+    attention_mask: Optional[torch.Tensor] = None
 
 
 def rotate_half_rope(x: torch.Tensor, cos: Optional[torch.Tensor], sin: Optional[torch.Tensor]) -> torch.Tensor:
@@ -116,16 +256,42 @@ def _rms_normalize(raw: torch.Tensor, weight: torch.Tensor, eps: float) -> torch
     return raw * torch.rsqrt(raw.pow(2).mean(-1, keepdim=True) + eps) * weight.to(raw.dtype)
 
 
-def project_side(side: QKSide, X: torch.Tensor, cos, sin, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``(y, raw)``, both ``[heads, S, T, h]``: dot-product vectors and raw projections."""
-    S, T, _ = X.shape
-    raw = torch.matmul(X.to(dtype), side.dequant(dtype).t())
-    if side.bias is not None:
-        raw = raw + side.bias.to(dtype)
-    raw = raw.view(S, T, side.n_heads, side.head_dim)
-    pre = raw if side.norm_weight is None else _rms_normalize(raw, side.norm_weight, side.norm_eps)
+def project_dense(
+    X: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    n_heads: int,
+    head_dim: int,
+    cos,
+    sin,
+    dtype: torch.dtype,
+    *,
+    norm_weight: Optional[torch.Tensor] = None,
+    norm_eps: float = 1e-6,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(y, raw)``, both ``[heads, S, T, h]``, of a dense projection of ``X`` ``[S, T, d]``.
+
+    The one formula for the dot-product vectors (bias, optional per-head
+    RMSNorm, rotate-half RoPE): the student sides use it through
+    :func:`project_side`, the pipeline uses it for the teacher's ``q*`` / ``k*``
+    and to check it against the attention module.
+    """
+    S, T, d = X.shape
+    raw = torch.matmul(X.reshape(S * T, d).to(dtype), weight.to(dtype).t())
+    if bias is not None:
+        raw = raw + bias.to(dtype)
+    raw = raw.view(S, T, n_heads, head_dim)
+    pre = raw if norm_weight is None else _rms_normalize(raw, norm_weight, norm_eps)
     y = rotate_half_rope(pre, cos, sin)
     return y.permute(2, 0, 1, 3).contiguous(), raw.permute(2, 0, 1, 3).contiguous()
+
+
+def project_side(side: QKSide, X: torch.Tensor, cos, sin, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(y, raw)``, both ``[heads, S, T, h]``: dot-product vectors and raw projections."""
+    return project_dense(
+        X, side.dequant(dtype), side.bias, side.n_heads, side.head_dim, cos, sin, dtype,
+        norm_weight=side.norm_weight, norm_eps=side.norm_eps,
+    )
 
 
 def _visibility_mask(T: int, window: Optional[int], device) -> torch.Tensor:
@@ -170,6 +336,151 @@ def qk_logit_loss(
             total += float((diff.square() * m).sum(-1).cpu().double().sum())
         pairs += n_pairs * Hq
     return total, pairs
+
+
+@dataclass
+class _SoftmaxPairs:
+    """Each query's top-k teacher keys for the softmax objective (query heads ``Hq``, tokens ``N = S*T``).
+
+    ``idx`` ``[Hq, N, k]``: flat token index ``s*T + u`` of key ``u`` (same
+    sequence); ``w``: teacher probabilities ``p*_tu`` (0 for padding / masked
+    slots), ``wsum`` ``[Hq, N]`` their sum; ``delta``: the current student
+    minus teacher unscaled logit of every pair (refreshed at sweep start,
+    updated at every row commit).
+    """
+
+    idx: torch.Tensor
+    w: torch.Tensor
+    wsum: torch.Tensor
+    mass: float
+    delta: Optional[torch.Tensor] = None
+
+
+@torch.no_grad()
+def _softmax_pairs(q_ref, k_ref, *, topk, temperature, valid, window, h) -> _SoftmaxPairs:
+    """Top-k teacher keys and weights per query from head-major teacher vectors ``[H, S, T, h]``."""
+    Hq, S, T, _ = q_ref.shape
+    rep = Hq // k_ref.shape[0]
+    kk = min(int(topk), T)
+    N = S * T
+    dev, dt = q_ref.device, q_ref.dtype
+    idx = torch.empty(Hq, N, kk, dtype=torch.long, device=dev)
+    w = torch.empty(Hq, N, kk, dtype=dt, device=dev)
+    base_mask = _visibility_mask(T, window, dev)
+    mass = 0.0
+    tau = float(temperature)
+    for s in range(S):
+        z = torch.matmul(q_ref[:, s], k_ref[:, s].repeat_interleave(rep, 0).transpose(-1, -2)) * h ** -0.5
+        m = base_mask if valid is None else base_mask & valid[s].unsqueeze(1) & valid[s].unsqueeze(0)
+        z = z.masked_fill(~m, float("-inf"))
+        top = z.amax(-1, keepdim=True)
+        top = torch.where(torch.isfinite(top), top, torch.zeros_like(top))
+        p = torch.exp(z - top)
+        p = p / p.sum(-1, keepdim=True).clamp_min(torch.finfo(dt).tiny)
+        vals, ind = p.topk(kk, dim=-1)
+        if tau != 1.0:
+            got = vals.sum(-1, keepdim=True)
+            base = (vals > 0).to(dt) if tau == float("inf") else vals.clamp_min(0) ** (1.0 / tau)
+            vals = got * base / base.sum(-1, keepdim=True).clamp_min(torch.finfo(dt).tiny)
+        idx[:, s * T:(s + 1) * T] = ind + s * T
+        w[:, s * T:(s + 1) * T] = vals
+        mass += float(vals.sum())
+    queries = Hq * (N if valid is None else int(valid.sum()))
+    return _SoftmaxPairs(idx, w, w.sum(-1), mass / max(queries, 1))
+
+
+@torch.no_grad()
+def _pair_delta(pairs: _SoftmaxPairs, q_y, k_y, q_ref, k_ref) -> torch.Tensor:
+    """``q_hat . k_hat - q* . k*`` at every pair, as ``dq . k_hat + q* . dk`` (no large-logit cancellation)."""
+    Hq, S, T, h = q_y.shape
+    rep = Hq // k_y.shape[0]
+    kk = pairs.idx.shape[-1]
+    out = torch.empty_like(pairs.w)
+    for s in range(S):
+        ind = (pairs.idx[:, s * T:(s + 1) * T] - s * T).reshape(Hq, T * kk, 1).expand(-1, -1, h)
+        k_s = k_y[:, s].repeat_interleave(rep, 0)
+        dk_s = (k_y[:, s] - k_ref[:, s]).repeat_interleave(rep, 0)
+        k_sel = torch.gather(k_s, 1, ind).view(Hq, T, kk, h)
+        dk_sel = torch.gather(dk_s, 1, ind).view(Hq, T, kk, h)
+        dq = (q_y[:, s] - q_ref[:, s]).unsqueeze(2)
+        out[:, s * T:(s + 1) * T] = (dq * k_sel).sum(-1) + (q_ref[:, s].unsqueeze(2) * dk_sel).sum(-1)
+    return out
+
+
+def _softmax_row_terms(pairs: _SoftmaxPairs, side_name: str, support, coef, v_flat, S: int, T: int, scale: float,
+                       n_kv: int):
+    """``(rho, omega, dv)`` of one row under the softmax objective.
+
+    ``v_flat`` is the frozen side, ``[Hk, N, h]`` (keys, Q sweep) or ``[Hq, N, h]``
+    (queries, K sweep). Q sweep: ``rho`` / ``omega`` ``[Hq, N]``, exact (per-head
+    curvature ``Var_p*(d_t . k_u)``). K sweep: ``[Hk, N]``; ``omega`` is the
+    majorizing ``sum_t p*_tu (q_t . d_u)^2``. ``dv`` ``[Hq, N, k]`` is the change
+    of each pair's unscaled logit per unit raw change of the row output.
+    """
+    idx, w, delta = pairs.idx, pairs.w, pairs.delta
+    Hq, N, _ = idx.shape
+    rep = Hq // n_kv
+    n = len(support)
+    cf = coef.expand(S, T, n).reshape(N, n)
+    inv = 1.0 / pairs.wsum.clamp_min(torch.finfo(w.dtype).tiny)
+    dbar = (w * delta).sum(-1) * inv
+    dv = torch.empty_like(delta)
+    if side_name == "q":
+        ksup = v_flat[:, :, support]  # [Hk, N, n]
+        rho = torch.empty(Hq, N, dtype=w.dtype, device=w.device)
+        omega = torch.empty_like(rho)
+        for a in range(Hq):
+            dva = (ksup[a // rep][idx[a]] * cf.unsqueeze(1)).sum(-1)  # d_t . k_u, [N, k]
+            ctr = dva - ((w[a] * dva).sum(-1) * inv[a]).unsqueeze(-1)
+            rho[a] = scale * (w[a] * (delta[a] - dbar[a].unsqueeze(-1)) * ctr).sum(-1)
+            omega[a] = scale * (w[a] * ctr.square()).sum(-1)
+            dv[a] = dva
+        return rho, omega, dv
+    rho = torch.zeros(n_kv, N, dtype=w.dtype, device=w.device)
+    omega = torch.zeros_like(rho)
+    for a in range(Hq):
+        qs = v_flat[a][:, support]  # [N, n] frozen query coordinates
+        dva = (cf[idx[a]] * qs.unsqueeze(1)).sum(-1)  # q_t . d_u, [N, k]
+        flat = idx[a].reshape(-1)
+        rho[a // rep].index_add_(0, flat, (scale * w[a] * (delta[a] - dbar[a].unsqueeze(-1)) * dva).reshape(-1))
+        omega[a // rep].index_add_(0, flat, (scale * w[a] * dva.square()).reshape(-1))
+        dv[a] = dva
+    return rho, omega, dv
+
+
+def _commit_pairs(pairs: _SoftmaxPairs, side_name: str, shift: torch.Tensor, dv: torch.Tensor) -> None:
+    """Exact pair-logit update after a row commit (``shift``: raw change per active head and token)."""
+    Hq = dv.shape[0]
+    if side_name == "q":
+        pairs.delta.addcmul_(shift.unsqueeze(-1), dv)
+        return
+    rep = Hq // shift.shape[0]
+    for a in range(Hq):
+        pairs.delta[a].addcmul_(shift[a // rep][pairs.idx[a]], dv[a])
+
+
+def _projection_terms(rho, omega, yT, yrT, support, coef, mu, act_mask, reduce, ra_omega):
+    """Add ``mu * kappa * sum_t (raw_t - raw*_t)^2`` of the row to ``(rho, omega)``.
+
+    ``kappa`` (one per curvature row of ``omega``) is the mean attention
+    curvature of the row over the active tokens; a token sum, so it is
+    reduced across ranks.
+    """
+    G, S, T, ra, _ = yT.shape
+    A, N = G * ra, S * T
+    diff = ((yT[..., support] - yrT[..., support]) * coef.unsqueeze(-2)).sum(-1)  # [G, S, T, ra]
+    diff = diff.permute(0, 3, 1, 2).reshape(A, N)
+    count = float(N) if act_mask is None else float(act_mask.sum())
+    stats = torch.cat((omega.sum(1), torch.tensor([count], dtype=omega.dtype, device=omega.device)))
+    if reduce is not None:
+        stats = reduce(stats)
+    kappa = mu * stats[:-1] / stats[-1].clamp_min(1.0)  # [rows of omega]
+    k_rho = kappa.repeat_interleave(ra_omega) if ra_omega > 1 else kappa
+    if act_mask is not None:
+        diff = diff * act_mask
+    rho = rho + k_rho.unsqueeze(1) * diff
+    omega = omega + kappa.unsqueeze(1) * (1.0 if act_mask is None else act_mask)
+    return rho, omega
 
 
 def _visible_sum(P: torch.Tensor, *, reverse: bool, window: Optional[int], dim: int = -2) -> torch.Tensor:
@@ -312,6 +623,7 @@ def _scan_row_linear(
     trace: Optional[list],
     side_name: str,
     mem_probe=None,
+    reduce=None,
 ) -> Tuple[Optional[torch.Tensor], int, float]:
     """Scan one row of every active head; returns ``(shift [A, N], moves, predicted dF)``.
 
@@ -321,6 +633,12 @@ def _scan_row_linear(
     under GQA) share one block Gram. ``shift[a, t]`` is the accumulated raw
     change of the row's output at token ``t`` (``sum_j a_j X_jt``); the
     caller commits it along ``d_t``.
+
+    ``reduce`` (data-parallel) sums a tensor over every rank's tokens. The
+    block's half-gradient and Gram are token sums, so they are reduced (one
+    packed collective per block) before the scan: every rank then scores
+    the same global statistics and takes the same decisions, and only
+    applies them to its own tokens.
     """
     A, N = rho.shape
     G = omega.shape[0]
@@ -343,6 +661,9 @@ def _scan_row_linear(
         XJ = Xt[j0:j1]
         g = torch.matmul(rho, XJ.t())
         gram = gram_next
+        if reduce is not None:
+            packed = reduce(torch.cat((g.reshape(-1), gram.reshape(-1))))
+            g, gram = packed[:g.numel()].view_as(g), packed[g.numel():].view_as(gram)
         if mem_probe is not None:
             mem_probe()
         g_np = g.cpu().double().numpy()
@@ -413,13 +734,18 @@ def _sweep(
     mem_probe=None,
     raw_act: Optional[torch.Tensor] = None,
     callback=None,
+    reduce=None,
+    pairs: Optional[_SoftmaxPairs] = None,
+    proj_weight: float = 0.0,
 ) -> Tuple[int, float]:
     """One sweep over the rows of ``side`` with the other side frozen.
 
     ``y_act`` / ``y_ref_act`` are ``[G, ra, S, T, h]`` views of the active
     side's student / teacher vectors (updated in place at row ends); ``v`` /
     ``v_ref`` the frozen side's, ``[G, rf, S, T, h]``. Active head ``(g, r)``
-    is projection head ``g * ra + r``.
+    is projection head ``g * ra + r``. ``reduce``: see :func:`_scan_row_linear`.
+    ``pairs`` selects the softmax objective (else the logit objective);
+    ``proj_weight`` adds the projection-preserving term.
     """
     G, ra, S, T, h = y_act.shape
     A, N = G * ra, S * T
@@ -437,6 +763,9 @@ def _sweep(
     if side.norm_weight is not None:
         normed = _NormedRowState(side, y_act, raw_act, calib, v, v_ref, y_ref_act, reverse=reverse)
     else:
+        if pairs is not None:
+            # Frozen side flat per projection head: keys [G, N, h] (Q sweep) or queries [Hq, N, h] (K sweep).
+            v_flat = v.reshape(G * v.shape[1], N, h)
         # Token-major copies: the per-row reductions over heads become batched matmuls.
         vT = v.permute(0, 2, 3, 1, 4).contiguous()  # [G, S, T, rf, h]
         vrT = v_ref.permute(0, 2, 3, 1, 4).contiguous()
@@ -450,11 +779,41 @@ def _sweep(
             dH, dJ = _frozen_row_moments(v, v_ref, support, coef, reverse=reverse, window=calib.window)
             moves_i, pred_i = normed.scan_row(
                 i, support, coef, dH, dJ, Xt, heads + i, min_int=min_int, max_int=max_int,
-                radius=radius, timers=timers, trace=trace, side_name=side_name,
+                radius=radius, timers=timers, trace=trace, side_name=side_name, reduce=reduce,
             )
             moves += moves_i
             pred += pred_i
             if callback is not None:
+                callback("row", side_name, i)
+            continue
+        if pairs is not None:
+            rho, omega, dv = _softmax_row_terms(pairs, side_name, support, coef, v_flat, S, T, 1.0 / h, G)
+            if act_mask is not None:
+                rho = rho * act_mask
+                omega = omega * act_mask
+            ra_omega = ra if omega.shape[0] == G else 1
+            if proj_weight:
+                rho, omega = _projection_terms(rho, omega, yT, yrT, support, coef, proj_weight, act_mask, reduce,
+                                               ra_omega)
+            if mem_probe is not None:
+                mem_probe()
+            timers.lap("prepare")
+            shift, n_mv, pr = _scan_row_linear(
+                side, heads + i, rho, omega, Xt, ra_omega, min_int=min_int, max_int=max_int, radius=radius,
+                block=block, timers=timers, trace=trace, side_name=side_name, mem_probe=mem_probe,
+                reduce=reduce,
+            )
+            if shift is not None:
+                _commit_pairs(pairs, side_name, shift, dv)
+                shift = shift.view(G, ra, S, T).permute(0, 2, 3, 1)
+                for n, k in enumerate(support):
+                    yT[..., k] += shift * coef[..., n].unsqueeze(-1)
+            del dv
+            moves += n_mv
+            pred += pr
+            timers.lap("refresh")
+            if callback is not None:
+                y_act.copy_(yT.permute(0, 3, 1, 2, 4))
                 callback("row", side_name, i)
             continue
         # Visible running sums of v_{u,k} v_u and v_{u,k} v*_u for the k in the
@@ -486,12 +845,15 @@ def _sweep(
             omega = omega * act_mask
         else:
             omega = omega.contiguous()
+        if proj_weight:
+            rho, omega = _projection_terms(rho, omega, yT, yrT, support, coef, proj_weight, act_mask, reduce, ra)
         if mem_probe is not None:
             mem_probe()
         timers.lap("prepare")
         shift, n_mv, pr = _scan_row_linear(
             side, heads + i, rho, omega, Xt, ra, min_int=min_int, max_int=max_int, radius=radius,
             block=block, timers=timers, trace=trace, side_name=side_name, mem_probe=mem_probe,
+            reduce=reduce,
         )
         if shift is not None:
             shift = shift.view(G, ra, S, T).permute(0, 2, 3, 1)  # [G, S, T, ra]
@@ -556,7 +918,8 @@ class _NormedRowState:
         valid = calib.valid
         self.mask = None if valid is None else valid.to(y_act.dtype)
 
-    def scan_row(self, i, support, coef, dH, dJ, Xt, rows, *, min_int, max_int, radius, timers, trace, side_name):
+    def scan_row(self, i, support, coef, dH, dJ, Xt, rows, *, min_int, max_int, radius, timers, trace, side_name,
+                 reduce=None):
         side, h = self.side, self.h
         G, ra, S, T, _ = self.y.shape
         A, N = G * ra, S * T
@@ -616,6 +979,8 @@ class _NormedRowState:
             x = X64[j]  # [N]
             cand = xi_flat.unsqueeze(-1) + (s.unsqueeze(1) * offsets).unsqueeze(1) * x.view(1, N, 1)
             dF = (phi(cand) - cur.unsqueeze(-1)).sum(1)  # [A, M]
+            if reduce is not None:
+                dF = reduce(dF)  # token sum over every rank: identical decisions everywhere
             dF = torch.where(legal, dF, torch.full_like(dF, float("inf")))
             best = dF.argmin(1)
             dbest = dF.gather(1, best.unsqueeze(1)).squeeze(1)
@@ -697,8 +1062,35 @@ def alternating_qk_refine(
     trace: Optional[list] = None,
     mem_probe=None,
     callback=None,
+    reduce=None,
+    objective: Optional[str] = None,
+    proj_weight: float = 0.0,
+    topk: Optional[int] = None,
+    temperature: Optional[float] = None,
+    guard=None,
+    acceptance: Optional[str] = None,
+    tile: int = 32,
+    max_displacement: Optional[int] = None,
+    proposal_budget: int = 0,
+    exact_budget: int = 0,
+    proposal_seed: int = 0,
+    diagnostic_limit: int = 0,
+    near_zero: float = 1e-10,
+    accept_atol: float = 1e-12,
 ) -> Dict[str, object]:
     """Alternating Q/K sweeps; updates ``q.W_int`` / ``k.W_int`` in place.
+
+    ``objective`` defaults to ``attention_kl``: full teacher-to-student
+    attention KL over every visible key, with exact acceptance
+    (:func:`~auto_quant.kernels.qk_attention.refine_attention`; ``acceptance``
+    ``"scalar"`` by default commits one verified code at a time). The legacy
+    objectives run only when named: ``teacher_topk_kl_surrogate`` (with
+    ``topk`` / ``temperature``) and ``logit`` (``proj_weight=0`` and no guard
+    is the original solver); see the module docstring and
+    :func:`resolve_qk_objective`, which rejects options that do not apply to
+    the selected objective. With a guard, a side whose last sweep was
+    rejected is skipped until the other side has changed (the sweep is
+    deterministic, so it would propose the same moves again).
 
     Each round runs one Q sweep (K frozen) and one K sweep (updated Q
     frozen); it stops early when a round accepts no move. Returns per-round
@@ -709,53 +1101,123 @@ def alternating_qk_refine(
     every scanned coordinate; ``callback(event, side, row)`` runs after each
     row commit (``"row"``) and each sweep (``"sweep"``, row ``-1``) with the
     current dot-product vectors in ``callback.state`` (tests).
+
+    ``reduce`` makes the solve data-parallel: ``calib`` holds this rank's
+    sequences, and ``reduce(t)`` must return the sum of ``t`` over all ranks
+    (identical on every rank, e.g. an all-reduce). Every token sum the
+    decisions depend on goes through it, so all ranks take the decisions a
+    single process would take on the union of their sequences (up to the
+    summation order) and finish with identical codes. A rank may hold no
+    sequences; it still joins every reduction.
     """
     device = calib.X.device
     S, T, d = calib.X.shape
     h = q.head_dim
     if k.head_dim != h or q.n_heads % k.n_heads:
         raise ValueError("q/k head shapes are incompatible")
+    options = resolve_qk_objective(objective, topk=topk, temperature=temperature, proj_weight=proj_weight,
+                                   guard=guard is not None, acceptance=acceptance)
+    objective, topk, temperature = options.objective, options.topk, options.temperature
+    if options.full:
+        from auto_quant.kernels.qk_attention import refine_attention
+
+        return refine_attention(
+            q, k, calib, objective=objective, acceptance=options.acceptance, min_int=min_int, max_int=max_int,
+            radius=radius, rounds=rounds, block=block, dtype=dtype, trace=trace,
+            mem_probe=mem_probe, callback=callback, reduce=reduce, guard=guard,
+            tile=tile, max_displacement=max_displacement, proposal_budget=proposal_budget,
+            exact_budget=exact_budget, proposal_seed=proposal_seed, diagnostic_limit=diagnostic_limit,
+            near_zero=near_zero, accept_atol=accept_atol,
+        )
+    proj_weight = options.proj_weight
+    if (objective != "logit" or proj_weight) and (q.norm_weight is not None or k.norm_weight is not None):
+        raise NotImplementedError(
+            "the teacher_topk_kl_surrogate objective and the projection term support linear q/k "
+            "projections only (no per-head q/k RMSNorm)"
+        )
     G, rep = k.n_heads, q.n_heads // k.n_heads
-    X = calib.X.to(dtype)
-    Xt = X.reshape(S * T, d).t().contiguous()
+    # One working copy of the inputs, column-major; ``X`` is a view of it.
+    Xt = calib.X.reshape(S * T, d).to(dtype).t().contiguous()
+    X = Xt.t().view(S, T, d)
     cos = None if calib.cos is None else calib.cos.to(dtype)
     sin = None if calib.sin is None else calib.sin.to(dtype)
     directions = _rotary_directions(h, cos, sin, dtype, device)
     q_ref = calib.q_ref.to(dtype).permute(2, 0, 1, 3).contiguous()
     k_ref = calib.k_ref.to(dtype).permute(2, 0, 1, 3).contiguous()
     timers = _Timers(device)
+    pairs = None
+    if objective == "teacher_topk_kl_surrogate":
+        pairs = _softmax_pairs(q_ref, k_ref, topk=topk, temperature=temperature, valid=calib.valid,
+                               window=calib.window, h=h)
+    extra = dict(pairs=pairs, proj_weight=proj_weight)
     history: List[Dict[str, float]] = []
-    for rnd in range(int(rounds)):
+    stale = {"q": False, "k": False}
+
+    def guarded(name, side, run):
+        # Run one sweep; with a guard, roll it back unless the guard keeps it.
+        if guard is not None and stale[name]:
+            return 0, 0.0, None
+        snapshot = side.W_int.clone() if guard is not None else None
+        n_mv, pr = run()
+        if guard is None or n_mv == 0:
+            return n_mv, pr, None
+        if guard(name):
+            stale["k" if name == "q" else "q"] = False
+            return n_mv, pr, False
+        side.W_int.copy_(snapshot)
+        stale[name] = True
+        return 0, 0.0, True
+
+    def q_sweep():
         q_y, q_raw = project_side(q, X, cos, sin, dtype)
         k_y, _ = project_side(k, X, cos, sin, dtype)
-        nq, pq = _sweep(
+        if pairs is not None:
+            pairs.delta = _pair_delta(pairs, q_y, k_y, q_ref, k_ref)
+        out = _sweep(
             q, q_y.view(G, rep, S, T, h), q_ref.view(G, rep, S, T, h),
             k_y.view(G, 1, S, T, h), k_ref.view(G, 1, S, T, h), Xt, directions, calib,
             reverse=False, min_int=min_int, max_int=max_int, radius=radius, block=block,
             timers=timers, trace=trace, side_name="q", mem_probe=mem_probe,
             raw_act=q_raw.view(G, rep, S, T, h) if q.norm_weight is not None else None,
-            callback=_bind(callback, q_y, k_y),
+            callback=_bind(callback, q_y, k_y), reduce=reduce, **extra,
         )
         if callback is not None:
             callback.state = (q_y, k_y)
             callback("sweep", "q", -1)
+        return out
+
+    def k_sweep():
         q_y, _ = project_side(q, X, cos, sin, dtype)
         k_y, k_raw = project_side(k, X, cos, sin, dtype)
-        nk, pk = _sweep(
+        if pairs is not None:
+            pairs.delta = _pair_delta(pairs, q_y, k_y, q_ref, k_ref)
+        out = _sweep(
             k, k_y.view(G, 1, S, T, h), k_ref.view(G, 1, S, T, h),
             q_y.view(G, rep, S, T, h), q_ref.view(G, rep, S, T, h), Xt, directions, calib,
             reverse=True, min_int=min_int, max_int=max_int, radius=radius, block=block,
             timers=timers, trace=trace, side_name="k", mem_probe=mem_probe,
             raw_act=k_raw.view(G, 1, S, T, h) if k.norm_weight is not None else None,
-            callback=_bind(callback, q_y, k_y),
+            callback=_bind(callback, q_y, k_y), reduce=reduce, **extra,
         )
         if callback is not None:
             callback.state = (q_y, k_y)
             callback("sweep", "k", -1)
-        history.append(dict(round=rnd + 1, q_moves=nq, k_moves=nk, q_pred_dF=pq, k_pred_dF=pk))
+        return out
+
+    for rnd in range(int(rounds)):
+        nq, pq, q_rej = guarded("q", q, q_sweep)
+        nk, pk, k_rej = guarded("k", k, k_sweep)
+        entry = dict(round=rnd + 1, q_moves=nq, k_moves=nk, q_pred_dF=pq, k_pred_dF=pk)
+        if guard is not None:
+            entry.update(q_rejected=q_rej, k_rejected=k_rej)
+        history.append(entry)
         if nq + nk == 0:
             break
-    return dict(rounds=history, timers=dict(timers.totals))
+    result = dict(rounds=history, timers=dict(timers.totals))
+    if pairs is not None:
+        result["teacher_mass"] = pairs.mass
+        pairs.delta = None
+    return result
 
 
 def _bind(callback, q_y, k_y):

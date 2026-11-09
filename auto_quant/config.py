@@ -20,6 +20,10 @@ __all__ = [
     "BaseConfig",
     "Algorithm",
     "ReQuantStrategy",
+    "QKAcceptance",
+    "QKObjective",
+    "QKRefineMode",
+    "QKRefineHParams",
     "ReQuantHParams",
     "QuantConfig",
     "CalibrationConfig",
@@ -63,6 +67,46 @@ class ReQuantStrategy(StrEnum):
 
     parallel_greedy = "parallel_greedy"
     """Each step applies every output channel's best move at once, until none improves."""
+
+
+class QKRefineMode(StrEnum):
+    """Phase-2 solver of each attention block's ``q_proj`` / ``k_proj``."""
+
+    independent = "independent"
+    """Ordinary per-linear ReQuant, like every other linear (original)."""
+
+    alternating = "alternating"
+    """Joint refinement of the pair against the teacher (see :class:`QKObjective`)."""
+
+
+class QKObjective(StrEnum):
+    """Objective of the joint (``alternating``) Q/K solver.
+
+    The old alias ``softmax`` is rejected as ambiguous: name the legacy
+    surrogate ``teacher_topk_kl_surrogate`` explicitly.
+    """
+
+    attention_kl = "attention_kl"
+    """Full teacher-to-student attention KL over every visible key, with exact acceptance (default)."""
+
+    attention_prob_mse = "attention_prob_mse"
+    """Half squared post-softmax probability error, with exact acceptance."""
+
+    teacher_topk_kl_surrogate = "teacher_topk_kl_surrogate"
+    """Legacy: second-order attention KL at the teacher over each query's top-k keys."""
+
+    logit = "logit"
+    """Legacy: raw pre-softmax logit MSE (can wreck attention when q/k carry large biases)."""
+
+
+class QKAcceptance(StrEnum):
+    """Acceptance granularity of the full objectives (``attention_kl`` / ``attention_prob_mse``)."""
+
+    scalar = "scalar"
+    """Verify every proposed code alone against the latest committed state; commit on a strict decrease (default)."""
+
+    block = "block"
+    """Verify and commit a whole proposed block on its endpoint loss (codes inside it may raise the loss)."""
 
 
 class BaseConfig:
@@ -217,6 +261,70 @@ def _default_rotation() -> Any:
 
 
 @dataclass
+class QKRefineHParams(BaseConfig):
+    """Phase-2 solver for ``q_proj`` / ``k_proj`` (only with ``use_requant``).
+
+    ``mode=independent`` (default) gives them ordinary ReQuant with the
+    parent :class:`ReQuantHParams`. ``mode=alternating`` replaces it: right
+    after Phase-1 the pair's integer codes are refined together, on the same
+    fixed grid, against the full-precision teacher
+    (:func:`~auto_quant.kernels.qk_refine.alternating_qk_refine`). Each round
+    sweeps Q with K fixed, then K with the updated Q. The default objective is
+    the full teacher-to-student attention KL with scalar acceptance: every
+    committed code strictly lowers the exact KL. Legacy objectives need
+    explicit selection. Options left at ``None`` take the selected
+    objective's defaults, and options that do not apply to it are rejected
+    (:func:`~auto_quant.kernels.qk_refine.resolve_qk_objective`). With
+    ``guard`` a sweep is kept only if the block's attention-output error does
+    not rise. None of
+    ReQuant's ``num_sweeps``, ``num_candidates``, ``beta``, ``min_gain_eps``,
+    ``lambda_anchor`` or ``strategy`` applies to the joint solver, and the
+    fields below apply to nothing else.
+    """
+
+    mode: QKRefineMode = QKRefineMode.independent
+    """``independent`` or ``alternating`` (see the class docstring)."""
+
+    rounds: int = 4
+    """Alternating rounds (each one Q sweep and one K sweep); stops early when a round moves nothing."""
+
+    radius: int = 2
+    """Largest integer step ``|delta code|`` of one move (each move picks the best legal step)."""
+
+    block: int = 64
+    """Columns per exact intra-block refresh of the joint solver (speed only, not the result)."""
+
+    objective: QKObjective = QKObjective.attention_kl
+    """``attention_kl`` (default), ``attention_prob_mse``, or the legacy
+    ``teacher_topk_kl_surrogate`` / ``logit`` (see :class:`QKObjective`)."""
+
+    topk: Optional[int] = None
+    """``teacher_topk_kl_surrogate`` only: teacher keys kept per query (``None``: 32)."""
+
+    temperature: Optional[float] = None
+    """``teacher_topk_kl_surrogate`` only: flattening of the teacher weights within the top-k
+    (``inf``: uniform; ``None``: 1)."""
+
+    proj_weight: float = 0.0
+    """Legacy objectives only: projection-preserving weight, relative to the attention term's curvature (0: off)."""
+
+    guard: Optional[bool] = None
+    """Roll back sweeps that raise the block's attention-output error on the calibration tokens
+    (``None``: off for the full objectives, whose acceptance loss is the objective itself; on for legacy ones)."""
+
+    acceptance: Optional[QKAcceptance] = None
+    """Full objectives only: ``scalar`` (``None``) or ``block`` (see :class:`QKAcceptance`)."""
+
+    tile: int = 32
+    max_displacement: Optional[int] = None
+    proposal_budget: int = 0
+    exact_budget: int = 0
+    diagnostic_limit: int = 0
+    near_zero: float = 1e-10
+    accept_atol: float = 1e-12
+
+
+@dataclass
 class ReQuantHParams(BaseConfig):
     """Phase-2 ReQuant coordinate-descent hyperparameters."""
 
@@ -241,6 +349,11 @@ class ReQuantHParams(BaseConfig):
     strategy: ReQuantStrategy = ReQuantStrategy.cyclic
     """``cyclic`` or ``parallel_greedy``. Greedy runs at most ``num_sweeps * in_features``
     steps and stops once no output channel has an acceptable move."""
+
+    qk: QKRefineHParams = field(default_factory=QKRefineHParams)
+    """Phase-2 solver of ``q_proj`` / ``k_proj``. The fields above configure ordinary
+    ReQuant: every linear, or every linear except ``q_proj`` / ``k_proj`` when
+    ``qk.mode=alternating``."""
 
 
 @dataclass

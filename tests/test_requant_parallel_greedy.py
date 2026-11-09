@@ -274,6 +274,7 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     config = GPTQConfig(use_requant=True)
     legacy = dataclasses.asdict(config)
     del legacy["requant"]["strategy"]
+    del legacy["requant"]["qk"]  # added later, also omitted at its default
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
     greedy = GPTQConfig(use_requant=True, requant=ReQuantHParams(strategy="parallel_greedy"))
