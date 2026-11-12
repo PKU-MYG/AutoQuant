@@ -61,6 +61,8 @@ Settings:
 
 Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, fused QKV and gated attention. Validate PPL before relying on it (see the saved-checkpoint results above).
 
+**Gated Linear Attention (GLA) Q/K refinement** (`--requant-qk-objective gla_readout_mse`, `auto_quant/kernels/gla_readout.py`; `scripts/refine_gla_checkpoint.py` / `scripts/eval_gla_checkpoint.py` for saved checkpoints). For GLA layers with affine Q/K projections (`auto_quant/modeling/gla.py` loads `fla-hub` GLA checkpoints in plain PyTorch), one sweep chooses every q/k code by the exact change of the teacher–student pre-normalization head-output MSE: the current student K scores Q, the current student Q scores K, and a code moves only when the MSE falls by more than `--requant-qk-tau`. Gram statistics are streamed with the state recurrences, so no `T×T` matrix is formed. Moves use stored-weight displacements. By default every block is checked against the deployed forward and rolled back on failure (`--requant-qk-verify block`). See [GLA readout refinement](docs/gla_readout_qk.md) for the equations, the verification trade-off, the matched experiment, the regression diagnosis (`scripts/gla_diagnosis/`: matched code budgets, causal reverts, exhaustive replay, post-RMSNorm readout error) and the checks.
+
 **Recommended for Qwen3.5-35B-A3B:** `RTN + ReQuant`, no rotation (`configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml`). GPTQ / GPTAQ block drivers do not yet support hybrid Qwen3.5 decoders.
 
 ---
@@ -457,6 +459,7 @@ auto_quant/
     analyzer.py     # block / linear discovery, MoE grouping
     disk_layerwise.py
     fused_moe/      # Qwen3.5 MoE unfuse / refuse
+    gla.py          # plain-PyTorch Gated Linear Attention (fla-hub GLA checkpoints)
   export/           # HF export, int4 pack / runtime
 scripts/
   run_quantization.py
@@ -483,6 +486,9 @@ PYTHONPATH=$PWD python tests/test_spinquant_moe.py
 
 # RMSNorm fuse
 PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
+
+# GLA readout-MSE Q/K refinement (exhaustive W3 scoring, verification, pipeline, checkpoints)
+python -m pytest tests/test_gla_readout.py
 ```
 
 ---

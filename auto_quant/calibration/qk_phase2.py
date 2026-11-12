@@ -26,6 +26,14 @@ attention with the teacher's:
   logits over the visible token pairs (the original objective; with large
   q / k biases it trades the attention pattern for row-constant logit error).
 
+* ``gla_readout_mse`` (Gated Linear Attention layers only, explicit): the
+  teacher-student pre-normalization head-readout MSE. One sweep in
+  ``requant.qk.order`` (``qk``: Q with the current K, then K with the updated
+  Q); every code is chosen exactly by Eq. 4 with stored-weight displacements
+  and committed only when the MSE falls by more than ``requant.qk.tau``
+  (mean-MSE units). See :mod:`auto_quant.kernels.gla_readout` and
+  :class:`GLAReadoutStep`.
+
 The old alias ``softmax`` is rejected as ambiguous. ``proj_weight`` (legacy
 objectives) adds a term that keeps the projections near the teacher's. With
 ``guard`` (default for the legacy objectives, off for the full ones) each
@@ -71,10 +79,20 @@ import torch
 import torch.nn as nn
 
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.kernels.gla_readout import (
+    DEFAULT_BOUND_FACTOR,
+    DEFAULT_GLA_ORDER,
+    DEFAULT_GLA_VERIFY,
+    GLAReadoutData,
+    gla_chunk_readout,
+    gla_readout_refine,
+    reference_readout,
+)
 from auto_quant.kernels.qk_refine import (
     DEFAULT_QK_ACCEPTANCE,
     DEFAULT_QK_OBJECTIVE,
     FULL_QK_OBJECTIVES,
+    GLA_QK_OBJECTIVE,
     QKCalibration,
     QKSide,
     alternating_qk_refine,
@@ -82,6 +100,7 @@ from auto_quant.kernels.qk_refine import (
     project_dense,
     qk_logit_loss,
     qk_objective_label,
+    resolve_gla_options,
     resolve_qk_objective,
 )
 from auto_quant.kernels.requant import _recover_w_int
@@ -116,6 +135,16 @@ class JointQKSettings:
     diagnostic_limit: int = 0
     near_zero: float = 1e-10
     accept_atol: float = 1e-12
+    order: str = DEFAULT_GLA_ORDER
+    """``gla_readout_mse`` only: side order of the single sweep."""
+    tau: float = 0.0
+    """``gla_readout_mse`` only: minimum readout-MSE decrease of a committed code (mean-MSE units)."""
+    verify: str = DEFAULT_GLA_VERIFY
+    bound_factor: float = DEFAULT_BOUND_FACTOR
+
+    @property
+    def gla(self) -> bool:
+        return self.objective == GLA_QK_OBJECTIVE
 
 
 def _qk_hparams(config):
@@ -165,14 +194,19 @@ def joint_qk_settings(config, *, driver: str) -> Optional[JointQKSettings]:
             getattr(qk, "objective", None), topk=getattr(qk, "topk", None),
             temperature=getattr(qk, "temperature", None), proj_weight=getattr(qk, "proj_weight", 0.0),
             guard=getattr(qk, "guard", None), acceptance=getattr(qk, "acceptance", None))
+        gla = resolve_gla_options(options.objective, order=getattr(qk, "order", None), tau=getattr(qk, "tau", None),
+                                  verify=getattr(qk, "verify", None), bound_factor=getattr(qk, "bound_factor", None))
     except ValueError as err:
         raise ValueError(f"requant.qk: {err}") from err
+    gla_fields = {} if gla is None else dict(order=gla.order, tau=gla.tau, verify=gla.verify,
+                                             bound_factor=gla.bound_factor)
     settings = JointQKSettings(
         int(qk.rounds), int(qk.radius), int(qk.block),
         objective=options.objective, topk=options.topk, temperature=options.temperature,
         proj_weight=options.proj_weight, guard=options.guard, acceptance=options.acceptance,
         **{key: getattr(qk, key, field.default) for key, field in JointQKSettings.__dataclass_fields__.items()
            if key in ("tile", "max_displacement", "proposal_budget", "exact_budget", "diagnostic_limit", "near_zero", "accept_atol")},
+        **gla_fields,
     )
     if settings.rounds < 1 or settings.radius < 1 or settings.block < 1:
         raise ValueError(f"requant.qk rounds / radius / block must be >= 1; got {settings}")
@@ -232,6 +266,11 @@ def find_qk_pair(layer: nn.Module, linears: Dict[str, nn.Module], names: Sequenc
     if (k.rsplit(".", 1)[0] if "." in k else "") != parent:
         raise ValueError(f"{q} and {k} belong to different modules")
     attn = layer.get_submodule(parent) if parent else layer
+    if _is_gla(attn):
+        raise NotImplementedError(
+            f"{parent or 'the attention module'} is Gated Linear Attention; its q_proj / k_proj take "
+            f"requant.qk.objective={GLA_QK_OBJECTIVE} (the softmax-attention objectives do not apply)."
+        )
     q_lin = unwrap_weight_module(linears[q])
     k_lin = unwrap_weight_module(linears[k])
     head_dim = getattr(attn, "head_dim", None)
@@ -545,6 +584,12 @@ class JointQKStep:
        refinement, write-back.
     """
 
+    #: Softmax attention solves right after its group (``o_proj`` statistics follow).
+    deferrable = False
+
+    def defers_past(self, names: Sequence[str]) -> bool:
+        return False
+
     def __init__(self, pair: QKPair, linears, settings: JointQKSettings, *, layer_idx, dev, store_device, dpc):
         self.pair = pair
         self.q_lin = unwrap_weight_module(linears[pair.q])
@@ -798,7 +843,206 @@ class JointQKStep:
         return self.stats
 
 
+def _is_gla(module: nn.Module) -> bool:
+    from auto_quant.modeling.gla import is_gla_attention
+
+    return is_gla_attention(module)
+
+
+# -- Gated Linear Attention ---------------------------------------------------------
+
+
+@dataclass
+class GLAPair:
+    """The ``q_proj`` / ``k_proj`` of one GLA layer (affine Q/K projections)."""
+
+    q: str
+    k: str
+    attn: nn.Module
+    n_heads: int
+    n_kv: int
+    head_k_dim: int
+    head_v_dim: int
+    scale: float
+
+    @property
+    def names(self) -> Tuple[str, str]:
+        return self.q, self.k
+
+
+def find_gla_pair(layer: nn.Module, linears: Dict[str, nn.Module], names: Sequence[str]) -> Optional[GLAPair]:
+    """The GLA pair this sequential group holds, ``None`` if it holds neither projection."""
+    leaves = {name.rsplit(".", 1)[-1]: name for name in names}
+    has_q, has_k = "q_proj" in leaves, "k_proj" in leaves
+    if not (has_q or has_k):
+        return None
+    if has_q != has_k:
+        raise ValueError(
+            f"requant.qk.objective={GLA_QK_OBJECTIVE} needs q_proj and k_proj quantized together; group "
+            f"{list(names)} holds only one of them (check ignore_layers)."
+        )
+    q, k = leaves["q_proj"], leaves["k_proj"]
+    parent = q.rsplit(".", 1)[0] if "." in q else ""
+    if (k.rsplit(".", 1)[0] if "." in k else "") != parent:
+        raise ValueError(f"{q} and {k} belong to different modules")
+    attn = layer.get_submodule(parent) if parent else layer
+    if not _is_gla(attn):
+        raise NotImplementedError(
+            f"requant.qk.objective={GLA_QK_OBJECTIVE} applies to Gated Linear Attention layers with affine "
+            f"Q/K projections; {parent or 'the attention module'} is {type(attn).__name__}."
+        )
+    q_lin, k_lin = unwrap_weight_module(linears[q]), unwrap_weight_module(linears[k])
+    H, Hk, dk, dv = int(attn.num_heads), int(attn.num_kv_heads), int(attn.head_k_dim), int(attn.head_v_dim)
+    if q_lin.out_features != H * dk or k_lin.out_features != Hk * dk or H % Hk or q_lin.in_features != k_lin.in_features:
+        raise NotImplementedError(
+            f"{q} / {k} have {q_lin.out_features} / {k_lin.out_features} outputs, expected {H} x {dk} / {Hk} x {dk}"
+        )
+    return GLAPair(q, k, attn, H, Hk, dk, dv, float(attn.scale))
+
+
+class GLAReadoutStep(JointQKStep):
+    """``gla_readout_mse`` Phase-2 refinement of one GLA layer's q / k codes.
+
+    Same pipeline contract as :class:`JointQKStep` (``prepare`` before the
+    group's statistics forward, ``capture_student`` around it, ``solve`` after
+    the group's Phase-1 / other Phase-2). The teacher target is the FP layer's
+    pre-normalization readout on the FP stream's inputs (FP q / k / v / gate
+    weights, cloned before Phase-1). The student keeps its own frozen inputs,
+    values and gates (the module's current ``v_proj`` / ``gk_proj``) and only
+    the q / k codes move, on their fixed grids.
+    """
+
+    _TEACHER_MODULES = ("q_proj", "k_proj", "v_proj", "gk_proj")
+    #: The solve waits for the gate projections' groups (see :meth:`defers_past`).
+    deferrable = True
+
+    def defers_past(self, names: Sequence[str]) -> bool:
+        """True if group ``names`` holds only this layer's output / forget gate projections.
+
+        Their inputs are the attention input, independent of the readout, so
+        they can be quantized before the solve; the solve then sees the
+        deployed forget gates. Any other group (``o_proj`` onward) needs the
+        refined q / k first.
+        """
+        parent = self.pair.q.rsplit(".", 1)[0] + "." if "." in self.pair.q else ""
+        gates = (parent + "g_proj", parent + "gk_proj")
+        return bool(names) and all(n == gates[0] or n == gates[1] or n.startswith(gates[1] + ".") for n in names)
+
+    @torch.no_grad()
+    def prepare(self, fp_inputs: Sequence[torch.Tensor], ctx, n_rows: int, seqlen: int) -> None:
+        attn = self.pair.attn
+        self._fp_weights = {name: p.detach().clone() for name, p in attn.named_parameters()
+                            if name.split(".", 1)[0] in self._TEACHER_MODULES}
+        self._ctx = ctx
+        self._fp_inputs = list(fp_inputs)
+        cached = sum(x.shape[-1] for x in self._fp_inputs)
+        if cached != n_rows * seqlen:
+            raise RuntimeError(
+                f"layer {self.layer_idx}: the FP input cache holds {cached} tokens for "
+                f"{self.pair.q}, expected {n_rows} x {seqlen}"
+            )
+        error = 0.0
+        if self._fp_inputs:
+            # Chunked readout vs the explicit causal pair sum on a short prefix of the first window.
+            X1 = self._fp_inputs[0][:, :min(seqlen, 48)].t().unsqueeze(0).to(self.dev)
+            q, k, v, g = attn.streams(X1, dtype=torch.float32)
+            rep = self.pair.n_heads // self.pair.n_kv
+            k, v, g = (t.repeat_interleave(rep, dim=2) for t in (k, v, g))
+            ref = reference_readout(*(t.to("cpu") for t in (q, k, v, g)), self.pair.scale)
+            out = _to_cpu64(gla_chunk_readout(q, k, v, g, self.pair.scale))
+            error = float((out - ref).abs().max() / ref.abs().max().clamp_min(1e-30))
+        error = _all_reduce_max(error, self.dpc, self.dev)
+        self.stats["mapping_error"] = error
+        if not error <= MAPPING_TOLERANCE:
+            raise RuntimeError(f"layer {self.layer_idx}: chunked GLA readout differs from the pair sum by {error:.2e}")
+        self._rows = n_rows
+        self._seqlen = seqlen
+        d = self.q_lin.in_features
+        self._student = torch.empty(n_rows, seqlen, d, dtype=self.q_lin.weight.dtype, device=self.store_device)
+        self._filled = 0
+
+    @contextmanager
+    def _teacher_weights(self):
+        params = dict(self.pair.attn.named_parameters())
+        saved = {name: params[name].detach().clone() for name in self._fp_weights}
+        try:
+            for name, fp in self._fp_weights.items():
+                params[name].data.copy_(fp)
+            yield
+        finally:
+            for name, old in saved.items():
+                params[name].data.copy_(old)
+
+    @torch.no_grad()
+    def _readout_streams(self, X: torch.Tensor, *, teacher: bool, chunk: int = 8):
+        """Teacher readout ``[S, T, H, dv]`` (``teacher``) or student ``(v, glog)`` for windows ``X``."""
+        attn, pair = self.pair.attn, self.pair
+        rep = pair.n_heads // pair.n_kv
+        outs = []
+        with self._teacher_weights() if teacher else nullcontext():
+            for s0 in range(0, X.shape[0], chunk):
+                q, k, v, g = attn.streams(X[s0:s0 + chunk].to(self.dev), dtype=KERNEL_DTYPE)
+                if teacher:
+                    k, v, g = (t.repeat_interleave(rep, dim=2) for t in (k, v, g))
+                    outs.append(gla_chunk_readout(q, k, v, g, pair.scale))
+                else:
+                    outs.append((v, g))
+        if teacher:
+            return torch.cat(outs)
+        return torch.cat([o[0] for o in outs]), torch.cat([o[1] for o in outs])
+
+    @torch.no_grad()
+    def solve(self, q_quantizer, k_quantizer) -> dict:
+        started = time.perf_counter()
+        pair, settings = self.pair, self.settings
+        reduce = sum_reducer(self.dpc, self.dev)
+        q_side, q_bounds = side_on_grid(self.q_lin.weight, q_quantizer, pair.n_heads, pair.head_k_dim,
+                                        bias=self.q_lin.bias, norm=None, device=self.dev, name=pair.q)
+        k_side, k_bounds = side_on_grid(self.k_lin.weight, k_quantizer, pair.n_kv, pair.head_k_dim,
+                                        bias=self.k_lin.bias, norm=None, device=self.dev, name=pair.k)
+        if q_bounds != k_bounds:
+            raise ValueError(f"{pair.q} and {pair.k} use different code ranges {q_bounds} / {k_bounds}")
+        q_side.storage_dtype = self.q_lin.weight.dtype
+        k_side.storage_dtype = self.k_lin.weight.dtype
+        T = self._seqlen
+        fp = torch.cat([xt.t().reshape(-1, T, xt.shape[0]) for xt in self._fp_inputs])
+        self._fp_inputs = None
+        target = self._readout_streams(fp, teacher=True)
+        del fp
+        X = self._student.to(self.dev)
+        self._student = None
+        v, glog = self._readout_streams(X, teacher=False)
+        data = GLAReadoutData(X, v, glog, target, pair.scale)
+        result = gla_readout_refine(
+            q_side, k_side, data, min_int=q_bounds[0], max_int=q_bounds[1], radius=settings.radius,
+            block=settings.block, order=settings.order, tau=settings.tau, verify=settings.verify,
+            bound_factor=settings.bound_factor, dtype=KERNEL_DTYPE, reduce=reduce,
+            audit=settings.diagnostic_limit, audit_seed=self.layer_idx,
+        )
+        for side, lin in ((q_side, self.q_lin), (k_side, self.k_lin)):
+            lin.weight.data.copy_(side.dequant(torch.float32).to(lin.weight.dtype))
+        assert_ranks_agree([q_side.W_int, k_side.W_int], self.dpc, self.dev, f"layer {self.layer_idx}")
+        self._fp_weights = None
+        self._ctx = None
+        result.pop("audit_rows", None)
+        self.stats.update(result)
+        self.stats.update(objective=GLA_QK_OBJECTIVE, sweeps=1, seconds=time.perf_counter() - started)
+        return self.stats
+
+
+def _to_cpu64(t: torch.Tensor) -> torch.Tensor:
+    return t.detach().to("cpu").to(torch.float64)
+
+
 def describe(stats: dict) -> str:
+    if stats.get("objective") == GLA_QK_OBJECTIVE:
+        q, k = stats["stats"]["q"], stats["stats"]["k"]
+        return (
+            f"[{GLA_QK_OBJECTIVE}, order={stats['order']} tau={stats['tau']:g} verify={stats['verify']}] "
+            f"readout MSE {stats['loss_before']:.5e} -> {stats['loss_after']:.5e} | q {q['accepted']}/{q['scored']} "
+            f"k {k['accepted']}/{k['scored']} committed | rolled-back blocks q{q['block_rollbacks']} "
+            f"k{k['block_rollbacks']} | re-scored visits q{q['verified']} k{k['verified']} | {stats['seconds']:.1f}s"
+        )
     moves = " ".join(f"r{r['round']}:q{r['q_moves']}/k{r['k_moves']}" for r in stats.get("rounds", ()))
     text = f"[{stats.get('objective', 'logit')}"
     text += f", {stats['acceptance']} acceptance] " if stats.get("acceptance") else "] "

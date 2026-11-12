@@ -82,8 +82,11 @@ import torch
 QK_MODES = ("independent", "alternating")
 #: Full teacher-to-student attention objectives (every visible key, exact acceptance).
 FULL_QK_OBJECTIVES = ("attention_kl", "attention_prob_mse")
+#: Pre-normalization head-readout MSE of Gated Linear Attention layers (exact Eq. 4 code selection,
+#: :mod:`auto_quant.kernels.gla_readout`); applies to GLA layers only and is never a default.
+GLA_QK_OBJECTIVE = "gla_readout_mse"
 #: Every selectable objective. The default comes first; the legacy ones need explicit selection.
-QK_OBJECTIVES = (*FULL_QK_OBJECTIVES, "teacher_topk_kl_surrogate", "logit")
+QK_OBJECTIVES = (*FULL_QK_OBJECTIVES, "teacher_topk_kl_surrogate", "logit", GLA_QK_OBJECTIVE)
 DEFAULT_QK_OBJECTIVE = "attention_kl"
 #: Acceptance granularity of the full objectives: verify and commit one code
 #: at a time (strict descent at every committed code) or a whole block at once.
@@ -163,6 +166,17 @@ def resolve_qk_objective(objective=None, *, topk=None, temperature=None, proj_we
     proj_weight = 0.0 if proj_weight is None else float(proj_weight)
     if not proj_weight >= 0:
         raise ValueError(f"proj_weight must be >= 0; got {proj_weight}")
+    if objective == GLA_QK_OBJECTIVE:
+        given = [name for name, value in (("topk", topk), ("temperature", temperature), ("acceptance", acceptance))
+                 if value is not None]
+        if proj_weight:
+            given.append("proj_weight")
+        if guard:
+            given.append("guard")
+        if given:
+            raise ValueError(f"{', '.join(given)} do not apply to objective {GLA_QK_OBJECTIVE!r} (exact readout-MSE "
+                             "steps with its own threshold tau and verification)")
+        return QKObjectiveOptions(objective, None, None, 0.0, False, None)
     full = objective in FULL_QK_OBJECTIVES
     if objective == "teacher_topk_kl_surrogate":
         topk = SURROGATE_TOPK if topk is None else int(topk)
@@ -192,6 +206,52 @@ def resolve_qk_objective(objective=None, *, topk=None, temperature=None, proj_we
                              f"objective {objective!r} has its own acceptance rule")
         guard = True if guard is None else bool(guard)
     return QKObjectiveOptions(objective, topk, temperature, proj_weight, guard, acceptance)
+
+
+@dataclass(frozen=True)
+class GLAReadoutOptions:
+    """Resolved options of ``gla_readout_mse`` (see :mod:`auto_quant.kernels.gla_readout`)."""
+
+    order: str
+    tau: float
+    verify: str
+    bound_factor: float
+
+
+def resolve_gla_options(objective, *, order=None, tau=None, verify=None, bound_factor=None) -> Optional[GLAReadoutOptions]:
+    """GLA readout options of ``objective`` (``None`` for other objectives); inapplicable ones raise.
+
+    Defaults: ``order="qk"`` (Q sweep, then K), ``tau=0`` (mean-MSE units:
+    any strict decrease), ``verify="block"``, ``bound_factor=16``.
+    """
+    from auto_quant.kernels.gla_readout import (
+        DEFAULT_BOUND_FACTOR,
+        DEFAULT_GLA_ORDER,
+        DEFAULT_GLA_VERIFY,
+        GLA_ORDERS,
+        GLA_VERIFY,
+    )
+
+    objective = normalize_qk_objective(objective)
+    if objective != GLA_QK_OBJECTIVE:
+        given = [name for name, value in (("order", order), ("tau", tau), ("verify", verify),
+                                          ("bound_factor", bound_factor)) if value is not None]
+        if given:
+            raise ValueError(f"{', '.join(given)} apply only to objective {GLA_QK_OBJECTIVE!r}; got {objective!r}")
+        return None
+    order = DEFAULT_GLA_ORDER if order is None else str(getattr(order, "value", order)).lower()
+    verify = DEFAULT_GLA_VERIFY if verify is None else str(getattr(verify, "value", verify)).lower()
+    tau = 0.0 if tau is None else float(tau)
+    bound_factor = DEFAULT_BOUND_FACTOR if bound_factor is None else float(bound_factor)
+    if order not in GLA_ORDERS:
+        raise ValueError(f"order must be one of {GLA_ORDERS}; got {order!r}")
+    if verify not in GLA_VERIFY:
+        raise ValueError(f"verify must be one of {GLA_VERIFY}; got {verify!r}")
+    if not (tau >= 0 and tau < float("inf")):
+        raise ValueError(f"tau must be finite and >= 0 (mean-MSE units); got {tau}")
+    if not (bound_factor >= 0 and bound_factor < float("inf")):
+        raise ValueError(f"bound_factor must be finite and >= 0; got {bound_factor}")
+    return GLAReadoutOptions(order, tau, verify, bound_factor)
 
 
 @dataclass

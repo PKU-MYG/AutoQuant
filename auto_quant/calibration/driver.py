@@ -31,9 +31,11 @@ from auto_quant.algorithms.quantization.act import (
     wrap_block_actquant,
 )
 from auto_quant.calibration.qk_phase2 import (
+    GLAReadoutStep,
     JointQKSettings,
     JointQKStep,
     describe as _describe_joint_qk,
+    find_gla_pair,
     find_qk_pair,
     joint_qk_requested,
     joint_qk_settings,
@@ -1176,6 +1178,8 @@ class _Block:
     qkeys: list = dataclasses.field(default_factory=list)
     fp_cache: FPInputsCache | None = None
     timer: _StageTimer = dataclasses.field(default_factory=_StageTimer)
+    #: A joint Q/K step whose solve waits for later groups it does not affect (GLA gates).
+    pending_qk: tuple | None = None
 
 
 def _quantizer_key(layer_idx: int, name: str) -> str:
@@ -1694,12 +1698,13 @@ def _joint_qk_step(session: _Session, policy: _GPTQPolicy, block: _Block, names)
     """The joint Q/K step of this group, or ``None`` (not joint mode / no q_proj, k_proj here)."""
     if policy.joint_qk is None or _is_routed_expert_group(names):
         return None
-    pair = find_qk_pair(block.layer, block.linears, names)
+    gla = policy.joint_qk.gla
+    pair = (find_gla_pair if gla else find_qk_pair)(block.layer, block.linears, names)
     if pair is None:
         return None
     if block.fp_cache is None:
         raise RuntimeError("joint Q/K refinement needs the full-precision input cache (ReQuant dXXT)")
-    return JointQKStep(
+    return (GLAReadoutStep if gla else JointQKStep)(
         pair,
         block.linears,
         policy.joint_qk,
@@ -1719,6 +1724,8 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
     rank after the group's ordinary ReQuant jobs, before the next group.
     """
     dpc, config, timer = session.dpc, session.config, block.timer
+    if block.pending_qk is not None and not block.pending_qk[0].defers_past(names):
+        _finish_joint_qk(session, block)
     routed_expert = _is_routed_expert_group(names)
     joint = _joint_qk_step(session, policy, block, names)
     joint_names = set(joint.names) if joint is not None else set()
@@ -1790,11 +1797,26 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         # every rank; q / k need no sync (every rank takes the same decisions).
         _sync_phase2(session, policy, block, [n for n in names if n not in joint_names], owners)
     if joint is not None:
-        with timer.stage("qk"):
-            stats = joint.solve(session.quantizers[qkeys[joint.pair.q]], session.quantizers[qkeys[joint.pair.k]])
-        if dpc.is_main:
-            logger.info("layer %d: joint Q/K refinement %s", block.index, _describe_joint_qk(stats))
+        block.pending_qk = (joint, qkeys[joint.pair.q], qkeys[joint.pair.k])
+        if not joint.deferrable:
+            _finish_joint_qk(session, block)
     _free_group_wrappers(wrappers, empty_cache=False)
+
+
+def _finish_joint_qk(session: _Session, block: _Block) -> None:
+    """Run the pending joint Q/K solve of ``block``.
+
+    Softmax attention solves right after its group. A GLA step waits until
+    the later groups whose inputs do not depend on the readout (the output
+    and forget gate projections) are quantized, so its student gates are the
+    deployed ones, and still finishes before ``o_proj`` statistics.
+    """
+    joint, q_key, k_key = block.pending_qk
+    block.pending_qk = None
+    with block.timer.stage("qk"):
+        stats = joint.solve(session.quantizers[q_key], session.quantizers[k_key])
+    if session.dpc.is_main:
+        logger.info("layer %d: joint Q/K refinement %s", block.index, _describe_joint_qk(stats))
 
 
 def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, groups) -> None:
@@ -1890,7 +1912,11 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
         if kind == "serial":
             _solve_serial_group(session, policy, block, groups[0])
         else:
+            if block.pending_qk is not None:
+                _finish_joint_qk(session, block)
             _solve_expert_stage(session, policy, block, groups)
+    if block.pending_qk is not None:
+        _finish_joint_qk(session, block)
     with timer.stage("update"):
         _forward_calibration_batches(
             block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
@@ -2030,6 +2056,11 @@ def _run_gptq_family(
             logger.info(
                 "ReQuant Phase-2: q_proj/k_proj -> %s; other linears -> ordinary ReQuant "
                 "(strategy=%s sweeps=%s candidates=%s min_gain_eps=%s)",
+                ("GLA readout-MSE Q/K (objective=%s order=%s tau=%g verify=%s bound_factor=%g radius=%d "
+                 "block=%d, one sweep, commit only dL < -tau)"
+                 % (joint_qk.objective, joint_qk.order, joint_qk.tau, joint_qk.verify, joint_qk.bound_factor,
+                    joint_qk.radius, joint_qk.block))
+                if joint_qk is not None and joint_qk.gla else
                 "joint alternating Q/K (objective=%s acceptance=%s topk=%s proj_weight=%g guard=%s rounds=%d "
                 "radius=%d block=%d, strict decrease)"
                 % (joint_qk.objective, joint_qk.acceptance, joint_qk.topk, joint_qk.proj_weight, joint_qk.guard,

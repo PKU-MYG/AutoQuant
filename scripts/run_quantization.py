@@ -322,14 +322,29 @@ def get_args() -> argparse.Namespace:
         "--requant-qk-objective",
         type=_qk_objective_arg,
         default="attention_kl",
-        metavar="{attention_kl,attention_prob_mse,teacher_topk_kl_surrogate,logit}",
+        metavar="{attention_kl,attention_prob_mse,teacher_topk_kl_surrogate,logit,gla_readout_mse}",
         help="'attention_kl' (default): full teacher-to-student attention KL over every "
         "visible key, exact acceptance. 'attention_prob_mse': post-softmax probability "
         "MSE, same solver. Legacy, only when named: 'teacher_topk_kl_surrogate' "
         "(second-order KL over each query's top-k teacher keys) and 'logit' (raw "
         "pre-softmax logit MSE; can wreck attention when q/k carry large biases). The "
-        "old name 'softmax' is rejected as ambiguous.",
+        "old name 'softmax' is rejected as ambiguous. 'gla_readout_mse' (Gated Linear "
+        "Attention layers only): one sweep minimizing the teacher-student pre-normalization "
+        "head-readout MSE with exact per-code steps (see --requant-qk-order/-tau/-verify).",
     )
+    qk.add_argument("--requant-qk-order", choices=("qk", "kq"), default=None,
+                    help="gla_readout_mse: side order of its single sweep (default qk: Q, then K).")
+    qk.add_argument("--requant-qk-tau", type=float, default=None,
+                    help="gla_readout_mse: commit a code only if the readout MSE falls by more than tau "
+                    "(mean-MSE units; default 0: any strict decrease).")
+    qk.add_argument("--requant-qk-verify", choices=("block", "code", "none"), default=None,
+                    help="gla_readout_mse: 'block' (default) checks each block per head with the deployed "
+                    "forward and rolls back failures; 'code' re-scores every visit the rounding estimate "
+                    "cannot settle with the deployed forward (practical in float64 only); 'none' trusts "
+                    "the exact quadratic.")
+    qk.add_argument("--requant-qk-bound-factor", type=float, default=None,
+                    help="gla_readout_mse: multiplier of the rounding estimate that triggers "
+                    "--requant-qk-verify code (default 16).")
     qk.add_argument("--requant-qk-acceptance", choices=("scalar", "block"), default=None,
                     help="Full objectives: 'scalar' (default) verifies every proposed code alone "
                     "against the latest committed state and commits it only on a strict decrease; "
@@ -509,6 +524,10 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "requant_qk_near_zero": e.quant.requant.qk.near_zero,
         "requant_qk_accept_atol": e.quant.requant.qk.accept_atol,
         "requant_qk_acceptance": getattr(e.quant.requant.qk, "acceptance", None),
+        "requant_qk_order": getattr(e.quant.requant.qk, "order", None),
+        "requant_qk_tau": getattr(e.quant.requant.qk, "tau", None),
+        "requant_qk_verify": getattr(e.quant.requant.qk, "verify", None),
+        "requant_qk_bound_factor": getattr(e.quant.requant.qk, "bound_factor", None),
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
@@ -521,7 +540,8 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         # although nothing reads them. An alternating config keeps them, so a
         # stale 'softmax' there is rejected rather than reinterpreted.
         for key in ("requant_qk_objective", "requant_qk_topk", "requant_qk_temperature", "requant_qk_guard",
-                    "requant_qk_acceptance"):
+                    "requant_qk_acceptance", "requant_qk_order", "requant_qk_tau", "requant_qk_verify",
+                    "requant_qk_bound_factor"):
             defaults.pop(key)
     defaults = {k: v for k, v in defaults.items() if v is not None}
     parser.set_defaults(**defaults)
@@ -639,6 +659,10 @@ def _qk_hparams_dict(args: argparse.Namespace) -> dict:
         "proj_weight": float(getattr(args, "requant_qk_proj_weight", 0.0)),
         "guard": _optional(getattr(args, "requant_qk_guard", None), bool),
         "acceptance": getattr(args, "requant_qk_acceptance", None),
+        "order": getattr(args, "requant_qk_order", None),
+        "tau": _optional(getattr(args, "requant_qk_tau", None), float),
+        "verify": getattr(args, "requant_qk_verify", None),
+        "bound_factor": _optional(getattr(args, "requant_qk_bound_factor", None), float),
         "tile": int(getattr(args, "requant_qk_tile", 32)),
         "max_displacement": getattr(args, "requant_qk_max_displacement", None),
         "proposal_budget": int(getattr(args, "requant_qk_proposal_budget", 0)),
