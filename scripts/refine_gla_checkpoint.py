@@ -38,6 +38,19 @@ counts of another refinement JSON (e.g. a requant_sweep run's gla_qk_refinement.
 as targets: each side runs one sweep per trial threshold and tau is searched per layer
 and side until the count matches within --budget-rtol (default 3%).
 
+Data parallel: launch with torchrun (one process per GPU, NCCL), e.g.
+
+  torchrun --standalone --nproc_per_node 4 scripts/refine_gla_checkpoint.py --device cuda ...
+
+Rank r uses cuda:LOCAL_RANK. The global calibration windows (rank 0 builds them)
+are split into contiguous shards; every token sum (ReQuant H / dXXT, the sweep
+kernel's statistics, block checks and losses, reported MSEs) is summed over ranks,
+so all ranks take the single-GPU decisions in the single-GPU order. Rank 0 writes
+the output; gla_qk_refinement.json gains data_parallel (per-rank runtime and peak
+memory, rank_code_mismatches). --device cpu under torchrun uses gloo (tests).
+--solver-dtype float64 (sweep modes) makes single- vs multi-GPU checks exact up to
+float64 summation order.
+
 The checkpoint must come from ``scripts/run_quantization.py --disk-layerwise``
 (``quantizers.pt`` holds the fixed scales / zero-points). Output: the same
 checkpoint format with refined q/k weights and ``gla_qk_refinement.json``
@@ -57,6 +70,8 @@ import json
 import os
 import sys
 
+import torch
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from auto_quant.calibration.gla_refinement import (  # noqa: E402
@@ -66,6 +81,29 @@ from auto_quant.calibration.gla_refinement import (  # noqa: E402
     refine_gla_checkpoint,
 )
 from auto_quant.kernels.gla_readout import GLA_ORDERS, GLA_VERIFY  # noqa: E402
+from auto_quant.utils.distributed import (  # noqa: E402
+    DPContext,
+    cleanup_distributed,
+    init_distributed,
+    is_torchrun,
+)
+
+
+def _data_parallel(device: str):
+    """``(dpc, this rank's device)``: a process group under torchrun, ``(None, device)`` otherwise."""
+    if not is_torchrun():
+        return None, device
+    kind = torch.device(device).type
+    if kind == "cuda":
+        _, _, local_rank = init_distributed()  # NCCL (AUTOQUANT_DIST_BACKEND), one GPU per local rank
+        return DPContext.current(), f"cuda:{local_rank}"
+    if kind == "cpu":
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            dist.init_process_group("gloo")
+        return DPContext.current(), "cpu"
+    raise SystemExit(f"data parallel runs need --device cuda (one GPU per rank) or cpu (gloo); got {device!r}")
 
 
 def main():
@@ -100,6 +138,8 @@ def main():
                         help="refinement JSON whose per-layer code_changes are the q / k code-change targets")
     parser.add_argument("--budget-rtol", type=float, default=defaults.budget_rtol)
     parser.add_argument("--budget-max-trials", type=int, default=defaults.budget_max_trials)
+    parser.add_argument("--solver-dtype", choices=("float32", "float64"), default=defaults.solver_dtype,
+                        help="sweep modes: kernel working precision (float64 for exact 1-GPU vs N-GPU checks)")
     parser.add_argument("--n-samples", type=int, default=defaults.nsamples)
     parser.add_argument("--seq-len", type=int, default=defaults.seqlen)
     parser.add_argument("--seed", type=int, default=defaults.seed)
@@ -117,13 +157,23 @@ def main():
         act_order=args.act_order, block=args.block, order=args.order, tau=args.tau, verify=args.verify,
         bound_factor=args.bound_factor, chunk=args.chunk, audit=args.audit, compare=args.compare,
         weighting=args.weighting, budget=args.budget, budget_rtol=args.budget_rtol,
-        state_lambda=args.state_lambda, state_eta=args.state_eta,
+        state_lambda=args.state_lambda, state_eta=args.state_eta, solver_dtype=args.solver_dtype,
         budget_max_trials=args.budget_max_trials, nsamples=args.n_samples, seqlen=args.seq_len, seed=args.seed, dataset=args.dataset,
         dataset_root=args.dataset_root, calibration_file=args.calibration_file,
     )
-    result = refine_gla_checkpoint(args.fp_model, args.checkpoint, args.output_dir, settings, args.device,
-                                   log=lambda m: print(m, flush=True), mem_poll_s=args.mem_poll_ms / 1e3,
-                                   max_layers=args.max_layers)
+    dpc, device = _data_parallel(args.device)
+    try:
+        result = refine_gla_checkpoint(args.fp_model, args.checkpoint, args.output_dir, settings, device,
+                                       log=lambda m: print(m, flush=True), mem_poll_s=args.mem_poll_ms / 1e3,
+                                       max_layers=args.max_layers, dpc=dpc)
+        if dpc is None or dpc.is_main:
+            _report(args, result)
+    finally:
+        if dpc is not None:
+            cleanup_distributed()
+
+
+def _report(args, result) -> None:
     summary = {k: result[k] for k in ("mode", "refinement_s", "refinement_breakdown_s", "end_to_end_s",
                                       "peak_allocated_bytes", "source_sha256", "calibration_sha256")}
     summary["code_changes"] = {s: sum(layer["code_changes"][s] for layer in result["per_layer"]) for s in "qk"}
@@ -131,6 +181,10 @@ def main():
         summary[f"calib_state_mse_{when}_mean_over_layers"] = (
             sum(layer[f"calib_state_mse_{when}"] for layer in result["per_layer"]) / len(result["per_layer"]))
     summary["output_sha256"] = result.get("output_sha256")
+    dp = result["data_parallel"]
+    summary["data_parallel"] = {k: dp[k] for k in ("world_size", "backend", "max_refinement_s", "max_end_to_end_s",
+                                                   "max_wall_s", "max_peak_allocated_bytes", "max_peak_reserved_bytes",
+                                                   "rank_code_mismatches")}
     if args.result_json:
         with open(args.result_json, "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)

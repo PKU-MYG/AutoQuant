@@ -43,6 +43,22 @@ interpolation) until the side changes its target number of codes within
 ``budget_rtol``; the closest trial is kept. The search seeds each layer with
 the previous layer's ``tau`` relative to its loss.
 
+Data parallel (``dpc``, e.g. ``torchrun --nproc_per_node 4``): rank 0 builds
+the global calibration windows and broadcasts them; each rank captures and
+propagates a contiguous shard (``DPContext.shard``) on its own GPU. Every
+statistic that sums over tokens is summed over ranks before it is used: the
+ReQuant Hessians ``H`` / ``dXXT`` (token-weighted merge, as the pipeline's
+drivers), the sweep kernel's ``C``, ``G``, ``H``, losses, block checks and
+state sums (its ``reduce``), the ``rmsnorm`` weight mean, the teacher query
+energy of ``state_eta`` and every reported calibration MSE. Every rank then
+takes the same decisions in the same visit order, so the objective, update
+order, verification and calibration data are those of the single-GPU run (up
+to floating-point summation order); codes are compared across ranks after
+every layer (``rank_code_mismatches``, 0 expected; rank 0's codes are kept).
+Rank 0 writes the checkpoint and JSON, which add per-rank runtime and peak
+memory (``data_parallel``). Without a process group (world size 1) nothing
+changes.
+
 Teacher (FP) and student (checkpoint, refined so far) hidden states are
 carried block by block. Timings separate the shared stream work (capture and
 block propagation, identical for both arms) from each arm's refinement:
@@ -63,6 +79,7 @@ from typing import Callable, Dict, List, Optional
 import torch
 
 from auto_quant.calibration.data import get_calibration_batches
+from auto_quant.calibration.qk_phase2 import _all_reduce_max, sum_reducer
 from auto_quant.calibration.qk_refinement import (
     PeakMemory,
     PhaseTimer,
@@ -98,6 +115,7 @@ from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import GLA_QK_OBJECTIVE, resolve_gla_options
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.gla import is_gla_attention
+from auto_quant.utils.distributed import DPContext, all_gather_objects, barrier, broadcast_object, broadcast_tensor_
 
 GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE, "requant_sweep")
 #: Modes run by the sweep kernel (:class:`~auto_quant.kernels.gla_readout.GLAReadoutRefiner`).
@@ -142,6 +160,8 @@ class GLARefineSettings:
     """Relative tolerance of a matched code-change count (at least 10 codes)."""
     budget_max_trials: int = 16
     """Sweeps tried per layer and side before the closest one is kept."""
+    solver_dtype: str = "float32"
+    """Sweep modes: working precision of the kernel (``float64`` for exact single- vs multi-GPU checks)."""
     nsamples: int = 16
     seqlen: int = 1024
     seed: int = 0
@@ -182,21 +202,36 @@ def _check_settings(s: GLARefineSettings) -> None:
         raise ValueError("budget_rtol must be > 0 and budget_max_trials >= 1")
     if not (math.isfinite(s.tau) and s.tau >= 0):
         raise ValueError(f"tau must be finite and >= 0; got {s.tau}")
+    if s.solver_dtype not in ("float32", "float64"):
+        raise ValueError(f"solver_dtype must be 'float32' or 'float64'; got {s.solver_dtype!r}")
 
 
-def rmsnorm_weights(target: torch.Tensor, eps: float) -> torch.Tensor:
+def rmsnorm_weights(target: torch.Tensor, eps: float, reduce=None) -> torch.Tensor:
     """Per-(token, head) loss weights ``mu = d_v / (||o*||^2 + d_v eps)``, normalized to mean 1, ``[S, T, H]``.
 
     After the per-head RMSNorm ``n(o) = o / sqrt(||o||^2 / d_v + eps)`` an error
     ``delta`` of the readout becomes, to first order, ``delta`` scaled by
     ``sqrt(mu)`` (minus its component along ``o*``), so ``mu ||delta||^2``
     approximates the post-norm error energy (affine weight and the radial
-    projection ignored).
+    projection ignored). With ``reduce`` (data parallel) the mean is taken over
+    every rank's tokens.
     """
     dv = target.shape[-1]
     t = target.detach().to("cpu").to(torch.float64)  # two-step move (MPS has no float64)
     mu = dv / (t.pow(2).sum(-1) + dv * float(eps))
-    return (mu / mu.mean()).to(target.dtype).to(target.device)
+    if reduce is None:
+        mean = mu.mean()
+    else:
+        total, count = _rank_totals([float(mu.sum()), float(mu.numel())], reduce)
+        mean = total / count
+    return (mu / mean).to(target.dtype).to(target.device)
+
+
+def _rank_totals(values, reduce) -> List[float]:
+    """Python numbers summed over ranks in float64 (unchanged without ``reduce``)."""
+    if reduce is None:
+        return [float(v) for v in values]
+    return [float(v) for v in reduce(torch.tensor([float(v) for v in values], dtype=torch.float64))]
 
 
 def load_budget(path: str) -> List[Dict[str, int]]:
@@ -376,14 +411,15 @@ def _all_streams(attn, X: torch.Tensor, chunk: int = 4):
 
 
 @torch.no_grad()
-def state_mse(attn, X: torch.Tensor, teacher, chunk: int = 4):
+def state_mse(attn, X: torch.Tensor, teacher, chunk: int = 4, reduce=None):
     """Recurrent-state error of the module's current weights on ``X`` against the teacher's state streams.
 
     ``teacher = (k*, v*, glog*)`` (the teacher's own streams, ``[S, T, Hk, .]``).
     Returns ``(err, ref, entries)``: ``sum ||S*_t - S_t||_F^2`` and ``sum
     ||S*_t||_F^2`` over windows, tokens and KV heads (Eq. 2, ``mu = 1``) and the
     number of state entries ``S * T * Hk * dk * dv``; ``err / entries`` is the
-    per-entry state MSE, ``err / ref`` the relative error.
+    per-entry state MSE, ``err / ref`` the relative error. With ``reduce``
+    (data parallel) all three are summed over ranks.
     """
     kt, vt, gt = teacher
     err = ref = 0.0
@@ -391,7 +427,8 @@ def state_mse(attn, X: torch.Tensor, teacher, chunk: int = 4):
         _, k, v, g = attn.streams(X[s:s + chunk], dtype=torch.float32)
         e, r = state_error_sums((kt[s:s + chunk], vt[s:s + chunk], gt[s:s + chunk]), (k, v, g))
         err, ref = err + float(e.sum()), ref + float(r.sum())
-    return err, ref, kt.numel() * vt.shape[-1]
+    err, ref, entries = _rank_totals([err, ref, kt.numel() * vt.shape[-1]], reduce)
+    return err, ref, int(entries)
 
 
 def _ratio(num: float, den: float) -> float:
@@ -404,12 +441,18 @@ def _sq(t: torch.Tensor) -> float:
 
 
 @torch.no_grad()
-def readout_mse(attn, X: torch.Tensor, target: torch.Tensor, chunk: int = 4) -> float:
-    """Mean squared readout error of the module's current weights on ``X`` against ``target`` (Eq. 1, mu = 1)."""
+def readout_mse(attn, X: torch.Tensor, target: torch.Tensor, chunk: int = 4, reduce=None) -> float:
+    """Mean squared readout error of the module's current weights on ``X`` against ``target`` (Eq. 1, mu = 1).
+
+    With ``reduce`` (data parallel) the error and the element count are summed over ranks.
+    """
     total = 0.0
     for s in range(0, X.shape[0], chunk):
         total += _sq(target[s:s + chunk] - attn.readout(X[s:s + chunk]))
-    return total / target.numel()
+    if reduce is None:
+        return total / target.numel()
+    total, count = _rank_totals([total, target.numel()], reduce)
+    return total / count
 
 
 @torch.no_grad()
@@ -443,6 +486,36 @@ def _state_lambda(attn, q_energy: torch.Tensor, settings: GLARefineSettings):
                      query_unit_per_kv_head=unit, teacher_query_energy_per_head=[float(e) for e in q_energy])
 
 
+def _sync_codes(sides, dpc: DPContext, dev) -> int:
+    """Give every rank rank 0's codes; returns how many codes differed on any rank (0 expected)."""
+    if not dpc.enabled:
+        return 0
+    differ = 0
+    for side in sides:
+        ref = side.W_int.clone()
+        broadcast_tensor_(ref, 0, group=dpc.group, device=dev)
+        differ += int((ref != side.W_int).sum())
+        side.W_int.copy_(ref)
+    return int(_rank_totals([differ], sum_reducer(dpc, dev))[0])
+
+
+def _backend(dpc: DPContext) -> Optional[str]:
+    if not dpc.enabled:
+        return None
+    import torch.distributed as dist
+
+    return str(dist.get_backend(dpc.group))
+
+
+def _teacher_query_energy(q: torch.Tensor, reduce) -> torch.Tensor:
+    """``<||q*_t||^2>`` per query head over every rank's tokens (float64, CPU)."""
+    total = q.pow(2).sum(-1).to("cpu").to(torch.float64).sum((0, 1))
+    packed = torch.cat([total, torch.tensor([float(q.shape[0] * q.shape[1])], dtype=torch.float64)])
+    if reduce is not None:
+        packed = reduce(packed)
+    return packed[:-1] / packed[-1]
+
+
 def _load_student(layer, prefix: str, saved: Dict[str, torch.Tensor], dev) -> None:
     for name, param in layer.named_parameters():
         key = prefix + name
@@ -465,17 +538,28 @@ def refine_gla_checkpoint(
     log: Callable[[str], None] = print,
     mem_poll_s: float = 0.002,
     max_layers: Optional[int] = None,
+    dpc: Optional[DPContext] = None,
 ) -> dict:
-    """Refine every GLA layer's q/k codes of ``ckpt_dir``; write the result to ``out_dir``."""
+    """Refine every GLA layer's q/k codes of ``ckpt_dir``; write the result to ``out_dir``.
+
+    ``dpc`` (default: the current process group, world size 1 without one)
+    shards the calibration windows over ranks (module docstring); ``device`` is
+    this rank's device. Rank 0 writes the output (its result has
+    ``output_sha256``); every rank returns the same per-layer records.
+    """
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     _check_settings(settings)
+    dpc = DPContext.current() if dpc is None else dpc
+    if not dpc.is_main:
+        log = lambda _message: None  # noqa: E731
     gla = settings.mode in GLA_SWEEP_MODES
     state = settings.mode == GLA_STATE_OBJECTIVE
     sweep = settings.mode == "requant_sweep"
     budgets = load_budget(settings.budget) if settings.budget else None
     tau_ratio: Dict[str, Optional[float]] = {"q": None, "k": None}  # budget search seed: tau / loss of the last layer
     dev = torch.device(device)
+    reduce = sum_reducer(dpc, dev)  # None single-process
     tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
     model = AutoModelForCausalLM.from_pretrained(fp_model_path, dtype=torch.float32)
     model.eval()
@@ -488,10 +572,17 @@ def refine_gla_checkpoint(
         if not torch.is_tensor(tokens) or tokens.ndim != 2 or tuple(tokens.shape) != (settings.nsamples, settings.seqlen):
             raise ValueError("calibration-file must contain an [n_samples, seq_len] integer token tensor")
         batches = list(tokens.to(torch.int64).split(1))
-    else:
+    elif dpc.is_main:
         batches = get_calibration_batches(tokenizer, nsamples=settings.nsamples, seqlen=settings.seqlen,
                                           seed=settings.seed, dataset=settings.dataset,
                                           dataset_root=settings.dataset_root)
+    else:
+        batches = None
+    if dpc.enabled:  # one global set of windows, built once
+        batches = broadcast_object(batches if dpc.is_main else None)
+    shard = [batches[i] for i in dpc.shard(len(batches))]
+    if not shard:
+        raise ValueError(f"{len(batches)} calibration windows cannot be shared by {dpc.world_size} ranks")
     layers = analyzer.get_layers()
     n_layers = len(layers) if max_layers is None else min(len(layers), int(max_layers))
     if budgets is not None and len(budgets) < n_layers:
@@ -501,7 +592,7 @@ def refine_gla_checkpoint(
     mem = PeakMemory(dev, mem_poll_s)
     mem.start()
     timer.start()
-    hs_t, hs_s, context = _capture_streams(model, analyzer, batches, settings.seqlen, dev, saved)
+    hs_t, hs_s, context = _capture_streams(model, analyzer, shard, settings.seqlen, dev, saved)
     timer.lap("capture")
     per_layer, updates = [], {}
     side_s = {"q": 0.0, "k": 0.0}
@@ -521,12 +612,12 @@ def refine_gla_checkpoint(
         timer.lap("construction" if gla else "measure")
         # The teacher's own keys, values and gates stream the reference state S*_t (state term, state MSE).
         teacher_q, *teacher_state = _all_streams(attn, X_t)
-        q_energy = teacher_q.pow(2).sum(-1).mean((0, 1)).to("cpu").to(torch.float64)  # <||q*_t||^2> per query head
+        q_energy = _teacher_query_energy(teacher_q, reduce)  # <||q*_t||^2> per query head
         del teacher_q
         timer.lap("construction" if state else "measure")
         record = dict(layer=li, mode=settings.mode)
         if li == 0:
-            record["mapping_error"] = check_readout_mapping(attn, X_t)
+            record["mapping_error"] = _all_reduce_max(check_readout_mapping(attn, X_t), dpc, dev)
             if not record["mapping_error"] <= 1e-3:
                 raise RuntimeError(f"chunked GLA readout differs from the pair sum by {record['mapping_error']:.2e}")
             timer.lap("measure")
@@ -547,8 +638,8 @@ def refine_gla_checkpoint(
         k_side.storage_dtype = saved[names["k"] + ".weight"].dtype
         start_codes = (q_side.W_int.clone(), k_side.W_int.clone())
         timer.lap("construction")
-        record["calib_readout_mse_before"] = readout_mse(attn, X_s, target)
-        err, ref, entries = state_mse(attn, X_s, teacher_state)
+        record["calib_readout_mse_before"] = readout_mse(attn, X_s, target, reduce=reduce)
+        err, ref, entries = state_mse(attn, X_s, teacher_state, reduce=reduce)
         record["calib_state_mse_before"], record["calib_state_relative_error_before"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
         H = dXXT = None
@@ -556,13 +647,14 @@ def refine_gla_checkpoint(
             d = X_s.shape[-1]
             H = torch.zeros(d, d, device=dev)
             dXXT = torch.zeros(d, d, device=dev)
-            accumulate_hessian_(H, 0, X_s.reshape(-1, d), dXXT=dXXT, fp_inp=X_t.reshape(-1, d).t())
+            n_local = accumulate_hessian_(H, 0, X_s.reshape(-1, d), dXXT=dXXT, fp_inp=X_t.reshape(-1, d).t())
+            dpc.merge_hessian_(H, dXXT, n_local, device=dev)  # global token-weighted H / dXXT (no-op single GPU)
             mem.probe()
         timer.lap("measure" if gla else "construction")
 
         if gla:
             v, glog = _student_streams(attn, X_s)
-            mu = rmsnorm_weights(target, attn.output_norm_eps) if settings.weighting == "rmsnorm" else None
+            mu = rmsnorm_weights(target, attn.output_norm_eps, reduce) if settings.weighting == "rmsnorm" else None
             data = GLAReadoutData(X_s, v, glog, target, float(attn.scale), mu)
             lam = None
             if state:
@@ -576,8 +668,9 @@ def refine_gla_checkpoint(
             timer.lap("construction")
             opts = dict(min_int=bounds[0], max_int=bounds[1], radius=settings.radius, block=settings.block,
                         tau=settings.tau, verify=settings.verify, bound_factor=settings.bound_factor,
-                        chunk=settings.chunk, dtype=torch.float32, audit=settings.audit, audit_seed=li,
-                        mem_probe=mem.probe, compare=compare, state_lambda=lam)
+                        chunk=settings.chunk, dtype=getattr(torch, settings.solver_dtype), audit=settings.audit,
+                        audit_seed=li,
+                        mem_probe=mem.probe, compare=compare, state_lambda=lam, reduce=reduce)
             if budgets is None:
                 res = gla_readout_refine(q_side, k_side, data, order=settings.order, **opts)
             else:
@@ -618,6 +711,11 @@ def refine_gla_checkpoint(
                 record[f"{side_name}_moves"] = _independent_requant(side, W_fp, H, dXXT, bounds, settings)
                 timer.lap(f"{side_name}_refine")
             del H, dXXT
+        if dpc.enabled:
+            record["rank_code_mismatches"] = _sync_codes([q_side, k_side], dpc, dev)
+            if record["rank_code_mismatches"]:
+                log(f"layer {li}: WARNING {record['rank_code_mismatches']} codes differed between ranks; "
+                    "rank 0's codes are kept")
         for side_name, side in (("q", q_side), ("k", k_side)):
             name = names[side_name]
             W_new = side.dequant(torch.float32).to(saved[name + ".weight"].dtype)
@@ -626,8 +724,8 @@ def refine_gla_checkpoint(
         record["code_changes"] = {s: int((side.W_int != start).sum())
                                   for s, side, start in (("q", q_side, start_codes[0]), ("k", k_side, start_codes[1]))}
         timer.lap("write_back")
-        record["calib_readout_mse_after"] = readout_mse(attn, X_s, target)
-        err, ref, entries = state_mse(attn, X_s, teacher_state)
+        record["calib_readout_mse_after"] = readout_mse(attn, X_s, target, reduce=reduce)
+        err, ref, entries = state_mse(attn, X_s, teacher_state, reduce=reduce)
         record["calib_state_mse_after"], record["calib_state_relative_error_after"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
         del X_t, X_s, target, q_side, k_side, fp, teacher_state
@@ -658,6 +756,17 @@ def refine_gla_checkpoint(
         side_s = {"q": totals.get("q_refine", 0.0), "k": totals.get("k_refine", 0.0)}
     refine_keys = ("construction", "refine", "q_refine", "k_refine", "write_back")
     refinement_s = sum(totals.get(k, 0.0) for k in refine_keys)
+    ranks = all_gather_objects(dict(  # [this rank] single-process
+        rank=dpc.rank, device=str(dev), calibration_windows=len(shard),
+        calibration_tokens=int(hs_t.shape[0] * hs_t.shape[1]), refinement_s=refinement_s,
+        end_to_end_s=timer.timed_total, wall_s=sum(totals.values()),
+        peak_allocated_bytes=mem.peak if dev.type != "cpu" else None,
+        peak_reserved_bytes=int(torch.cuda.max_memory_reserved(dev)) if dev.type == "cuda" else None))
+
+    def _max(key):
+        values = [r[key] for r in ranks if r[key] is not None]
+        return max(values) if values else None
+
     result = dict(
         mode=settings.mode,
         settings=asdict(settings),
@@ -690,19 +799,31 @@ def refine_gla_checkpoint(
         peak_method="cuda max_memory_allocated" if dev.type == "cuda" else
         (f"mps current_allocated_memory sampled every {mem_poll_s * 1e3:.0f} ms + probes" if dev.type == "mps"
          else "not applicable: CPU run; no accelerator memory measured"),
-        calibration_tokens=int(hs_t.shape[0] * hs_t.shape[1]),
+        calibration_tokens=sum(r["calibration_tokens"] for r in ranks),
         calibration_sha256=token_windows_sha256(batches),
+        data_parallel=dict(
+            world_size=dpc.world_size,
+            backend=_backend(dpc),
+            definition=("per rank: refinement_s / end_to_end_s as above, wall_s including measurements, peak "
+                        "allocated / reserved bytes of its device; top-level timings and peak are rank 0's"),
+            max_refinement_s=_max("refinement_s"), max_end_to_end_s=_max("end_to_end_s"), max_wall_s=_max("wall_s"),
+            max_peak_allocated_bytes=_max("peak_allocated_bytes"), max_peak_reserved_bytes=_max("peak_reserved_bytes"),
+            rank_code_mismatches=sum(layer.get("rank_code_mismatches", 0) for layer in per_layer),
+            ranks=ranks),
         budget_source=settings.budget,
-        solver_dtype="float32",
+        solver_dtype=settings.solver_dtype if gla else "float32",
         runtime=runtime_metadata(dev),
         per_layer=per_layer,
     )
     if out_dir is not None:
-        save_refined_checkpoint(ckpt_dir, out_dir, updates)
         result["output_checkpoint"] = str(out_dir)
+    if out_dir is not None and dpc.is_main:
+        save_refined_checkpoint(ckpt_dir, out_dir, updates)
         result["output_sha256"] = checkpoint_sha256(out_dir)
         with open(Path(out_dir) / "gla_qk_refinement.json", "w", encoding="utf-8") as f:
             json.dump(result, f, indent=2)
+    if dpc.enabled:
+        barrier()  # the output exists before any rank returns
     return result
 
 

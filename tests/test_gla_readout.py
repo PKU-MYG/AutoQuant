@@ -832,6 +832,9 @@ def _requant_objective(side, codes, W, H, dXXT, beta):
 @pytest.mark.parametrize("beta", [0.0, 0.3])
 def test_requant_sweep_matches_a_direct_coordinate_descent(beta):
     side, W, H, dXXT = _requant_side()
+    # Start up to two codes off round-to-nearest: RTN alone can be coordinate-optimal (no move to compare).
+    offset = torch.randint(-2, 3, side.W_int.shape, generator=torch.Generator().manual_seed(11))
+    side.W_int.copy_((side.W_int + offset).clamp(0, 7))
     start = side.W_int.clone()
     ref = start.clone()
     for r in range(ref.shape[0]):  # rows are independent; columns in ascending order
@@ -1152,3 +1155,161 @@ def test_heldout_state_mse_matches_a_direct_layer0_computation(tmp_path):
             states.append(torch.stack(rows, 1))
     expected = float((states[1] - states[0]).pow(2).sum()) / states[0].numel()
     assert held["per_layer_state_mse"][0] == pytest.approx(expected, rel=1e-3)
+
+
+# -- data parallel (gloo on CPU; one process per rank) ---------------------------------------------
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _init_gloo(rank: int, world: int, port: int) -> None:
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world)
+
+
+DP_PROBLEM = dict(seed=17, lengths=(7, 5, 6, 4, 7), H=2, Hk=1, D=5)
+
+
+def _shard_data(data, idx):
+    def pick(t):
+        return None if t is None else t[idx]
+
+    return GLAReadoutData(pick(data.X), pick(data.v), pick(data.glog), pick(data.target), data.scale, pick(data.mu),
+                          pick(data.teacher_k), pick(data.teacher_v), pick(data.teacher_glog))
+
+
+def _dp_kernel_worker(rank, world, port, out_dir, options):
+    import torch.distributed as dist
+
+    from auto_quant.calibration.qk_phase2 import sum_reducer
+    from auto_quant.utils.distributed import DPContext, shard_indices
+
+    _init_gloo(rank, world, port)
+    try:
+        qs, ks, data, maxq = _problem(**DP_PROBLEM)
+        idx = torch.tensor(shard_indices(data.X.shape[0], rank, world))
+        res = _run(qs, ks, _shard_data(data, idx), maxq, reduce=sum_reducer(DPContext.current(), "cpu"), **options)
+        res.pop("audit_rows", None)
+        torch.save(dict(q=qs.W_int, k=ks.W_int, res=res), Path(out_dir) / f"rank{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world", [2, 3])
+@pytest.mark.parametrize("options", [dict(verify="block", state_lambda=0.7, block=3),
+                                     dict(verify="none", state_lambda=0.4, order="kq", gram="recurrent"),
+                                     dict(verify="block", block=2)])
+def test_data_parallel_kernel_takes_the_single_process_decisions(tmp_path, world, options):
+    """Windows split over ranks (uneven for 3), statistics summed by the reducer: same codes, losses, checks (float64)."""
+    import torch.multiprocessing as mp
+
+    qs, ks, data, maxq = _problem(**DP_PROBLEM)
+    single = _run(qs, ks, data, maxq, **options)
+    mp.spawn(_dp_kernel_worker, args=(world, _free_port(), str(tmp_path), options), nprocs=world, join=True)
+    for rank in range(world):
+        out = torch.load(tmp_path / f"rank{rank}.pt", weights_only=False)
+        assert torch.equal(out["q"], qs.W_int) and torch.equal(out["k"], ks.W_int)
+        res = out["res"]
+        assert res["C"] == pytest.approx(single["C"], rel=1e-14)
+        for key in ("loss_before", "loss_after"):
+            assert res[key] == pytest.approx(single[key], rel=1e-12, abs=1e-14)
+        for side in "qk":
+            for key in ("visits", "accepted", "block_checks", "block_rollbacks", "code_changes"):
+                assert res["stats"][side][key] == single["stats"][side][key]
+        if "state_lambda" in options:
+            assert res["state_mse_after"] == pytest.approx(single["state_mse_after"], rel=1e-12)
+
+
+def _dp_refine_worker(rank, world, port, fp, ptq, out_dir, settings_kw):
+    import json
+
+    import torch.distributed as dist
+
+    from auto_quant.calibration import gla_refinement as glr
+    from auto_quant.utils.distributed import DPContext
+
+    _init_gloo(rank, world, port)
+    try:
+        result = glr.refine_gla_checkpoint(fp, ptq, out_dir, glr.GLARefineSettings(**settings_kw), "cpu",
+                                           log=lambda _: None, dpc=DPContext.current())
+        with open(Path(out_dir).parent / f"{Path(out_dir).name}.rank{rank}.json", "w", encoding="utf-8") as f:
+            json.dump(dict(per_layer=result["per_layer"], data_parallel=result["data_parallel"]), f)
+    finally:
+        dist.destroy_process_group()
+
+
+def _without_timings(records):
+    if isinstance(records, dict):
+        return {k: _without_timings(v) for k, v in records.items() if k not in ("timers", "seconds")}
+    if isinstance(records, list):
+        return [_without_timings(v) for v in records]
+    return records
+
+
+@pytest.mark.parametrize("mode,extra", [("independent", dict(rounds=2, min_gain_eps=0.0)),
+                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.05)),
+                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.05, solver_dtype="float64"))])
+def test_data_parallel_checkpoint_refinement_matches_one_process(tmp_path, mode, extra):
+    import json
+
+    import torch.multiprocessing as mp
+
+    from auto_quant.calibration import gla_refinement as glr
+
+    fp, ptq, _ = _gla_checkpoint(tmp_path)
+    tokens = torch.randint(3, 64, (4, 16), generator=torch.Generator().manual_seed(4))
+    calib = tmp_path / "calib.pt"
+    torch.save(tokens, calib)
+    settings_kw = dict(mode=mode, nsamples=4, seqlen=16, block=8, calibration_file=str(calib), **extra)
+    one = glr.refine_gla_checkpoint(str(fp), str(ptq), str(tmp_path / "one"), glr.GLARefineSettings(**settings_kw),
+                                    "cpu", log=lambda _: None)
+    assert one["data_parallel"]["world_size"] == 1 and one["data_parallel"]["rank_code_mismatches"] == 0
+    mp.spawn(_dp_refine_worker, args=(2, _free_port(), str(fp), str(ptq), str(tmp_path / "two"), settings_kw),
+             nprocs=2, join=True)
+    two = json.loads((tmp_path / "two" / "gla_qk_refinement.json").read_text())
+    dp = two["data_parallel"]
+    assert dp["world_size"] == 2 and dp["backend"] == "gloo" and dp["rank_code_mismatches"] == 0
+    assert [r["calibration_windows"] for r in dp["ranks"]] == [2, 2]
+    assert two["calibration_sha256"] == one["calibration_sha256"]
+    assert two["calibration_tokens"] == one["calibration_tokens"] == 64
+    ranks = [json.loads((tmp_path / f"two.rank{r}.json").read_text()) for r in range(2)]
+    # every rank holds the same (global) records; only its own timings differ
+    assert _without_timings(ranks[0]["per_layer"]) == _without_timings(ranks[1]["per_layer"])
+    for a, b in zip(one["per_layer"], two["per_layer"]):
+        for key in ("calib_readout_mse_before", "calib_state_mse_before"):
+            assert b[key] == pytest.approx(a[key], rel=1e-5)
+    w1, w2 = glr.load_checkpoint_tensors(tmp_path / "one"), glr.load_checkpoint_tensors(tmp_path / "two")
+    qk = [k for k in w1 if k.endswith(("attn.q_proj.weight", "attn.k_proj.weight"))]
+    total = sum(w1[k].numel() for k in qk)
+    differ = sum(int((w1[k] != w2[k]).sum()) for k in qk)
+    assert all(torch.equal(w1[k], w2[k]) for k in w1 if k not in qk)
+    if extra.get("solver_dtype") == "float64":
+        assert differ == 0  # float64 kernel statistics: decisions equal up to float64 summation order
+    else:
+        assert differ <= 0.02 * total  # float32 sums over different window groupings may flip near-ties
+    for a, b in zip(one["per_layer"], two["per_layer"]):
+        assert b["calib_readout_mse_after"] == pytest.approx(a["calib_readout_mse_after"], rel=1e-2)
+
+
+def test_global_reductions_over_identical_ranks_leave_the_measurements_unchanged():
+    """A reducer that sums ``n`` identical ranks multiplies every sum and count by ``n``: the means do not move."""
+    from auto_quant.calibration import gla_refinement as glr
+
+    def four(t):
+        return t * 4
+
+    gen = torch.Generator().manual_seed(8)
+    target = torch.randn(3, 5, 2, 4, generator=gen)
+    assert torch.allclose(glr.rmsnorm_weights(target, 1e-6, four), glr.rmsnorm_weights(target, 1e-6), atol=1e-6)
+    q = torch.randn(3, 5, 2, 4, generator=gen)
+    assert torch.allclose(glr._teacher_query_energy(q, four), glr._teacher_query_energy(q, None), rtol=1e-12)
+    # squared norms in the stream dtype (float32, as before), their mean in float64
+    assert torch.allclose(glr._teacher_query_energy(q, None), q.pow(2).sum(-1).double().mean((0, 1)), rtol=1e-12)
+    assert glr._rank_totals([1.5, 2], four) == [6.0, 8.0] and glr._rank_totals([1.5, 2], None) == [1.5, 2.0]
