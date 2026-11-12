@@ -17,11 +17,23 @@
                           --weighting rmsnorm weights every (token, head) by
                           d_v / (||o*||^2 + d_v eps) (mean 1), the first-order
                           weight of an error after the per-head RMSNorm.
+  --mode gla_state_surrogate
+                          the same sweep on J_lambda = <lambda ||S*_t - S_t||_F^2
+                          + ||o*_t - o_t||^2> (recurrent-state surrogate): Q
+                          moves scored with the current K (readout term; the
+                          state does not depend on Q), K moves with the current
+                          Q (readout term + the state row they write, teacher
+                          state from the teacher's own keys / values / gates).
+                          Exactly one of --state-lambda (lambda, every layer and
+                          KV head) or --state-eta (lambda_p = eta rho^2
+                          <||q*||^2> / d_k per layer and KV head). --verify block
+                          checks J (readout + state) per block; --verify code and
+                          --audit are not available for this mode.
   --mode requant_sweep    ReQuant's per-projection objective (as independent) as one
                           sweep in gla_readout_mse's coordinate order, same candidates
                           and stored-weight displacements (matched-budget reference).
 
---budget PATH (gla_readout_mse / requant_sweep) takes the per-layer q / k code-change
+--budget PATH (gla_readout_mse / gla_state_surrogate / requant_sweep) takes the per-layer q / k code-change
 counts of another refinement JSON (e.g. a requant_sweep run's gla_qk_refinement.json)
 as targets: each side runs one sweep per trial threshold and tau is searched per layer
 and side until the count matches within --budget-rtol (default 3%).
@@ -71,7 +83,8 @@ def main():
     parser.add_argument("--no-act-order", dest="act_order", action="store_false")
     parser.add_argument("--block", type=int, default=defaults.block)
     parser.add_argument("--order", choices=GLA_ORDERS, default=defaults.order)
-    parser.add_argument("--tau", type=float, default=defaults.tau, help="minimum readout-MSE decrease (mean-MSE units)")
+    parser.add_argument("--tau", type=float, default=defaults.tau, help="minimum decrease of the sweep objective per move (readout MSE, or J for gla_state_surrogate; "
+                             "mean units)")
     parser.add_argument("--verify", choices=GLA_VERIFY, default=defaults.verify)
     parser.add_argument("--bound-factor", type=float, default=defaults.bound_factor)
     parser.add_argument("--chunk", type=int, default=defaults.chunk)
@@ -79,6 +92,10 @@ def main():
     parser.add_argument("--compare", action="store_true")
     parser.add_argument("--weighting", choices=GLA_WEIGHTINGS, default=defaults.weighting,
                         help="gla_readout_mse loss weights: none (Eq. 1) or rmsnorm (first-order post-norm weights)")
+    parser.add_argument("--state-lambda", type=float, default=None,
+                        help="gla_state_surrogate: state weight lambda of J_lambda (same for every layer and KV head)")
+    parser.add_argument("--state-eta", type=float, default=None,
+                        help="gla_state_surrogate: lambda_p = eta rho^2 <||q*||^2> / d_k per layer and KV head instead")
     parser.add_argument("--budget", default=None,
                         help="refinement JSON whose per-layer code_changes are the q / k code-change targets")
     parser.add_argument("--budget-rtol", type=float, default=defaults.budget_rtol)
@@ -100,6 +117,7 @@ def main():
         act_order=args.act_order, block=args.block, order=args.order, tau=args.tau, verify=args.verify,
         bound_factor=args.bound_factor, chunk=args.chunk, audit=args.audit, compare=args.compare,
         weighting=args.weighting, budget=args.budget, budget_rtol=args.budget_rtol,
+        state_lambda=args.state_lambda, state_eta=args.state_eta,
         budget_max_trials=args.budget_max_trials, nsamples=args.n_samples, seqlen=args.seq_len, seed=args.seed, dataset=args.dataset,
         dataset_root=args.dataset_root, calibration_file=args.calibration_file,
     )
@@ -109,6 +127,9 @@ def main():
     summary = {k: result[k] for k in ("mode", "refinement_s", "refinement_breakdown_s", "end_to_end_s",
                                       "peak_allocated_bytes", "source_sha256", "calibration_sha256")}
     summary["code_changes"] = {s: sum(layer["code_changes"][s] for layer in result["per_layer"]) for s in "qk"}
+    for when in ("before", "after"):
+        summary[f"calib_state_mse_{when}_mean_over_layers"] = (
+            sum(layer[f"calib_state_mse_{when}"] for layer in result["per_layer"]) / len(result["per_layer"]))
     summary["output_sha256"] = result.get("output_sha256")
     if args.result_json:
         with open(args.result_json, "w", encoding="utf-8") as f:

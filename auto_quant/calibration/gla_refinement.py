@@ -20,6 +20,15 @@ starting codes:
   ``mu = d_v / (||o*||^2 + d_v eps)`` (mean 1 per layer; ``eps`` of the
   per-head output RMSNorm), the first-order weight of an error after that
   norm.
+* ``gla_state_surrogate`` - the same sweep on the recurrent-state surrogate
+  ``J_lambda = <lambda ||S*_t - S_t||_F^2 + ||o*_t - o_t||^2>`` (spec "A
+  recurrent-state objective for discrete Q/K refinement in GLA", Eq. 7): Q
+  visits are scored with the current K by the readout term (the state does
+  not depend on Q), K visits with the current Q by the readout and the state
+  row they write (teacher state streamed from the teacher's own keys, values
+  and gates). ``state_lambda`` sets ``lambda`` directly; ``state_eta`` sets
+  ``lambda_p = eta rho^2 <||q*_t||^2> / d_k`` per KV head (teacher queries,
+  averaged over the query heads sharing it).
 * ``requant_sweep`` - ReQuant's per-projection objective (as ``independent``)
   run as one sweep in the readout solver's coordinate order, with the same
   candidates and stored-weight displacements
@@ -73,6 +82,7 @@ from auto_quant.kernels.gla_readout import (
     DEFAULT_GLA_ORDER,
     DEFAULT_GLA_VERIFY,
     DEFAULT_STAT_CHUNK,
+    GLA_STATE_OBJECTIVE,
     GLAReadoutData,
     GLAReadoutRefiner,
     ReconstructionReference,
@@ -81,6 +91,7 @@ from auto_quant.kernels.gla_readout import (
     is_diagnostic_timer,
     reference_readout,
     requant_sweep,
+    state_error_sums,
     stored_weights,
 )
 from auto_quant.kernels.hessian import accumulate_hessian_
@@ -88,7 +99,9 @@ from auto_quant.kernels.qk_refine import GLA_QK_OBJECTIVE, resolve_gla_options
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.gla import is_gla_attention
 
-GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, "requant_sweep")
+GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE, "requant_sweep")
+#: Modes run by the sweep kernel (:class:`~auto_quant.kernels.gla_readout.GLAReadoutRefiner`).
+GLA_SWEEP_MODES = (GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE)
 #: Loss weights of ``gla_readout_mse``: none (Eq. 1 with ``mu = 1``) or the first-order RMSNorm weights.
 GLA_WEIGHTINGS = ("none", "rmsnorm")
 
@@ -120,7 +133,11 @@ class GLARefineSettings:
     weighting: str = "none"
     """``gla_readout_mse``: ``none`` or ``rmsnorm`` (``mu = d_v / (||o*||^2 + d_v eps)`` per token and head, mean 1)."""
     budget: Optional[str] = None
-    """``gla_readout_mse`` / ``requant_sweep``: refinement JSON whose per-layer ``code_changes`` are the targets."""
+    """Sweep modes / ``requant_sweep``: refinement JSON whose per-layer ``code_changes`` are the targets."""
+    state_lambda: Optional[float] = None
+    """``gla_state_surrogate``: the state weight ``lambda`` of ``J_lambda`` (same for every layer and KV head)."""
+    state_eta: Optional[float] = None
+    """``gla_state_surrogate``: ``lambda_p = eta rho^2 <||q*||^2> / d_k`` per layer and KV head instead."""
     budget_rtol: float = 0.03
     """Relative tolerance of a matched code-change count (at least 10 codes)."""
     budget_max_trials: int = 16
@@ -136,8 +153,19 @@ class GLARefineSettings:
 def _check_settings(s: GLARefineSettings) -> None:
     if s.mode not in GLA_REFINE_MODES:
         raise ValueError(f"mode must be one of {GLA_REFINE_MODES}; got {s.mode!r}")
-    if s.mode == GLA_QK_OBJECTIVE:
+    if s.mode in GLA_SWEEP_MODES:
         resolve_gla_options(GLA_QK_OBJECTIVE, order=s.order, tau=s.tau, verify=s.verify, bound_factor=s.bound_factor)
+    if s.mode == GLA_STATE_OBJECTIVE:
+        if (s.state_lambda is None) == (s.state_eta is None):
+            raise ValueError(f"mode {GLA_STATE_OBJECTIVE!r} needs exactly one of state_lambda / state_eta")
+        value = float(s.state_lambda if s.state_lambda is not None else s.state_eta)
+        if not (math.isfinite(value) and value >= 0):
+            raise ValueError(f"state_lambda / state_eta must be finite and >= 0; got {value}")
+        if s.verify == "code" or s.audit:
+            raise ValueError(f"mode {GLA_STATE_OBJECTIVE!r} supports verify 'block' / 'none' without audit "
+                             "(code verification and audits re-score the readout only)")
+    elif s.state_lambda is not None or s.state_eta is not None:
+        raise ValueError(f"state_lambda / state_eta apply only to mode {GLA_STATE_OBJECTIVE!r}")
     if s.radius < 1 or s.block < 1 or s.chunk < 1 or s.rounds < 1:
         raise ValueError("radius, block, chunk and rounds must be >= 1")
     if s.weighting not in GLA_WEIGHTINGS:
@@ -145,9 +173,9 @@ def _check_settings(s: GLARefineSettings) -> None:
     if s.weighting != "none" and s.mode != GLA_QK_OBJECTIVE:
         raise ValueError(f"weighting applies only to mode {GLA_QK_OBJECTIVE!r}")
     if s.budget is not None and s.mode == "independent":
-        raise ValueError(f"budget applies only to modes {GLA_QK_OBJECTIVE!r} and 'requant_sweep'")
+        raise ValueError(f"budget applies only to modes {GLA_SWEEP_MODES} and 'requant_sweep'")
     if s.mode == "requant_sweep" and (s.compare or s.audit):
-        raise ValueError("compare / audit apply only to mode gla_readout_mse")
+        raise ValueError(f"compare / audit apply only to modes {GLA_SWEEP_MODES}")
     if s.order not in ("qk", "kq"):
         raise ValueError(f"order must be 'qk' or 'kq'; got {s.order!r}")
     if not (s.budget_rtol > 0 and s.budget_max_trials >= 1):
@@ -228,7 +256,7 @@ def _seed(ratio: Optional[float], loss: float) -> float:
 
 def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, int], settings: GLARefineSettings,
                       opts: dict, ratio: Dict[str, Optional[float]]) -> dict:
-    """``gla_readout_mse`` with per-side code-change targets: one single-side sweep per trial ``tau``.
+    """A sweep mode with per-side code-change targets: one single-side sweep per trial ``tau``.
 
     Sides run in ``settings.order``; the second side scores against the first
     side's kept codes. The result has the kernel's keys (``timers`` and
@@ -270,7 +298,7 @@ def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, in
     rows = [row for side in order for row in chosen[side].get("audit_rows", [])]
     errors = [row["error"] / row["eps"] for row in rows if row["eps"] > 0]
     out = dict(
-        objective=GLA_QK_OBJECTIVE, order=order, tau={side: search[side]["tau"] for side in order},
+        objective=chosen[order[0]]["objective"], order=order, tau={side: search[side]["tau"] for side in order},
         verify=chosen[order[0]]["verify"], loss_before=chosen[order[0]]["loss_before"],
         loss_after=chosen[order[-1]]["loss_after"],
         sides=[entry for side in order for entry in chosen[side]["sides"]],
@@ -281,6 +309,11 @@ def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, in
                    exceed=sum(1 for row in rows if row["error"] > row["eps"])),
         audit_rows=rows, budget=search,
     )
+    first, last = chosen[order[0]], chosen[order[-1]]
+    if "state_lambda" in first:  # J = readout + state; the first side's run starts, the last side's run ends
+        out.update(state_lambda=first["state_lambda"],
+                   **{f"{key}_before": first[f"{key}_before"] for key in ("readout_loss", "state_loss", "state_mse")},
+                   **{f"{key}_after": last[f"{key}_after"] for key in ("readout_loss", "state_loss", "state_mse")})
     if all("comparison" in chosen[side] for side in order):
         out["comparison"] = dict(chosen[order[0]]["comparison"],
                                  **{side: chosen[side]["comparison"][side] for side in order})
@@ -335,6 +368,36 @@ def _student_streams(attn, X: torch.Tensor, chunk: int = 4):
     return torch.cat(vs), torch.cat(gs)
 
 
+@torch.no_grad()
+def _all_streams(attn, X: torch.Tensor, chunk: int = 4):
+    """``(q, k, v, glog)`` of the module's current weights on ``X`` (float32; k / v / gates per KV head)."""
+    parts = [attn.streams(X[s:s + chunk], dtype=torch.float32) for s in range(0, X.shape[0], chunk)]
+    return tuple(torch.cat(p) for p in zip(*parts))
+
+
+@torch.no_grad()
+def state_mse(attn, X: torch.Tensor, teacher, chunk: int = 4):
+    """Recurrent-state error of the module's current weights on ``X`` against the teacher's state streams.
+
+    ``teacher = (k*, v*, glog*)`` (the teacher's own streams, ``[S, T, Hk, .]``).
+    Returns ``(err, ref, entries)``: ``sum ||S*_t - S_t||_F^2`` and ``sum
+    ||S*_t||_F^2`` over windows, tokens and KV heads (Eq. 2, ``mu = 1``) and the
+    number of state entries ``S * T * Hk * dk * dv``; ``err / entries`` is the
+    per-entry state MSE, ``err / ref`` the relative error.
+    """
+    kt, vt, gt = teacher
+    err = ref = 0.0
+    for s in range(0, X.shape[0], chunk):
+        _, k, v, g = attn.streams(X[s:s + chunk], dtype=torch.float32)
+        e, r = state_error_sums((kt[s:s + chunk], vt[s:s + chunk], gt[s:s + chunk]), (k, v, g))
+        err, ref = err + float(e.sum()), ref + float(r.sum())
+    return err, ref, kt.numel() * vt.shape[-1]
+
+
+def _ratio(num: float, den: float) -> float:
+    return num / den if den > 0 else 0.0
+
+
 def _sq(t: torch.Tensor) -> float:
     """``sum t^2`` accumulated in float64 on the CPU."""
     return float(t.detach().to("cpu").to(torch.float64).pow(2).sum())
@@ -358,6 +421,26 @@ def check_readout_mapping(attn, X: torch.Tensor, prefix: int = 48) -> float:
     ref = reference_readout(*(t.to("cpu") for t in (q, k, v, g)), attn.scale)
     out = gla_chunk_readout(q, k, v, g, attn.scale).to("cpu").to(torch.float64)
     return float((out - ref).abs().max() / ref.abs().max().clamp_min(1e-30))
+
+
+def _state_lambda(attn, q_energy: torch.Tensor, settings: GLARefineSettings):
+    """``lambda`` per KV head of ``gla_state_surrogate`` and its record.
+
+    ``unit_p = rho^2 <||q*_t||^2> / d_k`` (teacher queries of the heads reading
+    KV head ``p``) is the weight at which the state term equals the readout
+    error of isotropic queries with the teacher's mean energy; ``eta =
+    lambda / unit`` is reported for either setting.
+    """
+    groups = attn.num_heads // attn.num_kv_heads
+    per_kv = q_energy.view(attn.num_kv_heads, groups).mean(1)
+    unit = [float(attn.scale) ** 2 * float(e) / attn.head_k_dim for e in per_kv]
+    if settings.state_lambda is not None:
+        lam = [float(settings.state_lambda)] * attn.num_kv_heads
+    else:
+        lam = [float(settings.state_eta) * u for u in unit]
+    return lam, dict(source="state_lambda" if settings.state_lambda is not None else "state_eta",
+                     lambda_per_kv_head=lam, eta_per_kv_head=[x / u if u > 0 else float("nan") for x, u in zip(lam, unit)],
+                     query_unit_per_kv_head=unit, teacher_query_energy_per_head=[float(e) for e in q_energy])
 
 
 def _load_student(layer, prefix: str, saved: Dict[str, torch.Tensor], dev) -> None:
@@ -387,7 +470,8 @@ def refine_gla_checkpoint(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     _check_settings(settings)
-    gla = settings.mode == GLA_QK_OBJECTIVE
+    gla = settings.mode in GLA_SWEEP_MODES
+    state = settings.mode == GLA_STATE_OBJECTIVE
     sweep = settings.mode == "requant_sweep"
     budgets = load_budget(settings.budget) if settings.budget else None
     tau_ratio: Dict[str, Optional[float]] = {"q": None, "k": None}  # budget search seed: tau / loss of the last layer
@@ -435,6 +519,11 @@ def refine_gla_checkpoint(
         timer.lap("propagation")
         target = _windows_readout(attn, X_t)
         timer.lap("construction" if gla else "measure")
+        # The teacher's own keys, values and gates stream the reference state S*_t (state term, state MSE).
+        teacher_q, *teacher_state = _all_streams(attn, X_t)
+        q_energy = teacher_q.pow(2).sum(-1).mean((0, 1)).to("cpu").to(torch.float64)  # <||q*_t||^2> per query head
+        del teacher_q
+        timer.lap("construction" if state else "measure")
         record = dict(layer=li, mode=settings.mode)
         if li == 0:
             record["mapping_error"] = check_readout_mapping(attn, X_t)
@@ -459,6 +548,8 @@ def refine_gla_checkpoint(
         start_codes = (q_side.W_int.clone(), k_side.W_int.clone())
         timer.lap("construction")
         record["calib_readout_mse_before"] = readout_mse(attn, X_s, target)
+        err, ref, entries = state_mse(attn, X_s, teacher_state)
+        record["calib_state_mse_before"], record["calib_state_relative_error_before"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
         H = dXXT = None
         if not gla or settings.compare:
@@ -473,6 +564,10 @@ def refine_gla_checkpoint(
             v, glog = _student_streams(attn, X_s)
             mu = rmsnorm_weights(target, attn.output_norm_eps) if settings.weighting == "rmsnorm" else None
             data = GLAReadoutData(X_s, v, glog, target, float(attn.scale), mu)
+            lam = None
+            if state:
+                data.teacher_k, data.teacher_v, data.teacher_glog = teacher_state
+                lam, record["state"] = _state_lambda(attn, q_energy, settings)
             compare = None
             if settings.compare:
                 compare = ReconstructionReference(_to_np64(fp["q"]), _to_np64(fp["k"]), _to_np64(H), _to_np64(dXXT),
@@ -482,7 +577,7 @@ def refine_gla_checkpoint(
             opts = dict(min_int=bounds[0], max_int=bounds[1], radius=settings.radius, block=settings.block,
                         tau=settings.tau, verify=settings.verify, bound_factor=settings.bound_factor,
                         chunk=settings.chunk, dtype=torch.float32, audit=settings.audit, audit_seed=li,
-                        mem_probe=mem.probe, compare=compare)
+                        mem_probe=mem.probe, compare=compare, state_lambda=lam)
             if budgets is None:
                 res = gla_readout_refine(q_side, k_side, data, order=settings.order, **opts)
             else:
@@ -497,8 +592,11 @@ def refine_gla_checkpoint(
                 side_s[side] += sum(v for k, v in res["timers"].items()
                                     if k.startswith(side + "_") and not is_diagnostic_timer(k))
             audit_rows = res.pop("audit_rows", [])
-            record.update(kernel={k: res[k] for k in ("loss_before", "loss_after", "sides", "stats", "timers",
-                                                       "seconds", "audit", "C", "budget", "tau") if k in res})
+            record.update(kernel={k: res[k] for k in ("objective", "loss_before", "loss_after", "sides", "stats",
+                                                       "timers", "seconds", "audit", "C", "budget", "tau",
+                                                       "state_lambda", "readout_loss_before", "readout_loss_after",
+                                                       "state_loss_before", "state_loss_after", "state_mse_before",
+                                                       "state_mse_after") if k in res})
             if mu is not None:
                 record["weighting"] = dict(kind=settings.weighting, eps=attn.output_norm_eps,
                                            mu_max=float(mu.max()), mu_min=float(mu.min()))
@@ -529,8 +627,10 @@ def refine_gla_checkpoint(
                                   for s, side, start in (("q", q_side, start_codes[0]), ("k", k_side, start_codes[1]))}
         timer.lap("write_back")
         record["calib_readout_mse_after"] = readout_mse(attn, X_s, target)
+        err, ref, entries = state_mse(attn, X_s, teacher_state)
+        record["calib_state_mse_after"], record["calib_state_relative_error_after"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
-        del X_t, X_s, target, q_side, k_side, fp
+        del X_t, X_s, target, q_side, k_side, fp, teacher_state
         _forward_all(layer, hs_s, args, kwargs, dev)
         layer.to("cpu")
         mem.probe()
@@ -542,8 +642,13 @@ def refine_gla_checkpoint(
             taus = " | budget " + " ".join(f"{s}:{found[s]['budget']}->{found[s]['code_changes']} "
                                            f"(tau {found[s]['tau']:.3g}, {len(found[s]['trials'])} trials)"
                                            for s in settings.order)
+        lam_note = ""
+        if state:
+            lam_note = " | lambda " + ",".join(f"{x:.3g}" for x in record["state"]["lambda_per_kv_head"]) + \
+                " (eta " + ",".join(f"{x:.3g}" for x in record["state"]["eta_per_kv_head"]) + ")"
         log(f"layer {li:2d}: calib readout MSE {record['calib_readout_mse_before']:.5e} -> "
-            f"{record['calib_readout_mse_after']:.5e} | code changes q{record['code_changes']['q']} "
+            f"{record['calib_readout_mse_after']:.5e} | calib state MSE {record['calib_state_mse_before']:.5e} -> "
+            f"{record['calib_state_mse_after']:.5e}{lam_note} | code changes q{record['code_changes']['q']} "
             f"k{record['code_changes']['k']} | {timer.timed_total:.1f}s" + taus
             + (" | " + " ".join(f"{k}={v:.1f}" for k, v in record["kernel"]["timers"].items()) if gla else ""))
     mem.stop()
@@ -569,7 +674,8 @@ def refine_gla_checkpoint(
             write_back=totals.get("write_back", 0.0),
         ),
         refinement_definition=(
-            "construction (gla_readout_mse: teacher readout target, student values / gates, grids; independent / "
+            "construction (gla_readout_mse / gla_state_surrogate: teacher readout target, student values / gates, "
+            "grids, and for gla_state_surrogate the teacher's key / value / gate streams; independent / "
             "requant_sweep: grids, H and dXXT) + per-side solve (gla_readout_mse: Gram construction + visits + "
             "residual refresh + verification, summed over every budget-search trial; independent: ReQuant sweeps; "
             "requant_sweep: its sweeps) + kernel setup / resync + write-back; excludes the shared stream capture / "
@@ -615,7 +721,11 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
     * after the RMSNorm: ``||n(o) - n(o*)||^2 / ||n(o*)||^2`` with ``n`` the
       per-head output RMSNorm (affine weight included, output gate excluded);
     * the attention block's output error after the per-head norm, output gate
-      and ``o_proj`` (``||A - A*||^2 / ||A*||^2``).
+      and ``o_proj`` (``||A - A*||^2 / ||A*||^2``);
+    * the recurrent state (Eq. 2 of the state surrogate, ``mu = 1``): the
+      per-entry MSE ``sum_t ||S*_t - S_t||_F^2 / (windows T Hk dk dv)`` and
+      its value relative to ``||S*_t||_F^2``, teacher and student states each
+      streamed from their own keys, values and gates.
 
     Pooled values sum errors and references over layers (the pre-norm ones are
     dominated by the layers with the largest readouts); ``*_mean_over_layers``
@@ -631,9 +741,10 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
     saved = load_checkpoint_tensors(ckpt_dir) if saved is None else saved
     seqlen = int(windows[0].shape[1])
     hs_t, hs_s, context = _capture_streams(model, analyzer, windows, seqlen, dev, saved)
-    mse, rel, norm_rel, out_rel, sums = [], [], [], [], []
+    mse, rel, norm_rel, out_rel, sums, state_mse_l, state_rel = [], [], [], [], [], [], []
     total_err = total_ref = total_norm_err = total_norm_ref = total_out_err = total_out_ref = 0.0
-    count = 0
+    total_s_err = total_s_ref = 0.0
+    count = s_count = 0
     for li, layer in enumerate(analyzer.get_layers()):
         if max_layers is not None and li >= max_layers:
             break
@@ -643,6 +754,7 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
         attn = layer.attn
         X_t = layer.attn_norm(hs_t)
         o_t = _windows_readout(attn, X_t)
+        _, *teacher_state = _all_streams(attn, X_t)
         A_t = torch.cat([attn.finish(o_t[s:s + 4], X_t[s:s + 4]) for s in range(0, X_t.shape[0], 4)])
         _forward_all(layer, hs_t, args, kwargs, dev)
         _load_student(layer, prefix, saved, dev)
@@ -655,6 +767,10 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
             n_t, n_s = attn.output_norm(o_t[s:s + 4]), attn.output_norm(o_s[s:s + 4])
             norm_err, norm_ref = norm_err + _sq(n_s - n_t), norm_ref + _sq(n_t)
         out_err, out_ref = _sq(A_s - A_t), _sq(A_t)
+        s_err, s_ref, s_n = state_mse(attn, X_s, teacher_state)
+        state_mse_l.append(s_err / s_n)
+        state_rel.append(_ratio(s_err, s_ref))
+        total_s_err, total_s_ref, s_count = total_s_err + s_err, total_s_ref + s_ref, s_count + s_n
         n = o_t.numel()
         mse.append(err / n)
         rel.append(err / ref)
@@ -662,12 +778,13 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
         out_rel.append(out_err / out_ref)
         sums.append(dict(readout_error_squared_sum=err, teacher_readout_squared_sum=ref, elements=n,
                          postnorm_error_squared_sum=norm_err, teacher_postnorm_squared_sum=norm_ref,
-                         output_error_squared_sum=out_err, teacher_output_squared_sum=out_ref))
+                         output_error_squared_sum=out_err, teacher_output_squared_sum=out_ref,
+                         state_error_squared_sum=s_err, teacher_state_squared_sum=s_ref, state_entries=s_n))
         total_err, total_ref, total_out_err, total_out_ref = (total_err + err, total_ref + ref,
                                                               total_out_err + out_err, total_out_ref + out_ref)
         total_norm_err, total_norm_ref = total_norm_err + norm_err, total_norm_ref + norm_ref
         count += n
-        del X_t, X_s, o_t, o_s, A_t, A_s
+        del X_t, X_s, o_t, o_s, A_t, A_s, teacher_state
         _forward_all(layer, hs_s, args, kwargs, dev)
         layer.to("cpu")
     return dict(
@@ -678,13 +795,19 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
         heldout_postnorm_readout_relative_error=total_norm_err / total_norm_ref,
         heldout_postnorm_readout_relative_error_mean_over_layers=sum(norm_rel) / len(norm_rel),
         heldout_attention_output_relative_error=total_out_err / total_out_ref,
+        heldout_state_mse=total_s_err / s_count,
+        heldout_state_mse_mean_over_layers=sum(state_mse_l) / len(state_mse_l),
+        heldout_state_relative_error=_ratio(total_s_err, total_s_ref),
+        heldout_state_relative_error_mean_over_layers=sum(state_rel) / len(state_rel),
+        per_layer_state_mse=state_mse_l, per_layer_state_relative_error=state_rel,
         per_layer_head_output_mse=mse, per_layer_head_output_relative_error=rel,
         per_layer_postnorm_readout_relative_error=norm_rel,
         per_layer_attention_output_relative_error=out_rel, per_layer_sums=sums,
         metric=("head-output MSE: sum_layer,window,token,head,channel (o_student - o_teacher)^2 / element count, "
                 "pre-normalization readout, each side on its own propagated stream; post-norm readout: per-head "
                 "RMSNorm with its affine weight, without the output gate; attention output: after per-head RMSNorm, "
-                "swish output gate and o_proj"),
+                "swish output gate and o_proj; recurrent state: sum_layer,window,token,KV head ||S*_t - S_t||_F^2 / "
+                "state entries, S_t = diag(alpha_t) S_(t-1) + k_t v_t^T streamed from each side's own k, v, gates"),
         heldout_sha256=token_windows_sha256(windows),
         heldout_tokens=int(hs_t.shape[0] * hs_t.shape[1]),
     )

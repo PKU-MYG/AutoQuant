@@ -65,6 +65,31 @@ computation is :func:`gla_chunk_readout` on the stored weights in the working
 ``audit`` samples visits and records the model ``dL``, the deployed ``dL``
 and ``eps`` for each.
 
+Recurrent-state surrogate (``state_lambda``, objective ``gla_state_surrogate``).
+Given the teacher's own state streams (``GLAReadoutData.teacher_k`` /
+``teacher_v`` / ``teacher_glog``), the solver minimizes Eq. 7's
+
+    J = (1/C) sum_(window, t) mu_t [ sum_h ||o*_(t,h) - o_(t,h)||^2
+                                     + sum_p lambda_S,p ||S*_(t,p) - S_(t,p)||_F^2 ]
+
+(``p`` the KV heads: each state loss is counted once and every query head's
+readout loss is summed; ``lambda_S`` one weight or one per KV head; the same
+``C`` as the readout loss, so ``lambda_S = 0`` is the readout objective). The
+state does not depend on Q, so a Q visit is scored by the readout term alone
+(Eq. 9, current K, as above). A K visit of channel ``c`` (current Q) adds the
+error of the state row it writes, ``eps_t = z*_(t,c) - z_(t,c)`` (teacher and
+student rows streamed from their own gates, keys and values by
+:func:`state_rows`), to the statistics above: ``rr += mu lambda_S eps`` and
+``w += mu lambda_S``, i.e. Eq. 11's ``G^K = <U^T (lambda_S eps + rho q_c r)>``
+and ``H^K = <(lambda_S + rho^2 q_c^2) U^T U>``. Commits update ``G <- G - a
+H[:, j]`` as before; at block exit ``eps -= eta`` with the readout's ``eta``
+replay (``E_t <- E_t - a e_c b_t^T``), or, with ``verify="block"``, each KV
+head's deployed state change ``(lambda_S,p / C) sum mu (||eps_new||^2 -
+||eps_old||^2)`` (state rows of the stored-weight projection) is added to its
+heads' readout change before the keep / roll-back decision. ``verify="code"``
+and ``audit`` re-score the readout only and are rejected with the state term;
+its loss weights must be per token.
+
 :func:`requant_sweep` runs ReQuant's per-projection objective in the same
 coordinate order with the same candidates and stored-weight displacements
 (one sweep, ``dE < -tau``); it is the reference arm of the matched-budget
@@ -80,7 +105,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -105,6 +130,10 @@ GLOG_FLOOR = -120.0
 READOUT_MAX_ELEMENTS = 1 << 25
 #: Columns scored per vectorized visit step (speed only; decisions do not depend on it).
 VISIT_WINDOW = 32
+#: Objective name of the recurrent-state surrogate ``J_lambda`` (readout MSE plus ``lambda_S`` times the state MSE).
+GLA_STATE_OBJECTIVE = "gla_state_surrogate"
+#: State entries (``S * T * heads * channels * dv``) materialized per channel group by :func:`state_error_sums`.
+STATE_MAX_ELEMENTS = 1 << 26
 
 Reducer = Optional[Callable[[torch.Tensor], torch.Tensor]]
 
@@ -216,6 +245,60 @@ def reference_readout(q, k, v, glog, scale: float) -> torch.Tensor:
     return out * scale
 
 
+# -- Recurrent state ------------------------------------------------------------------
+
+
+def state_rows(k_c: torch.Tensor, v: torch.Tensor, glog_c: torch.Tensor, chunk: int = DEFAULT_STAT_CHUNK) -> torch.Tensor:
+    """State rows ``z_t = alpha_(t,c) z_(t-1) + k_(t,c) v_t`` (``z_0 = 0`` per sequence), i.e. ``S_t^T e_c``.
+
+    ``k_c`` / ``glog_c``: ``[S, T, G]`` (one key channel per KV head) or
+    ``[S, T, G, n]`` (``n`` channels); ``v``: ``[S, T, G, dv]``. Returns
+    ``[S, T, G, dv]`` or ``[S, T, G, n, dv]``.
+    """
+    multi = k_c.dim() == 4
+    kc = k_c if multi else k_c.unsqueeze(-1)
+    gc = glog_c if multi else glog_c.unsqueeze(-1)
+    x = kc.unsqueeze(-1) * v.unsqueeze(3)  # [S, T, G, n, dv]
+    z = decayed_scan(gc.permute(0, 2, 3, 1), x.permute(0, 2, 3, 1, 4), chunk).permute(0, 3, 1, 2, 4)
+    return z if multi else z.squeeze(3)
+
+
+@torch.no_grad()
+def state_error_sums(teacher, student, *, mu: Optional[torch.Tensor] = None, chunk: int = DEFAULT_STAT_CHUNK,
+                     max_elements: int = STATE_MAX_ELEMENTS) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Recurrent-state error of a student against a teacher, per key channel and KV head (Eq. 2).
+
+    ``teacher`` / ``student``: ``(k, v, glog)`` streams, each from its own
+    inputs, ``k`` / ``glog`` ``[S, T, Hk, dk]``, ``v`` ``[S, T, Hk, dv]``;
+    ``mu`` ``[S, T]`` token weights (``None``: ones). Returns ``(err, ref)``,
+    float64 on the CPU, ``[dk, Hk]``: ``err[c, p] = sum_(s,t) mu_t ||S*_t[c] -
+    S_t[c]||^2`` (row ``c`` of KV head ``p``'s state) and ``ref[c, p] = sum
+    mu_t ||S*_t[c]||^2``; ``err.sum()`` is ``sum mu ||E_t||_F^2``. Channels
+    are processed in groups of at most ``max_elements`` state entries.
+    """
+    kt, vt, gt = teacher
+    ks, vs, gs = student
+    S, T, Hk, dk = kt.shape
+    if tuple(ks.shape) != tuple(kt.shape) or tuple(vs.shape) != tuple(vt.shape):
+        raise ValueError(f"teacher / student streams differ in shape: k {tuple(kt.shape)} / {tuple(ks.shape)}, "
+                         f"v {tuple(vt.shape)} / {tuple(vs.shape)}")
+    group = max(1, int(max_elements) // max(1, S * T * Hk * vt.shape[-1]))
+    w = None if mu is None else mu.reshape(S, T, 1, 1)
+    err = torch.zeros(dk, Hk, dtype=FP64)
+    ref = torch.zeros(dk, Hk, dtype=FP64)
+    for c0 in range(0, dk, group):
+        cs = slice(c0, min(dk, c0 + group))
+        zt = state_rows(kt[..., cs], vt, gt[..., cs], chunk)  # [S, T, Hk, n, dv]
+        zs = state_rows(ks[..., cs], vs, gs[..., cs], chunk)
+        e, r = (zt - zs).pow(2).sum(-1), zt.pow(2).sum(-1)  # [S, T, Hk, n]
+        del zt, zs
+        if w is not None:
+            e, r = e * w, r * w
+        err[cs] = _to_cpu64(e).sum((0, 1)).t()
+        ref[cs] = _to_cpu64(r).sum((0, 1)).t()
+    return err, ref
+
+
 # -- Calibration data -----------------------------------------------------------------
 
 
@@ -230,6 +313,11 @@ class GLAReadoutData:
     pre-normalization readout. ``mu`` ``[S, T]`` (per token) or ``[S, T, H]``
     (per token and query head): loss weights (``None``: all ones); a token
     with ``mu = 0`` still writes the state. ``scale``: ``rho``.
+
+    ``teacher_k`` ``[S, T, Hk, dk]``, ``teacher_v`` ``[S, T, Hk, dv]``,
+    ``teacher_glog`` ``[S, T, Hk, dk]``: the teacher's keys, values and log
+    gates on its own inputs, which stream the reference state ``S*_t`` of the
+    state surrogate (needed only with ``state_lambda``).
     """
 
     X: torch.Tensor
@@ -238,6 +326,9 @@ class GLAReadoutData:
     target: torch.Tensor
     scale: float
     mu: Optional[torch.Tensor] = None
+    teacher_k: Optional[torch.Tensor] = None
+    teacher_v: Optional[torch.Tensor] = None
+    teacher_glog: Optional[torch.Tensor] = None
 
 
 def _sync(device: torch.device) -> None:
@@ -442,6 +533,7 @@ class GLAReadoutRefiner:
         audit_seed: int = 0,
         mem_probe: Optional[Callable[[], None]] = None,
         compare: Optional["ReconstructionReference"] = None,
+        state_lambda: Optional[Union[float, Sequence[float]]] = None,
     ):
         self.order = _check_option("order", order, GLA_SWEEP_ORDERS)
         self.verify = _check_option("verify", verify, GLA_VERIFY)
@@ -495,6 +587,7 @@ class GLAReadoutRefiner:
                   else float(_total(mu.sum(), reduce)) * self.H * self.dv)
         if not self.C > 0:
             raise ValueError("no scored readout (sum of mu is 0)")
+        self._init_state(data, state_lambda, int(audit))
         self.timers: Dict[str, float] = {}
         self.records: List[dict] = []
         self.stats = {side: dict(visits=0, scored=0, accepted=0, uncertain=0, verified=0, verify_flips=0,
@@ -517,6 +610,63 @@ class GLAReadoutRefiner:
                            for side in ("q", "k")}
         self._t = None
         self._excluded = 0.0
+
+    def _init_state(self, data: GLAReadoutData, state_lambda, audit: int) -> None:
+        """State-surrogate setup: ``lambda_S`` per KV head and the teacher's state streams (module docstring)."""
+        self.state_on = state_lambda is not None
+        self.objective = GLA_STATE_OBJECTIVE if self.state_on else "gla_readout_mse"
+        self._zt = self._eps_c = self._serr = None
+        if not self.state_on:
+            return
+        lam = torch.as_tensor(state_lambda, dtype=FP64).flatten()
+        if lam.numel() == 1:
+            lam = lam.expand(self.Hk)
+        if lam.numel() != self.Hk or not bool(torch.isfinite(lam).all()) or bool((lam < 0).any()):
+            raise ValueError(f"state_lambda must be one finite value >= 0 or one per KV head ({self.Hk}); "
+                             f"got {state_lambda}")
+        if self.mu_per_head:
+            raise ValueError("the state surrogate needs per-token loss weights (mu [S, T])")
+        if self.verify == "code" or audit > 0:
+            raise ValueError("verify='code' and audit score the readout only; the state surrogate supports "
+                             "verify 'block' or 'none' without audit")
+        streams = (data.teacher_k, data.teacher_v, data.teacher_glog)
+        if any(t is None for t in streams):
+            raise ValueError("the state surrogate needs the teacher's state streams (teacher_k / teacher_v / "
+                             "teacher_glog)")
+        S, T, Hk, dk, dv = self.S, self.T, self.Hk, self.dk, self.dv
+        self.tk, self.tv, self.tglog = (t.to(device=self.dev, dtype=self.dtype) for t in streams)
+        self.tglog = self.tglog.clamp_min(GLOG_FLOOR)
+        if (tuple(self.tk.shape) != (S, T, Hk, dk) or tuple(self.tv.shape) != (S, T, Hk, dv)
+                or tuple(self.tglog.shape) != (S, T, Hk, dk)):
+            raise ValueError(f"teacher streams shaped k {tuple(self.tk.shape)}, v {tuple(self.tv.shape)}, glog "
+                             f"{tuple(self.tglog.shape)}; expected [S, T, {Hk}, {dk}] / [S, T, {Hk}, {dv}]")
+        self.lam_state = [float(x) for x in lam]
+        self._lam_cpu = lam.clone()  # [Hk] float64
+        self._w_state = self._mu_tok * lam.to(device=self.dev, dtype=self.dtype)  # [S, T, Hk]: mu lambda_S
+
+    # -- recurrent-state term --------------------------------------------------------------
+
+    def _state_row_error(self, c: int, k_c: torch.Tensor) -> torch.Tensor:
+        """``eps = z*_(.,c) - z_(.,c)``, ``[S, T, Hk, dv]``: state row ``c`` of the student keys ``k_c`` vs the teacher's."""
+        return self._zt - state_rows(k_c, self.v, self.glog[..., c], self.chunk)
+
+    def _row_error_sums(self, eps: torch.Tensor) -> torch.Tensor:
+        """``sum mu ||eps||^2`` per KV head (``[Hk]``, float64 on the CPU, over windows and ranks)."""
+        return self._rank_sum((eps.pow(2).sum(-1) * self._mu_tok).sum(1))
+
+    def _state_sums(self, k: torch.Tensor) -> torch.Tensor:
+        """``[dk, Hk]``: ``sum mu ||S*_t[c] - S_t[c]||^2`` of the student keys ``k`` (``[S, T, Hk, dk]``), over ranks."""
+        err, _ = state_error_sums((self.tk, self.tv, self.tglog), (k, self.v, self.glog), mu=self._mu_tok[..., 0],
+                                  chunk=self.chunk)
+        return _total(err, self.reduce)
+
+    def _state_loss(self, sums: torch.Tensor) -> float:
+        """State term of ``J`` (``(1/C) sum_p lambda_S,p sum mu ||E_p||_F^2``) from :meth:`_state_sums`."""
+        return float((sums * self._lam_cpu).sum()) / self.C
+
+    def _state_mse(self, sums: torch.Tensor) -> float:
+        """Per-entry state MSE ``sum mu ||E||_F^2 / (sum mu * Hk * dk * dv)`` (Eq. 2 divided by ``dk dv``)."""
+        return float(sums.sum()) / (self.C / (self.H * self.dv) * self.Hk * self.dk * self.dv)
 
     # -- bookkeeping ------------------------------------------------------------------
 
@@ -597,10 +747,11 @@ class GLAReadoutRefiner:
         return float(self._rank_sum(per)) / self.C
 
     def deployed_loss(self) -> float:
-        """``L`` of the sides' current stored weights by the deployed forward."""
+        """``L`` (``J`` with the state term) of the sides' current stored weights by the deployed forward."""
         q, k = self._project_side(self.q_side), self._project_side(self.k_side)
-        return self._mean_sq(self.target - self._readout(q, k.repeat_interleave(self.groups, dim=2),
+        loss = self._mean_sq(self.target - self._readout(q, k.repeat_interleave(self.groups, dim=2),
                                                           [h // self.groups for h in range(self.H)]))
+        return loss + self._state_loss(self._state_sums(k)) if self.state_on else loss
 
     def _resync(self) -> None:
         self.q = self._project_side(self.q_side)
@@ -705,6 +856,10 @@ class GLAReadoutRefiner:
             else:
                 weight = self._mu_tok * lam.pow(2).sum(-1)  # [S, T, Hk]
             gc = self.glog[..., c]  # [S, T, Hk]
+            if self.state_on:  # Eq. 11: curvature weight lambda_S + rho^2 q_c^2, state row error of the current K
+                weight = weight + self._w_state
+                self._zt = state_rows(self.tk[..., c], self.tv, self.tglog[..., c], self.chunk)
+                self._eps_c = self._state_row_error(c, self.k[..., c])
             chunks = KChannelChunks(gc, self.v, VV, weight, L) if self.gram == "chunked" else None
             rows = [p * dk + c for p in range(Hk)]
             tables = self._row_tables(self.k_side, rows)
@@ -715,6 +870,8 @@ class GLAReadoutRefiner:
                     rr = (mu_g.unsqueeze(-1) * lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3)
                 else:
                     rr = (lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3) * self._mu_tok.unsqueeze(-1)
+                if self.state_on:  # Eq. 11: G^K = <U^T (lambda_S eps + rho q_c r)>
+                    rr = rr + self._w_state.unsqueeze(-1) * self._eps_c
                 if chunks is not None:
                     Gv, Hm = chunks.block(xi, rr)
                 else:
@@ -727,9 +884,14 @@ class GLAReadoutRefiner:
                     eta = decayed_scan(gc.permute(0, 2, 1), (delta.unsqueeze(-1) * self.v).permute(0, 2, 1, 3),
                                        self.chunk).permute(0, 2, 1, 3)  # [S, T, Hk, dv]
                     self.r.view(S, T, Hk, g, dv).sub_(lam.unsqueeze(-1) * eta.unsqueeze(3))
+                    if self.state_on:  # Section 5: E_t <- E_t - a e_c b_t^T (row c of every KV head)
+                        self._eps_c.sub_(eta)
                     self._lap("k_refresh")
             if self.verify != "block":
                 self.k[..., c] = self._channel_proj(self.k_side, rows)
+            if self.state_on:  # this channel's state error of the committed keys
+                self._serr[c] = self._row_error_sums(self._state_row_error(c, self.k[..., c]))
+                self._zt = self._eps_c = None
             self._lap("k_refresh")
 
     # -- visits --------------------------------------------------------------------------
@@ -961,13 +1123,25 @@ class GLAReadoutRefiner:
         st["deployed_forwards"] += 1
         per = (((before - after) * (2 * self.target - before - after)).sum(-1) * self.mu).sum(1)
         change = self._rank_sum(per) / self.C  # [H]
+        state_change = eps_new = None
+        if side == "k" and self.state_on:
+            # J's state term: K row block p changes only row `channel` of KV head p's state.
+            eps_new = self._state_row_error(channel, new)
+            diff = eps_new - self._eps_c
+            per_s = ((diff * (eps_new + self._eps_c)).sum(-1) * self._mu_tok).sum(1)  # [S, Hk]
+            state_change = self._rank_sum(per_s) * self._lam_cpu / self.C  # [Hk]
+            del diff
         kept = []
         for p in checked:
             heads, gains = self._heads(side, p), committed[p]
             delta = float(change[heads].sum())
+            if state_change is not None:
+                delta += float(state_change[p])
             if delta < -self.tau * len(gains):
                 kept.extend(heads)
                 self.L_dep += delta
+                if eps_new is not None:
+                    self._eps_c[:, :, p] = eps_new[:, :, p]
                 continue
             cache[:, :, p, channel] = old[:, :, p]
             tables.codes[p, j0:j1] = entry[p]
@@ -1000,7 +1174,12 @@ class GLAReadoutRefiner:
         started = time.perf_counter()
         self._lap(None)
         self._resync()
-        self.L_start = self._mean_sq(self.r)
+        readout = readout_start = self._mean_sq(self.r)
+        self.L_start = readout_start
+        if self.state_on:
+            self._serr = self._state_sums(self.k)
+            state_start = self._serr.clone()
+            self.L_start += self._state_loss(self._serr)
         self.L_model = self.L_start
         sides = []
         self._lap("setup")
@@ -1012,10 +1191,16 @@ class GLAReadoutRefiner:
             (self._run_q if side == "q" else self._run_k)()
             self._lap(None)
             self._resync()
-            deployed = self._mean_sq(self.r)
+            deployed = readout = self._mean_sq(self.r)
+            if self.state_on:
+                if side == "k":  # Q never changes the state
+                    self._serr = self._state_sums(self.k)
+                deployed += self._state_loss(self._serr)
             self._lap("resync")
             sides.append(dict(side=side, model_before=before, model_after=self.L_model, deployed_after=deployed,
                               drift=self.L_model - deployed))
+            if self.state_on:
+                sides[-1].update(readout_after=readout, state_after=self._state_loss(self._serr))
             if self.verify == "block":
                 # Sum of the kept blocks' deployed changes vs a fresh full-layer forward of the final weights.
                 sides[-1].update(block_tracked=self.L_dep, block_tracked_gap=self.L_dep - deployed)
@@ -1024,7 +1209,7 @@ class GLAReadoutRefiner:
             self.L_model = deployed
         errors = [row["error"] / row["eps"] for row in self.audit_rows if row["eps"] > 0]
         result = dict(
-            objective="gla_readout_mse", order=self.order, tau=self.tau, verify=self.verify,
+            objective=self.objective, order=self.order, tau=self.tau, verify=self.verify,
             bound_factor=self.bound_factor, radius=self.radius, block=self.block, chunk=self.chunk,
             gram=self.gram, dtype=str(self.dtype).replace("torch.", ""), loss_before=self.L_start,
             loss_after=self.L_model, sides=sides, stats=self.stats, timers=dict(self.timers),
@@ -1035,6 +1220,11 @@ class GLAReadoutRefiner:
                        max_error_over_eps=max(errors, default=0.0),
                        exceed=sum(1 for row in self.audit_rows if row["error"] > row["eps"])),
         )
+        if self.state_on:
+            # J = readout_loss + state_loss (both / C); state_mse is the unweighted per-entry state MSE (Eq. 2 / dk dv).
+            result.update(state_lambda=self.lam_state, readout_loss_before=readout_start, readout_loss_after=readout,
+                          state_loss_before=self._state_loss(state_start), state_loss_after=self._state_loss(self._serr),
+                          state_mse_before=self._state_mse(state_start), state_mse_after=self._state_mse(self._serr))
         if self.compare is not None:
             result["comparison"] = dict(
                 reference="ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored "

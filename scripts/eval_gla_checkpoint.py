@@ -17,7 +17,12 @@ through their own weights):
   ``per_layer_postnorm_readout_relative_error``;
 * after the norm, output gate and ``o_proj``:
   ``heldout_attention_output_relative_error``,
-  ``per_layer_attention_output_relative_error``.
+  ``per_layer_attention_output_relative_error``;
+* the recurrent state ``S_t = diag(alpha_t) S_(t-1) + k_t v_t^T`` (teacher and
+  student each from their own keys, values and gates):
+  ``heldout_state_mse`` (per-entry MSE pooled over layers),
+  ``heldout_state_mse_mean_over_layers``, ``heldout_state_relative_error``,
+  ``per_layer_state_mse``, ``per_layer_state_relative_error``.
 
   python scripts/eval_gla_checkpoint.py --checkpoint runs/gla-w3 --fp-model /path/gla-fp \\
       --dataset-root /path/datasets --device mps --output runs/gla-w3/eval.json
@@ -96,7 +101,8 @@ def main():
               f"{result['heldout_head_output_relative_error_mean_over_layers']:.4e}) | after RMSNorm relative "
               f"{result['heldout_postnorm_readout_relative_error']:.4e} (mean over layers "
               f"{result['heldout_postnorm_readout_relative_error_mean_over_layers']:.4e}) | attention-output "
-              f"relative error {result['heldout_attention_output_relative_error']:.4e} "
+              f"relative error {result['heldout_attention_output_relative_error']:.4e} | recurrent-state MSE "
+              f"{result['heldout_state_mse']:.5e} (relative {result['heldout_state_relative_error']:.4e}) "
               f"({result['heldout_eval_s']:.1f}s)", flush=True)
     if args.output:
         with open(args.output, "w", encoding="utf-8") as f:

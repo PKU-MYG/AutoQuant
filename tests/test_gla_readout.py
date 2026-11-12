@@ -95,7 +95,7 @@ def _problem(seed=314159, lengths=(7, 5), D=4, dk=2, dv=3, H=1, Hk=1, bits=3, st
     kt = (Xt @ Wk.t() + (0 if bk is None else bk)).view(S, T, Hk, dk)
     target = reference_readout(qt, kt.repeat_interleave(g, 2), vt.repeat_interleave(g, 2),
                                gt.repeat_interleave(g, 2), scale)
-    return qs, ks, GLAReadoutData(X, v, glog, target, scale, mu), maxq
+    return qs, ks, GLAReadoutData(X, v, glog, target, scale, mu, kt, vt, gt), maxq
 
 
 def _stored(side: QKSide) -> torch.Tensor:
@@ -116,26 +116,27 @@ def _ref_loss(qs, ks, data) -> float:
     return float(((data.target - o) ** 2).sum(-1).mul(mu).sum() / (mu.sum() * data.v.shape[-1]))
 
 
-def _replay(qs, ks, data, trace, maxq, tau, radius):
+def _replay(qs, ks, data, trace, maxq, tau, radius, loss=None):
     """Exhaustive W3 forward scoring of the kernel's visit sequence.
 
-    Every legal code of every visit is scored by :func:`_ref_loss`; the best
+    Every legal code of every visit is scored by ``loss`` (default :func:`_ref_loss`); the best
     one (first minimum in candidate order ``-R..-1, 1..R``) is committed only
     when it lowers the loss by more than ``tau``. Returns ``(max |dL_kernel -
     dL_direct|, mismatches, accepted per side)``; codes end in the replayed state.
     """
     worst, mismatches, accepted = 0.0, 0, {"q": 0, "k": 0}
     steps = [s for s in range(-radius, radius + 1) if s]
+    score = loss or _ref_loss
     for rec in trace:
         sd = qs if rec["side"] == "q" else ks
         row, col = rec["row"], rec["col"]
         n0 = int(sd.W_int[row, col])
-        L0 = _ref_loss(qs, ks, data)
+        L0 = score(qs, ks, data)
         gains = {}
         for s in steps:
             if 0 <= n0 + s <= maxq:
                 sd.W_int[row, col] = n0 + s
-                gains[s] = _ref_loss(qs, ks, data) - L0
+                gains[s] = score(qs, ks, data) - L0
         sd.W_int[row, col] = n0
         best = min(gains, key=lambda s: (gains[s], steps.index(s))) if gains else None
         accept = best is not None and gains[best] < -tau
@@ -942,3 +943,212 @@ def test_heldout_postnorm_readout_error_matches_a_direct_layer0_computation(tmp_
         n_t, n_s = (m.model.layers[0].attn.output_norm(m.model.layers[0].attn.readout(xs[0])) for m in models)
     expected = float((n_s - n_t).double().pow(2).sum() / n_t.double().pow(2).sum())
     assert held["per_layer_postnorm_readout_relative_error"][0] == pytest.approx(expected, rel=1e-3)
+
+
+# -- recurrent-state surrogate J_lambda -----------------------------------------------------------
+
+
+def _ref_state_sums(ks, data) -> torch.Tensor:
+    """``sum mu ||S*_t - S_t||_F^2`` per KV head by the explicit recurrences (float64, stored K weights)."""
+    S, T, _ = data.X.shape
+    Hk, dk, dv = ks.n_heads, ks.head_dim, data.v.shape[-1]
+    k = (data.X @ _stored(ks).t() + (0 if ks.bias is None else ks.bias)).view(S, T, Hk, dk)
+    out = torch.zeros(Hk, dtype=F64)
+    for s in range(S):
+        St = torch.zeros(Hk, dk, dv, dtype=F64)
+        Ss = torch.zeros(Hk, dk, dv, dtype=F64)
+        for t in range(T):
+            St = data.teacher_glog[s, t].exp().unsqueeze(-1) * St \
+                + data.teacher_k[s, t].unsqueeze(-1) * data.teacher_v[s, t].unsqueeze(-2)
+            Ss = data.glog[s, t].exp().unsqueeze(-1) * Ss + k[s, t].unsqueeze(-1) * data.v[s, t].unsqueeze(-2)
+            out += data.mu[s, t] * (St - Ss).pow(2).sum((-1, -2))
+    return out
+
+
+def _ref_J(qs, ks, data, lam) -> float:
+    """Eq. 7 in the kernel's units: readout loss (Eq. 1) plus ``(1/C) sum_p lambda_p sum mu ||E_p||_F^2``."""
+    C = float(data.mu.sum()) * qs.n_heads * data.v.shape[-1]
+    lam = torch.as_tensor(lam, dtype=F64).expand(ks.n_heads)
+    return _ref_loss(qs, ks, data) + float((lam * _ref_state_sums(ks, data)).sum()) / C
+
+
+@pytest.mark.parametrize("verify", ["none", "block"])
+@pytest.mark.parametrize("gram", ["recurrent", "chunked"])
+@pytest.mark.parametrize("name", sorted(CONFIGS))
+def test_state_surrogate_matches_exhaustive_scoring_of_j_lambda(name, gram, verify):
+    """Every K move is scored with the current Q and every Q move with the current K by the exact change of J."""
+    cfg, run = _split(CONFIGS[name])
+    qs, ks, data, maxq = _problem(**cfg)
+    lam = 0.7 if ks.n_heads == 1 else [0.7, 0.2]
+    start = qs.W_int.clone(), ks.W_int.clone()
+    J0 = _ref_J(qs, ks, data, lam)
+    res = _run(qs, ks, data, maxq, gram=gram, verify=verify, trace=True, state_lambda=lam, **run)
+    final = qs.W_int.clone(), ks.W_int.clone()
+    qs.W_int.copy_(start[0])
+    ks.W_int.copy_(start[1])
+    worst, mismatches, accepted = _replay(qs, ks, data, res["trace"], maxq, 1e-12, 7,
+                                          loss=lambda q, k, d: _ref_J(q, k, d, lam))
+    assert mismatches == 0 and worst < 1e-10
+    assert torch.equal(qs.W_int, final[0]) and torch.equal(ks.W_int, final[1])
+    assert accepted == {side: res["stats"][side]["accepted"] for side in "qk"}
+    assert sum(accepted.values()) > 0
+    assert res["objective"] == gr.GLA_STATE_OBJECTIVE
+    assert res["loss_before"] == pytest.approx(J0, rel=0, abs=1e-10)
+    assert res["loss_after"] == pytest.approx(_ref_J(qs, ks, data, lam), rel=0, abs=1e-10)
+    assert res["loss_after"] < res["loss_before"]
+    assert res["loss_after"] == pytest.approx(res["readout_loss_after"] + res["state_loss_after"], abs=1e-12)
+    assert res["readout_loss_after"] == pytest.approx(_ref_loss(qs, ks, data), abs=1e-10)
+    assert all(abs(side["drift"]) < 1e-10 for side in res["sides"])
+    assert sum(res["stats"][s]["block_rollbacks"] for s in "qk") == 0
+    if verify == "block":
+        assert all(abs(side["block_tracked_gap"]) < 1e-10 for side in res["sides"])
+
+
+def test_state_surrogate_reproduces_the_two_token_example():
+    """Section 6: x = v = rho = s = 1, alpha = 1/2, k* = q* = 7/5, k = q = 1, offsets {-1, 0, 1}, lambda = 1."""
+
+    def side():
+        return QKSide(torch.ones(1, 1, dtype=torch.int64), torch.ones(1, 1, dtype=F64), torch.zeros(1, 1, dtype=F64),
+                      1, 1)
+
+    qs, ks = side(), side()
+    X = torch.ones(1, 2, 1, dtype=F64)
+    v = torch.ones(1, 2, 1, 1, dtype=F64)
+    glog = torch.full((1, 2, 1, 1), math.log(0.5), dtype=F64)
+    b = torch.tensor([1.0, 1.5], dtype=F64)  # Eq. 4: b_1 = 1, b_2 = 3/2
+    target = (49 / 25 * b).view(1, 2, 1, 1)  # o*_t = S*_t q* = (7/5)^2 b_t
+    data = GLAReadoutData(X, v, glog, target, 1.0, None, torch.full((1, 2, 1, 1), 7 / 5, dtype=F64), v.clone(),
+                          glog.clone())
+    res = gla_readout_refine(qs, ks, data, min_int=-8, max_int=8, radius=1, block=1, order="kq", tau=0.0,
+                             verify="none", dtype=F64, chunk=2, trace=True, state_lambda=1.0)
+    Cb = 13 / 8
+    k_rec, q_rec = res["trace"]
+    assert (k_rec["side"], q_rec["side"]) == ("k", "q")
+    # K under J_1: G / Cb = 34/25, H / Cb = 2, so dJ(+1) = -18 Cb / 25 wins (G / (sH) = 17/25).
+    assert k_rec["candidates"][1] == pytest.approx(-18 * Cb / 25, abs=1e-12)
+    assert k_rec["candidates"][-1] == pytest.approx(Cb * (2 + 68 / 25), abs=1e-12)
+    assert k_rec["step"] == 1 and k_rec["accepted"]
+    # The state loss alone rises by Cb / 5 (the state-only score keeps the code: G / (sH) = 2/5).
+    assert res["state_loss_after"] - res["state_loss_before"] == pytest.approx(Cb / 5, abs=1e-12)
+    # With S_t = 2 b_t and r_t = -b_t / 25 the next Q visit has G / (sH) = -1/50 and keeps its code.
+    H = 4 * Cb
+    assert q_rec["candidates"][1] == pytest.approx(H + 2 * H / 50, abs=1e-12)
+    assert q_rec["candidates"][-1] == pytest.approx(H - 2 * H / 50, abs=1e-12)
+    assert not q_rec["accepted"]
+    assert int(ks.W_int) == 2 and int(qs.W_int) == 1
+
+
+def test_zero_state_weight_takes_the_readout_decisions():
+    qs, ks, data, maxq = _problem(seed=3, H=2, Hk=1, D=5)
+    q0, k0 = qs.W_int.clone(), ks.W_int.clone()
+    plain = _run(qs, ks, data, maxq, block=3, verify="block")
+    ref = qs.W_int.clone(), ks.W_int.clone()
+    qs.W_int.copy_(q0)
+    ks.W_int.copy_(k0)
+    res = _run(qs, ks, data, maxq, block=3, verify="block", state_lambda=0.0)
+    assert torch.equal(qs.W_int, ref[0]) and torch.equal(ks.W_int, ref[1])
+    assert res["loss_after"] == plain["loss_after"] and res["state_loss_before"] == 0.0
+    assert res["state_mse_before"] > 0 and plain["objective"] == "gla_readout_mse"
+
+
+@pytest.mark.parametrize("max_elements", [1, 10 ** 9])
+def test_state_error_sums_match_the_explicit_recurrence(max_elements):
+    qs, ks, data, _ = _problem(seed=5, H=2, Hk=2, D=5, dk=3)
+    S, T, _ = data.X.shape
+    k = (data.X @ _stored(ks).t()).view(S, T, 2, 3)
+    err, ref = gr.state_error_sums((data.teacher_k, data.teacher_v, data.teacher_glog), (k, data.v, data.glog),
+                                   mu=data.mu, chunk=2, max_elements=max_elements)
+    assert err.shape == (3, 2) and torch.allclose(err.sum(0), _ref_state_sums(ks, data), rtol=0, atol=1e-12)
+    same, _ = gr.state_error_sums((k, data.v, data.glog), (k, data.v, data.glog), chunk=4)
+    assert float(same.abs().max()) == 0.0 and float(ref.min()) > 0
+
+
+def test_state_surrogate_options_are_validated():
+    qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
+    for bad in (dict(verify="code"), dict(audit=2), dict(state_lambda=-1.0), dict(state_lambda=[1.0, 2.0]),
+                dict(state_lambda=float("nan"))):
+        options = dict(dict(state_lambda=0.5), **bad)
+        with pytest.raises(ValueError):
+            _run(qs, ks, data, maxq, **options)
+    per_head = GLAReadoutData(data.X, data.v, data.glog, data.target, data.scale, _per_head_mu(data, 2),
+                              data.teacher_k, data.teacher_v, data.teacher_glog)
+    with pytest.raises(ValueError):
+        _run(qs, ks, per_head, maxq, state_lambda=0.5)
+    no_teacher = GLAReadoutData(data.X, data.v, data.glog, data.target, data.scale, data.mu)
+    with pytest.raises(ValueError):
+        _run(qs, ks, no_teacher, maxq, state_lambda=0.5)
+    _run(qs, ks, no_teacher, maxq)  # the readout objective needs no teacher state
+
+
+def test_state_surrogate_settings_are_validated():
+    from auto_quant.calibration import gla_refinement as glr
+
+    mode = gr.GLA_STATE_OBJECTIVE
+    for bad in (dict(mode=mode), dict(mode=mode, state_lambda=1.0, state_eta=1.0), dict(mode=mode, state_lambda=-1.0),
+                dict(mode=mode, state_lambda=1.0, verify="code"), dict(mode=mode, state_lambda=1.0, audit=2),
+                dict(mode=mode, state_lambda=1.0, weighting="rmsnorm"), dict(mode="independent", state_lambda=1.0),
+                dict(state_eta=1.0)):
+        with pytest.raises(ValueError):
+            glr._check_settings(glr.GLARefineSettings(**bad))
+    glr._check_settings(glr.GLARefineSettings(mode=mode, state_lambda=0.01))
+    glr._check_settings(glr.GLARefineSettings(mode=mode, state_eta=1.0, verify="none"))
+
+
+@pytest.mark.parametrize("setting", [dict(state_lambda=0.05), dict(state_eta=2.0)])
+def test_state_surrogate_checkpoint_refinement(tmp_path, gla_calibration, setting):
+    from auto_quant.calibration import gla_refinement as glr
+
+    fp, ptq, _ = _gla_checkpoint(tmp_path)
+    out = tmp_path / "state"
+    settings = glr.GLARefineSettings(mode=gr.GLA_STATE_OBJECTIVE, nsamples=3, seqlen=16, block=8, **setting)
+    result = glr.refine_gla_checkpoint(str(fp), str(ptq), str(out), settings, "cpu", log=lambda _: None)
+    before, after = glr.load_checkpoint_tensors(ptq), glr.load_checkpoint_tensors(out)
+    changed = [k for k in before if not torch.equal(before[k], after[k])]
+    assert changed and all(k.endswith(("attn.q_proj.weight", "attn.k_proj.weight")) for k in changed)
+    for layer in result["per_layer"]:
+        kernel, state = layer["kernel"], layer["state"]
+        assert kernel["objective"] == gr.GLA_STATE_OBJECTIVE
+        assert kernel["state_lambda"] == state["lambda_per_kv_head"]
+        if "state_lambda" in setting:
+            assert state["lambda_per_kv_head"] == [0.05]
+        else:
+            assert state["lambda_per_kv_head"][0] == pytest.approx(2.0 * state["query_unit_per_kv_head"][0])
+        assert state["eta_per_kv_head"][0] * state["query_unit_per_kv_head"][0] == pytest.approx(
+            state["lambda_per_kv_head"][0])
+        # block verification: the deployed J does not rise (float32 recompute); the kernel's state MSE is the measured one
+        assert kernel["sides"][-1]["deployed_after"] <= kernel["loss_before"] * (1 + 1e-5)
+        assert kernel["state_mse_before"] == pytest.approx(layer["calib_state_mse_before"], rel=1e-4)
+        assert kernel["state_mse_after"] == pytest.approx(layer["calib_state_mse_after"], rel=1e-4)
+        assert kernel["readout_loss_before"] == pytest.approx(layer["calib_readout_mse_before"], rel=1e-4)
+
+
+def test_heldout_state_mse_matches_a_direct_layer0_computation(tmp_path):
+    from transformers import AutoModelForCausalLM
+
+    from auto_quant.calibration import gla_refinement as glr
+
+    fp, ptq, _ = _gla_checkpoint(tmp_path)
+    windows = [torch.randint(3, 64, (1, 16), generator=torch.Generator().manual_seed(s)) for s in range(3)]
+    held = glr.heldout_gla_metrics(str(fp), str(ptq), windows, "cpu")
+    same = glr.heldout_gla_metrics(str(fp), str(fp), windows, "cpu")
+    assert same["heldout_state_mse"] == 0 and same["heldout_state_relative_error"] == 0
+    assert len(held["per_layer_state_mse"]) == 2 and held["heldout_state_mse"] > 0
+    models = [AutoModelForCausalLM.from_pretrained(str(p), dtype=torch.float32).eval() for p in (fp, ptq)]
+    xs = []
+    hook = models[0].model.layers[0].attn.register_forward_pre_hook(
+        lambda m, a, kw: xs.append(a[0] if a else kw["hidden_states"]), with_kwargs=True)
+    with torch.no_grad():
+        models[0](input_ids=torch.cat(windows))
+    hook.remove()
+    states = []
+    with torch.no_grad():  # layer 0 reads the (unquantized) embedding in both models
+        for m in models:
+            _, k, v, g = (t.double() for t in m.model.layers[0].attn.streams(xs[0]))
+            S, T, Hk, dk = k.shape
+            St, rows = torch.zeros(S, Hk, dk, v.shape[-1], dtype=F64), []
+            for t in range(T):
+                St = g[:, t].exp().unsqueeze(-1) * St + k[:, t].unsqueeze(-1) * v[:, t].unsqueeze(-2)
+                rows.append(St)
+            states.append(torch.stack(rows, 1))
+    expected = float((states[1] - states[0]).pow(2).sum()) / states[0].numel()
+    assert held["per_layer_state_mse"][0] == pytest.approx(expected, rel=1e-3)
