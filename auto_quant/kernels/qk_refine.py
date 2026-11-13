@@ -82,8 +82,9 @@ import torch
 QK_MODES = ("independent", "alternating")
 #: Full teacher-to-student attention objectives (every visible key, exact acceptance).
 FULL_QK_OBJECTIVES = ("attention_kl", "attention_prob_mse")
-#: Pre-normalization head-readout MSE of Gated Linear Attention layers (exact Eq. 4 code selection,
-#: :mod:`auto_quant.kernels.gla_readout`); applies to GLA layers only and is never a default.
+#: Head-readout error of Gated Linear Attention layers (exact Eq. 4 code selection,
+#: :mod:`auto_quant.kernels.gla_readout`): the pre-normalization MSE, or with ``readout_metric="postnorm"``
+#: the first-order error after the per-head RMSNorm. Applies to GLA layers only and is never a default.
 GLA_QK_OBJECTIVE = "gla_readout_mse"
 #: Every selectable objective. The default comes first; the legacy ones need explicit selection.
 QK_OBJECTIVES = (*FULL_QK_OBJECTIVES, "teacher_topk_kl_surrogate", "logit", GLA_QK_OBJECTIVE)
@@ -216,31 +217,41 @@ class GLAReadoutOptions:
     tau: float
     verify: str
     bound_factor: float
+    readout_metric: str = "prenorm"
+    """``prenorm`` (the head-readout MSE, Eq. 1) or ``postnorm`` (first-order error after the per-head RMSNorm)."""
 
 
-def resolve_gla_options(objective, *, order=None, tau=None, verify=None, bound_factor=None) -> Optional[GLAReadoutOptions]:
+def resolve_gla_options(objective, *, order=None, tau=None, verify=None, bound_factor=None,
+                        readout_metric=None) -> Optional[GLAReadoutOptions]:
     """GLA readout options of ``objective`` (``None`` for other objectives); inapplicable ones raise.
 
-    Defaults: ``order="qk"`` (Q, then K), ``tau=0`` (mean-MSE units:
-    any strict decrease), ``verify="block"``, ``bound_factor=16``.
+    Defaults: ``order="qk"`` (Q, then K), ``tau=0`` (in the readout metric's
+    mean units: any strict decrease), ``verify="block"``, ``bound_factor=16``,
+    ``readout_metric="prenorm"``. ``postnorm`` excludes ``verify="code"``,
+    whose rounding estimate assumes the pre-norm metric.
     """
     from auto_quant.kernels.gla_readout import (
         DEFAULT_BOUND_FACTOR,
         DEFAULT_GLA_ORDER,
+        DEFAULT_GLA_READOUT_METRIC,
         DEFAULT_GLA_VERIFY,
         GLA_ORDERS,
+        GLA_READOUT_METRICS,
         GLA_VERIFY,
     )
 
     objective = normalize_qk_objective(objective)
     if objective != GLA_QK_OBJECTIVE:
         given = [name for name, value in (("order", order), ("tau", tau), ("verify", verify),
-                                          ("bound_factor", bound_factor)) if value is not None]
+                                          ("bound_factor", bound_factor), ("readout_metric", readout_metric))
+                 if value is not None]
         if given:
             raise ValueError(f"{', '.join(given)} apply only to objective {GLA_QK_OBJECTIVE!r}; got {objective!r}")
         return None
     order = DEFAULT_GLA_ORDER if order is None else str(getattr(order, "value", order)).lower()
     verify = DEFAULT_GLA_VERIFY if verify is None else str(getattr(verify, "value", verify)).lower()
+    metric = (DEFAULT_GLA_READOUT_METRIC if readout_metric is None
+              else str(getattr(readout_metric, "value", readout_metric)).strip().lower())
     tau = 0.0 if tau is None else float(tau)
     bound_factor = DEFAULT_BOUND_FACTOR if bound_factor is None else float(bound_factor)
     if order not in GLA_ORDERS:
@@ -251,7 +262,12 @@ def resolve_gla_options(objective, *, order=None, tau=None, verify=None, bound_f
         raise ValueError(f"tau must be finite and >= 0 (mean-MSE units); got {tau}")
     if not (bound_factor >= 0 and bound_factor < float("inf")):
         raise ValueError(f"bound_factor must be finite and >= 0; got {bound_factor}")
-    return GLAReadoutOptions(order, tau, verify, bound_factor)
+    if metric not in GLA_READOUT_METRICS:
+        raise ValueError(f"readout_metric must be one of {GLA_READOUT_METRICS}; got {readout_metric!r}")
+    if metric == "postnorm" and verify == "code":
+        raise ValueError("readout_metric='postnorm' supports verify 'block' / 'none' (the code-verification rounding "
+                         "estimate assumes the pre-norm metric)")
+    return GLAReadoutOptions(order, tau, verify, bound_factor, metric)
 
 
 @dataclass

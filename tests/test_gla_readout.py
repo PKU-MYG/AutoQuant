@@ -608,12 +608,18 @@ def test_triton_and_torch_greedy_backends_take_identical_decisions_on_cuda(optio
 
 def test_option_resolution_defaults_and_rejections():
     opts = resolve_gla_options("gla_readout_mse")
-    assert (opts.order, opts.tau, opts.verify, opts.bound_factor) == ("qk", 0.0, "block", 16.0)
+    assert (opts.order, opts.tau, opts.verify, opts.bound_factor, opts.readout_metric) == (
+        "qk", 0.0, "block", 16.0, "prenorm")
+    assert resolve_gla_options("gla_readout_mse", readout_metric="PostNorm").readout_metric == "postnorm"
+    assert resolve_gla_options("gla_readout_mse", readout_metric="postnorm", verify="none").verify == "none"
     assert resolve_gla_options("attention_kl") is None
     with pytest.raises(ValueError):
         resolve_gla_options("attention_kl", tau=0.1)
+    with pytest.raises(ValueError, match="readout_metric apply only"):
+        resolve_gla_options("attention_kl", readout_metric="postnorm")
     for bad in (dict(order="qq"), dict(tau=-1.0), dict(tau=float("nan")), dict(verify="all"),
-                dict(bound_factor=-1.0)):
+                dict(bound_factor=-1.0), dict(readout_metric="logits"),
+                dict(readout_metric="postnorm", verify="code")):
         with pytest.raises(ValueError):
             resolve_gla_options("gla_readout_mse", **bad)
     assert resolve_qk_objective("gla_readout_mse").objective == "gla_readout_mse"
@@ -691,8 +697,9 @@ def _batches(n=6, T=12):
     return [ids[i:i + 1] for i in range(n)]
 
 
-@pytest.mark.parametrize("verify", ["block", "code"])
-def test_phase2_pipeline_refines_gla_q_k_on_their_grids(verify):
+@pytest.mark.parametrize("verify,metric", [("block", None), ("code", None), ("block", "postnorm"),
+                                           ("none", "postnorm")])
+def test_phase2_pipeline_refines_gla_q_k_on_their_grids(verify, metric):
     model = _gla()
     records = {}
     solve = qk_phase2.GLAReadoutStep.solve
@@ -705,15 +712,24 @@ def test_phase2_pipeline_refines_gla_q_k_on_their_grids(verify):
         return stats
 
     with patch.object(qk_phase2.GLAReadoutStep, "solve", spy):
-        driver.run_gptq_family(model, _config(verify=verify, rounds=2), _batches(), device="cpu", seqlen=12)
+        driver.run_gptq_family(model, _config(verify=verify, rounds=2, readout_metric=metric), _batches(),
+                               device="cpu", seqlen=12)
     assert sorted(records) == [0, 1]
     for before, after, stats, qq, kq in records.values():
         assert stats["objective"] == "gla_readout_mse" and stats["verify"] == verify
         assert stats["strategy"] == "parallel_greedy" and stats["num_sweeps"] == 2
-        assert "parallel_greedy" in qk_phase2.describe(stats)
-        assert stats["sides"][-1]["deployed_after"] < stats["loss_before"]
+        assert stats["readout_metric"] == (metric or "prenorm")
+        text = qk_phase2.describe(stats)
+        assert "parallel_greedy" in text and f"metric={metric or 'prenorm'}" in text
+        # the layer's output RMSNorm reaches the kernel: the exact post-norm MSE is reported under either metric
+        assert "exact post-norm MSE" in text and all("postnorm_after" in s for s in stats["sides"])
+        assert stats["postnorm_mse_after"] == stats["sides"][-1]["postnorm_after"]
         assert stats["mapping_error"] < 1e-5
-        assert not torch.equal(before[0], after[0]) or not torch.equal(before[1], after[1])
+        if metric is None:
+            assert stats["sides"][-1]["deployed_after"] < stats["loss_before"]
+            assert not torch.equal(before[0], after[0]) or not torch.equal(before[1], after[1])
+        else:  # the deployed metric decides every kept move (block), or the exact quadratic does (none)
+            assert stats["sides"][-1]["deployed_after"] <= stats["loss_before"] * (1 + 1e-5)
         for W, quantizer in ((after[0], qq), (after[1], kq)):
             side, _ = qk_phase2.side_on_grid(W, quantizer, 1, W.shape[0], bias=None, norm=None, device="cpu",
                                              name="w")
@@ -782,9 +798,11 @@ def test_cli_and_yaml_round_trip_of_gla_options(tmp_path):
     qk = cli._build_standalone_quant_config(args).requant.qk
     assert (str(qk.objective), qk.order, qk.tau, qk.verify, qk.bound_factor, qk.rounds) == (
         "gla_readout_mse", "kq", 1e-6, "code", 4.0, 3)
+    assert qk.readout_metric is None
     settings = qk_phase2.joint_qk_settings(cli._build_standalone_quant_config(args), driver="gptq_family")
     assert settings.gla and (settings.order, settings.tau, settings.verify, settings.bound_factor, settings.rounds) == (
         "kq", 1e-6, "code", 4.0, 3)
+    assert settings.readout_metric == "prenorm"
     path = tmp_path / "config.yaml"
     cli._experiment_from_args(args).save(str(path))
     with patch.object(sys, "argv", ["run_quantization.py", "--config", str(path)]):
@@ -793,6 +811,32 @@ def test_cli_and_yaml_round_trip_of_gla_options(tmp_path):
     assert ExperimentConfig.load(str(path)).quant.requant.qk.order == "kq"
     with patch.object(sys, "argv", argv[:argv.index("--requant-qk-objective")] + ["--requant-qk-tau", "0.1"]):
         with pytest.raises((ValueError, SystemExit)):
+            qk_phase2.joint_qk_settings(cli._build_standalone_quant_config(cli.get_args()), driver="gptq_family")
+
+
+def test_cli_and_yaml_round_trip_of_the_postnorm_readout_metric(tmp_path):
+    cli = _cli()
+    base = ["run_quantization.py", "--pretrained-model", "m", "--quantized-model-dir", str(tmp_path / "o"),
+            "--algorithm", "gptq", "--requant", "--requant-qk-mode", "alternating"]
+    argv = base + ["--requant-qk-objective", "gla_readout_mse", "--requant-qk-readout-metric", "postnorm"]
+    with patch.object(sys, "argv", argv):
+        args = cli.get_args()
+    qk = cli._build_standalone_quant_config(args).requant.qk
+    assert qk.readout_metric == "postnorm"
+    settings = qk_phase2.joint_qk_settings(cli._build_standalone_quant_config(args), driver="gptq_family")
+    assert settings.gla and settings.readout_metric == "postnorm" and settings.verify == "block"
+    path = tmp_path / "config.yaml"
+    cli._experiment_from_args(args).save(str(path))
+    with patch.object(sys, "argv", ["run_quantization.py", "--config", str(path)]):
+        again = cli._build_standalone_quant_config(cli.get_args()).requant.qk
+    assert again == qk and again.readout_metric == "postnorm"
+    for extra in (["--requant-qk-verify", "code"],):  # the code-verification estimate assumes the pre-norm metric
+        with patch.object(sys, "argv", argv + extra):
+            with pytest.raises(ValueError, match="postnorm"):
+                qk_phase2.joint_qk_settings(cli._build_standalone_quant_config(cli.get_args()), driver="gptq_family")
+    # a non-GLA objective rejects the option instead of ignoring it
+    with patch.object(sys, "argv", base + ["--requant-qk-readout-metric", "postnorm"]):
+        with pytest.raises(ValueError, match="readout_metric"):
             qk_phase2.joint_qk_settings(cli._build_standalone_quant_config(cli.get_args()), driver="gptq_family")
 
 
@@ -902,7 +946,7 @@ def test_gla_refinement_matches_the_kernel_on_the_same_layer_inputs(tmp_path, gl
 def test_single_side_order_equals_the_first_phase_of_the_two_side_order(side, pair):
     qs, ks, data, maxq = _problem(seed=11, H=2, Hk=1, D=5)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
-    _run(qs, ks, data, maxq, order=side)
+    single = _run(qs, ks, data, maxq, order=side)
     one = (qs.W_int.clone(), ks.W_int.clone())
     other = k0 if side == "q" else q0
     assert torch.equal(one[1] if side == "q" else one[0], other)  # the opposite side never moves
@@ -916,6 +960,9 @@ def test_single_side_order_equals_the_first_phase_of_the_two_side_order(side, pa
         if r["accepted"]:
             (replay_q if side == "q" else replay_k)[r["row"], r["col"]] = r["code"] + r["step"]
     assert torch.equal(replay_q, one[0]) and torch.equal(replay_k, one[1])
+    # same codes after the first phase, so the same exact post-norm MSE after it
+    assert single["sides"][0]["postnorm_after"] == pytest.approx(res["sides"][0]["postnorm_after"], rel=1e-12)
+    assert single["postnorm_mse_after"] == single["sides"][0]["postnorm_after"]
 
 
 def _requant_side(seed=5, R=6, D=9, maxq=7):
@@ -1395,6 +1442,9 @@ def test_postnorm_metric_matches_exhaustive_w3_scoring(name, gram, verify):
     res = _run(qs, ks, data, maxq, gram=gram, verify=verify, trace=True, readout_metric="postnorm", **run)
     final = qs.W_int.clone(), ks.W_int.clone()
     assert res["readout_metric"] == "postnorm" and res["objective"] == "gla_readout_mse"
+    # the exact post-norm MSE after each side; the last one is the run's
+    assert [s["side"] for s in res["sides"]] == list(res["order"]) and all("postnorm_after" in s for s in res["sides"])
+    assert res["sides"][-1]["postnorm_after"] == res["postnorm_mse_after"]
     qs.W_int.copy_(start[0].W_int)
     ks.W_int.copy_(start[1].W_int)
     _check_replay(qs, ks, data, res, maxq, _ref_post_loss, start, final)
@@ -1474,6 +1524,7 @@ def test_postnorm_metric_options_are_validated():
         _run(qs, ks, no_norm, maxq, readout_metric="postnorm")
     res = _run(qs, ks, no_norm, maxq)  # the pre-norm metric needs no norm (and reports no post-norm error)
     assert "postnorm_mse_before" not in res and res["readout_metric"] == "prenorm"
+    assert all("postnorm_after" not in s for s in res["sides"])
     no_energy = dataclasses.replace(data, teacher_q_energy=None)
     with pytest.raises(ValueError, match="teacher query energy"):
         _run(qs, ks, no_energy, maxq, readout_metric="postnorm", state_lambda=0.5)

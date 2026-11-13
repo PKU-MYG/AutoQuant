@@ -347,6 +347,12 @@ class QKRefineHParams(BaseConfig):
     bound_factor: Optional[float] = None
     """``gla_readout_mse`` only: multiplier of the rounding estimate that triggers ``verify="code"`` (``None``: 16)."""
 
+    readout_metric: Optional[str] = None
+    """``gla_readout_mse`` only: how a readout error is measured. ``prenorm`` (``None``) is the head-readout
+    MSE before the per-head output RMSNorm; ``postnorm`` is the first-order error after that norm (its affine
+    weight included, the output gate and ``o_proj`` excluded), which divides each (token, head) error by the
+    teacher readout's RMS and ignores the radial error the norm removes. ``postnorm`` excludes ``verify="code"``."""
+
 
 @dataclass
 class ReQuantHParams(BaseConfig):

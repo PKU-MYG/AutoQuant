@@ -331,7 +331,8 @@ def get_args() -> argparse.Namespace:
         "old name 'softmax' is rejected as ambiguous. 'gla_readout_mse' (Gated Linear "
         "Attention layers only): ReQuant's parallel greedy descent of the teacher-student "
         "pre-normalization head-readout MSE with exact per-move gains (see "
-        "--requant-qk-order/-tau/-verify/-rounds).",
+        "--requant-qk-order/-tau/-verify/-rounds; --requant-qk-readout-metric postnorm "
+        "measures the error after the per-head RMSNorm instead).",
     )
     qk.add_argument("--requant-qk-order", choices=("qk", "kq"), default=None,
                     help="gla_readout_mse: side order (default qk: Q with the current K, then K).")
@@ -346,6 +347,11 @@ def get_args() -> argparse.Namespace:
     qk.add_argument("--requant-qk-bound-factor", type=float, default=None,
                     help="gla_readout_mse: multiplier of the rounding estimate that triggers "
                     "--requant-qk-verify code (default 16).")
+    qk.add_argument("--requant-qk-readout-metric", choices=("prenorm", "postnorm"), default=None,
+                    help="gla_readout_mse: 'prenorm' (default) scores the head-readout MSE before the per-head "
+                    "output RMSNorm; 'postnorm' scores the first-order error after it (affine weight included, "
+                    "output gate excluded), which ignores the readout's scale and the radial error the norm "
+                    "removes. Moves are still scored exactly. Not with --requant-qk-verify code.")
     qk.add_argument("--requant-qk-acceptance", choices=("scalar", "block"), default=None,
                     help="Full objectives: 'scalar' (default) verifies every proposed code alone "
                     "against the latest committed state and commits it only on a strict decrease; "
@@ -531,6 +537,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "requant_qk_tau": getattr(e.quant.requant.qk, "tau", None),
         "requant_qk_verify": getattr(e.quant.requant.qk, "verify", None),
         "requant_qk_bound_factor": getattr(e.quant.requant.qk, "bound_factor", None),
+        "requant_qk_readout_metric": getattr(e.quant.requant.qk, "readout_metric", None),
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
@@ -544,7 +551,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         # stale 'softmax' there is rejected rather than reinterpreted.
         for key in ("requant_qk_objective", "requant_qk_topk", "requant_qk_temperature", "requant_qk_guard",
                     "requant_qk_acceptance", "requant_qk_order", "requant_qk_tau", "requant_qk_verify",
-                    "requant_qk_bound_factor"):
+                    "requant_qk_bound_factor", "requant_qk_readout_metric"):
             defaults.pop(key)
     defaults = {k: v for k, v in defaults.items() if v is not None}
     parser.set_defaults(**defaults)
@@ -666,6 +673,7 @@ def _qk_hparams_dict(args: argparse.Namespace) -> dict:
         "tau": _optional(getattr(args, "requant_qk_tau", None), float),
         "verify": getattr(args, "requant_qk_verify", None),
         "bound_factor": _optional(getattr(args, "requant_qk_bound_factor", None), float),
+        "readout_metric": getattr(args, "requant_qk_readout_metric", None),
         "tile": int(getattr(args, "requant_qk_tile", 32)),
         "max_displacement": getattr(args, "requant_qk_max_displacement", None),
         "proposal_budget": int(getattr(args, "requant_qk_proposal_budget", 0)),

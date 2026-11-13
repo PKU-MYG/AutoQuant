@@ -1449,11 +1449,14 @@ class GLAReadoutRefiner:
             if self.verify == "block":
                 # Sum of the kept rows' deployed changes vs a fresh full-layer forward of the final weights.
                 sides[-1].update(block_tracked=self.L_dep, block_tracked_gap=self.L_dep - deployed)
+            if self._norm_eps is not None:  # exact post-norm MSE after this side, under either metric
+                sides[-1]["postnorm_after"] = self._postnorm_mse(self.out)
+                self._lap("measure")
             self._dep = None
             # The next side starts from the deployed loss of the committed weights.
             self.L_model = deployed
         self._lap(None)
-        post_end = None if self._norm_eps is None else self._postnorm_mse(self.out)
+        post_end = None if self._norm_eps is None else sides[-1]["postnorm_after"]  # the final readout
         if self.state_on:
             raw_end = self._state_sums(self.k, weighted=False) if self.norm_metric else self._serr
         self._lap("measure")

@@ -35,8 +35,11 @@ attention with the teacher's:
   falls by more than ``requant.qk.tau`` (mean-MSE units); at most
   ``requant.qk.rounds * in_features`` steps per channel. The statistics and
   the greedy solve stay on the device; on CUDA each channel's solve is one
-  Triton launch. See :mod:`auto_quant.kernels.gla_readout`,
-  :mod:`auto_quant.kernels.gla_greedy` and :class:`GLAReadoutStep`.
+  Triton launch. ``requant.qk.readout_metric="postnorm"`` measures the
+  readout error to first order after the per-head output RMSNorm instead
+  (the metric is the teacher's, so moves are still scored exactly). See
+  :mod:`auto_quant.kernels.gla_readout`, :mod:`auto_quant.kernels.gla_greedy`
+  and :class:`GLAReadoutStep`.
 
 The old alias ``softmax`` is rejected as ambiguous. ``proj_weight`` (legacy
 objectives) adds a term that keeps the projections near the teacher's. With
@@ -86,6 +89,7 @@ from auto_quant.algorithms.quantization.act import unwrap_weight_module
 from auto_quant.kernels.gla_readout import (
     DEFAULT_BOUND_FACTOR,
     DEFAULT_GLA_ORDER,
+    DEFAULT_GLA_READOUT_METRIC,
     DEFAULT_GLA_VERIFY,
     GLAReadoutData,
     gla_chunk_readout,
@@ -145,6 +149,8 @@ class JointQKSettings:
     """``gla_readout_mse`` only: minimum readout-MSE decrease of an accepted move (mean-MSE units)."""
     verify: str = DEFAULT_GLA_VERIFY
     bound_factor: float = DEFAULT_BOUND_FACTOR
+    readout_metric: str = DEFAULT_GLA_READOUT_METRIC
+    """``gla_readout_mse`` only: ``prenorm`` (head-readout MSE) or ``postnorm`` (first-order post-RMSNorm error)."""
 
     @property
     def gla(self) -> bool:
@@ -199,11 +205,12 @@ def joint_qk_settings(config, *, driver: str) -> Optional[JointQKSettings]:
             temperature=getattr(qk, "temperature", None), proj_weight=getattr(qk, "proj_weight", 0.0),
             guard=getattr(qk, "guard", None), acceptance=getattr(qk, "acceptance", None))
         gla = resolve_gla_options(options.objective, order=getattr(qk, "order", None), tau=getattr(qk, "tau", None),
-                                  verify=getattr(qk, "verify", None), bound_factor=getattr(qk, "bound_factor", None))
+                                  verify=getattr(qk, "verify", None), bound_factor=getattr(qk, "bound_factor", None),
+                                  readout_metric=getattr(qk, "readout_metric", None))
     except ValueError as err:
         raise ValueError(f"requant.qk: {err}") from err
     gla_fields = {} if gla is None else dict(order=gla.order, tau=gla.tau, verify=gla.verify,
-                                             bound_factor=gla.bound_factor)
+                                             bound_factor=gla.bound_factor, readout_metric=gla.readout_metric)
     settings = JointQKSettings(
         int(qk.rounds), int(qk.radius), int(qk.block),
         objective=options.objective, topk=options.topk, temperature=options.temperature,
@@ -913,7 +920,9 @@ class GLAReadoutStep(JointQKStep):
     pre-normalization readout on the FP stream's inputs (FP q / k / v / gate
     weights, cloned before Phase-1). The student keeps its own frozen inputs,
     values and gates (the module's current ``v_proj`` / ``gk_proj``) and only
-    the q / k codes move, on their fixed grids.
+    the q / k codes move, on their fixed grids. The per-head output RMSNorm
+    (not quantized) supplies the post-norm metric (``readout_metric="postnorm"``)
+    and, with either metric, the exact calibration post-norm MSE the stats report.
     """
 
     _TEACHER_MODULES = ("q_proj", "k_proj", "v_proj", "gk_proj")
@@ -995,6 +1004,22 @@ class GLAReadoutStep(JointQKStep):
             return torch.cat(outs)
         return torch.cat([o[0] for o in outs]), torch.cat([o[1] for o in outs])
 
+    def _output_norm(self) -> Tuple[Optional[float], Optional[torch.Tensor]]:
+        """``(eps, weight)`` of the layer's per-head output RMSNorm, ``(None, None)`` if the module exposes none.
+
+        The post-norm metric needs them; without them only the pre-norm metric runs.
+        """
+        attn = self.pair.attn
+        eps = getattr(attn, "output_norm_eps", None)
+        if eps is None:
+            if self.settings.readout_metric == "postnorm":
+                raise NotImplementedError(
+                    f"layer {self.layer_idx}: requant.qk.readout_metric=postnorm needs the per-head output RMSNorm "
+                    f"(output_norm_eps / output_norm_weight), which {type(attn).__name__} does not expose")
+            return None, None
+        weight = getattr(attn, "output_norm_weight", None)
+        return float(eps), None if weight is None else weight.detach().float()
+
     @torch.no_grad()
     def solve(self, q_quantizer, k_quantizer) -> dict:
         started = time.perf_counter()
@@ -1016,11 +1041,13 @@ class GLAReadoutStep(JointQKStep):
         X = self._student.to(self.dev)
         self._student = None
         v, glog = self._readout_streams(X, teacher=False)
-        data = GLAReadoutData(X, v, glog, target, pair.scale)
+        norm_eps, norm_w = self._output_norm()
+        data = GLAReadoutData(X, v, glog, target, pair.scale, norm_eps=norm_eps, norm_weight=norm_w)
         result = gla_readout_refine(
             q_side, k_side, data, min_int=q_bounds[0], max_int=q_bounds[1], radius=settings.radius,
             num_sweeps=settings.rounds, order=settings.order, tau=settings.tau, verify=settings.verify,
             bound_factor=settings.bound_factor, dtype=KERNEL_DTYPE, reduce=reduce,
+            readout_metric=settings.readout_metric,
         )
         for side, lin in ((q_side, self.q_lin), (k_side, self.k_lin)):
             lin.weight.data.copy_(side.dequant(torch.float32).to(lin.weight.dtype))
@@ -1039,9 +1066,14 @@ def _to_cpu64(t: torch.Tensor) -> torch.Tensor:
 def describe(stats: dict) -> str:
     if stats.get("objective") == GLA_QK_OBJECTIVE:
         q, k = stats["stats"]["q"], stats["stats"]["k"]
+        metric = stats.get("readout_metric", "prenorm")
+        post = ""
+        if "postnorm_mse_before" in stats:  # exact post-norm MSE of the calibration readout (either metric)
+            post = f" | exact post-norm MSE {stats['postnorm_mse_before']:.5e} -> {stats['postnorm_mse_after']:.5e}"
         return (
             f"[{GLA_QK_OBJECTIVE}, {stats['strategy']} ({stats.get('greedy_backend', 'torch')}) order={stats['order']} "
-            f"tau={stats['tau']:g} verify={stats['verify']}] readout MSE {stats['loss_before']:.5e} -> {stats['loss_after']:.5e} | "
+            f"tau={stats['tau']:g} verify={stats['verify']} metric={metric}] readout loss "
+            f"{stats['loss_before']:.5e} -> {stats['loss_after']:.5e}{post} | "
             f"moves q{q['accepted']} k{k['accepted']} in steps q{q['steps']} k{k['steps']} | rolled-back channel "
             f"rows q{q['block_rollbacks']} k{k['block_rollbacks']} | re-scored steps q{q['verified']} "
             f"k{k['verified']} | {stats['seconds']:.1f}s"

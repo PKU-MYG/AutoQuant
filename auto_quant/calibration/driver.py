@@ -2056,10 +2056,10 @@ def _run_gptq_family(
             logger.info(
                 "ReQuant Phase-2: q_proj/k_proj -> %s; other linears -> ordinary ReQuant "
                 "(strategy=%s sweeps=%s candidates=%s min_gain_eps=%s)",
-                ("GLA readout-MSE Q/K (objective=%s order=%s tau=%g verify=%s bound_factor=%g radius=%d "
+                ("GLA readout Q/K (objective=%s metric=%s order=%s tau=%g verify=%s bound_factor=%g radius=%d "
                  "block=%d, one sweep, commit only dL < -tau)"
-                 % (joint_qk.objective, joint_qk.order, joint_qk.tau, joint_qk.verify, joint_qk.bound_factor,
-                    joint_qk.radius, joint_qk.block))
+                 % (joint_qk.objective, joint_qk.readout_metric, joint_qk.order, joint_qk.tau, joint_qk.verify,
+                    joint_qk.bound_factor, joint_qk.radius, joint_qk.block))
                 if joint_qk is not None and joint_qk.gla else
                 "joint alternating Q/K (objective=%s acceptance=%s topk=%s proj_weight=%g guard=%s rounds=%d "
                 "radius=%d block=%d, strict decrease)"

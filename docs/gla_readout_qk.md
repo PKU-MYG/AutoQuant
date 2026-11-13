@@ -9,12 +9,14 @@ one of two objectives:
 
 The readout term can measure the error before the per-head RMSNorm (`readout_metric="prenorm"`, Eq. 1)
 or, to first order, after it (`"postnorm"`; see [Post-norm readout metric](#post-norm-readout-metric)).
-On saved checkpoints the state surrogate defaults to `postnorm` and `gla_readout_mse` to `prenorm`.
+On saved checkpoints the state surrogate defaults to `postnorm` and `gla_readout_mse` to `prenorm`
+(`--readout-metric`). In the pipeline, `gla_readout_mse` takes `--requant-qk-readout-metric`
+(`requant.qk.readout_metric`, default `prenorm`).
 
 The kernel is `auto_quant/kernels/gla_readout.py`. It runs in two places:
 
 - as ReQuant Phase 2 of `q_proj` / `k_proj` inside the GPTQ pipeline (`--requant-qk-mode alternating
-  --requant-qk-objective gla_readout_mse`);
+  --requant-qk-objective gla_readout_mse`, either readout metric);
 - on a saved checkpoint (`scripts/refine_gla_checkpoint.py`), which also offers the
   `gla_state_surrogate` objective and the `independent` ReQuant baseline.
 
@@ -89,7 +91,8 @@ The state surrogate needs per-token weights.
 
 ## Post-norm readout metric
 
-`readout_metric="postnorm"` (`--readout-metric postnorm`; the default of `--mode gla_state_surrogate`).
+`readout_metric="postnorm"` (`--readout-metric postnorm`, the default of `--mode gla_state_surrogate`;
+in the pipeline, `--requant-qk-readout-metric postnorm` with `gla_readout_mse`).
 
 ### Why the pre-norm state surrogate went wrong on layer 0
 
@@ -174,8 +177,13 @@ Each kernel result now records:
 - `state_mse_*`: still the unweighted per-entry state MSE;
 - `state_probe_unit`: `u_p`, for the post-norm state term.
 
+Each entry of the kernel's `sides` list also records `postnorm_after`, the exact post-norm MSE after
+that side's solve (the last entry equals `postnorm_mse_after`). This splits the post-norm effect
+between the Q and K passes, next to the per-side `code_changes` in `stats`.
+
 Every layer of every mode records `calib_postnorm_relative_error_before` / `_after`, the calibration
-counterpart of the held-out `heldout_postnorm_readout_relative_error`.
+counterpart of the held-out `heldout_postnorm_readout_relative_error`. In the pipeline, each layer's
+Phase-2 log line shows the metric and the exact calibration post-norm MSE before and after.
 
 ### Limits
 
@@ -188,8 +196,8 @@ counterpart of the held-out `heldout_postnorm_readout_relative_error`.
 - **float32.** In columns whose readout change is nearly radial, the K-side curvature subtracts two
   close numbers and loses digits. Block verification judges every row on the deployed metric, so
   such a column cannot raise the deployed objective. `verify="code"`, whose rounding estimate
-  assumes Eq. 1, is refused with this metric, and so is `--weighting rmsnorm` (it would count the
-  norm twice).
+  assumes Eq. 1, is refused with this metric (in the pipeline too), and so is `--weighting rmsnorm`
+  (it would count the norm twice).
 
 ## Solver: parallel greedy
 
@@ -332,9 +340,16 @@ not depend on the readout. It therefore scores against the deployed forget gates
 python scripts/run_quantization.py --pretrained-model /path/to/gla --quantized-model-dir out \
     --algorithm gptq --bits 3 --group-size 128 --w-asym --requant \
     --requant-qk-mode alternating --requant-qk-objective gla_readout_mse \
+    [--requant-qk-readout-metric prenorm|postnorm] \
     [--requant-qk-order qk|kq] [--requant-qk-tau 0] [--requant-qk-verify block|code|none] \
     [--requant-qk-rounds 4] [--requant-qk-radius 2]
 ```
+
+`--requant-qk-readout-metric postnorm` (YAML: `quant.requant.qk.readout_metric: postnorm`) scores
+moves by the first-order post-norm metric. The step reads the layer's output RMSNorm (not
+quantized) for the metric, and with either metric reports the exact calibration post-norm MSE
+(`postnorm_mse_before` / `_after`). It needs `--requant-qk-verify block` (default) or `none`. The
+pipeline has no state term; `gla_state_surrogate` runs on saved checkpoints.
 
 **Saved checkpoint.** The checkpoint needs `--disk-layerwise` output, whose `quantizers.pt` holds the
 grids. Only q/k codes move; every other tensor is copied.
@@ -373,7 +388,7 @@ The refinement JSON (`gla_qk_refinement.json`) records:
   residual refresh, then write-back. The shared stream capture / propagation is reported separately.
 - the peak device memory, and per-rank runtime and memory under data parallelism;
 - `readout_metric` (kernel modes);
-- per layer:
+- per layer (kernel records include the per-side `sides` entries, with `postnorm_after`):
   - the calibration readout MSE, post-norm relative error and state MSE before and after;
   - the kernel statistics: `steps`, `accepted`, `retired`, `budget_stops`, `block_rollbacks`,
     `verified`, …;
@@ -446,6 +461,8 @@ That is why `verify="block"` is the default.
     explicit `ν` and state recurrences, and so do per-head weights.
   - The metric equals the exact RMSNorm error to first order, and is zero for a rescaled readout when
     `eps = 0`. `λ = 0` gives the readout decisions. The options and settings are validated.
+  - Each side records the exact post-norm MSE after it. A single-side run reports the same value as
+    the first side of the two-side run.
 - **Greedy structure.** Every step moves every active row once. A rejection retires the row. The
   step count stays within `num_sweeps × D`.
 - **Edge decisions.** Threshold equality keeps the code, and zero curvature keeps the code.
@@ -463,8 +480,10 @@ That is why `verify="block"` is the default.
   readout metric.
 - **Model level.**
   - the GLA model: pair sum, save/load, unsupported options;
-  - the Phase-2 pipeline: codes stay on their grids, the readout MSE falls;
-  - the CLI / YAML round trip;
+  - the Phase-2 pipeline, with either readout metric: codes stay on their grids, the readout loss
+    falls (pre-norm) or does not rise (post-norm), and the exact post-norm MSE is reported;
+  - the CLI / YAML round trip, including `--requant-qk-readout-metric` and its rejections
+    (`verify code`, non-GLA objectives);
   - checkpoint refinement: only q/k codes change, on their grids, and held-out metrics are zero for
     the FP model;
   - budgets, RMSNorm weights and the held-out post-norm and state metrics.
