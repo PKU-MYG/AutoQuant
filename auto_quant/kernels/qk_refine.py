@@ -221,7 +221,7 @@ class GLAReadoutOptions:
 def resolve_gla_options(objective, *, order=None, tau=None, verify=None, bound_factor=None) -> Optional[GLAReadoutOptions]:
     """GLA readout options of ``objective`` (``None`` for other objectives); inapplicable ones raise.
 
-    Defaults: ``order="qk"`` (Q sweep, then K), ``tau=0`` (mean-MSE units:
+    Defaults: ``order="qk"`` (Q, then K), ``tau=0`` (mean-MSE units:
     any strict decrease), ``verify="block"``, ``bound_factor=16``.
     """
     from auto_quant.kernels.gla_readout import (

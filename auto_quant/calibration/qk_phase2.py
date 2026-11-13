@@ -27,12 +27,14 @@ attention with the teacher's:
   q / k biases it trades the attention pattern for row-constant logit error).
 
 * ``gla_readout_mse`` (Gated Linear Attention layers only, explicit): the
-  teacher-student pre-normalization head-readout MSE. One sweep in
-  ``requant.qk.order`` (``qk``: Q with the current K, then K with the updated
-  Q); every code is chosen exactly by Eq. 4 with stored-weight displacements
-  and committed only when the MSE falls by more than ``requant.qk.tau``
-  (mean-MSE units). See :mod:`auto_quant.kernels.gla_readout` and
-  :class:`GLAReadoutStep`.
+  teacher-student pre-normalization head-readout MSE, descended with ReQuant's
+  parallel greedy strategy in ``requant.qk.order`` (``qk``: Q with the current
+  K, then K with the updated Q): every move's gain is exact (Eq. 4 with
+  stored-weight displacements), each step applies the best move of every
+  head's row of one output channel, and a move is accepted only when the MSE
+  falls by more than ``requant.qk.tau`` (mean-MSE units); at most
+  ``requant.qk.rounds * in_features`` steps per channel. See
+  :mod:`auto_quant.kernels.gla_readout` and :class:`GLAReadoutStep`.
 
 The old alias ``softmax`` is rejected as ambiguous. ``proj_weight`` (legacy
 objectives) adds a term that keeps the projections near the teacher's. With
@@ -136,9 +138,9 @@ class JointQKSettings:
     near_zero: float = 1e-10
     accept_atol: float = 1e-12
     order: str = DEFAULT_GLA_ORDER
-    """``gla_readout_mse`` only: side order of the single sweep."""
+    """``gla_readout_mse`` only: side order of the greedy solve."""
     tau: float = 0.0
-    """``gla_readout_mse`` only: minimum readout-MSE decrease of a committed code (mean-MSE units)."""
+    """``gla_readout_mse`` only: minimum readout-MSE decrease of an accepted move (mean-MSE units)."""
     verify: str = DEFAULT_GLA_VERIFY
     bound_factor: float = DEFAULT_BOUND_FACTOR
 
@@ -1015,18 +1017,16 @@ class GLAReadoutStep(JointQKStep):
         data = GLAReadoutData(X, v, glog, target, pair.scale)
         result = gla_readout_refine(
             q_side, k_side, data, min_int=q_bounds[0], max_int=q_bounds[1], radius=settings.radius,
-            block=settings.block, order=settings.order, tau=settings.tau, verify=settings.verify,
+            num_sweeps=settings.rounds, order=settings.order, tau=settings.tau, verify=settings.verify,
             bound_factor=settings.bound_factor, dtype=KERNEL_DTYPE, reduce=reduce,
-            audit=settings.diagnostic_limit, audit_seed=self.layer_idx,
         )
         for side, lin in ((q_side, self.q_lin), (k_side, self.k_lin)):
             lin.weight.data.copy_(side.dequant(torch.float32).to(lin.weight.dtype))
         assert_ranks_agree([q_side.W_int, k_side.W_int], self.dpc, self.dev, f"layer {self.layer_idx}")
         self._fp_weights = None
         self._ctx = None
-        result.pop("audit_rows", None)
         self.stats.update(result)
-        self.stats.update(objective=GLA_QK_OBJECTIVE, sweeps=1, seconds=time.perf_counter() - started)
+        self.stats.update(objective=GLA_QK_OBJECTIVE, seconds=time.perf_counter() - started)
         return self.stats
 
 
@@ -1038,10 +1038,11 @@ def describe(stats: dict) -> str:
     if stats.get("objective") == GLA_QK_OBJECTIVE:
         q, k = stats["stats"]["q"], stats["stats"]["k"]
         return (
-            f"[{GLA_QK_OBJECTIVE}, order={stats['order']} tau={stats['tau']:g} verify={stats['verify']}] "
-            f"readout MSE {stats['loss_before']:.5e} -> {stats['loss_after']:.5e} | q {q['accepted']}/{q['scored']} "
-            f"k {k['accepted']}/{k['scored']} committed | rolled-back blocks q{q['block_rollbacks']} "
-            f"k{k['block_rollbacks']} | re-scored visits q{q['verified']} k{k['verified']} | {stats['seconds']:.1f}s"
+            f"[{GLA_QK_OBJECTIVE}, {stats['strategy']} order={stats['order']} tau={stats['tau']:g} "
+            f"verify={stats['verify']}] readout MSE {stats['loss_before']:.5e} -> {stats['loss_after']:.5e} | "
+            f"moves q{q['accepted']} k{k['accepted']} in steps q{q['steps']} k{k['steps']} | rolled-back channel "
+            f"rows q{q['block_rollbacks']} k{k['block_rollbacks']} | re-scored steps q{q['verified']} "
+            f"k{k['verified']} | {stats['seconds']:.1f}s"
         )
     moves = " ".join(f"r{r['round']}:q{r['q_moves']}/k{r['k_moves']}" for r in stats.get("rounds", ()))
     text = f"[{stats.get('objective', 'logit')}"

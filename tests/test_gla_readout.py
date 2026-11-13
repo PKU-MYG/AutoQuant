@@ -4,13 +4,15 @@ Covers, on CPU:
 
 * the chunked readout, decayed scan and K-side Gram statistics (recurrent
   Eqs. 9-10 and the chunked form) against explicit float64 sums;
-* exhaustive W3 forward scoring: replaying the kernel's visit sequence and
-  scoring every legal code of every visit by a direct causal pair-sum forward
-  gives the same codes, the same acceptance decisions and the same ``dL``
-  (spec's synthetic configuration, block sizes, side orders, GQA, stored-weight
-  rounding, biases; both Gram paths; every verification mode);
-* threshold equality and zero curvature keep the code; the traced and the fast
-  visit paths agree; rank reduction leaves the decisions unchanged;
+* exhaustive W3 forward scoring of the parallel greedy solver: replaying the
+  kernel's greedy steps and scoring every legal move of every column of the
+  row by a direct causal pair-sum forward gives the same best moves, the same
+  acceptance decisions, the same ``dL`` and the same codes (spec's synthetic
+  configuration, step budgets, side orders, GQA, stored-weight rounding,
+  biases; both Gram paths; every verification mode);
+* every greedy step moves every active row once, within the step budget;
+* threshold equality and zero curvature keep the code; traced and untraced
+  runs agree; rank reduction and window grouping leave the decisions unchanged;
 * ``verify="code"`` re-scoring and ``verify="block"`` checks / rollbacks;
 * option resolution, the plain-PyTorch GLA model, the Phase-2 pipeline and the CLI.
 """
@@ -20,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
@@ -117,11 +120,16 @@ def _ref_loss(qs, ks, data) -> float:
 
 
 def _replay(qs, ks, data, trace, maxq, tau, radius, loss=None):
-    """Exhaustive W3 forward scoring of the kernel's visit sequence.
+    """Exhaustive W3 forward scoring of the kernel's greedy steps.
 
-    Every legal code of every visit is scored by ``loss`` (default :func:`_ref_loss`); the best
-    one (first minimum in candidate order ``-R..-1, 1..R``) is committed only
-    when it lowers the loss by more than ``tau``. Returns ``(max |dL_kernel -
+    Each record is one row's greedy step. Every legal move of every column of
+    that row (codes on the grid, steps ``-R..-1, 1..R``) is scored by ``loss``
+    (default :func:`_ref_loss`) at the replayed state; the best one (first
+    minimum over columns, then over the candidate order) is committed only when
+    it lowers the loss by more than ``tau``. Moves that change nothing (a zero
+    curvature column) are not moves for the kernel and are skipped. Rows of one
+    channel write different heads, so replaying a step's rows one after another
+    scores each of them at the state the kernel saw. Returns ``(max |dL_kernel -
     dL_direct|, mismatches, accepted per side)``; codes end in the replayed state.
     """
     worst, mismatches, accepted = 0.0, 0, {"q": 0, "k": 0}
@@ -129,46 +137,50 @@ def _replay(qs, ks, data, trace, maxq, tau, radius, loss=None):
     score = loss or _ref_loss
     for rec in trace:
         sd = qs if rec["side"] == "q" else ks
-        row, col = rec["row"], rec["col"]
-        n0 = int(sd.W_int[row, col])
+        row = rec["row"]
         L0 = score(qs, ks, data)
+        kernel = {(col, s): g for col, cands in rec["candidates"].items() for s, g in cands.items()}
         gains = {}
-        for s in steps:
-            if 0 <= n0 + s <= maxq:
-                sd.W_int[row, col] = n0 + s
-                gains[s] = score(qs, ks, data) - L0
-        sd.W_int[row, col] = n0
-        best = min(gains, key=lambda s: (gains[s], steps.index(s))) if gains else None
+        for col in range(sd.W_int.shape[1]):
+            n0 = int(sd.W_int[row, col])
+            for s in steps:
+                if 0 <= n0 + s <= maxq:
+                    sd.W_int[row, col] = n0 + s
+                    gain = score(qs, ks, data) - L0
+                    if (col, s) in kernel or abs(gain) > 1e-12:
+                        gains[(col, s)] = gain
+            sd.W_int[row, col] = n0
+        best = min(gains, key=lambda m: (gains[m], m[0], steps.index(m[1]))) if gains else None
         accept = best is not None and gains[best] < -tau
-        if set(rec["candidates"]) != set(gains) or rec["accepted"] != accept or (
-                gains and rec["step"] != best):
+        if set(kernel) != set(gains) or rec["accepted"] != accept or (
+                gains and (rec["col"], rec["step"]) != best):
             mismatches += 1
-        worst = max([worst] + [abs(rec["candidates"][s] - gains[s]) for s in gains if s in rec["candidates"]])
+        worst = max([worst] + [abs(kernel[m] - gains[m]) for m in gains if m in kernel])
         if accept:
-            sd.W_int[row, col] = n0 + best
+            sd.W_int[row, best[0]] += best[1]
             accepted[rec["side"]] += 1
     return worst, mismatches, accepted
 
 
 def _run(qs, ks, data, maxq, **kw):
-    options = dict(min_int=0, max_int=maxq, radius=7, block=64, tau=1e-12, verify="none", dtype=F64, chunk=3)
+    options = dict(min_int=0, max_int=maxq, radius=7, tau=1e-12, verify="none", dtype=F64, chunk=3)
     options.update(kw)
     return gla_readout_refine(qs, ks, data, **options)
 
 
 CONFIGS = {
     "spec": dict(),
-    "block2": dict(block=2),
+    "one_sweep": dict(num_sweeps=1),
     "kq": dict(order="kq"),
-    "gqa": dict(H=2, Hk=1, D=5, block=3),
+    "gqa": dict(H=2, Hk=1, D=5),
     "fp16_storage": dict(storage=torch.float16),
-    "bias": dict(bias=True, D=6, H=2, Hk=2, block=3),
+    "bias": dict(bias=True, D=6, H=2, Hk=2),
 }
 
 
 def _split(cfg):
     cfg = dict(cfg)
-    run = {key: cfg.pop(key) for key in ("block", "order") if key in cfg}
+    run = {key: cfg.pop(key) for key in ("num_sweeps", "order") if key in cfg}
     return cfg, run
 
 
@@ -242,17 +254,19 @@ def test_spec_synthetic_check_matches_exhaustive_w3_scoring(gram):
     res = _run(qs, ks, data, maxq, gram=gram, trace=True)
     final = qs.W_int.clone(), ks.W_int.clone()
     trace = res["trace"]
-    assert len(trace) == 16  # 2 x 4 Q codes + 2 x 4 K codes, one sweep
-    assert sum(len(r["candidates"]) for r in trace) == 16 * 7  # all 8 W3 codes per visit, with "stay"
+    # every greedy step scores all 7 other W3 codes of all 4 columns of the row
+    assert trace and all(sorted(r["candidates"]) == [0, 1, 2, 3] for r in trace)
+    assert all(len(steps) == 7 for r in trace for steps in r["candidates"].values())
+    assert res["strategy"] == "parallel_greedy" and res["num_sweeps"] == 4
     qs.W_int.copy_(start[0])
     ks.W_int.copy_(start[1])
     worst, mismatches, accepted = _replay(qs, ks, data, trace, maxq, 1e-12, 7)
-    assert mismatches == 0 and worst < 1e-12
+    assert mismatches == 0 and worst < 1e-11
     assert accepted["q"] > 0 and accepted["k"] > 0
     assert torch.equal(qs.W_int, final[0]) and torch.equal(ks.W_int, final[1])
     assert res["loss_after"] < res["loss_before"]
     assert abs(res["loss_after"] - _ref_loss(qs, ks, data)) < 1e-12
-    assert all(abs(side["drift"]) < 1e-12 for side in res["sides"])
+    assert all(abs(side["drift"]) < 1e-11 for side in res["sides"])
 
 
 @pytest.mark.parametrize("verify", ["none", "block", "code"])
@@ -322,7 +336,7 @@ def test_misshaped_loss_weights_are_rejected():
         _run(qs, ks, data, maxq)
 
 
-def test_trace_and_fast_visit_paths_take_identical_decisions():
+def test_trace_and_untraced_runs_take_identical_decisions():
     cfg, run = _split(CONFIGS["gqa"])
     results = []
     for trace in (False, True):
@@ -333,23 +347,48 @@ def test_trace_and_fast_visit_paths_take_identical_decisions():
     assert results[0][2] == results[1][2] and results[0][3] == results[1][3]
 
 
-@pytest.mark.parametrize("window", [1, 3, 1000])
-def test_visit_window_does_not_change_decisions(window):
+@pytest.mark.parametrize("num_sweeps", [1, 4])
+def test_every_greedy_step_moves_every_active_row_within_the_budget(num_sweeps):
+    """ReQuant's parallel greedy: per channel, each step moves every row still descending once; a row's
+    rejected best move retires it; at most ``num_sweeps * D`` steps."""
+    qs, ks, data, maxq = _problem(seed=11, lengths=(9, 6, 8), D=6, dk=3, dv=4, H=2, Hk=1)
+    D = data.X.shape[-1]
+    res = _run(qs, ks, data, maxq, radius=1, num_sweeps=num_sweeps, trace=True)
+    for side in "qk":
+        records = [r for r in res["trace"] if r["side"] == side]
+        steps = 0
+        for channel in sorted({r["channel"] for r in records}):
+            per_row = {}
+            for r in records:
+                if r["channel"] == channel:
+                    per_row.setdefault(r["head"], []).append(r["accepted"])
+            for decisions in per_row.values():  # accepted moves, then at most one rejection that retires the row
+                n = decisions.count(True)
+                assert decisions[:n] == [True] * n and len(decisions) <= n + 1 and n <= num_sweeps * D
+            steps += max(d.count(True) for d in per_row.values())
+        stats = res["stats"][side]
+        assert stats["steps"] == steps and stats["accepted"] == sum(r["accepted"] for r in records)
+        assert stats["retired"] == sum(not r["accepted"] for r in records)
+    assert res["num_sweeps"] == num_sweeps
+
+
+def test_window_groups_of_the_k_statistics_take_the_same_decisions():
     outs = []
-    for w in (gr.VISIT_WINDOW, window):
-        qs, ks, data, maxq = _problem(lengths=(9, 6, 8), D=40, dk=3, dv=4, H=2, Hk=1)
-        with patch.object(gr, "VISIT_WINDOW", w):
-            res = _run(qs, ks, data, maxq, block=40, radius=2, audit=5, compare=None)
-        outs.append((qs.W_int.clone(), ks.W_int.clone(), res["stats"], res["loss_after"]))
+    for limit in (gr.STAT_MAX_ELEMENTS, 1):  # all windows at once / one window at a time
+        qs, ks, data, maxq = _problem(**DP_PROBLEM)
+        with patch.object(gr, "STAT_MAX_ELEMENTS", limit):
+            res = _run(qs, ks, data, maxq, state_lambda=0.4)
+        outs.append((qs.W_int.clone(), ks.W_int.clone(), res))
     assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
-    assert outs[0][2] == outs[1][2] and outs[0][3] == outs[1][3]
+    assert outs[1][2]["loss_after"] == pytest.approx(outs[0][2]["loss_after"], rel=1e-12)
+    assert outs[0][2]["stats"]["k"]["accepted"] > 0
 
 
 def test_threshold_equality_keeps_the_code():
     qs, ks, data, maxq = _problem()
     trace = _run(qs, ks, data, maxq, tau=0.0, trace=True)["trace"]
     first = next(i for i, rec in enumerate(trace) if rec["accepted"])
-    gain = trace[first]["gain"]  # every earlier visit was rejected, so a larger tau reaches the same state
+    gain = trace[first]["gain"]  # every earlier step was rejected, so a larger tau reaches the same state
     for tau, accepted in ((-gain, False), (math.nextafter(-gain, 0.0), True)):
         qs, ks, data, maxq = _problem()
         rec = _run(qs, ks, data, maxq, tau=tau, trace=True)["trace"][first]
@@ -360,8 +399,8 @@ def test_zero_curvature_keeps_the_code():
     qs, ks, data, maxq = _problem(D=5, zero_col=2)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
     trace = _run(qs, ks, data, maxq, tau=0.0, trace=True)["trace"]
-    dead = [rec for rec in trace if rec["col"] == 2]
-    assert dead and all(rec["decided_by"] == "no_move" and not rec["accepted"] for rec in dead)
+    assert trace and all(2 not in rec["candidates"] and rec["col"] != 2 for rec in trace)
+    assert any(rec["accepted"] for rec in trace)
     assert torch.equal(qs.W_int[:, 2], q0[:, 2]) and torch.equal(ks.W_int[:, 2], k0[:, 2])
 
 
@@ -369,69 +408,18 @@ def test_rank_reduction_takes_the_same_decisions():
     outs = []
     for reduce in (None, lambda t: 2 * t):
         qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
-        res = _run(qs, ks, data, maxq, block=3, verify="block", reduce=reduce)
+        res = _run(qs, ks, data, maxq, verify="block", reduce=reduce)
         outs.append((qs.W_int.clone(), ks.W_int.clone(), res))
     assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
     assert outs[1][2]["C"] == 2 * outs[0][2]["C"]
     assert outs[1][2]["loss_after"] == pytest.approx(outs[0][2]["loss_after"], rel=1e-12)
 
 
-def test_matched_trace_comparison_counts_match_a_direct_replay():
-    """The reconstruction objective's choice at every visit, from the readout solver's state."""
-    from auto_quant.kernels.gla_readout import ReconstructionReference
-
-    cfg, run = _split(CONFIGS["gqa"])
-    gen = torch.Generator().manual_seed(7)
-    qs, ks, data, maxq = _problem(**cfg)
-    D = data.X.shape[-1]
-    A = torch.randn(D, D, generator=gen, dtype=F64)
-    H, dXXT = A @ A.t(), torch.randn(D, D, generator=gen, dtype=F64)
-    Wq, Wk = _stored(qs) + 0.3 * torch.randn(qs.W_int.shape, generator=gen, dtype=F64), _stored(ks)
-    ref = ReconstructionReference(Wq.numpy(), Wk.numpy(), H.numpy(), dXXT.numpy(), beta=0.3)
-    counts = []
-    for trace in (True, False):
-        qs, ks, data, maxq = _problem(**cfg)
-        res = _run(qs, ks, data, maxq, trace=trace, compare=ref, **run)
-        counts.append({side: res["comparison"][side] for side in "qk"})
-    assert counts[0] == counts[1]
-    qs, ks, data, maxq = _problem(**cfg)
-    expect = {side: dict(visits=0, differ=0) for side in "qk"}
-    for rec in res_trace(qs, ks, data, maxq, run, ref):
-        side, sd, W = rec["side"], (qs if rec["side"] == "q" else ks), (Wq if rec["side"] == "q" else Wk)
-        row, col, n0 = rec["row"], rec["col"], int(sd.W_int[rec["row"], rec["col"]])
-
-        def energy():
-            e = W[row] - _stored(sd)[row]
-            return float(e @ H @ e + 2 * 0.3 * e @ (W[row] @ dXXT))
-
-        base, best, best_gain = energy(), 0, 0.0
-        for s in [s for s in range(-7, 8) if s]:
-            if 0 <= n0 + s <= maxq:
-                sd.W_int[row, col] = n0 + s
-                gain = energy() - base
-                if gain < best_gain:
-                    best, best_gain = s, gain
-        sd.W_int[row, col] = n0 + (rec["step"] if rec["accepted"] else 0)
-        expect[side]["visits"] += 1
-        expect[side]["differ"] += int(best != (rec["step"] if rec["accepted"] else 0))
-    for side in "qk":
-        assert {k: counts[0][side][k] for k in ("visits", "differ")} == expect[side]
-        assert expect[side]["differ"] > 0
-
-
-def res_trace(qs, ks, data, maxq, run, ref):
-    start = qs.W_int.clone(), ks.W_int.clone()
-    trace = _run(qs, ks, data, maxq, trace=True, compare=ref, **run)["trace"]
-    qs.W_int.copy_(start[0])
-    ks.W_int.copy_(start[1])
-    return trace
-
-
 # -- verification -----------------------------------------------------------------------------
 
 
 def test_code_verification_rescoring_matches_exhaustive_scoring():
-    """A huge bound marks every visit uncertain: each is decided by the deployed forward."""
+    """A huge bound marks every greedy step uncertain: each is decided by the deployed forward."""
     cfg, run = _split(CONFIGS["gqa"])
     qs, ks, data, maxq = _problem(**cfg)
     start = qs.W_int.clone(), ks.W_int.clone()
@@ -448,17 +436,8 @@ def test_code_verification_rescoring_matches_exhaustive_scoring():
     assert torch.equal(qs.W_int, final[0]) and torch.equal(ks.W_int, final[1])
 
 
-def test_audit_compares_model_and_deployed_gains():
-    qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
-    res = _run(qs, ks, data, maxq, block=3, audit=6, audit_seed=3)
-    rows = res["audit_rows"]
-    assert len(rows) == 12 and all(row["kind"] == "audit" for row in rows)
-    assert max(row["error"] for row in rows) < 1e-12
-    assert res["audit"]["exceed"] == 0
-
-
-def test_block_verification_rolls_back_blocks_the_deployed_forward_rejects():
-    """With the model's gradient negated, every committed block raises the deployed loss."""
+def test_block_verification_rolls_back_channels_the_deployed_forward_rejects():
+    """With the model's gradient negated, every row's moves of a channel raise the deployed loss."""
     qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
     fetch = GLAReadoutRefiner._fetch
@@ -468,7 +447,7 @@ def test_block_verification_rolls_back_blocks_the_deployed_forward_rejects():
         return -G, H
 
     with patch.object(GLAReadoutRefiner, "_fetch", negated):
-        res = _run(qs, ks, data, maxq, block=3, verify="block", tau=0.0)
+        res = _run(qs, ks, data, maxq, verify="block", tau=0.0)
     stats = res["stats"]
     assert sum(stats[s]["block_rollbacks"] for s in "qk") > 0
     assert sum(stats[s]["accepted"] for s in "qk") == 0
@@ -477,8 +456,8 @@ def test_block_verification_rolls_back_blocks_the_deployed_forward_rejects():
     assert res["sides"][-1]["deployed_after"] == pytest.approx(res["loss_before"], rel=1e-12)
 
 
-def test_block_verification_judges_each_row_block_on_its_own_heads():
-    """One forward checks every row block: row block 0 (gradient negated) is rolled back, row block 1 is kept."""
+def test_block_verification_judges_each_row_on_its_own_heads():
+    """One forward checks every row of a channel: row 0 (gradient negated) is rolled back, row 1 is kept."""
     qs, ks, data, maxq = _problem(H=2, Hk=2, D=6)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
     fetch = GLAReadoutRefiner._fetch
@@ -489,10 +468,10 @@ def test_block_verification_judges_each_row_block_on_its_own_heads():
         return G, H
 
     with patch.object(GLAReadoutRefiner, "_fetch", first_negated):
-        res = _run(qs, ks, data, maxq, block=3, verify="block", tau=0.0)
+        res = _run(qs, ks, data, maxq, verify="block", tau=0.0)
     dk = qs.W_int.shape[0] // 2
     for side, start in ((qs, q0), (ks, k0)):
-        assert torch.equal(side.W_int[:dk], start[:dk])  # row block 0: every block rolled back
+        assert torch.equal(side.W_int[:dk], start[:dk])  # head 0: every channel rolled back
     assert not torch.equal(qs.W_int[dk:], q0[dk:]) or not torch.equal(ks.W_int[dk:], k0[dk:])
     stats = res["stats"]
     assert all(stats[s]["block_rollbacks"] > 0 for s in "qk")
@@ -529,9 +508,12 @@ def test_option_resolution_defaults_and_rejections():
     with pytest.raises(ValueError):
         resolve_qk_objective("gla_readout_mse", topk=8)
     qs, ks, data, maxq = _problem()
-    for bad in (dict(order="x"), dict(verify="x"), dict(gram="x"), dict(tau=-1.0), dict(block=0)):
-        with pytest.raises(ValueError):
-            GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, **bad)
+    for bad in (dict(order="x"), dict(verify="x"), dict(gram="x"), dict(tau=-1.0), dict(num_sweeps=0),
+                dict(radius=0), dict(max_int=1), dict(min_int=5, max_int=4)):
+        with pytest.raises(ValueError):  # max_int=1: the start codes lie outside the code range
+            GLAReadoutRefiner(qs, ks, data, **dict(dict(min_int=0, max_int=maxq), **bad))
+    with pytest.raises(TypeError):  # the fixed-order sweep's column blocks are gone
+        GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, block=8)
 
 
 # -- GLA model ------------------------------------------------------------------------------------
@@ -606,10 +588,12 @@ def test_phase2_pipeline_refines_gla_q_k_on_their_grids(verify):
         return stats
 
     with patch.object(qk_phase2.GLAReadoutStep, "solve", spy):
-        driver.run_gptq_family(model, _config(block=8, verify=verify), _batches(), device="cpu", seqlen=12)
+        driver.run_gptq_family(model, _config(verify=verify, rounds=2), _batches(), device="cpu", seqlen=12)
     assert sorted(records) == [0, 1]
     for before, after, stats, qq, kq in records.values():
         assert stats["objective"] == "gla_readout_mse" and stats["verify"] == verify
+        assert stats["strategy"] == "parallel_greedy" and stats["num_sweeps"] == 2
+        assert "parallel_greedy" in qk_phase2.describe(stats)
         assert stats["sides"][-1]["deployed_after"] < stats["loss_before"]
         assert stats["mapping_error"] < 1e-5
         assert not torch.equal(before[0], after[0]) or not torch.equal(before[1], after[1])
@@ -640,7 +624,7 @@ def test_pipeline_solve_waits_for_the_gate_projections_and_precedes_o_proj():
 
     with patch.object(qk_phase2.GLAReadoutStep, "solve", spy_solve), patch.object(driver, "_solve_serial_group",
                                                                                    spy_group):
-        driver.run_gptq_family(model, _config(block=8), _batches(), device="cpu", seqlen=12)
+        driver.run_gptq_family(model, _config(), _batches(), device="cpu", seqlen=12)
     attn = model.model.layers[0].attn
     assert all(torch.equal(w, attn.gk_proj[i].weight) for i, w in enumerate(seen["gk"]))  # final gates
     assert torch.equal(seen["o"], fp_o) and not torch.equal(attn.o_proj.weight, fp_o)  # o_proj quantized later
@@ -675,15 +659,15 @@ def test_cli_and_yaml_round_trip_of_gla_options(tmp_path):
     argv = ["run_quantization.py", "--pretrained-model", "m", "--quantized-model-dir", str(tmp_path / "o"),
             "--algorithm", "gptq", "--requant", "--requant-qk-mode", "alternating", "--requant-qk-objective",
             "gla_readout_mse", "--requant-qk-order", "kq", "--requant-qk-tau", "1e-6", "--requant-qk-verify",
-            "code", "--requant-qk-bound-factor", "4", "--requant-qk-block", "32"]
+            "code", "--requant-qk-bound-factor", "4", "--requant-qk-rounds", "3"]
     with patch.object(sys, "argv", argv):
         args = cli.get_args()
     qk = cli._build_standalone_quant_config(args).requant.qk
-    assert (str(qk.objective), qk.order, qk.tau, qk.verify, qk.bound_factor, qk.block) == (
-        "gla_readout_mse", "kq", 1e-6, "code", 4.0, 32)
+    assert (str(qk.objective), qk.order, qk.tau, qk.verify, qk.bound_factor, qk.rounds) == (
+        "gla_readout_mse", "kq", 1e-6, "code", 4.0, 3)
     settings = qk_phase2.joint_qk_settings(cli._build_standalone_quant_config(args), driver="gptq_family")
-    assert settings.gla and (settings.order, settings.tau, settings.verify, settings.bound_factor) == (
-        "kq", 1e-6, "code", 4.0)
+    assert settings.gla and (settings.order, settings.tau, settings.verify, settings.bound_factor, settings.rounds) == (
+        "kq", 1e-6, "code", 4.0, 3)
     path = tmp_path / "config.yaml"
     cli._experiment_from_args(args).save(str(path))
     with patch.object(sys, "argv", ["run_quantization.py", "--config", str(path)]):
@@ -744,9 +728,9 @@ def test_refined_gla_checkpoint_changes_only_qk_codes_on_the_grid(tmp_path, gla_
 
     fp, ptq, quantizers = _gla_checkpoint(tmp_path)
     out = tmp_path / mode
-    settings = glr.GLARefineSettings(mode=mode, nsamples=3, seqlen=16, block=8, rounds=2, min_gain_eps=0.0,
-                                     audit=4, compare=mode == "gla_readout_mse")
+    settings = glr.GLARefineSettings(mode=mode, nsamples=3, seqlen=16, rounds=2, min_gain_eps=0.0)
     result = glr.refine_gla_checkpoint(str(fp), str(ptq), str(out), settings, "cpu", log=lambda _: None)
+    assert result["strategy"] == "parallel_greedy"
     assert result["source_sha256"] == glr.checkpoint_sha256(ptq) != result["output_sha256"]
     assert (out / "quantizers.pt").is_file() and (out / "gla_qk_refinement.json").is_file()
     before, after = glr.load_checkpoint_tensors(ptq), glr.load_checkpoint_tensors(out)
@@ -764,9 +748,13 @@ def test_refined_gla_checkpoint_changes_only_qk_codes_on_the_grid(tmp_path, gla_
     for layer in result["per_layer"]:
         if mode == "gla_readout_mse":  # the deployed readout MSE never rises (block verification)
             assert layer["calib_readout_mse_after"] < layer["calib_readout_mse_before"]
-            # every code visited once: q 16 x 32, k 8 x 32 (two heads of size 8, one KV head, hidden 32)
-            assert layer["comparison"]["q"]["visits"] == 16 * 32 and layer["comparison"]["k"]["visits"] == 8 * 32
-            assert layer["kernel"]["audit"]["rows"] == 8
+            kernel = layer["kernel"]
+            assert kernel["strategy"] == "parallel_greedy" and kernel["num_sweeps"] == 2
+            # at most rounds * in_features greedy steps per channel: q / k have 8 channels each, hidden 32
+            assert all(kernel["stats"][s]["steps"] <= 8 * 2 * 32 for s in "qk")
+            assert kernel["stats"]["q"]["accepted"] + kernel["stats"]["k"]["accepted"] > 0
+    if mode == "independent":  # ReQuant's greedy moves, counted per projection
+        assert sum(layer["q_moves"] + layer["k_moves"] for layer in result["per_layer"]) > 0
     windows = [torch.randint(3, 64, (1, 16), generator=torch.Generator().manual_seed(9)) for _ in range(2)]
     held = glr.heldout_gla_metrics(str(fp), str(out), windows, "cpu")
     assert len(held["per_layer_head_output_mse"]) == 2 and held["heldout_head_output_mse"] > 0
@@ -779,7 +767,7 @@ def test_gla_refinement_matches_the_kernel_on_the_same_layer_inputs(tmp_path, gl
     from auto_quant.calibration import gla_refinement as glr
 
     fp, ptq, _ = _gla_checkpoint(tmp_path)
-    settings = glr.GLARefineSettings(nsamples=2, seqlen=16, block=8)
+    settings = glr.GLARefineSettings(nsamples=2, seqlen=16)
     result = glr.refine_gla_checkpoint(str(fp), str(ptq), None, settings, "cpu", log=lambda _: None, max_layers=1)
     layer = result["per_layer"][0]
     kernel = layer["kernel"]
@@ -787,20 +775,20 @@ def test_gla_refinement_matches_the_kernel_on_the_same_layer_inputs(tmp_path, gl
     assert kernel["sides"][-1]["deployed_after"] == pytest.approx(layer["calib_readout_mse_after"], rel=1e-5)
 
 
-# -- regression diagnosis: single-side sweeps, requant_sweep, budgets, weights, post-norm metric -------------
+# -- single-side solves, the independent greedy arm, budgets, weights, post-norm metric ---------------------
 
 
 @pytest.mark.parametrize("side,pair", [("q", "qk"), ("k", "kq")])
 def test_single_side_order_equals_the_first_phase_of_the_two_side_order(side, pair):
     qs, ks, data, maxq = _problem(seed=11, H=2, Hk=1, D=5)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
-    _run(qs, ks, data, maxq, order=side, block=3)
+    _run(qs, ks, data, maxq, order=side)
     one = (qs.W_int.clone(), ks.W_int.clone())
     other = k0 if side == "q" else q0
     assert torch.equal(one[1] if side == "q" else one[0], other)  # the opposite side never moves
     qs.W_int.copy_(q0)
     ks.W_int.copy_(k0)
-    res = _run(qs, ks, data, maxq, order=pair, block=3, trace=True)
+    res = _run(qs, ks, data, maxq, order=pair, trace=True)
     first = [r for r in res["trace"] if r["side"] == side]
     assert first and all(r["side"] == side for r in res["trace"][:len(first)])
     replay_q, replay_k = q0.clone(), k0.clone()
@@ -829,36 +817,60 @@ def _requant_objective(side, codes, W, H, dXXT, beta):
     return float(((e @ H) * e).sum() + 2 * beta * (e * (W @ dXXT)).sum()) / e.shape[0]
 
 
-@pytest.mark.parametrize("beta", [0.0, 0.3])
-def test_requant_sweep_matches_a_direct_coordinate_descent(beta):
+def _greedy_reference(side, codes, W, H, dXXT, beta, min_gain_eps, *, radius=2, maxq=7, sweeps=4):
+    """ReQuant's parallel greedy by direct scoring (float64): rows are independent, so each row runs its own
+    sequence of best moves (first minimum over columns, then steps), tracking its loss as ReQuant does."""
+    codes = codes.clone()
+    R, D = codes.shape
+
+    def row_objective(r):
+        return _requant_objective(QKSide(codes[r:r + 1], side.scale[r:r + 1], side.zero[r:r + 1], 1, 1),
+                                  codes[r:r + 1], W[r:r + 1], H, dXXT, beta)
+
+    moves = 0
+    for r in range(R):
+        loss = max(row_objective(r), 1e-12)
+        for _ in range(sweeps * D):
+            base, best = row_objective(r), None
+            for j in range(D):
+                n0 = int(codes[r, j])
+                for s in [s for s in range(-radius, radius + 1) if s]:
+                    if 0 <= n0 + s <= maxq:
+                        codes[r, j] = n0 + s
+                        gain = row_objective(r) - base
+                        if best is None or gain < best[0]:
+                            best = (gain, j, s)
+                codes[r, j] = n0
+            if best is None or not best[0] < -min_gain_eps * loss / D:
+                break
+            codes[r, best[1]] += best[2]
+            loss = max(loss + best[0], 1e-12)
+            moves += 1
+    return codes, moves
+
+
+@pytest.mark.parametrize("beta,min_gain_eps", [(0.0, 0.0), (0.3, 0.0), (0.3, 0.2)])
+def test_independent_arm_is_requant_parallel_greedy(beta, min_gain_eps):
+    """``independent`` mode: each row takes its best (column, step) move per step until none passes ReQuant's
+    relative threshold, against a direct float64 replay of that rule."""
+    from auto_quant.calibration import gla_refinement as glr
+
     side, W, H, dXXT = _requant_side()
-    # Start up to two codes off round-to-nearest: RTN alone can be coordinate-optimal (no move to compare).
+    # Start up to two codes off round-to-nearest, so every row has moves to make.
     offset = torch.randint(-2, 3, side.W_int.shape, generator=torch.Generator().manual_seed(11))
     side.W_int.copy_((side.W_int + offset).clamp(0, 7))
     start = side.W_int.clone()
-    ref = start.clone()
-    for r in range(ref.shape[0]):  # rows are independent; columns in ascending order
-        for j in range(ref.shape[1]):
-            n0 = int(ref[r, j])
-            base = _requant_objective(side, ref, W, H, dXXT, beta)
-            gains = {}
-            for s in (-2, -1, 1, 2):
-                if 0 <= n0 + s <= 7:
-                    ref[r, j] = n0 + s
-                    gains[s] = _requant_objective(side, ref, W, H, dXXT, beta) - base
-            ref[r, j] = n0
-            best = min(gains, key=lambda s: (gains[s], (-2, -1, 1, 2).index(s)))
-            if gains[best] < 0:
-                ref[r, j] = n0 + best
-    res = gr.requant_sweep(side, W, H, dXXT, beta=beta, min_int=0, max_int=7, radius=2, dtype=F64)
+    ref, ref_moves = _greedy_reference(side, start, W, H, dXXT, beta, min_gain_eps)
+    settings = glr.GLARefineSettings(mode="independent", radius=2, rounds=4, beta=beta, min_gain_eps=min_gain_eps)
+    moves = glr._greedy_requant(side, W, H, dXXT, (0, 7), settings)
     assert torch.equal(side.W_int, ref)
-    assert res["code_changes"] == int((ref != start).sum()) > 0
-    assert res["objective_before"] == pytest.approx(_requant_objective(side, start, W, H, dXXT, beta), rel=1e-10)
-    assert res["objective_after"] == pytest.approx(_requant_objective(side, ref, W, H, dXXT, beta), rel=1e-10)
-    assert res["objective_after"] < res["objective_before"]
-    side.W_int.copy_(start)
-    none = gr.requant_sweep(side, W, H, dXXT, beta=beta, min_int=0, max_int=7, radius=2, tau=1e300, dtype=F64)
-    assert none["code_changes"] == 0 and torch.equal(side.W_int, start)
+    assert moves == ref_moves > 0
+    assert _requant_objective(side, ref, W, H, dXXT, beta) < _requant_objective(side, start, W, H, dXXT, beta)
+    side.W_int.copy_(start)  # rounds=1: at most in_features steps, so each row makes at most in_features moves
+    short, short_moves = _greedy_reference(side, start, W, H, dXXT, beta, min_gain_eps, sweeps=1)
+    moves = glr._greedy_requant(side, W, H, dXXT, (0, 7), glr.GLARefineSettings(
+        mode="independent", radius=2, rounds=1, beta=beta, min_gain_eps=min_gain_eps))
+    assert torch.equal(side.W_int, short) and moves == short_moves
 
 
 def test_tau_search_matches_a_monotone_count_and_keeps_the_closest_trial():
@@ -893,14 +905,14 @@ def test_budgeted_refinement_matches_the_reference_code_counts(tmp_path, gla_cal
     from auto_quant.calibration import gla_refinement as glr
 
     fp, ptq, _ = _gla_checkpoint(tmp_path)
-    proj = tmp_path / "projection"
+    proj = tmp_path / "independent"
     glr.refine_gla_checkpoint(str(fp), str(ptq), str(proj), glr.GLARefineSettings(
-        mode="requant_sweep", nsamples=3, seqlen=16), "cpu", log=lambda _: None)
+        mode="independent", nsamples=3, seqlen=16, min_gain_eps=0.0), "cpu", log=lambda _: None)
     budget = glr.load_budget(str(proj / "gla_qk_refinement.json"))
     assert len(budget) == 2 and all(b["q"] + b["k"] > 0 for b in budget)
     with open(proj / "gla_qk_refinement.json", encoding="utf-8") as f:
-        assert json.load(f)["per_layer"][0]["q_sweep"]["tau"] == 0.0
-    settings = glr.GLARefineSettings(nsamples=3, seqlen=16, block=8, verify="none", weighting="rmsnorm",
+        assert json.load(f)["strategy"] == "parallel_greedy"
+    settings = glr.GLARefineSettings(nsamples=3, seqlen=16, verify="none", weighting="rmsnorm",
                                      budget=str(proj / "gla_qk_refinement.json"))
     result = glr.refine_gla_checkpoint(str(fp), str(ptq), None, settings, "cpu", log=lambda _: None)
     assert result["budget_source"] == settings.budget
@@ -917,10 +929,13 @@ def test_diagnosis_settings_are_validated():
     from auto_quant.calibration import gla_refinement as glr
 
     for bad in (dict(mode="independent", weighting="rmsnorm"), dict(mode="independent", budget="x.json"),
-                dict(mode="requant_sweep", compare=True), dict(mode="requant_sweep", audit=3),
+                dict(mode="requant_sweep"), dict(rounds=0), dict(mode="independent", rounds=0),
                 dict(weighting="unknown"), dict(order="q")):
         with pytest.raises(ValueError):
             glr._check_settings(glr.GLARefineSettings(**bad))
+    for removed in ("block", "act_order", "audit", "compare"):  # options of the fixed-order sweep
+        with pytest.raises(TypeError):
+            glr.GLARefineSettings(**{removed: 1})
 
 
 def test_heldout_postnorm_readout_error_matches_a_direct_layer0_computation(tmp_path):
@@ -1022,21 +1037,27 @@ def test_state_surrogate_reproduces_the_two_token_example():
     target = (49 / 25 * b).view(1, 2, 1, 1)  # o*_t = S*_t q* = (7/5)^2 b_t
     data = GLAReadoutData(X, v, glog, target, 1.0, None, torch.full((1, 2, 1, 1), 7 / 5, dtype=F64), v.clone(),
                           glog.clone())
-    res = gla_readout_refine(qs, ks, data, min_int=-8, max_int=8, radius=1, block=1, order="kq", tau=0.0,
+    res = gla_readout_refine(qs, ks, data, min_int=-8, max_int=8, radius=1, order="kq", tau=0.0,
                              verify="none", dtype=F64, chunk=2, trace=True, state_lambda=1.0)
     Cb = 13 / 8
-    k_rec, q_rec = res["trace"]
-    assert (k_rec["side"], q_rec["side"]) == ("k", "q")
+    assert [r["side"] for r in res["trace"]] == ["k", "k", "q"]
+    k_rec, k_stop, q_rec = res["trace"]
     # K under J_1: G / Cb = 34/25, H / Cb = 2, so dJ(+1) = -18 Cb / 25 wins (G / (sH) = 17/25).
-    assert k_rec["candidates"][1] == pytest.approx(-18 * Cb / 25, abs=1e-12)
-    assert k_rec["candidates"][-1] == pytest.approx(Cb * (2 + 68 / 25), abs=1e-12)
-    assert k_rec["step"] == 1 and k_rec["accepted"]
+    assert k_rec["candidates"][0][1] == pytest.approx(-18 * Cb / 25, abs=1e-12)
+    assert k_rec["candidates"][0][-1] == pytest.approx(Cb * (2 + 68 / 25), abs=1e-12)
+    assert (k_rec["col"], k_rec["step"]) == (0, 1) and k_rec["accepted"]
+    # The second greedy step scores from G <- G - a H: G / Cb = 34/25 - 2 = -16/25, so both moves raise J
+    # and the row stops.
+    assert k_stop["candidates"][0][1] == pytest.approx(Cb * (2 + 32 / 25), abs=1e-12)
+    assert k_stop["candidates"][0][-1] == pytest.approx(18 * Cb / 25, abs=1e-12)
+    assert k_stop["code"] == 2 and not k_stop["accepted"]
+    assert res["stats"]["k"]["steps"] == 1 and res["stats"]["k"]["retired"] == 1
     # The state loss alone rises by Cb / 5 (the state-only score keeps the code: G / (sH) = 2/5).
     assert res["state_loss_after"] - res["state_loss_before"] == pytest.approx(Cb / 5, abs=1e-12)
-    # With S_t = 2 b_t and r_t = -b_t / 25 the next Q visit has G / (sH) = -1/50 and keeps its code.
+    # With S_t = 2 b_t and r_t = -b_t / 25 the Q step has G / (sH) = -1/50 and keeps its code.
     H = 4 * Cb
-    assert q_rec["candidates"][1] == pytest.approx(H + 2 * H / 50, abs=1e-12)
-    assert q_rec["candidates"][-1] == pytest.approx(H - 2 * H / 50, abs=1e-12)
+    assert q_rec["candidates"][0][1] == pytest.approx(H + 2 * H / 50, abs=1e-12)
+    assert q_rec["candidates"][0][-1] == pytest.approx(H - 2 * H / 50, abs=1e-12)
     assert not q_rec["accepted"]
     assert int(ks.W_int) == 2 and int(qs.W_int) == 1
 
@@ -1044,11 +1065,11 @@ def test_state_surrogate_reproduces_the_two_token_example():
 def test_zero_state_weight_takes_the_readout_decisions():
     qs, ks, data, maxq = _problem(seed=3, H=2, Hk=1, D=5)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
-    plain = _run(qs, ks, data, maxq, block=3, verify="block")
+    plain = _run(qs, ks, data, maxq, verify="block")
     ref = qs.W_int.clone(), ks.W_int.clone()
     qs.W_int.copy_(q0)
     ks.W_int.copy_(k0)
-    res = _run(qs, ks, data, maxq, block=3, verify="block", state_lambda=0.0)
+    res = _run(qs, ks, data, maxq, verify="block", state_lambda=0.0)
     assert torch.equal(qs.W_int, ref[0]) and torch.equal(ks.W_int, ref[1])
     assert res["loss_after"] == plain["loss_after"] and res["state_loss_before"] == 0.0
     assert res["state_mse_before"] > 0 and plain["objective"] == "gla_readout_mse"
@@ -1068,7 +1089,7 @@ def test_state_error_sums_match_the_explicit_recurrence(max_elements):
 
 def test_state_surrogate_options_are_validated():
     qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
-    for bad in (dict(verify="code"), dict(audit=2), dict(state_lambda=-1.0), dict(state_lambda=[1.0, 2.0]),
+    for bad in (dict(verify="code"), dict(state_lambda=-1.0), dict(state_lambda=[1.0, 2.0]),
                 dict(state_lambda=float("nan"))):
         options = dict(dict(state_lambda=0.5), **bad)
         with pytest.raises(ValueError):
@@ -1088,7 +1109,7 @@ def test_state_surrogate_settings_are_validated():
 
     mode = gr.GLA_STATE_OBJECTIVE
     for bad in (dict(mode=mode), dict(mode=mode, state_lambda=1.0, state_eta=1.0), dict(mode=mode, state_lambda=-1.0),
-                dict(mode=mode, state_lambda=1.0, verify="code"), dict(mode=mode, state_lambda=1.0, audit=2),
+                dict(mode=mode, state_lambda=1.0, verify="code"), dict(mode=mode, state_lambda=1.0, rounds=0),
                 dict(mode=mode, state_lambda=1.0, weighting="rmsnorm"), dict(mode="independent", state_lambda=1.0),
                 dict(state_eta=1.0)):
         with pytest.raises(ValueError):
@@ -1103,14 +1124,14 @@ def test_state_surrogate_checkpoint_refinement(tmp_path, gla_calibration, settin
 
     fp, ptq, _ = _gla_checkpoint(tmp_path)
     out = tmp_path / "state"
-    settings = glr.GLARefineSettings(mode=gr.GLA_STATE_OBJECTIVE, nsamples=3, seqlen=16, block=8, **setting)
+    settings = glr.GLARefineSettings(mode=gr.GLA_STATE_OBJECTIVE, nsamples=3, seqlen=16, **setting)
     result = glr.refine_gla_checkpoint(str(fp), str(ptq), str(out), settings, "cpu", log=lambda _: None)
     before, after = glr.load_checkpoint_tensors(ptq), glr.load_checkpoint_tensors(out)
     changed = [k for k in before if not torch.equal(before[k], after[k])]
     assert changed and all(k.endswith(("attn.q_proj.weight", "attn.k_proj.weight")) for k in changed)
     for layer in result["per_layer"]:
         kernel, state = layer["kernel"], layer["state"]
-        assert kernel["objective"] == gr.GLA_STATE_OBJECTIVE
+        assert kernel["objective"] == gr.GLA_STATE_OBJECTIVE and kernel["strategy"] == "parallel_greedy"
         assert kernel["state_lambda"] == state["lambda_per_kv_head"]
         if "state_lambda" in setting:
             assert state["lambda_per_kv_head"] == [0.05]
@@ -1196,16 +1217,15 @@ def _dp_kernel_worker(rank, world, port, out_dir, options):
         qs, ks, data, maxq = _problem(**DP_PROBLEM)
         idx = torch.tensor(shard_indices(data.X.shape[0], rank, world))
         res = _run(qs, ks, _shard_data(data, idx), maxq, reduce=sum_reducer(DPContext.current(), "cpu"), **options)
-        res.pop("audit_rows", None)
         torch.save(dict(q=qs.W_int, k=ks.W_int, res=res), Path(out_dir) / f"rank{rank}.pt")
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("world", [2, 3])
-@pytest.mark.parametrize("options", [dict(verify="block", state_lambda=0.7, block=3),
+@pytest.mark.parametrize("options", [dict(verify="block", state_lambda=0.7),
                                      dict(verify="none", state_lambda=0.4, order="kq", gram="recurrent"),
-                                     dict(verify="block", block=2)])
+                                     dict(verify="block", num_sweeps=1)])
 def test_data_parallel_kernel_takes_the_single_process_decisions(tmp_path, world, options):
     """Windows split over ranks (uneven for 3), statistics summed by the reducer: same codes, losses, checks (float64)."""
     import torch.multiprocessing as mp
@@ -1221,7 +1241,7 @@ def test_data_parallel_kernel_takes_the_single_process_decisions(tmp_path, world
         for key in ("loss_before", "loss_after"):
             assert res[key] == pytest.approx(single[key], rel=1e-12, abs=1e-14)
         for side in "qk":
-            for key in ("visits", "accepted", "block_checks", "block_rollbacks", "code_changes"):
+            for key in ("steps", "scored", "accepted", "retired", "block_checks", "block_rollbacks", "code_changes"):
                 assert res["stats"][side][key] == single["stats"][side][key]
         if "state_lambda" in options:
             assert res["state_mse_after"] == pytest.approx(single["state_mse_after"], rel=1e-12)
@@ -1267,7 +1287,7 @@ def test_data_parallel_checkpoint_refinement_matches_one_process(tmp_path, mode,
     tokens = torch.randint(3, 64, (4, 16), generator=torch.Generator().manual_seed(4))
     calib = tmp_path / "calib.pt"
     torch.save(tokens, calib)
-    settings_kw = dict(mode=mode, nsamples=4, seqlen=16, block=8, calibration_file=str(calib), **extra)
+    settings_kw = dict(mode=mode, nsamples=4, seqlen=16, calibration_file=str(calib), **extra)
     one = glr.refine_gla_checkpoint(str(fp), str(ptq), str(tmp_path / "one"), glr.GLARefineSettings(**settings_kw),
                                     "cpu", log=lambda _: None)
     assert one["data_parallel"]["world_size"] == 1 and one["data_parallel"]["rank_code_mismatches"] == 0

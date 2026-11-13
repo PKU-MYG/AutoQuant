@@ -10,11 +10,18 @@ so a finite integer move changes the mean squared readout error
 
 (``mu_t`` per token, or ``mu_(t,h)`` per token and query head) by the exact
 quadratic ``dL(m) = a^2 H_jj - 2 a G_j`` (Eq. 4), where ``a`` is the weight
-displacement. The solver here (one sweep in the configured side order,
-``"qk"`` or ``"kq"``; ``"q"`` / ``"k"`` sweep one side only, the other side's
-current codes being the opposite projection) visits every code of the active
-side once, block by block (one output channel, ``block`` consecutive input
-columns):
+displacement.
+
+Solver: ReQuant's ``parallel_greedy`` strategy
+(:func:`~auto_quant.kernels.requant.requant_from_config`) on this objective.
+The sides run in the configured order (``"qk"``: all of Q with the current K,
+then all of K with the updated Q; ``"kq"``; ``"q"`` / ``"k"`` run one side
+only, the other side's current codes being the opposite projection). The
+output channels of one head share its readout, so a side solves its channels
+``c`` one after another; the rows of one channel (query heads on the Q side,
+KV heads on the K side) write different heads and do not interact. With the
+opposite side and the other channels fixed, the objective is exactly quadratic
+in a row's displacements over all ``D`` input columns, with
 
 * Q side, current K: ``y_t = rho z_(t,c)`` with the state row
   ``z_(t,c) = alpha_(t,c) z_(t-1,c) + k_(t,c) v_t``; Eq. 8 gives
@@ -25,45 +32,51 @@ columns):
   ``lambda = rho q_(t,c)`` (summed over the query heads sharing the K row).
   ``gram="recurrent"`` runs Eqs. 9-10 token by token; ``gram="chunked"``
   (default) accumulates the same sums chunk by chunk with matrix products
-  (identical in exact arithmetic, see :func:`k_block_statistics`).
-* Each visit scores every legal code of the coordinate by Eq. 4 with the
-  displacement between the two *stored* weights (Section 7), picks the minimum
-  with ReQuant's tie rule (candidate order ``-R..-1, 1..R``; the first minimum
-  wins) and commits it only when ``dL < -tau`` (``tau`` in mean-MSE units;
-  equality keeps the code; ``H_jj = 0`` keeps the code). A commit updates
-  ``G <- G - a H[:, j]`` (Eq. 7), so later visits score against the latest
-  committed state. At block exit the residual is refreshed once:
-  ``r -= delta y`` (Q) or by the ``eta`` replay ``eta_t = alpha eta_(t-1) +
-  delta_t v_t``, ``r -= lambda eta`` (K).
+  (identical in exact arithmetic, see :func:`k_block_statistics`). Both are
+  summed over groups of windows of at most ``STAT_MAX_ELEMENTS`` temporaries.
+
+Every greedy step scores each active row's legal moves (steps ``-R..-1,
+1..R``, codes on the grid) in every column by Eq. 4 with the displacement
+between the two *stored* weights (Section 7), takes the row's best move (first
+minimum over columns, then over the candidate order; ``H_jj = 0`` columns never
+move) and applies the accepted moves of all rows together. A move is accepted
+only when ``dL < -tau`` (``tau`` in mean-MSE units; equality keeps the code).
+A row whose best move is rejected is retired: its statistics no longer change,
+so it would be rejected again. An accepted move updates ``G <- G - a H[:, j]``
+(Eq. 7), so the next step scores against the committed state. A channel stops
+when no row moves or after ``num_sweeps * D`` steps (each row moves at most
+once per step, as often as ``num_sweeps`` cyclic sweeps at most could move
+it). At channel end the residual is refreshed once: ``r -= delta y`` (Q) or by
+the ``eta`` replay ``eta_t = alpha eta_(t-1) + delta_t v_t``, ``r -= lambda
+eta`` (K). ReQuant picks a column's step as ``clamp(round(num / den))``; with
+stored-weight displacements the best of the ``2R`` candidates is taken
+instead, which is the same step on an exact grid (ties aside).
 
 Numerical verification (Section 7, ``verify``). The deployed forward
 computation is :func:`gla_chunk_readout` on the stored weights in the working
 ``dtype``, the same function the GLA model runs.
 
-* ``"block"`` (default) certifies descent at block granularity: at the exit
-  of a block with commits, one deployed forward of all the layer's heads
-  scores every row block (query head on the Q side, KV head on the K side)
-  on its own heads, and keeps a row block's moves only if its deployed loss
-  falls by more than ``tau`` per committed move (else that row block is
-  rolled back). The same forward then becomes the kept heads' readout and
+* ``"block"`` (default) certifies descent per channel: after a channel's
+  greedy solve, one deployed forward of all the layer's heads scores every row
+  with moves on its own heads, and keeps a row's moves only if its deployed
+  loss falls by more than ``tau`` per accepted move (else that row's channel
+  is rolled back). The same forward then becomes the kept heads' readout and
   residual (the "stream a new student forward pass" refresh of Section 4), so
   the residual never drifts from the deployed one.
-* ``"code"`` certifies every visit: a visit whose choice or acceptance the
-  intervals ``dL +- eps`` do not settle is re-scored by the deployed forward
-  at the current committed state. ``eps = bound_factor * u * (a^2 H_jj +
-  2|a| sqrt(H_jj Lambda) + 2 sqrt(Lambda L) h/H)`` (``u`` the working unit
+* ``"code"`` certifies every greedy step: a row's step whose choice or
+  acceptance the intervals ``dL +- eps`` over all its legal moves do not
+  settle is re-scored by the deployed forward at the current committed state
+  (every plausible move). ``eps = bound_factor * u * (a^2 H_jj + 2|a|
+  sqrt(H_jj Lambda) + 2 sqrt(Lambda L) h/H)`` (``u`` the working unit
   roundoff, ``Lambda`` the mean energy of teacher and student readouts, ``L``
   the current loss, ``h`` the heads the row feeds) is a first-order estimate,
   not a worst-case bound: the first two terms cover the rounding of Eq. 4's
   statistics, the last the deployed forward's own rounding. In float64 both
-  are tiny and few visits need a forward. In float32 on real layers the last
+  are tiny and few steps need a forward. In float32 on real layers the last
   term exceeds most single-code gains (the deployed loss changes by rounding
-  noise alone when any code moves), so nearly every visit is re-scored; use
-  ``"block"`` there.
+  noise alone when any code moves), so nearly every step is re-scored, each
+  over many moves; use ``"block"`` there.
 * ``"none"`` trusts Eq. 4.
-
-``audit`` samples visits and records the model ``dL``, the deployed ``dL``
-and ``eps`` for each.
 
 Recurrent-state surrogate (``state_lambda``, objective ``gla_state_surrogate``).
 Given the teacher's own state streams (``GLAReadoutData.teacher_k`` /
@@ -75,25 +88,20 @@ Given the teacher's own state streams (``GLAReadoutData.teacher_k`` /
 (``p`` the KV heads: each state loss is counted once and every query head's
 readout loss is summed; ``lambda_S`` one weight or one per KV head; the same
 ``C`` as the readout loss, so ``lambda_S = 0`` is the readout objective). The
-state does not depend on Q, so a Q visit is scored by the readout term alone
-(Eq. 9, current K, as above). A K visit of channel ``c`` (current Q) adds the
+state does not depend on Q, so a Q move is scored by the readout term alone
+(Eq. 9, current K, as above). A K move of channel ``c`` (current Q) adds the
 error of the state row it writes, ``eps_t = z*_(t,c) - z_(t,c)`` (teacher and
 student rows streamed from their own gates, keys and values by
 :func:`state_rows`), to the statistics above: ``rr += mu lambda_S eps`` and
 ``w += mu lambda_S``, i.e. Eq. 11's ``G^K = <U^T (lambda_S eps + rho q_c r)>``
-and ``H^K = <(lambda_S + rho^2 q_c^2) U^T U>``. Commits update ``G <- G - a
-H[:, j]`` as before; at block exit ``eps -= eta`` with the readout's ``eta``
-replay (``E_t <- E_t - a e_c b_t^T``), or, with ``verify="block"``, each KV
-head's deployed state change ``(lambda_S,p / C) sum mu (||eps_new||^2 -
-||eps_old||^2)`` (state rows of the stored-weight projection) is added to its
-heads' readout change before the keep / roll-back decision. ``verify="code"``
-and ``audit`` re-score the readout only and are rejected with the state term;
-its loss weights must be per token.
-
-:func:`requant_sweep` runs ReQuant's per-projection objective in the same
-coordinate order with the same candidates and stored-weight displacements
-(one sweep, ``dE < -tau``); it is the reference arm of the matched-budget
-comparison (``auto_quant.calibration.gla_refinement``).
+and ``H^K = <(lambda_S + rho^2 q_c^2) U^T U>``, still exactly quadratic in the
+row's displacements. Moves update ``G <- G - a H[:, j]`` as before; at channel
+end ``eps -= eta`` with the readout's ``eta`` replay (``E_t <- E_t - a e_c
+b_t^T``), or, with ``verify="block"``, each KV head's deployed state change
+``(lambda_S,p / C) sum mu (||eps_new||^2 - ||eps_old||^2)`` (state rows of the
+stored-weight projection) is added to its heads' readout change before the
+keep / roll-back decision. ``verify="code"`` re-scores the readout only and is
+rejected with the state term; its loss weights must be per token.
 
 Data parallel: ``reduce`` sums the token statistics (``C``, ``L``, ``G``,
 ``H``, deployed loss changes) over ranks, so every rank takes the same
@@ -116,20 +124,24 @@ from auto_quant.kernels.qk_refine import QKSide
 FP64 = torch.float64
 GLA_ORDERS = ("qk", "kq")
 #: Orders the solver accepts: both sides (``GLA_ORDERS``) or one side only.
-GLA_SWEEP_ORDERS = (*GLA_ORDERS, "q", "k")
+GLA_SOLVE_ORDERS = (*GLA_ORDERS, "q", "k")
 GLA_VERIFY = ("block", "code", "none")
 GLA_GRAM = ("chunked", "recurrent")
+#: The solver's update strategy (ReQuant's ``parallel_greedy``; the only one).
+GLA_STRATEGY = "parallel_greedy"
 DEFAULT_GLA_ORDER = "qk"
 DEFAULT_GLA_VERIFY = "block"
 DEFAULT_BOUND_FACTOR = 16.0
+#: Greedy steps per channel are capped at ``num_sweeps * D`` (ReQuant's ``num_sweeps`` default).
+DEFAULT_GLA_NUM_SWEEPS = 4
 #: Chunk length of the decayed scans and the chunked K statistics.
 DEFAULT_STAT_CHUNK = 128
 #: Log-gates below this are treated as a zero gate (``exp`` underflows in float32).
 GLOG_FLOOR = -120.0
 #: Elements of the pairwise intra-chunk decay tensor materialized at once.
 READOUT_MAX_ELEMENTS = 1 << 25
-#: Columns scored per vectorized visit step (speed only; decisions do not depend on it).
-VISIT_WINDOW = 32
+#: Approximate elements of the K-statistics temporaries per group of windows (all ``D`` columns at once).
+STAT_MAX_ELEMENTS = 1 << 26
 #: Objective name of the recurrent-state surrogate ``J_lambda`` (readout MSE plus ``lambda_S`` times the state MSE).
 GLA_STATE_OBJECTIVE = "gla_state_surrogate"
 #: State entries (``S * T * heads * channels * dv``) materialized per channel group by :func:`state_error_sums`.
@@ -352,7 +364,7 @@ def _total(t: torch.Tensor, reduce: Reducer) -> torch.Tensor:
 
 
 def k_block_statistics_recurrent(glog, v, xi, w, rr) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Eqs. 9-10 token by token for one channel and column block (summed over windows).
+    """Eqs. 9-10 token by token for one channel and the input columns ``xi`` (summed over windows).
 
     ``glog`` ``[S, T, G]`` (this channel's log gate per KV head), ``v``
     ``[S, T, G, dv]``, ``xi`` ``[S, T, b]``, ``w`` ``[S, T, G]`` (``mu sum_h
@@ -470,34 +482,14 @@ def k_value_gram(v: torch.Tensor, L: int) -> torch.Tensor:
 
 @dataclass
 class _RowTables:
-    """Per-channel visit tables: row indices, current codes ``[P, D]``, displacements / legality ``[P, D, K]``."""
+    """One channel's rows: indices, current codes ``[P, D]``, the stored weight of every grid level
+    ``[P, D, levels]`` and the candidate moves' displacements / legality ``[P, D, K]``."""
 
     r_idx: torch.Tensor
     codes: np.ndarray
+    grid: np.ndarray
     disp: np.ndarray
     legal: np.ndarray
-    stored: Optional[np.ndarray] = None
-    """``compare`` only: current stored weights of the rows ``[P, D]``."""
-
-
-@dataclass
-class ReconstructionReference:
-    """ReQuant's per-projection objective, scored at every visit for comparison only.
-
-    ``E(w) = e^T H e + 2 beta e^T (W* dXXT)`` per row with ``e = w* - w``
-    (:func:`~auto_quant.kernels.requant.requant_from_config`): ``W_q`` /
-    ``W_k`` the FP weights, ``H`` the input Gram of the student inputs,
-    ``dXXT`` the activation-mismatch term (``None``: plain weight MSE). Its
-    choice at a visit is its minimizing legal code under strict descent (the
-    same candidate order and stored-weight displacements), evaluated from the
-    readout solver's state; the solver never acts on it.
-    """
-
-    W_q: np.ndarray
-    W_k: np.ndarray
-    H: np.ndarray
-    dXXT: Optional[np.ndarray] = None
-    beta: float = 0.0
 
 
 def _check_option(name: str, value: str, allowed: Sequence[str]) -> str:
@@ -508,7 +500,7 @@ def _check_option(name: str, value: str, allowed: Sequence[str]) -> str:
 
 
 class GLAReadoutRefiner:
-    """One sweep of exact Q/K code refinement of one GLA layer (see the module docstring)."""
+    """Parallel greedy Q/K code refinement of one GLA layer (see the module docstring)."""
 
     def __init__(
         self,
@@ -519,7 +511,7 @@ class GLAReadoutRefiner:
         min_int: int,
         max_int: int,
         radius: int = 2,
-        block: int = 64,
+        num_sweeps: int = DEFAULT_GLA_NUM_SWEEPS,
         order: str = DEFAULT_GLA_ORDER,
         tau: float = 0.0,
         verify: str = DEFAULT_GLA_VERIFY,
@@ -529,24 +521,23 @@ class GLAReadoutRefiner:
         dtype: torch.dtype = torch.float32,
         reduce: Reducer = None,
         trace: bool = False,
-        audit: int = 0,
-        audit_seed: int = 0,
         mem_probe: Optional[Callable[[], None]] = None,
-        compare: Optional["ReconstructionReference"] = None,
         state_lambda: Optional[Union[float, Sequence[float]]] = None,
     ):
-        self.order = _check_option("order", order, GLA_SWEEP_ORDERS)
+        self.order = _check_option("order", order, GLA_SOLVE_ORDERS)
         self.verify = _check_option("verify", verify, GLA_VERIFY)
         self.gram = _check_option("gram", gram, GLA_GRAM)
-        if int(radius) < 1 or int(block) < 1 or int(chunk) < 1:
-            raise ValueError(f"radius / block / chunk must be >= 1; got {radius} / {block} / {chunk}")
+        if int(radius) < 1 or int(num_sweeps) < 1 or int(chunk) < 1:
+            raise ValueError(f"radius / num_sweeps / chunk must be >= 1; got {radius} / {num_sweeps} / {chunk}")
         if not (math.isfinite(float(tau)) and float(tau) >= 0):
             raise ValueError(f"tau must be a finite number >= 0 (mean-MSE units); got {tau}")
         if not float(bound_factor) >= 0:
             raise ValueError(f"bound_factor must be >= 0; got {bound_factor}")
+        if int(min_int) > int(max_int):
+            raise ValueError(f"empty code range [{min_int}, {max_int}]")
         self.q_side, self.k_side = q_side, k_side
         self.min_int, self.max_int = int(min_int), int(max_int)
-        self.radius, self.block, self.chunk = int(radius), int(block), int(chunk)
+        self.radius, self.num_sweeps, self.chunk = int(radius), int(num_sweeps), int(chunk)
         self.tau, self.bound_factor = float(tau), float(bound_factor)
         self.dtype, self.reduce = dtype, reduce
         self.trace_on, self.mem_probe = trace, mem_probe
@@ -569,9 +560,11 @@ class GLAReadoutRefiner:
                 f"GLA streams are shaped X {tuple(X.shape)}, v {tuple(self.v.shape)}, glog "
                 f"{tuple(self.glog.shape)}, target {tuple(self.target.shape)}; expected v [S, T, {self.Hk}, dv], "
                 f"glog [S, T, {self.Hk}, {self.dk}], target [S, T, {self.H}, dv]")
-        for side in (q_side, k_side):
+        for name, side in (("q", q_side), ("k", k_side)):
             if tuple(side.W_int.shape) != (side.n_heads * self.dk, D):
                 raise ValueError(f"codes shaped {tuple(side.W_int.shape)}, expected [{side.n_heads * self.dk}, {D}]")
+            if bool(((side.W_int < self.min_int) | (side.W_int > self.max_int)).any()):
+                raise ValueError(f"{name} codes lie outside the code range [{self.min_int}, {self.max_int}]")
         mu = (torch.ones(S, T, dtype=dtype, device=self.dev) if data.mu is None
               else data.mu.to(device=self.dev, dtype=dtype))
         self.mu_per_head = mu.dim() == 3
@@ -582,36 +575,22 @@ class GLAReadoutRefiner:
         self.mu = mu if self.mu_per_head else self._mu_tok.expand(S, T, self.H)
         self.scale = float(data.scale)
         self.ks = [k for k in range(-self.radius, self.radius + 1) if k != 0]
+        self._ks_arr = np.asarray(self.ks, dtype=np.int64)
         self.unit = float(torch.finfo(dtype).eps) / 2
         self.C = (float(_total(mu.sum(), reduce)) * self.dv if self.mu_per_head
                   else float(_total(mu.sum(), reduce)) * self.H * self.dv)
         if not self.C > 0:
             raise ValueError("no scored readout (sum of mu is 0)")
-        self._init_state(data, state_lambda, int(audit))
+        self._init_state(data, state_lambda)
         self.timers: Dict[str, float] = {}
         self.records: List[dict] = []
-        self.stats = {side: dict(visits=0, scored=0, accepted=0, uncertain=0, verified=0, verify_flips=0,
-                                 deployed_forwards=0, block_checks=0, block_rollbacks=0, rolled_back_moves=0,
-                                 code_changes=0, model_gain=0.0) for side in ("q", "k")}
-        self.audit_rows: List[dict] = []
+        self.stats = {side: dict(steps=0, scored=0, accepted=0, retired=0, budget_stops=0, uncertain=0, verified=0,
+                                 verify_flips=0, deployed_forwards=0, block_checks=0, block_rollbacks=0,
+                                 rolled_back_moves=0, code_changes=0, model_gain=0.0) for side in ("q", "k")}
         self._dep: Optional[torch.Tensor] = None  # verify="block": deployed readout of the committed state
-        self._audit_cols: Dict[str, Dict[Tuple[int, int], List[int]]] = {}
-        for side, keys in self._audit_plan(int(audit), int(audit_seed)).items():
-            index: Dict[Tuple[int, int], List[int]] = {}
-            for p, c, col in sorted(keys):
-                index.setdefault((p, c), []).append(col)
-            self._audit_cols[side] = index
-        self.compare = compare
-        if compare is not None:
-            for side, W in (("q", compare.W_q), ("k", compare.W_k)):
-                if tuple(W.shape) != tuple((q_side if side == "q" else k_side).W_int.shape):
-                    raise ValueError(f"compare: FP {side} weight shaped {tuple(W.shape)}")
-        self.comparison = {side: dict(visits=0, differ=0, readout_only=0, reconstruction_only=0, both_differ=0)
-                           for side in ("q", "k")}
         self._t = None
-        self._excluded = 0.0
 
-    def _init_state(self, data: GLAReadoutData, state_lambda, audit: int) -> None:
+    def _init_state(self, data: GLAReadoutData, state_lambda) -> None:
         """State-surrogate setup: ``lambda_S`` per KV head and the teacher's state streams (module docstring)."""
         self.state_on = state_lambda is not None
         self.objective = GLA_STATE_OBJECTIVE if self.state_on else "gla_readout_mse"
@@ -626,9 +605,9 @@ class GLAReadoutRefiner:
                              f"got {state_lambda}")
         if self.mu_per_head:
             raise ValueError("the state surrogate needs per-token loss weights (mu [S, T])")
-        if self.verify == "code" or audit > 0:
-            raise ValueError("verify='code' and audit score the readout only; the state surrogate supports "
-                             "verify 'block' or 'none' without audit")
+        if self.verify == "code":
+            raise ValueError("verify='code' scores the readout only; the state surrogate supports verify 'block' or "
+                             "'none'")
         streams = (data.teacher_k, data.teacher_v, data.teacher_glog)
         if any(t is None for t in streams):
             raise ValueError("the state surrogate needs the teacher's state streams (teacher_k / teacher_v / "
@@ -671,28 +650,14 @@ class GLAReadoutRefiner:
     # -- bookkeeping ------------------------------------------------------------------
 
     def _lap(self, name: Optional[str]) -> None:
-        """Close the current timing lap as ``name``; diagnostic time (``compare``) is not charged to it."""
+        """Close the current timing lap as ``name``."""
         _sync(self.dev)
         now = time.perf_counter()
         if name is not None and self._t is not None:
-            self.timers[name] = self.timers.get(name, 0.0) + now - self._t - self._excluded
-        if self._excluded:
-            self.timers["compare"] = self.timers.get("compare", 0.0) + self._excluded
-        self._excluded = 0.0
+            self.timers[name] = self.timers.get(name, 0.0) + now - self._t
         self._t = now
         if self.mem_probe is not None:
             self.mem_probe()
-
-    def _audit_plan(self, count: int, seed: int) -> Dict[str, set]:
-        plan: Dict[str, set] = {"q": set(), "k": set()}
-        if count <= 0:
-            return plan
-        gen = torch.Generator().manual_seed(seed)
-        for side, heads in (("q", self.H), ("k", self.Hk)):
-            total = heads * self.dk * self.D
-            picks = torch.randperm(total, generator=gen)[:min(count, total)].tolist()
-            plan[side] = {(p // (self.dk * self.D), (p // self.D) % self.dk, p % self.D) for p in picks}
-        return plan
 
     # -- projections and deployed forward ----------------------------------------------
 
@@ -760,7 +725,7 @@ class GLAReadoutRefiner:
         self.r = self.target - self.out
 
     def _head_output(self, side: str, p: int, override: Optional[Tuple[int, int, int]] = None):
-        """``(readout, heads)``: deployed readout of the query heads affected by row block ``p`` of ``side``.
+        """``(readout, heads)``: deployed readout of the query heads affected by row ``p`` of ``side``.
 
         ``override = (row, col, code)`` substitutes one code (candidate scoring).
         """
@@ -794,17 +759,35 @@ class GLAReadoutRefiner:
         per = ((diff * (2 * target - base - cand)).sum(-1) * self.mu[:, :, heads]).sum(dim=(1, 2))
         return float(self._rank_sum(per)) / self.C
 
-    # -- block statistics ----------------------------------------------------------------
-
-    def _blocks(self):
-        for j0 in range(0, self.D, self.block):
-            yield j0, min(self.D, j0 + self.block)
+    # -- channel statistics --------------------------------------------------------------
 
     def _fetch(self, Gv: torch.Tensor, Hm: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
         """``(G, H) / C`` summed over ranks, as float64 arrays (one transfer)."""
         packed = _total(torch.cat([Gv.reshape(-1), Hm.reshape(-1)]), self.reduce) / self.C
         n = Gv.numel()
         return packed[:n].view(Gv.shape).numpy(), packed[n:].view(Hm.shape).numpy()
+
+    def _weighted_gram(self, weight: torch.Tensor) -> torch.Tensor:
+        """``sum_(s,t) w_(s,t,i) x_(s,t) x_(s,t)^T`` for every ``i`` (``weight``: ``[S, T, W]``): ``[W, D, D]``."""
+        X = self.X.reshape(-1, self.D)
+        w = weight.reshape(-1, weight.shape[-1])
+        return torch.stack([(X * w[:, i:i + 1]).t() @ X for i in range(w.shape[1])])
+
+    def _k_statistics(self, glog_c, VV, weight, rr, L: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Eqs. 9-10 of one channel over every input column, ``(G, H)`` without ``1/C`` (``[Hk, D]``,
+        ``[Hk, D, D]``); the windows are summed a group at a time, every term being a sum over windows."""
+        n = -(-self.T // L)
+        per_window = self.Hk * self.D * (self.D if VV is None else n * (self.dv + L))
+        group = max(1, STAT_MAX_ELEMENTS // max(1, per_window))
+        G = H = None
+        for s0 in range(0, self.S, group):
+            sl = slice(s0, s0 + group)
+            if VV is None:
+                Gs, Hs = k_block_statistics_recurrent(glog_c[sl], self.v[sl], self.X[sl], weight[sl], rr[sl])
+            else:
+                Gs, Hs = KChannelChunks(glog_c[sl], self.v[sl], VV[sl], weight[sl], L).block(self.X[sl], rr[sl])
+            G, H = (Gs, Hs) if G is None else (G + Gs, H + Hs)
+        return G, H
 
     def _q_channel(self, c: int) -> torch.Tensor:
         """``y = rho z_(.,c)`` per KV head, ``[S, T, Hk, dv]`` (state row written by the current K, V, gates)."""
@@ -813,7 +796,9 @@ class GLAReadoutRefiner:
         return self.scale * z.permute(0, 2, 1, 3)
 
     def _run_q(self) -> None:
-        S, T, Hk, g, dk = self.S, self.T, self.Hk, self.groups, self.dk
+        S, T, Hk, g, dk, dv = self.S, self.T, self.Hk, self.groups, self.dk, self.dv
+        # Row h's curvature: its own Gram (per-head mu) or its KV head's (per-token mu).
+        h_index = np.arange(self.H) if self.mu_per_head else np.arange(self.H) // g
         for c in range(dk):
             self._lap(None)
             y = self._q_channel(c)  # [S, T, Hk, dv]
@@ -822,21 +807,14 @@ class GLAReadoutRefiner:
             weight = self.mu * ysq.repeat_interleave(g, dim=2) if self.mu_per_head else self._mu_tok * ysq
             rows = [h * dk + c for h in range(self.H)]
             tables = self._row_tables(self.q_side, rows)
+            e = (y.unsqueeze(3) * self.r.view(S, T, Hk, g, dv)).sum(-1).view(S, T, self.H)
+            Gv = torch.einsum("sth,sti->hi", e * self.mu, self.X)  # Eq. 8
+            Gv, Hm = self._fetch(Gv, self._weighted_gram(weight))
             self._lap("q_build")
-            for j0, j1 in self._blocks():
-                xi = self.X[..., j0:j1]
-                Hm = torch.einsum("stg,sti,stj->gij", weight, xi, xi)  # Eq. 8
-                e = (y.unsqueeze(3) * self.r.view(S, T, Hk, g, self.dv)).sum(-1).view(S, T, self.H)
-                Gv = torch.einsum("sth,sti->hi", e * self.mu, xi)
-                Gv, Hm = self._fetch(Gv, Hm)
-                if not self.mu_per_head:
-                    Hm = np.repeat(Hm, g, axis=0)
-                self._lap("q_build")
-                u = self._visit_block("q", rows, tables, j0, j1, Gv, Hm, c)
-                if u is not None and self.verify != "block":  # block mode re-streams r from the forward
-                    delta = xi @ torch.from_numpy(u).to(device=self.dev, dtype=self.dtype).t()  # [S, T, H]
-                    self.r.view(S, T, Hk, g, self.dv).sub_(delta.view(S, T, Hk, g, 1) * y.unsqueeze(3))
-                    self._lap("q_refresh")
+            u = self._solve_channel("q", rows, tables, Gv, Hm, h_index, c)
+            if u is not None and self.verify != "block":  # block mode re-streams r from the forward
+                delta = self.X @ torch.from_numpy(u).to(device=self.dev, dtype=self.dtype).t()  # [S, T, H]
+                self.r.view(S, T, Hk, g, dv).sub_(delta.view(S, T, Hk, g, 1) * y.unsqueeze(3))
             if self.verify != "block":  # block checks keep the cached projections current
                 self.q[..., c] = self._channel_proj(self.q_side, rows)
             self._lap("q_refresh")
@@ -846,6 +824,7 @@ class GLAReadoutRefiner:
         self._lap(None)
         L = max(1, min(self.chunk, T))
         VV = k_value_gram(self.v, L) if self.gram == "chunked" else None
+        h_index = np.arange(Hk)
         self._lap("k_build")
         for c in range(dk):
             self._lap(None)
@@ -853,40 +832,28 @@ class GLAReadoutRefiner:
             if self.mu_per_head:  # mu sum_h lambda_h^2 over the query heads sharing the KV head
                 mu_g = self.mu.view(S, T, Hk, g)
                 weight = (mu_g * lam.pow(2)).sum(-1)  # [S, T, Hk]
+                rr = (mu_g.unsqueeze(-1) * lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3)
             else:
                 weight = self._mu_tok * lam.pow(2).sum(-1)  # [S, T, Hk]
+                rr = (lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3) * self._mu_tok.unsqueeze(-1)
             gc = self.glog[..., c]  # [S, T, Hk]
-            if self.state_on:  # Eq. 11: curvature weight lambda_S + rho^2 q_c^2, state row error of the current K
+            if self.state_on:  # Eq. 11: G^K = <U^T (lambda_S eps + rho q_c r)>, H^K weight lambda_S + rho^2 q_c^2
                 weight = weight + self._w_state
                 self._zt = state_rows(self.tk[..., c], self.tv, self.tglog[..., c], self.chunk)
                 self._eps_c = self._state_row_error(c, self.k[..., c])
-            chunks = KChannelChunks(gc, self.v, VV, weight, L) if self.gram == "chunked" else None
+                rr = rr + self._w_state.unsqueeze(-1) * self._eps_c
             rows = [p * dk + c for p in range(Hk)]
             tables = self._row_tables(self.k_side, rows)
+            Gv, Hm = self._fetch(*self._k_statistics(gc, VV, weight, rr, L))
             self._lap("k_build")
-            for j0, j1 in self._blocks():
-                xi = self.X[..., j0:j1]
-                if self.mu_per_head:
-                    rr = (mu_g.unsqueeze(-1) * lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3)
-                else:
-                    rr = (lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3) * self._mu_tok.unsqueeze(-1)
-                if self.state_on:  # Eq. 11: G^K = <U^T (lambda_S eps + rho q_c r)>
-                    rr = rr + self._w_state.unsqueeze(-1) * self._eps_c
-                if chunks is not None:
-                    Gv, Hm = chunks.block(xi, rr)
-                else:
-                    Gv, Hm = k_block_statistics_recurrent(gc, self.v, xi, weight, rr)
-                Gv, Hm = self._fetch(Gv, Hm)
-                self._lap("k_build")
-                u = self._visit_block("k", rows, tables, j0, j1, Gv, Hm, c)
-                if u is not None and self.verify != "block":
-                    delta = xi @ torch.from_numpy(u).to(device=self.dev, dtype=self.dtype).t()  # [S, T, Hk]
-                    eta = decayed_scan(gc.permute(0, 2, 1), (delta.unsqueeze(-1) * self.v).permute(0, 2, 1, 3),
-                                       self.chunk).permute(0, 2, 1, 3)  # [S, T, Hk, dv]
-                    self.r.view(S, T, Hk, g, dv).sub_(lam.unsqueeze(-1) * eta.unsqueeze(3))
-                    if self.state_on:  # Section 5: E_t <- E_t - a e_c b_t^T (row c of every KV head)
-                        self._eps_c.sub_(eta)
-                    self._lap("k_refresh")
+            u = self._solve_channel("k", rows, tables, Gv, Hm, h_index, c)
+            if u is not None and self.verify != "block":
+                delta = self.X @ torch.from_numpy(u).to(device=self.dev, dtype=self.dtype).t()  # [S, T, Hk]
+                eta = decayed_scan(gc.permute(0, 2, 1), (delta.unsqueeze(-1) * self.v).permute(0, 2, 1, 3),
+                                   self.chunk).permute(0, 2, 1, 3)  # [S, T, Hk, dv]
+                self.r.view(S, T, Hk, g, dv).sub_(lam.unsqueeze(-1) * eta.unsqueeze(3))
+                if self.state_on:  # Section 5: E_t <- E_t - a e_c b_t^T (row c of every KV head)
+                    self._eps_c.sub_(eta)
             if self.verify != "block":
                 self.k[..., c] = self._channel_proj(self.k_side, rows)
             if self.state_on:  # this channel's state error of the committed keys
@@ -894,202 +861,149 @@ class GLAReadoutRefiner:
                 self._zt = self._eps_c = None
             self._lap("k_refresh")
 
-    # -- visits --------------------------------------------------------------------------
+    # -- greedy solve ----------------------------------------------------------------------
 
     def _row_tables(self, sd: QKSide, rows: List[int]) -> "_RowTables":
-        """Codes, legal moves and stored-weight displacements of whole rows (one transfer per channel)."""
+        """Codes, stored grid levels and candidate moves of whole rows (one transfer per channel)."""
         r_idx = torch.tensor(rows, device=self.dev)
-        codes0 = sd.W_int.index_select(0, r_idx)  # [P, D]
-        cand = codes0.unsqueeze(-1) + torch.tensor(self.ks, device=self.dev, dtype=codes0.dtype)  # [P, D, K]
+        codes = sd.W_int.index_select(0, r_idx).cpu().numpy().astype(np.int64)  # [P, D]
         sc = sd.scale.index_select(0, r_idx).to(self.dtype).unsqueeze(-1)
         zp = sd.zero.index_select(0, r_idx).to(self.dtype).unsqueeze(-1)
+        levels = torch.arange(self.min_int, self.max_int + 1, device=self.dev).to(self.dtype)
+        # Section 7: a move's displacement is the difference of the two stored weights.
+        w = (levels - zp) * sc  # [P, D, levels]
+        grid = _to_cpu64(w if sd.storage_dtype is None else w.to(sd.storage_dtype).to(self.dtype)).numpy()
+        cand = codes[..., None] + self._ks_arr  # [P, D, K]
+        legal = (cand >= self.min_int) & (cand <= self.max_int)
+        new = np.take_along_axis(grid, np.clip(cand - self.min_int, 0, grid.shape[-1] - 1), -1)
+        cur = np.take_along_axis(grid, (codes - self.min_int)[..., None], -1)
+        return _RowTables(r_idx, codes, grid, np.where(legal, new - cur, 0.0), legal)
 
-        def stored(n):
-            w = (n.to(self.dtype) - zp) * sc
-            return w if sd.storage_dtype is None else w.to(sd.storage_dtype).to(self.dtype)
+    def _column_moves(self, grid: np.ndarray, code: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Displacements / legality ``[K]`` of the candidate steps of ``code`` (``grid``: its stored levels)."""
+        cand = code + self._ks_arr
+        legal = (cand >= self.min_int) & (cand <= self.max_int)
+        new = grid[np.clip(cand - self.min_int, 0, grid.shape[-1] - 1)]
+        return np.where(legal, new - grid[code - self.min_int], 0.0), legal
 
-        # Section 7: the displacement of a move is the difference of the two stored weights.
-        disp = (_to_cpu64(stored(cand)) - _to_cpu64(stored(codes0.unsqueeze(-1)))).numpy()
-        legal = ((cand >= self.min_int) & (cand <= self.max_int)).cpu().numpy()
-        current = _to_cpu64(stored(codes0.unsqueeze(-1)).squeeze(-1)).numpy() if self.compare is not None else None
-        return _RowTables(r_idx, codes0.cpu().numpy().astype(np.int64), disp, legal, current)
+    def _solve_channel(self, side: str, rows: List[int], tables: "_RowTables", G: np.ndarray, Hm: np.ndarray,
+                       h_index: np.ndarray, channel: int) -> Optional[np.ndarray]:
+        """ReQuant's parallel greedy descent of one channel's rows; returns the committed displacements ``u``.
 
-    def _visit_block(self, side: str, rows: List[int], tables: "_RowTables", j0: int, j1: int,
-                     G: np.ndarray, Hm: np.ndarray, channel: int) -> Optional[np.ndarray]:
-        """Visit every coordinate ``(p, j)`` of the block; returns the committed displacements ``u``.
-
-        Row blocks ``p`` (query heads on the Q side, KV heads on the K side) do
-        not interact, so each one is visited column by column on its own. A
-        run of columns whose best move is certainly rejected is settled in one
-        vectorized step; every commit (Eq. 7) and every uncertain or audited
-        visit is handled individually, against the latest ``G``.
+        ``G`` ``[P, D]`` and ``Hm`` ``[W, D, D]`` (row ``p`` uses ``Hm[h_index[p]]``)
+        are the channel's exact quadratic. Every step scores each active row's
+        legal moves over all columns, takes its best one (first minimum over
+        columns, then over the candidates ``-R..-1, 1..R``) and applies the
+        accepted moves of all rows together; a row whose best move is rejected
+        is retired. At most ``num_sweeps * D`` steps.
         """
         sd = self.q_side if side == "q" else self.k_side
         st = self.stats[side]
-        P, b = G.shape
-        codes, ks_arr = tables.codes, np.asarray(self.ks)
-        entry = codes[:, j0:j1].copy()
-        u = np.zeros((P, b))
+        P, D = G.shape
+        K = len(self.ks)
+        codes, disp, legal = tables.codes, tables.disp, tables.legal
+        entry = codes.copy()
+        u = np.zeros((P, D))
         committed: List[List[float]] = [[] for _ in range(P)]
-        diag = np.einsum("pii->pi", Hm)
+        diag = np.einsum("wii->wi", Hm)[h_index]  # [P, D]
+        live = diag > 0  # zero curvature keeps the code
+        ok = legal & live[..., None]
+        quad = np.where(ok, disp * disp * diag[..., None], np.inf)  # a^2 H_jj (inf: not a move)
+        lin = np.where(ok, 2.0 * disp, 0.0)  # 2 a
         tau, check = self.tau, self.verify == "code" and self.bound_factor > 0
         frac = len(self._heads(side, 0)) / self.H
-        audits = self._audit_cols.get(side, {})
-        ref = self._compare_block(side, rows, tables, j0, j1) if self.compare is not None else None
-        for p in range(P):
-            audit_cols = [c - j0 for c in audits.get((p, channel), ()) if j0 <= c < j1]
-            j = 0
-            while j < b:
-                # Score a window of the remaining columns against the current G; a commit
-                # changes G, so only the columns up to the first flagged one are settled.
-                e = min(b, j + VISIT_WINDOW)
-                a = tables.disp[p, j0 + j:j0 + e]  # [m, K]
-                h = diag[p, j:e]
-                ok = tables.legal[p, j0 + j:j0 + e] & (h > 0)[:, None]
-                dL = np.where(ok, a * a * h[:, None] - 2.0 * a * G[p, j:e, None], np.inf)
-                m = dL.shape[0]
-                ar = np.arange(m)
-                best = dL.argmin(1)  # first minimum: ReQuant's candidate order -R..-1, 1..R
-                dbest = dL[ar, best]
-                flag = dbest < -tau
-                if check:
-                    eps = self._eps(a, h[:, None], frac)
-                    lo = dL - eps
-                    hi_best = dbest + eps[ar, best]
-                    plaus = ok & (lo <= np.minimum(hi_best, -tau)[:, None]) & (lo < -tau)
-                    count = plaus.sum(1)
-                    uncertain = ~((count == 0) | ((count == 1) & plaus[ar, best] & (hi_best < -tau)))
-                    flag |= uncertain
-                for c in audit_cols:
-                    if j <= c < e:
-                        flag[c - j] = True
-                if self.trace_on:
-                    flag[:] = True
-                hits = np.flatnonzero(flag)
-                stop = int(hits[0]) if hits.size else m
-                st["visits"] += stop
-                st["scored"] += int(ok[:stop].any(1).sum())
-                ref_step = self._compare_run(side, ref, p, j, stop, a, tables.legal[p, j0 + j:j0 + e]) \
-                    if ref is not None else None
-                if stop == m:
-                    j = e
-                    continue
-                i, jj = stop, j + stop
-                col = j0 + jj
-                st["visits"] += 1
-                j = jj + 1
-                if not ok[i].any():
+        active = list(range(P))
+        steps, budget = 0, self.num_sweeps * D
+        while active and steps < budget:
+            idx = np.asarray(active)
+            dL = quad[idx] - lin[idx] * G[idx][..., None]  # [m, D, K]: Eq. 4 for every move of every active row
+            flat = dL.reshape(len(active), D * K)
+            best = flat.argmin(1)  # first minimum: columns in order, then candidates -R..-1, 1..R
+            moved = []
+            for i, p in enumerate(active):
+                x = int(best[i])
+                if not np.isfinite(flat[i, x]):  # no legal move with curvature
+                    st["retired"] += 1
                     if self.trace_on:
-                        self._record(side, p, rows[p], col, channel, codes[p, col], None, 0.0, False, "no_move", dL[i])
-                    if ref is not None:
-                        self._compare_visit(side, 0, ref_step)
+                        self._record(side, p, rows[p], channel, None, None, None, 0.0, False, "no_move", dL[i])
                     continue
                 st["scored"] += 1
-                k_best, acc, decided = int(best[i]), bool(dbest[i] < -tau), "model"
-                audit = jj in audit_cols
-                if check and uncertain[i]:
-                    st["uncertain"] += 1
-                    candidates = [int(x) for x in np.flatnonzero(plaus[i])]
-                    gains = self._verify_codes(side, sd, p, rows[p], tables, j0, jj, candidates)
-                    k_new = min(candidates, key=lambda x: (gains[x], x))
-                    acc_new = gains[k_new] < -tau
-                    st["verified"] += 1
-                    if (k_new, acc_new) != (k_best, acc) and (acc or acc_new):
-                        st["verify_flips"] += 1
-                    for x, gv in gains.items():
-                        self._audit_row(side, p, col, float(dL[i, x]), gv, float(eps[i, x]), "verify")
-                    k_best, acc, decided, audit = k_new, acc_new, "verified", False
-                if audit:
-                    gv = self._verify_codes(side, sd, p, rows[p], tables, j0, jj, [k_best], "audit")[k_best]
-                    e = float(self._eps(a[i, k_best], h[i], frac))
-                    self._audit_row(side, p, col, float(dL[i, k_best]), gv, e, "audit")
+                acc, decided = bool(flat[i, x] < -tau), "model"
+                if check:
+                    x, acc, decided = self._check_code(side, sd, p, rows[p], tables, dL[i], ok[p], diag[p], x, acc,
+                                                       frac)
+                j, kx = divmod(x, K)
+                gain = float(flat[i, x])
                 if self.trace_on:
-                    self._record(side, p, rows[p], col, channel, codes[p, col], self.ks[k_best],
-                                 float(dL[i, k_best]), acc, decided, dL[i])
-                if ref is not None:
-                    self._compare_visit(side, self.ks[k_best] if acc else 0, ref_step)
-                if acc:
-                    step = a[i, k_best]
-                    codes[p, col] += ks_arr[k_best]
-                    u[p, jj] += step
-                    G[p] -= step * Hm[p, :, jj]  # Eq. 7
-                    if ref is not None:
-                        ref["G"][p] -= step * ref["H"][jj]
-                    gain = float(dL[i, k_best])
-                    self.L_model += gain
-                    st["accepted"] += 1
-                    st["model_gain"] += gain
-                    committed[p].append(gain)
-        self._lap(f"{side}_visit")
+                    self._record(side, p, rows[p], channel, j, int(codes[p, j]), self.ks[kx], gain, acc, decided,
+                                 dL[i])
+                if not acc:
+                    st["retired"] += 1
+                    continue
+                step = disp[p, j, kx]
+                codes[p, j] += self.ks[kx]
+                u[p, j] += step
+                G[p] -= step * Hm[h_index[p], :, j]  # Eq. 7
+                self.L_model += gain
+                st["accepted"] += 1
+                st["model_gain"] += gain
+                committed[p].append(gain)
+                # The moved code's candidates, from its new stored weight.
+                disp[p, j], legal[p, j] = self._column_moves(tables.grid[p, j], int(codes[p, j]))
+                ok[p, j] = legal[p, j] & live[p, j]
+                quad[p, j] = np.where(ok[p, j], disp[p, j] * disp[p, j] * diag[p, j], np.inf)
+                lin[p, j] = np.where(ok[p, j], 2.0 * disp[p, j], 0.0)
+                moved.append(p)
+            if moved:
+                steps += 1
+            active = moved
+        st["steps"] += steps
+        if active:  # rows still descending when the step budget ran out
+            st["budget_stops"] += 1
+        self._lap(f"{side}_solve")
         if self.verify == "block" and any(committed):
-            self._check_block(side, sd, rows, tables, j0, j1, entry, committed, u, channel)
+            self._check_block(side, sd, rows, tables, entry, committed, u, channel)
             self._lap(f"{side}_verify")
-        if ref is not None:  # committed displacements after any rollback (exact differences of stored weights)
-            tables.stored[:, j0:j1] = ref["entry"] + u
-        changed = codes[:, j0:j1] != entry
-        if changed.any():
-            c_idx = torch.arange(j0, j1, device=self.dev)
-            sd.W_int[tables.r_idx.unsqueeze(1), c_idx.unsqueeze(0)] = torch.from_numpy(codes[:, j0:j1].copy()).to(sd.W_int)
-            st["code_changes"] += int(changed.sum())
+        # Final codes of every row (code verification may have written intermediate ones).
+        sd.W_int[tables.r_idx] = torch.from_numpy(codes.copy()).to(sd.W_int)
+        st["code_changes"] += int((codes != entry).sum())
         return u if np.any(u != 0) else None
 
-    # -- matched-trace comparison (diagnostic; its time is excluded from the timers) --------
+    def _check_code(self, side, sd, p, row, tables, dL, ok, h, x, acc, frac):
+        """``verify="code"``: settle row ``p``'s step by the intervals ``dL +- eps``, else by the deployed forward.
 
-    def _compare_block(self, side, rows, tables, j0, j1) -> dict:
-        """Block-entry gradient of :class:`ReconstructionReference` for the block's rows."""
-        started = time.perf_counter()
-        cmp = self.compare
-        W = (cmp.W_q if side == "q" else cmp.W_k)[rows]
-        Gx = (W - tables.stored) @ cmp.H[:, j0:j1]
-        if cmp.dXXT is not None and cmp.beta:
-            Gx += cmp.beta * (W @ cmp.dXXT[:, j0:j1])
-        ref = dict(G=Gx, H=cmp.H[j0:j1, j0:j1], diag=np.diagonal(cmp.H)[j0:j1].copy(),
-                   entry=tables.stored[:, j0:j1].copy())
-        self._excluded += time.perf_counter() - started
-        return ref
-
-    def _compare_run(self, side, ref, p, j, stop, a, legal) -> Optional[int]:
-        """Score the reference on the columns this pass settles; returns its step at the individual column."""
-        started = time.perf_counter()
-        upto = min(stop + 1, a.shape[0])
-        aa = a[:upto]
-        dX = np.where(legal[:upto], aa * aa * ref["diag"][j:j + upto, None] - 2.0 * aa * ref["G"][p, j:j + upto, None],
-                      np.inf)
-        best = dX.argmin(1)
-        steps = np.where(dX[np.arange(upto), best] < 0, np.asarray(self.ks)[best], 0)
-        moved = int(np.count_nonzero(steps[:stop]))  # the readout kept every one of these codes
-        stats = self.comparison[side]
-        stats["visits"] += stop
-        stats["differ"] += moved
-        stats["reconstruction_only"] += moved
-        self._excluded += time.perf_counter() - started
-        return int(steps[stop]) if stop < upto else None
-
-    def _compare_visit(self, side, readout_step: int, ref_step: int) -> None:
-        stats = self.comparison[side]
-        stats["visits"] += 1
-        if readout_step != ref_step:
-            stats["differ"] += 1
-            key = "reconstruction_only" if readout_step == 0 else "readout_only" if ref_step == 0 else "both_differ"
-            stats[key] += 1
-
-    def _verify_codes(self, side, sd, p, row, tables, j0, jj, candidates, purpose: str = "verify") -> Dict[int, float]:
-        """Deployed ``L(candidate) - L(current)`` of candidate moves (indices into ``ks``) at column ``j0 + jj``.
-
-        ``purpose="audit"`` (diagnostic) is timed as ``{side}_audit``, apart from verification.
+        ``dL`` / ``ok`` ``[D, K]``: the row's model gains and legal moves, ``h``
+        ``[D]`` its curvatures, ``x`` / ``acc`` the model's flat move index and
+        decision. Returns ``(move, accept, decided_by)``.
         """
-        self._lap(f"{side}_visit")
-        if jj:
-            # The block's earlier commits of this row are on the device only at block exit.
-            sd.W_int[row, j0:j0 + jj] = torch.from_numpy(tables.codes[p, j0:j0 + jj].copy()).to(sd.W_int)
-        col = j0 + jj
+        st = self.stats[side]
+        tau = self.tau
+        eps = self._eps(tables.disp[p], h[:, None], frac)  # [D, K]
+        lo = dL - eps
+        hi_best = float(dL.flat[x] + eps.flat[x])
+        plaus = ok & (lo <= min(hi_best, -tau)) & (lo < -tau)
+        count = int(plaus.sum())
+        if count == 0 or (count == 1 and bool(plaus.flat[x]) and hi_best < -tau):
+            return x, acc, "model"
+        st["uncertain"] += 1
+        candidates = [int(c) for c in np.flatnonzero(plaus)]
+        gains = self._verify_moves(side, sd, p, row, tables.codes, candidates)
+        x_new = min(candidates, key=lambda c: (gains[c], c))
+        acc_new = bool(gains[x_new] < -tau)
+        st["verified"] += 1
+        if (x_new, acc_new) != (x, acc) and (acc or acc_new):
+            st["verify_flips"] += 1
+        return x_new, acc_new, "verified"
+
+    def _verify_moves(self, side, sd, p, row, codes, candidates) -> Dict[int, float]:
+        """Deployed ``L(move) - L(current)`` of moves of row ``p`` (flat indices into ``[D, K]``)."""
+        self._lap(f"{side}_solve")
+        sd.W_int[row] = torch.from_numpy(codes[p].copy()).to(sd.W_int)  # the row's moves so far
         base, heads = self._head_output(side, p)
-        gains = {x: self._deployed_gain(side, p, base, heads, row, col, int(tables.codes[p, col]) + self.ks[x])
-                 for x in candidates}
-        self._lap(f"{side}_{purpose}")
-        if purpose == "audit":  # diagnostic forwards are not part of the solver's work
-            self.stats[side]["deployed_forwards"] -= 1 + len(candidates)
-            self.stats[side]["audit_forwards"] = self.stats[side].get("audit_forwards", 0) + 1 + len(candidates)
+        K = len(self.ks)
+        gains = {c: self._deployed_gain(side, p, base, heads, row, c // K, int(codes[p, c // K]) + self.ks[c % K])
+                 for c in candidates}
+        self._lap(f"{side}_verify")
         return gains
 
     def _eps(self, a, h, frac: float):
@@ -1097,16 +1011,16 @@ class GLAReadoutRefiner:
         deployed = 2.0 * math.sqrt(self._energy * max(self.L_model, 0.0)) * frac
         return self.bound_factor * self.unit * (a * a * h + 2.0 * np.abs(a) * np.sqrt(h * self._energy) + deployed)
 
-    def _check_block(self, side, sd, rows, tables, j0, j1, entry, committed, u, channel) -> None:
-        """``verify="block"``: keep a row block's moves only if the deployed loss falls by more than ``tau`` per move.
+    def _check_block(self, side, sd, rows, tables, entry, committed, u, channel) -> None:
+        """``verify="block"``: keep a row's moves of this channel only if the deployed loss falls by more than ``tau``
+        per move.
 
         One deployed forward of every head of the layer (the computation the
-        model runs) checks all of the block's row blocks with commits; row
-        blocks do not interact, so each is judged on its own heads.
-        ``self._dep`` is the deployed readout of the committed state (the full
-        forward at side start): a kept row block's forward becomes its heads'
-        readout and residual, a rolled-back one keeps the old readout,
-        projection and codes.
+        model runs) checks all of the channel's rows with moves; rows do not
+        interact, so each is judged on its own heads. ``self._dep`` is the
+        deployed readout of the committed state (the full forward at side
+        start): a kept row's forward becomes its heads' readout and residual,
+        a rolled-back one keeps the old readout, projection and codes.
         """
         st = self.stats[side]
         checked = [p for p, gains in enumerate(committed) if gains]
@@ -1114,7 +1028,7 @@ class GLAReadoutRefiner:
         cache = self.q if side == "q" else self.k
         old = cache[..., channel].clone()  # [S, T, P]
         for p in checked:
-            sd.W_int[rows[p], j0:j1] = torch.from_numpy(tables.codes[p, j0:j1].copy()).to(sd.W_int)
+            sd.W_int[rows[p]] = torch.from_numpy(tables.codes[p].copy()).to(sd.W_int)
         new = self._channel_proj(sd, tables.r_idx)
         idx = torch.tensor(checked, device=self.dev)
         cache[..., channel].index_copy_(2, idx, new.index_select(2, idx))
@@ -1125,7 +1039,7 @@ class GLAReadoutRefiner:
         change = self._rank_sum(per) / self.C  # [H]
         state_change = eps_new = None
         if side == "k" and self.state_on:
-            # J's state term: K row block p changes only row `channel` of KV head p's state.
+            # J's state term: K row p changes only row `channel` of KV head p's state.
             eps_new = self._state_row_error(channel, new)
             diff = eps_new - self._eps_c
             per_s = ((diff * (eps_new + self._eps_c)).sum(-1) * self._mu_tok).sum(1)  # [S, Hk]
@@ -1144,28 +1058,29 @@ class GLAReadoutRefiner:
                     self._eps_c[:, :, p] = eps_new[:, :, p]
                 continue
             cache[:, :, p, channel] = old[:, :, p]
-            tables.codes[p, j0:j1] = entry[p]
+            tables.codes[p] = entry[p]
             u[p] = 0.0
             self.L_model -= sum(gains)
             st["accepted"] -= len(gains)
             st["model_gain"] -= sum(gains)
             st["block_rollbacks"] += 1
             st["rolled_back_moves"] += len(gains)
-            sd.W_int[rows[p], j0:j1] = torch.from_numpy(entry[p].copy()).to(sd.W_int)
+            sd.W_int[rows[p]] = torch.from_numpy(entry[p].copy()).to(sd.W_int)
         if kept:
             h_idx = torch.tensor(kept, device=self.dev)
             kept_out = after.index_select(2, h_idx)
             self._dep.index_copy_(2, h_idx, kept_out)
             self.r.index_copy_(2, h_idx, self.target.index_select(2, h_idx) - kept_out)
 
-    def _record(self, side, p, row, col, channel, code, step, gain, accepted, decided, dL) -> None:
-        self.records.append(dict(side=side, head=p, row=row, col=col, channel=channel, code=int(code),
-                                 step=step, gain=gain, accepted=bool(accepted), decided_by=decided,
-                                 candidates={self.ks[i]: float(dL[i]) for i in range(len(self.ks)) if np.isfinite(dL[i])}))
-
-    def _audit_row(self, side, p, col, model, deployed, eps, kind) -> None:
-        self.audit_rows.append(dict(side=side, head=p, col=col, kind=kind, model=model, deployed=deployed,
-                                    eps=eps, error=abs(model - deployed)))
+    def _record(self, side, p, row, channel, col, code, step, gain, accepted, decided, dL) -> None:
+        """Trace one row's greedy step; ``candidates`` maps column -> {step: model dL} over its legal moves."""
+        candidates = {}
+        for j in range(dL.shape[0]):
+            finite = np.flatnonzero(np.isfinite(dL[j]))
+            if finite.size:
+                candidates[j] = {self.ks[x]: float(dL[j, x]) for x in finite}
+        self.records.append(dict(side=side, head=p, row=row, channel=channel, col=col, code=code, step=step,
+                                 gain=gain, accepted=bool(accepted), decided_by=decided, candidates=candidates))
 
     # -- driver --------------------------------------------------------------------------
 
@@ -1202,125 +1117,28 @@ class GLAReadoutRefiner:
             if self.state_on:
                 sides[-1].update(readout_after=readout, state_after=self._state_loss(self._serr))
             if self.verify == "block":
-                # Sum of the kept blocks' deployed changes vs a fresh full-layer forward of the final weights.
+                # Sum of the kept rows' deployed changes vs a fresh full-layer forward of the final weights.
                 sides[-1].update(block_tracked=self.L_dep, block_tracked_gap=self.L_dep - deployed)
             self._dep = None
             # The next side starts from the deployed loss of the committed weights.
             self.L_model = deployed
-        errors = [row["error"] / row["eps"] for row in self.audit_rows if row["eps"] > 0]
         result = dict(
-            objective=self.objective, order=self.order, tau=self.tau, verify=self.verify,
-            bound_factor=self.bound_factor, radius=self.radius, block=self.block, chunk=self.chunk,
+            objective=self.objective, strategy=GLA_STRATEGY, num_sweeps=self.num_sweeps, order=self.order,
+            tau=self.tau, verify=self.verify, bound_factor=self.bound_factor, radius=self.radius, chunk=self.chunk,
             gram=self.gram, dtype=str(self.dtype).replace("torch.", ""), loss_before=self.L_start,
             loss_after=self.L_model, sides=sides, stats=self.stats, timers=dict(self.timers),
             seconds=time.perf_counter() - started, C=self.C,
-            diagnostic_seconds=sum(v for k, v in self.timers.items() if is_diagnostic_timer(k)),
-            audit=dict(rows=len(self.audit_rows),
-                       max_error=max((row["error"] for row in self.audit_rows), default=0.0),
-                       max_error_over_eps=max(errors, default=0.0),
-                       exceed=sum(1 for row in self.audit_rows if row["error"] > row["eps"])),
         )
         if self.state_on:
             # J = readout_loss + state_loss (both / C); state_mse is the unweighted per-entry state MSE (Eq. 2 / dk dv).
             result.update(state_lambda=self.lam_state, readout_loss_before=readout_start, readout_loss_after=readout,
                           state_loss_before=self._state_loss(state_start), state_loss_after=self._state_loss(self._serr),
                           state_mse_before=self._state_mse(state_start), state_mse_after=self._state_mse(self._serr))
-        if self.compare is not None:
-            result["comparison"] = dict(
-                reference="ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored "
-                          "from the readout solver's state at every visit",
-                beta=self.compare.beta, **{side: dict(v, differ_fraction=v["differ"] / max(1, v["visits"]))
-                                            for side, v in self.comparison.items()})
         if self.trace_on:
             result["trace"] = self.records
-        result["audit_rows"] = self.audit_rows
         return result
 
 
-#: Timers of diagnostics (audits, the matched-trace comparison); not part of the refinement work.
-def is_diagnostic_timer(name: str) -> bool:
-    return name == "compare" or name.endswith("_audit")
-
-
 def gla_readout_refine(q_side: QKSide, k_side: QKSide, data: GLAReadoutData, **kwargs) -> dict:
-    """Run :class:`GLAReadoutRefiner` (one sweep); codes of ``q_side`` / ``k_side`` are updated in place."""
+    """Run :class:`GLAReadoutRefiner`; codes of ``q_side`` / ``k_side`` are updated in place."""
     return GLAReadoutRefiner(q_side, k_side, data, **kwargs).run()
-
-
-# -- ReQuant's per-projection objective in the same coordinate order ---------------------
-
-
-def stored_weights(side: QKSide, codes: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
-    """Stored weights of integer ``codes`` (same shape as ``side.W_int``) in ``dtype``, rounded to the storage dtype."""
-    w = (codes.to(dtype) - side.zero.to(dtype)) * side.scale.to(dtype)
-    return w if side.storage_dtype is None else w.to(side.storage_dtype).to(dtype)
-
-
-@torch.no_grad()
-def requant_sweep(side: QKSide, W_fp: torch.Tensor, H: torch.Tensor, dXXT: Optional[torch.Tensor] = None, *,
-                  beta: float = 0.0, min_int: int, max_int: int, radius: int = 2, tau: float = 0.0,
-                  dtype: torch.dtype = torch.float32) -> dict:
-    """One sweep of ReQuant's per-projection objective in the readout solver's coordinate order.
-
-    Per row ``E(w) = e^T H e + 2 beta e^T (W* dXXT)`` with ``e = w* - w`` (``w``
-    the stored weights; :class:`ReconstructionReference`). Rows do not
-    interact, so columns are visited in ascending order for all rows at once
-    (the order :class:`GLAReadoutRefiner` visits a row). Each visit scores the
-    legal steps ``-R..-1, 1..R`` by ``dE = a^2 H_jj - 2 a G_j`` with the
-    displacement ``a`` between the two stored weights (stored weights computed
-    in ``dtype`` as the readout solver does, the objective in float64 on the
-    CPU), picks the first minimum and commits it when ``dE < -tau``;
-    ``G <- G - a H[j]``. ``side.W_int`` is updated in place.
-
-    Returns the number of changed codes, the mean per-row objective ``E``
-    before / after and the seconds spent.
-    """
-    started = time.perf_counter()
-    ks = [k for k in range(-int(radius), int(radius) + 1) if k != 0]
-    codes0 = side.W_int.detach()
-    cand = codes0.unsqueeze(-1) + torch.tensor(ks, device=codes0.device, dtype=codes0.dtype)  # [R, D, K]
-    cur = _to_cpu64(stored_weights(side, codes0, dtype))
-    disp = (_to_cpu64(_stored_cand(side, cand, dtype)) - cur.unsqueeze(-1)).numpy()
-    legal = ((cand >= int(min_int)) & (cand <= int(max_int))).cpu().numpy()
-    Hn = _to_cpu64(H).numpy()
-    W = _to_cpu64(W_fp).numpy()
-    e = W - cur.numpy()
-    G = e @ Hn
-    lin = None
-    if dXXT is not None and beta:
-        lin = float(beta) * (W @ _to_cpu64(dXXT).numpy())
-        G += lin
-
-    def objective() -> float:
-        value = float(np.einsum("rd,de,re->", e, Hn, e))
-        if lin is not None:
-            value += 2.0 * float((e * lin).sum())
-        return value / e.shape[0]
-
-    loss_before = objective()
-    diag = np.diagonal(Hn).copy()
-    codes = codes0.cpu().numpy().astype(np.int64)
-    start = codes.copy()
-    ks_arr, rows = np.asarray(ks), np.arange(codes.shape[0])
-    for j in range(codes.shape[1]):
-        if not diag[j] > 0:
-            continue  # zero curvature keeps the code (as the readout solver)
-        a = disp[:, j, :]
-        dE = np.where(legal[:, j, :], a * a * diag[j] - 2.0 * a * G[:, j:j + 1], np.inf)
-        best = dE.argmin(1)  # first minimum: candidate order -R..-1, 1..R
-        acc = dE[rows, best] < -float(tau)
-        if acc.any():
-            step = a[acc, best[acc]]
-            codes[acc, j] += ks_arr[best[acc]]
-            e[acc, j] -= step
-            G[acc] -= step[:, None] * Hn[j][None, :]
-    side.W_int.copy_(torch.from_numpy(codes).to(side.W_int))
-    loss_after = objective()
-    return dict(code_changes=int((codes != start).sum()), objective_before=loss_before, objective_after=loss_after,
-                seconds=time.perf_counter() - started)
-
-
-def _stored_cand(side: QKSide, cand: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Stored weights of candidate codes ``[R, D, K]`` (per-row / per-column grids broadcast over ``K``)."""
-    w = (cand.to(dtype) - side.zero.to(dtype).unsqueeze(-1)) * side.scale.to(dtype).unsqueeze(-1)
-    return w if side.storage_dtype is None else w.to(side.storage_dtype).to(dtype)

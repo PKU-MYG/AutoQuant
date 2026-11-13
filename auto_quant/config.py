@@ -99,8 +99,9 @@ class QKObjective(StrEnum):
     """Legacy: raw pre-softmax logit MSE (can wreck attention when q/k carry large biases)."""
 
     gla_readout_mse = "gla_readout_mse"
-    """Gated Linear Attention layers only: teacher-student pre-normalization head-readout MSE, one
-    sweep with exact per-code steps (Eq. 4), threshold ``tau`` and numerical verification."""
+    """Gated Linear Attention layers only: teacher-student pre-normalization head-readout MSE, descended
+    with ReQuant's parallel greedy strategy (exact per-move gains, Eq. 4), threshold ``tau`` and numerical
+    verification."""
 
 
 class QKAcceptance(StrEnum):
@@ -291,14 +292,15 @@ class QKRefineHParams(BaseConfig):
 
     rounds: int = 4
     """Alternating rounds (each one Q sweep and one K sweep); stops early when a round moves nothing.
-    ``gla_readout_mse`` always runs one sweep in ``order`` and ignores this value."""
+    For ``gla_readout_mse`` it is the greedy budget (ReQuant's ``num_sweeps``): each output channel takes
+    at most ``rounds * in_features`` parallel greedy steps."""
 
     radius: int = 2
     """Largest integer step ``|delta code|`` of one move (each move picks the best legal step)."""
 
     block: int = 64
-    """Columns per exact intra-block refresh of the joint solver (speed only, not the result). For
-    ``gla_readout_mse`` it is also the granularity of ``verify="block"`` checks and rollbacks."""
+    """Columns per exact intra-block refresh of the joint solver (speed only, not the result). Not used
+    by ``gla_readout_mse`` (its greedy steps span all columns; ``verify="block"`` checks each channel)."""
 
     objective: QKObjective = QKObjective.attention_kl
     """``attention_kl`` (default), ``attention_prob_mse``, or the legacy
@@ -330,16 +332,17 @@ class QKRefineHParams(BaseConfig):
     accept_atol: float = 1e-12
 
     order: Optional[str] = None
-    """``gla_readout_mse`` only: side order of its single sweep, ``qk`` (``None``) or ``kq``."""
+    """``gla_readout_mse`` only: side order, ``qk`` (``None``; Q with the current K, then K with the
+    updated Q) or ``kq``."""
 
     tau: Optional[float] = None
-    """``gla_readout_mse`` only: commit a code only if the readout MSE falls by more than ``tau``
+    """``gla_readout_mse`` only: accept a move only if the readout MSE falls by more than ``tau``
     (mean-MSE units; ``None``: 0, any strict decrease; equality keeps the code)."""
 
     verify: Optional[str] = None
-    """``gla_readout_mse`` only: ``block`` (``None``; check each block per head with the deployed forward,
-    roll back failures), ``code`` (re-score every visit the rounding estimate does not settle with the
-    deployed forward; practical in float64) or ``none``."""
+    """``gla_readout_mse`` only: ``block`` (``None``; check each channel's moves per head with the
+    deployed forward, roll back failures), ``code`` (re-score every greedy step the rounding estimate
+    does not settle with the deployed forward; practical in float64) or ``none``."""
 
     bound_factor: Optional[float] = None
     """``gla_readout_mse`` only: multiplier of the rounding estimate that triggers ``verify="code"`` (``None``: 16)."""

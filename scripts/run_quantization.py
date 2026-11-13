@@ -329,17 +329,18 @@ def get_args() -> argparse.Namespace:
         "(second-order KL over each query's top-k teacher keys) and 'logit' (raw "
         "pre-softmax logit MSE; can wreck attention when q/k carry large biases). The "
         "old name 'softmax' is rejected as ambiguous. 'gla_readout_mse' (Gated Linear "
-        "Attention layers only): one sweep minimizing the teacher-student pre-normalization "
-        "head-readout MSE with exact per-code steps (see --requant-qk-order/-tau/-verify).",
+        "Attention layers only): ReQuant's parallel greedy descent of the teacher-student "
+        "pre-normalization head-readout MSE with exact per-move gains (see "
+        "--requant-qk-order/-tau/-verify/-rounds).",
     )
     qk.add_argument("--requant-qk-order", choices=("qk", "kq"), default=None,
-                    help="gla_readout_mse: side order of its single sweep (default qk: Q, then K).")
+                    help="gla_readout_mse: side order (default qk: Q with the current K, then K).")
     qk.add_argument("--requant-qk-tau", type=float, default=None,
-                    help="gla_readout_mse: commit a code only if the readout MSE falls by more than tau "
+                    help="gla_readout_mse: accept a move only if the readout MSE falls by more than tau "
                     "(mean-MSE units; default 0: any strict decrease).")
     qk.add_argument("--requant-qk-verify", choices=("block", "code", "none"), default=None,
-                    help="gla_readout_mse: 'block' (default) checks each block per head with the deployed "
-                    "forward and rolls back failures; 'code' re-scores every visit the rounding estimate "
+                    help="gla_readout_mse: 'block' (default) checks each channel's moves per head with the "
+                    "deployed forward and rolls back failures; 'code' re-scores every greedy step the rounding estimate "
                     "cannot settle with the deployed forward (practical in float64 only); 'none' trusts "
                     "the exact quadratic.")
     qk.add_argument("--requant-qk-bound-factor", type=float, default=None,
@@ -370,12 +371,14 @@ def get_args() -> argparse.Namespace:
                     "error on the calibration windows (default: on for the legacy objectives, off "
                     "for the full ones, whose acceptance loss is the objective itself).")
     qk.add_argument("--requant-qk-rounds", type=int, default=4,
-                    help="Joint Q/K rounds (one Q sweep + one K sweep each; stops early when idle).")
+                    help="Joint Q/K rounds (one Q sweep + one K sweep each; stops early when idle). "
+                    "gla_readout_mse: greedy budget, at most rounds * in_features steps per output channel.")
     qk.add_argument("--requant-qk-radius", type=int, default=2,
                     help="Largest integer step |delta code| of one joint Q/K move.")
     qk.add_argument("--requant-qk-block", type=int, default=64,
                     help="Columns per statistics block of the joint solver (full objectives: columns "
-                    "sharing one g/H; acceptance is set by --requant-qk-acceptance).")
+                    "sharing one g/H; acceptance is set by --requant-qk-acceptance). Not used by "
+                    "gla_readout_mse.")
     parser.add_argument(
         "--solve-intra-parallel",
         type=int,

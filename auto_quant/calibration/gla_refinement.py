@@ -3,69 +3,70 @@
 Starts from a fake-quant GLA checkpoint written by ``scripts/run_quantization.py``
 with ``--disk-layerwise`` (its ``quantizers.pt`` keeps the fixed scales and
 zero-points). Only the integer codes of every ``attn.q_proj`` / ``attn.k_proj``
-move, on their fixed grids; every other tensor is copied unchanged. Both arms
-see the same calibration windows, the same student inputs and the same
-starting codes:
+move, on their fixed grids; every other tensor is copied unchanged. Every mode
+sees the same calibration windows, the same student inputs and the same
+starting codes, and every mode descends with ReQuant's ``parallel_greedy``
+strategy (each step applies the best legal (column, integer step) move of
+every independent output row at once; a row stops when its best move no longer
+passes the acceptance threshold; at most ``rounds * in_features`` steps per
+solve):
 
-* ``independent`` - the original ReQuant Phase-2 solve on ``q_proj`` and
-  ``k_proj`` separately, as the pipeline's deferred job runs it (undamped
+* ``independent`` - the original ReQuant Phase-2 objective on ``q_proj`` and
+  ``k_proj`` separately, as the pipeline's deferred job builds it (undamped
   ``H = (2/N) X X^T`` of the student inputs, the activation-mismatch term
-  ``dXXT``, act-order column order, ReQuant's ``num_sweeps`` / ``beta`` /
-  ``min_gain_eps``).
-* ``gla_readout_mse`` - one sweep of :mod:`auto_quant.kernels.gla_readout`:
-  every code is chosen by the exact change of the teacher-student
-  pre-normalization head-readout MSE (current student K scores Q, current
-  student Q scores K) and committed only when it lowers the MSE by more than
-  ``tau``. ``weighting="rmsnorm"`` weights every (token, head) by
-  ``mu = d_v / (||o*||^2 + d_v eps)`` (mean 1 per layer; ``eps`` of the
+  ``dXXT``, ReQuant's ``beta`` / ``min_gain_eps``), solved by
+  :func:`~auto_quant.kernels.requant.requant_from_config` with
+  ``strategy="parallel_greedy"`` and ``num_sweeps = rounds``.
+* ``gla_readout_mse`` - :mod:`auto_quant.kernels.gla_readout`: every move is
+  scored by the exact change of the teacher-student pre-normalization
+  head-readout MSE (current student K scores Q, current student Q scores K)
+  and accepted only when it lowers the MSE by more than ``tau``; the rows of
+  one output channel (one per head) descend in parallel, the channels of a
+  side one after another. ``weighting="rmsnorm"`` weights every (token, head)
+  by ``mu = d_v / (||o*||^2 + d_v eps)`` (mean 1 per layer; ``eps`` of the
   per-head output RMSNorm), the first-order weight of an error after that
   norm.
-* ``gla_state_surrogate`` - the same sweep on the recurrent-state surrogate
+* ``gla_state_surrogate`` - the same solver on the recurrent-state surrogate
   ``J_lambda = <lambda ||S*_t - S_t||_F^2 + ||o*_t - o_t||^2>`` (spec "A
   recurrent-state objective for discrete Q/K refinement in GLA", Eq. 7): Q
-  visits are scored with the current K by the readout term (the state does
-  not depend on Q), K visits with the current Q by the readout and the state
+  moves are scored with the current K by the readout term (the state does
+  not depend on Q), K moves with the current Q by the readout and the state
   row they write (teacher state streamed from the teacher's own keys, values
   and gates). ``state_lambda`` sets ``lambda`` directly; ``state_eta`` sets
   ``lambda_p = eta rho^2 <||q*_t||^2> / d_k`` per KV head (teacher queries,
   averaged over the query heads sharing it).
-* ``requant_sweep`` - ReQuant's per-projection objective (as ``independent``)
-  run as one sweep in the readout solver's coordinate order, with the same
-  candidates and stored-weight displacements
-  (:func:`~auto_quant.kernels.gla_readout.requant_sweep`). It is the reference
-  arm of the matched-budget comparison.
 
-``budget`` (``gla_readout_mse`` / ``requant_sweep``): a refinement JSON (this
-module's ``gla_qk_refinement.json``) whose per-layer ``code_changes`` become
-per-layer, per-side code-change targets. Each side then runs one sweep per
-trial threshold, and ``tau`` is searched (bracketing, then log-log
-interpolation) until the side changes its target number of codes within
-``budget_rtol``; the closest trial is kept. The search seeds each layer with
-the previous layer's ``tau`` relative to its loss.
+``budget`` (``gla_readout_mse`` / ``gla_state_surrogate``): a refinement JSON
+(this module's ``gla_qk_refinement.json``, e.g. of an ``independent`` run)
+whose per-layer ``code_changes`` become per-layer, per-side code-change
+targets. Each side then runs one single-side solve per trial threshold, and
+``tau`` is searched (bracketing, then log-log interpolation) until the side
+changes its target number of codes within ``budget_rtol``; the closest trial
+is kept. The search seeds each layer with the previous layer's ``tau``
+relative to its loss.
 
 Data parallel (``dpc``, e.g. ``torchrun --nproc_per_node 4``): rank 0 builds
 the global calibration windows and broadcasts them; each rank captures and
 propagates a contiguous shard (``DPContext.shard``) on its own GPU. Every
 statistic that sums over tokens is summed over ranks before it is used: the
 ReQuant Hessians ``H`` / ``dXXT`` (token-weighted merge, as the pipeline's
-drivers), the sweep kernel's ``C``, ``G``, ``H``, losses, block checks and
-state sums (its ``reduce``), the ``rmsnorm`` weight mean, the teacher query
-energy of ``state_eta`` and every reported calibration MSE. Every rank then
-takes the same decisions in the same visit order, so the objective, update
-order, verification and calibration data are those of the single-GPU run (up
-to floating-point summation order); codes are compared across ranks after
-every layer (``rank_code_mismatches``, 0 expected; rank 0's codes are kept).
-Rank 0 writes the checkpoint and JSON, which add per-rank runtime and peak
-memory (``data_parallel``). Without a process group (world size 1) nothing
-changes.
+drivers), the kernel's ``C``, ``G``, ``H``, losses, block checks and state
+sums (its ``reduce``), the ``rmsnorm`` weight mean, the teacher query energy
+of ``state_eta`` and every reported calibration MSE. Every rank then takes the
+same greedy steps, so the objective, update order, verification and
+calibration data are those of the single-GPU run (up to floating-point
+summation order); codes are compared across ranks after every layer
+(``rank_code_mismatches``, 0 expected; rank 0's codes are kept). Rank 0 writes
+the checkpoint and JSON, which add per-rank runtime and peak memory
+(``data_parallel``). Without a process group (world size 1) nothing changes.
 
 Teacher (FP) and student (checkpoint, refined so far) hidden states are
 carried block by block. Timings separate the shared stream work (capture and
-block propagation, identical for both arms) from each arm's refinement:
-statistics construction, per-side solve (for ``gla_readout_mse`` split into
-Gram construction, visits, residual refresh and verification) and write-back.
-Measurements (calibration readout MSE before / after, the mapping check, the
-optional matched-trace comparison) are excluded from the refinement time.
+block propagation, identical for every mode) from each mode's refinement:
+statistics construction, per-side solve (for the kernel modes split into
+statistics construction, greedy steps, residual refresh and verification) and
+write-back. Measurements (calibration readout / state MSE before / after, the
+mapping check) are excluded from the refinement time.
 """
 
 from __future__ import annotations
@@ -85,7 +86,6 @@ from auto_quant.calibration.qk_refinement import (
     PhaseTimer,
     _capture_streams,
     _forward_all,
-    _independent_requant,
     _side_from_checkpoint,
     checkpoint_sha256,
     load_checkpoint_tensors,
@@ -100,26 +100,24 @@ from auto_quant.kernels.gla_readout import (
     DEFAULT_GLA_VERIFY,
     DEFAULT_STAT_CHUNK,
     GLA_STATE_OBJECTIVE,
+    GLA_STRATEGY,
     GLAReadoutData,
     GLAReadoutRefiner,
-    ReconstructionReference,
     gla_chunk_readout,
     gla_readout_refine,
-    is_diagnostic_timer,
     reference_readout,
-    requant_sweep,
     state_error_sums,
-    stored_weights,
 )
 from auto_quant.kernels.hessian import accumulate_hessian_
-from auto_quant.kernels.qk_refine import GLA_QK_OBJECTIVE, resolve_gla_options
+from auto_quant.kernels.qk_refine import GLA_QK_OBJECTIVE, QKSide, resolve_gla_options
+from auto_quant.kernels.requant import ReQuantConfig, requant_from_config
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.gla import is_gla_attention
 from auto_quant.utils.distributed import DPContext, all_gather_objects, barrier, broadcast_object, broadcast_tensor_
 
-GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE, "requant_sweep")
-#: Modes run by the sweep kernel (:class:`~auto_quant.kernels.gla_readout.GLAReadoutRefiner`).
-GLA_SWEEP_MODES = (GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE)
+GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE)
+#: Modes run by the GLA kernel (:class:`~auto_quant.kernels.gla_readout.GLAReadoutRefiner`).
+GLA_KERNEL_MODES = (GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE)
 #: Loss weights of ``gla_readout_mse``: none (Eq. 1 with ``mu = 1``) or the first-order RMSNorm weights.
 GLA_WEIGHTINGS = ("none", "rmsnorm")
 
@@ -130,28 +128,21 @@ class GLARefineSettings:
     radius: int = 2
     """Largest integer step of one move (ReQuant ``num_candidates``)."""
     rounds: int = 4
-    """``independent`` only: ReQuant ``num_sweeps`` per projection (``gla_readout_mse`` runs one sweep)."""
+    """ReQuant ``num_sweeps`` of the parallel greedy descent: at most ``rounds * in_features`` greedy steps per
+    projection (``independent``) or per output channel (kernel modes)."""
     beta: float = 0.3
-    """``independent``: ReQuant activation-mismatch weight (also the comparison reference's)."""
+    """``independent`` only: ReQuant activation-mismatch weight."""
     min_gain_eps: float = 0.2
     """``independent`` only: ReQuant relative acceptance threshold."""
-    act_order: bool = True
-    """``independent`` only: sweep columns by descending ``diag(H)`` like the pipeline's jobs."""
-    block: int = 256
-    """``gla_readout_mse``: columns per statistics block (and per ``verify="block"`` check)."""
     order: str = DEFAULT_GLA_ORDER
     tau: float = 0.0
     verify: str = DEFAULT_GLA_VERIFY
     bound_factor: float = DEFAULT_BOUND_FACTOR
     chunk: int = DEFAULT_STAT_CHUNK
-    audit: int = 0
-    """``gla_readout_mse``: visits per side and layer whose model ``dL`` is compared with the deployed forward."""
-    compare: bool = False
-    """``gla_readout_mse``: also score ReQuant's objective at every visit from the solver's state."""
     weighting: str = "none"
     """``gla_readout_mse``: ``none`` or ``rmsnorm`` (``mu = d_v / (||o*||^2 + d_v eps)`` per token and head, mean 1)."""
     budget: Optional[str] = None
-    """Sweep modes / ``requant_sweep``: refinement JSON whose per-layer ``code_changes`` are the targets."""
+    """Kernel modes: refinement JSON whose per-layer ``code_changes`` are the targets."""
     state_lambda: Optional[float] = None
     """``gla_state_surrogate``: the state weight ``lambda`` of ``J_lambda`` (same for every layer and KV head)."""
     state_eta: Optional[float] = None
@@ -159,9 +150,9 @@ class GLARefineSettings:
     budget_rtol: float = 0.03
     """Relative tolerance of a matched code-change count (at least 10 codes)."""
     budget_max_trials: int = 16
-    """Sweeps tried per layer and side before the closest one is kept."""
+    """Solves tried per layer and side before the closest one is kept."""
     solver_dtype: str = "float32"
-    """Sweep modes: working precision of the kernel (``float64`` for exact single- vs multi-GPU checks)."""
+    """Kernel modes: working precision of the kernel (``float64`` for exact single- vs multi-GPU checks)."""
     nsamples: int = 16
     seqlen: int = 1024
     seed: int = 0
@@ -173,7 +164,7 @@ class GLARefineSettings:
 def _check_settings(s: GLARefineSettings) -> None:
     if s.mode not in GLA_REFINE_MODES:
         raise ValueError(f"mode must be one of {GLA_REFINE_MODES}; got {s.mode!r}")
-    if s.mode in GLA_SWEEP_MODES:
+    if s.mode in GLA_KERNEL_MODES:
         resolve_gla_options(GLA_QK_OBJECTIVE, order=s.order, tau=s.tau, verify=s.verify, bound_factor=s.bound_factor)
     if s.mode == GLA_STATE_OBJECTIVE:
         if (s.state_lambda is None) == (s.state_eta is None):
@@ -181,21 +172,19 @@ def _check_settings(s: GLARefineSettings) -> None:
         value = float(s.state_lambda if s.state_lambda is not None else s.state_eta)
         if not (math.isfinite(value) and value >= 0):
             raise ValueError(f"state_lambda / state_eta must be finite and >= 0; got {value}")
-        if s.verify == "code" or s.audit:
-            raise ValueError(f"mode {GLA_STATE_OBJECTIVE!r} supports verify 'block' / 'none' without audit "
-                             "(code verification and audits re-score the readout only)")
+        if s.verify == "code":
+            raise ValueError(f"mode {GLA_STATE_OBJECTIVE!r} supports verify 'block' / 'none' "
+                             "(code verification re-scores the readout only)")
     elif s.state_lambda is not None or s.state_eta is not None:
         raise ValueError(f"state_lambda / state_eta apply only to mode {GLA_STATE_OBJECTIVE!r}")
-    if s.radius < 1 or s.block < 1 or s.chunk < 1 or s.rounds < 1:
-        raise ValueError("radius, block, chunk and rounds must be >= 1")
+    if s.radius < 1 or s.chunk < 1 or s.rounds < 1:
+        raise ValueError("radius, chunk and rounds must be >= 1")
     if s.weighting not in GLA_WEIGHTINGS:
         raise ValueError(f"weighting must be one of {GLA_WEIGHTINGS}; got {s.weighting!r}")
     if s.weighting != "none" and s.mode != GLA_QK_OBJECTIVE:
         raise ValueError(f"weighting applies only to mode {GLA_QK_OBJECTIVE!r}")
-    if s.budget is not None and s.mode == "independent":
-        raise ValueError(f"budget applies only to modes {GLA_SWEEP_MODES} and 'requant_sweep'")
-    if s.mode == "requant_sweep" and (s.compare or s.audit):
-        raise ValueError(f"compare / audit apply only to modes {GLA_SWEEP_MODES}")
+    if s.budget is not None and s.mode not in GLA_KERNEL_MODES:
+        raise ValueError(f"budget applies only to modes {GLA_KERNEL_MODES}")
     if s.order not in ("qk", "kq"):
         raise ValueError(f"order must be 'qk' or 'kq'; got {s.order!r}")
     if not (s.budget_rtol > 0 and s.budget_max_trials >= 1):
@@ -246,7 +235,7 @@ def load_budget(path: str) -> List[Dict[str, int]]:
 
 def search_tau(trial: Callable[[float], tuple], budget: int, tau0: float, *, rtol: float = 0.03,
                max_trials: int = 16):
-    """``tau`` whose single sweep changes ``budget`` codes within ``rtol`` (at least 10 codes).
+    """``tau`` whose single-side solve changes ``budget`` codes within ``rtol`` (at least 10 codes).
 
     ``trial(tau)`` returns ``(n_changed, payload)``. The count falls as ``tau``
     grows: the search brackets the target by factors of 4, then interpolates
@@ -291,7 +280,7 @@ def _seed(ratio: Optional[float], loss: float) -> float:
 
 def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, int], settings: GLARefineSettings,
                       opts: dict, ratio: Dict[str, Optional[float]]) -> dict:
-    """A sweep mode with per-side code-change targets: one single-side sweep per trial ``tau``.
+    """A kernel mode with per-side code-change targets: one single-side solve per trial ``tau``.
 
     Sides run in ``settings.order``; the second side scores against the first
     side's kept codes. The result has the kernel's keys (``timers`` and
@@ -330,60 +319,49 @@ def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, in
     for res in runs:
         for name, value in res["timers"].items():
             timers[name] = timers.get(name, 0.0) + value
-    rows = [row for side in order for row in chosen[side].get("audit_rows", [])]
-    errors = [row["error"] / row["eps"] for row in rows if row["eps"] > 0]
     out = dict(
-        objective=chosen[order[0]]["objective"], order=order, tau={side: search[side]["tau"] for side in order},
+        objective=chosen[order[0]]["objective"], strategy=chosen[order[0]]["strategy"],
+        num_sweeps=chosen[order[0]]["num_sweeps"], order=order, tau={side: search[side]["tau"] for side in order},
         verify=chosen[order[0]]["verify"], loss_before=chosen[order[0]]["loss_before"],
         loss_after=chosen[order[-1]]["loss_after"],
         sides=[entry for side in order for entry in chosen[side]["sides"]],
         stats={side: chosen[side]["stats"][side] for side in order}, timers=timers,
-        seconds=sum(res["seconds"] for res in runs), C=chosen[order[0]]["C"],
-        audit=dict(rows=len(rows), max_error=max((row["error"] for row in rows), default=0.0),
-                   max_error_over_eps=max(errors, default=0.0),
-                   exceed=sum(1 for row in rows if row["error"] > row["eps"])),
-        audit_rows=rows, budget=search,
+        seconds=sum(res["seconds"] for res in runs), C=chosen[order[0]]["C"], budget=search,
     )
     first, last = chosen[order[0]], chosen[order[-1]]
     if "state_lambda" in first:  # J = readout + state; the first side's run starts, the last side's run ends
         out.update(state_lambda=first["state_lambda"],
                    **{f"{key}_before": first[f"{key}_before"] for key in ("readout_loss", "state_loss", "state_mse")},
                    **{f"{key}_after": last[f"{key}_after"] for key in ("readout_loss", "state_loss", "state_mse")})
-    if all("comparison" in chosen[side] for side in order):
-        out["comparison"] = dict(chosen[order[0]]["comparison"],
-                                 **{side: chosen[side]["comparison"][side] for side in order})
     return out
 
 
-def _budgeted_requant(sd, W_fp, H, dXXT, bounds, settings: GLARefineSettings, budget: Optional[int],
-                      ratio: Dict[str, Optional[float]], side: str) -> dict:
-    """``requant_sweep`` of one side, at ``settings.tau`` or with ``tau`` searched to ``budget`` codes."""
-    start = sd.W_int.clone()
+def _greedy_requant(side: QKSide, W_fp: torch.Tensor, H: torch.Tensor, dXXT: Optional[torch.Tensor], bounds,
+                    s: GLARefineSettings) -> int:
+    """``independent``: ReQuant Phase-2 on one projection with the ``parallel_greedy`` strategy.
 
-    def trial(tau):
-        sd.W_int.copy_(start)
-        res = requant_sweep(sd, W_fp, H, dXXT, beta=settings.beta, min_int=bounds[0], max_int=bounds[1],
-                            radius=settings.radius, tau=tau)
-        codes = sd.W_int.clone()
-        sd.W_int.copy_(start)
-        return res["code_changes"], (codes, res)
-
-    if budget is None:
-        tau = settings.tau
-        n, (codes, res) = trial(tau)
-        hist = [(tau, n)]
-    else:
-        def cpu64(t):  # two-step move (MPS has no float64)
-            return t.detach().to("cpu").to(torch.float64)
-
-        e = cpu64(W_fp) - cpu64(stored_weights(sd, start))
-        loss = float(((e @ cpu64(H)) * e).sum()) / e.shape[0]
-        (tau, n, (codes, res)), hist = search_tau(trial, int(budget), _seed(ratio.get(side), loss),
-                                                  rtol=settings.budget_rtol, max_trials=settings.budget_max_trials)
-        if loss > 0 and tau > 0:
-            ratio[side] = tau / loss
-    sd.W_int.copy_(codes)
-    return dict(res, tau=tau, budget=budget, trials=hist)
+    The objective is the pipeline's deferred job's (undamped ``H``, ``dXXT``,
+    ``beta``, ``min_gain_eps``; a dead column, ``diag(H) = 0``, gets unit
+    curvature and a zero FP weight, as GPTQ treats it). Every step applies the
+    best (column, integer step) move of each output row at once (ReQuant's
+    Gauss-Southwell choice); a row stops when its best move no longer beats
+    ``min_gain_eps`` times its mean per-column loss; at most ``rounds *
+    in_features`` steps. Returns the number of accepted moves.
+    """
+    W_orig = W_fp.float().clone()
+    H = H.float().clone()
+    dead = torch.diag(H) == 0
+    H[dead, dead] = 1
+    W_orig[:, dead] = 0
+    dX = None if dXXT is None else dXXT.float().clone()
+    if dX is not None:
+        dX[:, dead] = 0
+    cfg = ReQuantConfig(num_sweeps=s.rounds, num_candidates=s.radius, beta=s.beta, min_gain_eps=s.min_gain_eps,
+                        quiet=True, strategy="parallel_greedy")
+    _, W_int, n = requant_from_config(W_orig, side.dequant(torch.float32), side.W_int.clone(), side.scale.float(),
+                                      side.zero.float(), H, dX, bounds[0], bounds[1], cfg)
+    side.W_int.copy_(W_int)
+    return int(n)
 
 
 @torch.no_grad()
@@ -523,10 +501,6 @@ def _load_student(layer, prefix: str, saved: Dict[str, torch.Tensor], dev) -> No
             param.data.copy_(saved[key].to(dev, torch.float32))
 
 
-def _to_np64(t: torch.Tensor):
-    return t.detach().to("cpu").to(torch.float64).numpy()
-
-
 @torch.no_grad()
 def refine_gla_checkpoint(
     fp_model_path: str,
@@ -553,9 +527,8 @@ def refine_gla_checkpoint(
     dpc = DPContext.current() if dpc is None else dpc
     if not dpc.is_main:
         log = lambda _message: None  # noqa: E731
-    gla = settings.mode in GLA_SWEEP_MODES
+    gla = settings.mode in GLA_KERNEL_MODES
     state = settings.mode == GLA_STATE_OBJECTIVE
-    sweep = settings.mode == "requant_sweep"
     budgets = load_budget(settings.budget) if settings.budget else None
     tau_ratio: Dict[str, Optional[float]] = {"q": None, "k": None}  # budget search seed: tau / loss of the last layer
     dev = torch.device(device)
@@ -643,14 +616,14 @@ def refine_gla_checkpoint(
         record["calib_state_mse_before"], record["calib_state_relative_error_before"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
         H = dXXT = None
-        if not gla or settings.compare:
+        if not gla:
             d = X_s.shape[-1]
             H = torch.zeros(d, d, device=dev)
             dXXT = torch.zeros(d, d, device=dev)
             n_local = accumulate_hessian_(H, 0, X_s.reshape(-1, d), dXXT=dXXT, fp_inp=X_t.reshape(-1, d).t())
             dpc.merge_hessian_(H, dXXT, n_local, device=dev)  # global token-weighted H / dXXT (no-op single GPU)
             mem.probe()
-        timer.lap("measure" if gla else "construction")
+            timer.lap("construction")
 
         if gla:
             v, glog = _student_streams(attn, X_s)
@@ -660,55 +633,32 @@ def refine_gla_checkpoint(
             if state:
                 data.teacher_k, data.teacher_v, data.teacher_glog = teacher_state
                 lam, record["state"] = _state_lambda(attn, q_energy, settings)
-            compare = None
-            if settings.compare:
-                compare = ReconstructionReference(_to_np64(fp["q"]), _to_np64(fp["k"]), _to_np64(H), _to_np64(dXXT),
-                                                  beta=settings.beta)
-                del H, dXXT
             timer.lap("construction")
-            opts = dict(min_int=bounds[0], max_int=bounds[1], radius=settings.radius, block=settings.block,
+            opts = dict(min_int=bounds[0], max_int=bounds[1], radius=settings.radius, num_sweeps=settings.rounds,
                         tau=settings.tau, verify=settings.verify, bound_factor=settings.bound_factor,
-                        chunk=settings.chunk, dtype=getattr(torch, settings.solver_dtype), audit=settings.audit,
-                        audit_seed=li,
-                        mem_probe=mem.probe, compare=compare, state_lambda=lam, reduce=reduce)
+                        chunk=settings.chunk, dtype=getattr(torch, settings.solver_dtype), mem_probe=mem.probe,
+                        state_lambda=lam, reduce=reduce)
             if budgets is None:
                 res = gla_readout_refine(q_side, k_side, data, order=settings.order, **opts)
             else:
                 res = _budgeted_readout(q_side, k_side, data, budgets[li], settings, opts, tau_ratio)
             timer.lap("refine")
-            diagnostic = sum(v for k, v in res["timers"].items() if is_diagnostic_timer(k))
-            timer.totals["refine"] -= diagnostic  # audits / comparison are measurements
-            timer.totals["measure"] = timer.totals.get("measure", 0.0) + diagnostic
             for name, value in res["timers"].items():
                 kernel_timers[name] = kernel_timers.get(name, 0.0) + value
             for side in "qk":
-                side_s[side] += sum(v for k, v in res["timers"].items()
-                                    if k.startswith(side + "_") and not is_diagnostic_timer(k))
-            audit_rows = res.pop("audit_rows", [])
-            record.update(kernel={k: res[k] for k in ("objective", "loss_before", "loss_after", "sides", "stats",
-                                                       "timers", "seconds", "audit", "C", "budget", "tau",
-                                                       "state_lambda", "readout_loss_before", "readout_loss_after",
-                                                       "state_loss_before", "state_loss_after", "state_mse_before",
-                                                       "state_mse_after") if k in res})
+                side_s[side] += sum(v for k, v in res["timers"].items() if k.startswith(side + "_"))
+            record.update(kernel={k: res[k] for k in ("objective", "strategy", "num_sweeps", "loss_before",
+                                                       "loss_after", "sides", "stats", "timers", "seconds", "C",
+                                                       "budget", "tau", "state_lambda", "readout_loss_before",
+                                                       "readout_loss_after", "state_loss_before", "state_loss_after",
+                                                       "state_mse_before", "state_mse_after") if k in res})
             if mu is not None:
                 record["weighting"] = dict(kind=settings.weighting, eps=attn.output_norm_eps,
                                            mu_max=float(mu.max()), mu_min=float(mu.min()))
-            if "comparison" in res:
-                record["comparison"] = res["comparison"]
-            if audit_rows:
-                record["audit_rows"] = audit_rows
             del data, v, glog, mu
-        elif sweep:
-            for side_name in settings.order:
-                side, W_fp = (q_side, fp["q"]) if side_name == "q" else (k_side, fp["k"])
-                record[f"{side_name}_sweep"] = _budgeted_requant(
-                    side, W_fp, H, dXXT, bounds, settings, None if budgets is None else budgets[li][side_name],
-                    tau_ratio, side_name)
-                timer.lap(f"{side_name}_refine")
-            del H, dXXT
         else:
             for side_name, side, W_fp in (("q", q_side, fp["q"]), ("k", k_side, fp["k"])):
-                record[f"{side_name}_moves"] = _independent_requant(side, W_fp, H, dXXT, bounds, settings)
+                record[f"{side_name}_moves"] = _greedy_requant(side, W_fp, H, dXXT, bounds, settings)
                 timer.lap(f"{side_name}_refine")
             del H, dXXT
         if dpc.enabled:
@@ -736,7 +686,7 @@ def refine_gla_checkpoint(
         per_layer.append(record)
         taus = ""
         if budgets is not None:
-            found = record["kernel"]["budget"] if gla else {s: record[f"{s}_sweep"] for s in settings.order}
+            found = record["kernel"]["budget"]
             taus = " | budget " + " ".join(f"{s}:{found[s]['budget']}->{found[s]['code_changes']} "
                                            f"(tau {found[s]['tau']:.3g}, {len(found[s]['trials'])} trials)"
                                            for s in settings.order)
@@ -769,6 +719,7 @@ def refine_gla_checkpoint(
 
     result = dict(
         mode=settings.mode,
+        strategy=GLA_STRATEGY,
         settings=asdict(settings),
         device=str(dev),
         source_checkpoint=str(ckpt_dir),
@@ -784,10 +735,10 @@ def refine_gla_checkpoint(
         ),
         refinement_definition=(
             "construction (gla_readout_mse / gla_state_surrogate: teacher readout target, student values / gates, "
-            "grids, and for gla_state_surrogate the teacher's key / value / gate streams; independent / "
-            "requant_sweep: grids, H and dXXT) + per-side solve (gla_readout_mse: Gram construction + visits + "
-            "residual refresh + verification, summed over every budget-search trial; independent: ReQuant sweeps; "
-            "requant_sweep: its sweeps) + kernel setup / resync + write-back; excludes the shared stream capture / "
+            "grids, and for gla_state_surrogate the teacher's key / value / gate streams; independent: grids, H and "
+            "dXXT) + per-side solve (gla_readout_mse / gla_state_surrogate: statistics construction + greedy steps "
+            "+ residual refresh + verification, summed over every budget-search trial; independent: ReQuant's "
+            "parallel greedy descent) + kernel setup / resync + write-back; excludes the shared stream capture / "
             "propagation and all measurements"),
         kernel_timers_s=kernel_timers if gla else None,
         shared_stream_s=dict(capture=totals.get("capture", 0.0), propagation=totals.get("propagation", 0.0)),
