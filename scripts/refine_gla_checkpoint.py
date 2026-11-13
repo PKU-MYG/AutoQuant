@@ -54,6 +54,15 @@ memory, rank_code_mismatches). --device cpu under torchrun uses gloo (tests).
 --solver-dtype float64 (kernel modes) makes single- vs multi-GPU checks exact up to
 float64 summation order.
 
+Kernel modes keep each channel's statistics and greedy solve on the GPU. On CUDA the
+solve is one Triton launch per channel; every rank solves the same reduced problem
+itself, and no rank's result is broadcast. --greedy-backend {auto,triton,torch} chooses
+where the solve runs (auto: Triton on CUDA, torch elsewhere). Every backend takes the
+same decisions bit for bit: running a layer with --greedy-backend torch and then with
+triton must give identical checkpoints. The first Triton solve of each problem shape is
+also compared with torch at run time; on a mismatch, auto warns and uses torch
+(greedy_backend / greedy_backend_notes in the JSON).
+
 The checkpoint must come from ``scripts/run_quantization.py --disk-layerwise``
 (``quantizers.pt`` holds the fixed scales / zero-points). Output: the same
 checkpoint format with refined q/k weights and ``gla_qk_refinement.json``
@@ -83,6 +92,7 @@ from auto_quant.calibration.gla_refinement import (  # noqa: E402
     GLARefineSettings,
     refine_gla_checkpoint,
 )
+from auto_quant.kernels.gla_greedy import GREEDY_BACKENDS  # noqa: E402
 from auto_quant.kernels.gla_readout import GLA_ORDERS, GLA_VERIFY  # noqa: E402
 from auto_quant.utils.distributed import (  # noqa: E402
     DPContext,
@@ -143,6 +153,8 @@ def main():
     parser.add_argument("--budget-max-trials", type=int, default=defaults.budget_max_trials)
     parser.add_argument("--solver-dtype", choices=("float32", "float64"), default=defaults.solver_dtype,
                         help="kernel modes: working precision (float64 for exact 1-GPU vs N-GPU checks)")
+    parser.add_argument("--greedy-backend", choices=GREEDY_BACKENDS, default=defaults.greedy_backend,
+                        help="kernel modes: greedy solve on Triton (CUDA) or torch; identical decisions")
     parser.add_argument("--n-samples", type=int, default=defaults.nsamples)
     parser.add_argument("--seq-len", type=int, default=defaults.seqlen)
     parser.add_argument("--seed", type=int, default=defaults.seed)
@@ -160,6 +172,7 @@ def main():
         order=args.order, tau=args.tau, verify=args.verify, bound_factor=args.bound_factor, chunk=args.chunk,
         weighting=args.weighting, budget=args.budget, budget_rtol=args.budget_rtol,
         state_lambda=args.state_lambda, state_eta=args.state_eta, solver_dtype=args.solver_dtype,
+        greedy_backend=args.greedy_backend,
         budget_max_trials=args.budget_max_trials, nsamples=args.n_samples, seqlen=args.seq_len, seed=args.seed, dataset=args.dataset,
         dataset_root=args.dataset_root, calibration_file=args.calibration_file,
     )
@@ -179,6 +192,12 @@ def _report(args, result) -> None:
     summary = {k: result[k] for k in ("mode", "strategy", "refinement_s", "refinement_breakdown_s", "end_to_end_s",
                                       "peak_allocated_bytes", "source_sha256", "calibration_sha256")}
     summary["code_changes"] = {s: sum(layer["code_changes"][s] for layer in result["per_layer"]) for s in "qk"}
+    backends = {layer["kernel"].get("greedy_backend") for layer in result["per_layer"] if "kernel" in layer}
+    if backends - {None}:  # kernel modes: where the greedy solve ran (notes explain a fallback to torch)
+        summary["greedy_backend"] = "+".join(sorted(backends - {None}, reverse=True))
+        notes = sorted({n for layer in result["per_layer"] for n in layer["kernel"].get("greedy_backend_notes", ())})
+        if notes:
+            summary["greedy_backend_notes"] = notes
     for when in ("before", "after"):
         summary[f"calib_state_mse_{when}_mean_over_layers"] = (
             sum(layer[f"calib_state_mse_{when}"] for layer in result["per_layer"]) / len(result["per_layer"]))

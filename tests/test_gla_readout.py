@@ -11,10 +11,18 @@ Covers, on CPU:
   configuration, step budgets, side orders, GQA, stored-weight rounding,
   biases; both Gram paths; every verification mode);
 * every greedy step moves every active row once, within the step budget;
-* threshold equality and zero curvature keep the code; traced and untraced
-  runs agree; rank reduction and window grouping leave the decisions unchanged;
+* threshold equality and zero curvature keep the code; traced runs (steps
+  decided on the host) and untraced runs (the device solve of
+  ``auto_quant.kernels.gla_greedy``) take the same decisions and report the
+  same counters and losses; rank reduction and window grouping leave the
+  decisions unchanged; the channel statistics reach the solver in float64
+  without a host round trip;
 * ``verify="code"`` re-scoring and ``verify="block"`` checks / rollbacks;
 * option resolution, the plain-PyTorch GLA model, the Phase-2 pipeline and the CLI.
+
+With CUDA and Triton: the Triton and torch greedy backends give identical codes,
+counters and losses end to end (``tests/test_gla_greedy.py`` checks the solver
+itself against the NumPy loop it replaced).
 """
 
 from __future__ import annotations
@@ -35,6 +43,7 @@ from auto_quant import GPTQConfig
 from auto_quant.calibration import driver, qk_phase2
 from auto_quant.config import QKRefineHParams, ReQuantHParams
 from auto_quant.kernels import gla_readout as gr
+from auto_quant.kernels.gla_greedy import triton_available
 from auto_quant.kernels.gla_readout import (
     GLAReadoutData,
     GLAReadoutRefiner,
@@ -336,15 +345,48 @@ def test_misshaped_loss_weights_are_rejected():
         _run(qs, ks, data, maxq)
 
 
-def test_trace_and_untraced_runs_take_identical_decisions():
-    cfg, run = _split(CONFIGS["gqa"])
+@pytest.mark.parametrize("verify", ["none", "block"])
+@pytest.mark.parametrize("name", ["gqa", "one_sweep", "fp16_storage"])
+def test_trace_and_untraced_runs_take_identical_decisions(name, verify):
+    """Traced steps are decided on the host one step at a time; untraced channels run the device solve (row by
+    row, counters and model loss rebuilt in step order). Both give the same codes, counters and losses."""
+    cfg, run = _split(CONFIGS[name])
     results = []
     for trace in (False, True):
         qs, ks, data, maxq = _problem(**cfg)
-        res = _run(qs, ks, data, maxq, trace=trace, **run)
-        results.append((qs.W_int.clone(), ks.W_int.clone(), res["stats"], res["loss_after"]))
-    assert torch.equal(results[0][0], results[1][0]) and torch.equal(results[0][1], results[1][1])
-    assert results[0][2] == results[1][2] and results[0][3] == results[1][3]
+        res = _run(qs, ks, data, maxq, trace=trace, verify=verify, **run)
+        results.append((qs.W_int.clone(), ks.W_int.clone(), res))
+    (q0, k0, r0), (q1, k1, r1) = results
+    assert torch.equal(q0, q1) and torch.equal(k0, k1)
+    assert r0["stats"] == r1["stats"] and r0["loss_after"] == r1["loss_after"]
+    assert [s["model_after"] for s in r0["sides"]] == [s["model_after"] for s in r1["sides"]]
+    assert r0["greedy_backend"] == r1["greedy_backend"] == "torch"  # CPU: the torch backend
+    assert sum(r0["stats"][s]["accepted"] for s in "qk") > 0
+
+
+def test_channel_statistics_reach_the_solver_in_float64_on_the_device():
+    """``G`` / ``H`` are converted, reduced and divided by ``C`` as tensors on the solver device (no NumPy)."""
+    qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
+    seen = []
+
+    def reduce(t):
+        seen.append((t.dtype, t.device.type))
+        return t
+
+    fetched = []
+    fetch = GLAReadoutRefiner._fetch
+
+    def spy(self, Gv, Hm):
+        G, HT = fetch(self, Gv, Hm)
+        fetched.append((G, HT, Gv, Hm, torch.tensor(self.C, dtype=F64)))
+        return G, HT
+
+    with patch.object(GLAReadoutRefiner, "_fetch", spy):
+        _run(qs, ks, data, maxq, dtype=torch.float32, reduce=reduce)
+    assert fetched and (F64, "cpu") in seen
+    for G, HT, Gv, Hm, C in fetched:  # float32 sums -> float64 (exact), / C, H transposed for row access
+        assert G.dtype == HT.dtype == F64 and HT.is_contiguous()
+        assert torch.equal(G, Gv.double() / C) and torch.equal(HT, (Hm.double() / C).transpose(1, 2))
 
 
 @pytest.mark.parametrize("num_sweeps", [1, 4])
@@ -491,6 +533,38 @@ def test_float32_block_run_lowers_the_deployed_loss():
     assert _ref_loss(qs, ks, data) < _ref_loss(*_problem(**cfg)[:3])
 
 
+def _to_device(qs, ks, data, device):
+    def move(t):
+        return None if t is None else t.to(device)
+
+    sides = [QKSide(move(sd.W_int), move(sd.scale), move(sd.zero), sd.n_heads, sd.head_dim, bias=move(sd.bias),
+                    storage_dtype=sd.storage_dtype) for sd in (qs, ks)]
+    data = GLAReadoutData(move(data.X), move(data.v), move(data.glog), move(data.target), data.scale, move(data.mu),
+                          move(data.teacher_k), move(data.teacher_v), move(data.teacher_glog))
+    return sides[0], sides[1], data
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and triton_available(torch.device("cuda"))),
+                    reason="needs a CUDA device and the triton package")
+@pytest.mark.parametrize("dtype", [torch.float32, F64])
+@pytest.mark.parametrize("options", [dict(verify="none"), dict(verify="block"),
+                                     dict(verify="block", state_lambda=0.4, order="kq")])
+def test_triton_and_torch_greedy_backends_take_identical_decisions_on_cuda(options, dtype):
+    outs = []
+    for backend in ("torch", "triton"):
+        qs, ks, data, maxq = _problem(**DP_PROBLEM)
+        qs, ks, data = _to_device(qs, ks, data, "cuda")
+        res = _run(qs, ks, data, maxq, backend=backend, dtype=dtype, radius=2, **options)
+        outs.append((qs.W_int.cpu(), ks.W_int.cpu(), res))
+    (q0, k0, r0), (q1, k1, r1) = outs
+    assert r0["greedy_backend"] == "torch" and r1["greedy_backend"] == "triton"
+    assert "greedy_backend_notes" not in r1  # the run-time check found Triton identical
+    assert torch.equal(q0, q1) and torch.equal(k0, k1)
+    assert r0["stats"] == r1["stats"] and r0["loss_after"] == r1["loss_after"]
+    assert [s["model_after"] for s in r0["sides"]] == [s["model_after"] for s in r1["sides"]]
+    assert sum(r0["stats"][s]["accepted"] for s in "qk") > 0
+
+
 # -- options ------------------------------------------------------------------------------------
 
 
@@ -514,6 +588,11 @@ def test_option_resolution_defaults_and_rejections():
             GLAReadoutRefiner(qs, ks, data, **dict(dict(min_int=0, max_int=maxq), **bad))
     with pytest.raises(TypeError):  # the fixed-order sweep's column blocks are gone
         GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, block=8)
+    with pytest.raises(ValueError, match="greedy backend must be one of"):
+        GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, backend="numpy")
+    with pytest.raises(ValueError, match="needs a CUDA device"):  # CPU data
+        GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, backend="triton")
+    assert GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq).backend == "torch"
 
 
 # -- GLA model ------------------------------------------------------------------------------------
@@ -930,9 +1009,10 @@ def test_diagnosis_settings_are_validated():
 
     for bad in (dict(mode="independent", weighting="rmsnorm"), dict(mode="independent", budget="x.json"),
                 dict(mode="requant_sweep"), dict(rounds=0), dict(mode="independent", rounds=0),
-                dict(weighting="unknown"), dict(order="q")):
+                dict(weighting="unknown"), dict(order="q"), dict(greedy_backend="numpy")):
         with pytest.raises(ValueError):
             glr._check_settings(glr.GLARefineSettings(**bad))
+    assert glr.GLARefineSettings().greedy_backend == "auto"
     for removed in ("block", "act_order", "audit", "compare"):  # options of the fixed-order sweep
         with pytest.raises(TypeError):
             glr.GLARefineSettings(**{removed: 1})

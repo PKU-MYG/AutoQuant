@@ -108,6 +108,7 @@ from auto_quant.kernels.gla_readout import (
     reference_readout,
     state_error_sums,
 )
+from auto_quant.kernels.gla_greedy import GREEDY_BACKENDS
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import GLA_QK_OBJECTIVE, QKSide, resolve_gla_options
 from auto_quant.kernels.requant import ReQuantConfig, requant_from_config
@@ -153,6 +154,9 @@ class GLARefineSettings:
     """Solves tried per layer and side before the closest one is kept."""
     solver_dtype: str = "float32"
     """Kernel modes: working precision of the kernel (``float64`` for exact single- vs multi-GPU checks)."""
+    greedy_backend: str = "auto"
+    """Kernel modes: where the greedy solve runs. ``auto`` uses Triton on CUDA and torch elsewhere; ``triton``
+    or ``torch`` forces one. Every backend takes the same decisions bit for bit, so this changes runtime only."""
     nsamples: int = 16
     seqlen: int = 1024
     seed: int = 0
@@ -193,6 +197,8 @@ def _check_settings(s: GLARefineSettings) -> None:
         raise ValueError(f"tau must be finite and >= 0; got {s.tau}")
     if s.solver_dtype not in ("float32", "float64"):
         raise ValueError(f"solver_dtype must be 'float32' or 'float64'; got {s.solver_dtype!r}")
+    if s.greedy_backend not in GREEDY_BACKENDS:
+        raise ValueError(f"greedy_backend must be one of {GREEDY_BACKENDS}; got {s.greedy_backend!r}")
 
 
 def rmsnorm_weights(target: torch.Tensor, eps: float, reduce=None) -> torch.Tensor:
@@ -327,7 +333,11 @@ def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, in
         sides=[entry for side in order for entry in chosen[side]["sides"]],
         stats={side: chosen[side]["stats"][side] for side in order}, timers=timers,
         seconds=sum(res["seconds"] for res in runs), C=chosen[order[0]]["C"], budget=search,
+        greedy_backend="+".join(sorted({res["greedy_backend"] for res in runs}, reverse=True)),
     )
+    notes = [n for res in runs for n in res.get("greedy_backend_notes", ())]
+    if notes:
+        out["greedy_backend_notes"] = sorted(set(notes))
     first, last = chosen[order[0]], chosen[order[-1]]
     if "state_lambda" in first:  # J = readout + state; the first side's run starts, the last side's run ends
         out.update(state_lambda=first["state_lambda"],
@@ -637,7 +647,7 @@ def refine_gla_checkpoint(
             opts = dict(min_int=bounds[0], max_int=bounds[1], radius=settings.radius, num_sweeps=settings.rounds,
                         tau=settings.tau, verify=settings.verify, bound_factor=settings.bound_factor,
                         chunk=settings.chunk, dtype=getattr(torch, settings.solver_dtype), mem_probe=mem.probe,
-                        state_lambda=lam, reduce=reduce)
+                        state_lambda=lam, reduce=reduce, backend=settings.greedy_backend)
             if budgets is None:
                 res = gla_readout_refine(q_side, k_side, data, order=settings.order, **opts)
             else:
@@ -651,7 +661,8 @@ def refine_gla_checkpoint(
                                                        "loss_after", "sides", "stats", "timers", "seconds", "C",
                                                        "budget", "tau", "state_lambda", "readout_loss_before",
                                                        "readout_loss_after", "state_loss_before", "state_loss_after",
-                                                       "state_mse_before", "state_mse_after") if k in res})
+                                                       "state_mse_before", "state_mse_after", "greedy_backend",
+                                                       "greedy_backend_notes") if k in res})
             if mu is not None:
                 record["weighting"] = dict(kind=settings.weighting, eps=attn.output_norm_eps,
                                            mu_max=float(mu.max()), mu_min=float(mu.min()))

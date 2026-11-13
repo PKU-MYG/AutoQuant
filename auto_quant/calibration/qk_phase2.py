@@ -33,8 +33,10 @@ attention with the teacher's:
   stored-weight displacements), each step applies the best move of every
   head's row of one output channel, and a move is accepted only when the MSE
   falls by more than ``requant.qk.tau`` (mean-MSE units); at most
-  ``requant.qk.rounds * in_features`` steps per channel. See
-  :mod:`auto_quant.kernels.gla_readout` and :class:`GLAReadoutStep`.
+  ``requant.qk.rounds * in_features`` steps per channel. The statistics and
+  the greedy solve stay on the device; on CUDA each channel's solve is one
+  Triton launch. See :mod:`auto_quant.kernels.gla_readout`,
+  :mod:`auto_quant.kernels.gla_greedy` and :class:`GLAReadoutStep`.
 
 The old alias ``softmax`` is rejected as ambiguous. ``proj_weight`` (legacy
 objectives) adds a term that keeps the projections near the teacher's. With
@@ -1038,8 +1040,8 @@ def describe(stats: dict) -> str:
     if stats.get("objective") == GLA_QK_OBJECTIVE:
         q, k = stats["stats"]["q"], stats["stats"]["k"]
         return (
-            f"[{GLA_QK_OBJECTIVE}, {stats['strategy']} order={stats['order']} tau={stats['tau']:g} "
-            f"verify={stats['verify']}] readout MSE {stats['loss_before']:.5e} -> {stats['loss_after']:.5e} | "
+            f"[{GLA_QK_OBJECTIVE}, {stats['strategy']} ({stats.get('greedy_backend', 'torch')}) order={stats['order']} "
+            f"tau={stats['tau']:g} verify={stats['verify']}] readout MSE {stats['loss_before']:.5e} -> {stats['loss_after']:.5e} | "
             f"moves q{q['accepted']} k{k['accepted']} in steps q{q['steps']} k{k['steps']} | rolled-back channel "
             f"rows q{q['block_rollbacks']} k{k['block_rollbacks']} | re-scored steps q{q['verified']} "
             f"k{k['verified']} | {stats['seconds']:.1f}s"

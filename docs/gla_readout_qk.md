@@ -111,9 +111,69 @@ the channel is then solved with ReQuant's `parallel_greedy` rule:
   replay `η_t = α η_{t−1} + δ_t v_t`, `r −= λ η` on the K side (plus `ε −= η` for the state term).
   Under `verify="block"`, the deployed forward of the check becomes the new residual instead.
 
-Scales, zero points and the code range never change. Statistics are reduced to float64 on the CPU
-before the greedy steps. The K statistics are accumulated over groups of windows, so their
-temporaries stay below `STAT_MAX_ELEMENTS`.
+Scales, zero points and the code range never change. The K statistics are accumulated over groups
+of windows, so their temporaries stay below `STAT_MAX_ELEMENTS`.
+
+### Where the solve runs
+
+Each channel's `G` and `H` stay on the GPU. They are converted to float64, summed over ranks and
+divided by `C` there (`H` is stored transposed, so a column of `H` is a contiguous row). The greedy
+solve runs on the same device (`auto_quant/kernels/gla_greedy.py`). Nothing goes through host
+memory or a NumPy loop, apart from small per-channel scalars such as move counts, gains and the block
+check's per-head loss changes.
+
+Rows of one channel never interact. Running every row's whole descent on its own therefore takes
+exactly the decisions of the step-synchronous loop: row `p` moves at steps `1..m_p`, then retires or
+reaches the budget, and the channel takes `max_p m_p` steps. The counters (`steps`, `scored`,
+`accepted`, `retired`, `budget_stops`) and the model loss, summed in step order, are rebuilt from each
+row's moves and final score.
+
+| `--greedy-backend` / `backend=` | runs |
+| --- | --- |
+| `auto` (default) | `triton` on CUDA, `torch` elsewhere |
+| `triton` | one Triton launch per channel (one program per row); CUDA only |
+| `torch` | a PyTorch loop over all rows together, with one host sync per 32 steps; any device with float64 (MPS runs it on the CPU) |
+
+Both backends match the previous NumPy loop bit for bit:
+
+- every product and difference is rounded on its own (the kernel is compiled with
+  `enable_fp_fusion=False`);
+- ties go to the smallest flat index (column, then candidate);
+- the move tables evaluate `a = new − cur`, `a·a·H_jj` and `2a` in the same order;
+- `C` divides as a tensor (CUDA turns division by a Python scalar into a multiply by its
+  reciprocal).
+
+As a run-time guard, the first channel of each problem shape runs both backends and compares every
+output (codes, displacements, `G`, gains, final scores). On a mismatch or a compile error, `auto`
+keeps the torch result, warns, and records `greedy_backend_notes`; `triton` raises. The backend used
+is recorded as `greedy_backend` in the kernel result, the refinement JSON and the pipeline log.
+Traces and `verify="code"` decide every step on the host, so they always use the torch step
+functions.
+
+Data parallel: every rank solves the same reduced problem itself. The solve is deterministic, so
+ranks agree without a broadcast, and they run concurrently. The per-layer code checksum
+(`rank_code_mismatches`) still confirms agreement.
+
+What stays sequential, and why:
+
+- **Layers.** The student inputs of layer `l + 1` come from the refined layer `l`.
+- **Sides and channels.** Each channel's `G` depends on the residual after the previous channel (the
+  objective's exact coupling).
+- **Greedy steps** within a row.
+
+These orders define the method, so they are kept. The calibration windows and all optimization
+settings are unchanged.
+
+To check a speed-up on a GPU without trusting the run-time guard, refine a few layers twice and
+compare:
+
+```bash
+for b in torch triton; do
+  python scripts/refine_gla_checkpoint.py --mode gla_readout_mse --fp-model $FP --checkpoint $CKPT \
+      --output-dir out_$b --greedy-backend $b --max-layers 2 --device cuda
+done
+# identical output_sha256; compare refinement_s and kernel_timers_s (q_solve / k_solve)
+```
 
 **`independent`** (checkpoint refinement only) is the baseline: ReQuant's per-projection objective
 `eᵀHe + 2β eᵀ(W* dXXT)` on `q_proj` and `k_proj` separately. Its `H` and `dXXT` are built as the
@@ -267,8 +327,10 @@ That is why `verify="block"` is the default.
 - **Greedy structure.** Every step moves every active row once. A rejection retires the row. The
   step count stays within `num_sweeps × D`.
 - **Edge decisions.** Threshold equality keeps the code, and zero curvature keeps the code.
-- **Invariance.** Traced and untraced runs take identical decisions; so do doubling the rank
-  reduction and one-window statistics groups.
+- **Invariance.** Traced runs (steps decided on the host) and untraced runs (the device solve) take
+  identical decisions and report identical counters and model losses. So do doubling the rank
+  reduction and one-window statistics groups. `G` and `H` reach the solver as float64 tensors,
+  divided by `C` exactly.
 - **Verification modes.** `verify="code"` with every step re-scored matches exhaustive scoring.
   `verify="block"` rolls back every channel when the model's gradient is corrupted, and judges each
   row on its own heads.
@@ -283,3 +345,14 @@ That is why `verify="block"` is the default.
   - checkpoint refinement: only q/k codes change, on their grids, and held-out metrics are zero for
     the FP model;
   - budgets, RMSNorm weights and the held-out post-norm and state metrics.
+
+`tests/test_gla_greedy.py` checks the device solver itself against the NumPy loop it replaced (kept in
+the test). Random channels include dead columns, grid-edge codes, colliding stored levels, exact
+column ties, shared and slightly asymmetric curvatures, signed code ranges, positive thresholds and
+step budgets. Codes, displacements, `G`, gains, counters and the step-order model loss must be
+identical. Row groups and step blocks must not change anything. The Triton check's fallback is
+exercised with stand-in kernels.
+
+With CUDA and Triton, the same file runs the Triton kernel against the NumPy loop, including rows
+that span several tiles (D = 257 and 1100). `test_gla_readout.py` then compares the `triton` and
+`torch` backends end to end in float32 and float64, with and without the state term.
