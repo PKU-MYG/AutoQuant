@@ -18,6 +18,10 @@ Covers, on CPU:
   decisions unchanged; the channel statistics reach the solver in float64
   without a host round trip;
 * ``verify="code"`` re-scoring and ``verify="block"`` checks / rollbacks;
+* the post-norm readout metric (``readout_metric="postnorm"``): the weighted / radial K statistics against
+  explicit sums, exhaustive W3 scoring of the readout metric and of the normalized state term against
+  explicit ``mu* P* diag(w^2) P*`` matrices and state recurrences, the metric as the first-order RMSNorm
+  error, its invariance to rescaling, and its options;
 * option resolution, the plain-PyTorch GLA model, the Phase-2 pipeline and the CLI.
 
 With CUDA and Triton: the Triton and torch greedy backends give identical codes,
@@ -27,6 +31,7 @@ itself against the NumPy loop it replaced).
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import math
 import sys
@@ -69,6 +74,8 @@ def _problem(seed=314159, lengths=(7, 5), D=4, dk=2, dv=3, H=1, Hk=1, bits=3, st
 
     Each sequence has one readout with zero loss weight whose write still
     updates the state; shorter sequences are padded with ``v = 0, mu = 0``.
+    The data carry an output RMSNorm (``eps = 1e-3``, a random positive affine
+    weight) and the teacher query energy, which only the post-norm metric uses.
     """
     gen = torch.Generator().manual_seed(seed)
     S, T = len(lengths), max(lengths)
@@ -99,6 +106,7 @@ def _problem(seed=314159, lengths=(7, 5), D=4, dk=2, dv=3, H=1, Hk=1, bits=3, st
 
     bq = r(H * dk) if bias else None
     bk = r(Hk * dk) if bias else None
+    norm_weight = 0.5 + torch.rand(dv, generator=gen, dtype=F64)
     qs = QKSide(*grid(Wq), H, dk, bias=bq, storage_dtype=storage)
     ks = QKSide(*grid(Wk), Hk, dk, bias=bk, storage_dtype=storage)
     scale = dk ** -0.5
@@ -107,7 +115,9 @@ def _problem(seed=314159, lengths=(7, 5), D=4, dk=2, dv=3, H=1, Hk=1, bits=3, st
     kt = (Xt @ Wk.t() + (0 if bk is None else bk)).view(S, T, Hk, dk)
     target = reference_readout(qt, kt.repeat_interleave(g, 2), vt.repeat_interleave(g, 2),
                                gt.repeat_interleave(g, 2), scale)
-    return qs, ks, GLAReadoutData(X, v, glog, target, scale, mu, kt, vt, gt), maxq
+    data = GLAReadoutData(X, v, glog, target, scale, mu, kt, vt, gt, norm_eps=1e-3, norm_weight=norm_weight,
+                          teacher_q_energy=qt.pow(2).sum(-1).mean((0, 1)))
+    return qs, ks, data, maxq
 
 
 def _stored(side: QKSide) -> torch.Tensor:
@@ -115,16 +125,26 @@ def _stored(side: QKSide) -> torch.Tensor:
     return W if side.storage_dtype is None else W.to(side.storage_dtype).to(F64)
 
 
-def _ref_loss(qs, ks, data) -> float:
-    """Eq. 1 by the explicit causal pair sum on the stored weights."""
+def _ref_readout(qs, ks, data) -> torch.Tensor:
+    """The student readout ``[S, T, H, dv]`` by the explicit causal pair sum on the stored weights."""
     S, T, _ = data.X.shape
     H, Hk, dk = qs.n_heads, ks.n_heads, qs.head_dim
     g = H // Hk
     q = (data.X @ _stored(qs).t() + (0 if qs.bias is None else qs.bias)).view(S, T, H, dk)
     k = (data.X @ _stored(ks).t() + (0 if ks.bias is None else ks.bias)).view(S, T, Hk, dk)
-    o = reference_readout(q, k.repeat_interleave(g, 2), data.v.repeat_interleave(g, 2),
-                          data.glog.repeat_interleave(g, 2), data.scale)
-    mu = data.mu if data.mu.dim() == 3 else data.mu.unsqueeze(-1).expand(S, T, H)
+    return reference_readout(q, k.repeat_interleave(g, 2), data.v.repeat_interleave(g, 2),
+                             data.glog.repeat_interleave(g, 2), data.scale)
+
+
+def _head_mu(data, H) -> torch.Tensor:
+    S, T = data.X.shape[:2]
+    return data.mu if data.mu.dim() == 3 else data.mu.unsqueeze(-1).expand(S, T, H)
+
+
+def _ref_loss(qs, ks, data) -> float:
+    """Eq. 1 by the explicit causal pair sum on the stored weights."""
+    o = _ref_readout(qs, ks, data)
+    mu = _head_mu(data, qs.n_heads)
     return float(((data.target - o) ** 2).sum(-1).mul(mu).sum() / (mu.sum() * data.v.shape[-1]))
 
 
@@ -225,8 +245,11 @@ def test_decayed_scan_matches_the_recurrence(chunk):
     assert torch.allclose(decayed_scan(glog, x, chunk), torch.stack(ref, -2), rtol=0, atol=1e-13)
 
 
+@pytest.mark.parametrize("postnorm", [False, True])
 @pytest.mark.parametrize("chunk", [1, 3, 64])
-def test_k_statistics_match_direct_sums_over_explicit_state_directions(chunk):
+def test_k_statistics_match_direct_sums_over_explicit_state_directions(chunk, postnorm):
+    """Eqs. 9-10; ``postnorm``: with the value weight ``w2`` (``U^T diag(w2) U``) and the radial part
+    ``-sum s (F_o F_a^T + F_a F_o^T)``, ``F = U^T A`` per token and query head (two heads per KV head)."""
     gen = torch.Generator().manual_seed(2)
     S, T, G, dv, b = 2, 9, 2, 3, 4
     glog = F.logsigmoid(torch.randn(S, T, G, generator=gen, dtype=F64))
@@ -234,6 +257,13 @@ def test_k_statistics_match_direct_sums_over_explicit_state_directions(chunk):
     xi = torch.randn(S, T, b, generator=gen, dtype=F64)
     w = torch.rand(S, T, G, generator=gen, dtype=F64)
     rr = torch.randn(S, T, G, dv, generator=gen, dtype=F64)
+    w2 = radial = None
+    D = torch.eye(dv, dtype=F64)
+    if postnorm:
+        w2 = 0.5 + torch.rand(dv, generator=gen, dtype=F64)
+        D = torch.diag(w2)
+        radial = (torch.randn(S, T, G, 2, dv, generator=gen, dtype=F64),
+                  torch.randn(S, T, G, 2, dv, generator=gen, dtype=F64), torch.rand(S, T, G, 2, generator=gen, dtype=F64))
     alpha = glog.exp()
     G_ref = torch.zeros(G, b, dtype=F64)
     H_ref = torch.zeros(G, b, b, dtype=F64)
@@ -245,9 +275,13 @@ def test_k_statistics_match_direct_sums_over_explicit_state_directions(chunk):
                 decay = alpha[s, u + 1:t + 1].prod(0)
                 U += decay[:, None, None] * v[s, u][:, :, None] * xi[s, u][None, None, :]
             G_ref += torch.einsum("gdb,gd->gb", U, rr[s, t])
-            H_ref += w[s, t][:, None, None] * U.transpose(-1, -2) @ U
-    for G_out, H_out in (k_block_statistics_recurrent(glog, v, xi, w, rr),
-                         k_block_statistics(glog, v, xi, w, rr, chunk=chunk)):
+            H_ref += w[s, t][:, None, None] * U.transpose(-1, -2) @ D @ U
+            if radial is not None:
+                F_o, F_a = (torch.einsum("gdb,ghd->ghb", U, A[s, t]) for A in radial[:2])
+                X = torch.einsum("gh,ghb,ghc->gbc", radial[2][s, t], F_o, F_a)
+                H_ref -= X + X.transpose(-1, -2)
+    for G_out, H_out in (k_block_statistics_recurrent(glog, v, xi, w, rr, w2, radial),
+                         k_block_statistics(glog, v, xi, w, rr, chunk=chunk, w2=w2, radial=radial)):
         assert torch.allclose(G_out, G_ref, rtol=0, atol=1e-12)
         assert torch.allclose(H_out, H_ref, rtol=0, atol=1e-12)
 
@@ -345,16 +379,17 @@ def test_misshaped_loss_weights_are_rejected():
         _run(qs, ks, data, maxq)
 
 
+@pytest.mark.parametrize("metric", ["prenorm", "postnorm"])
 @pytest.mark.parametrize("verify", ["none", "block"])
 @pytest.mark.parametrize("name", ["gqa", "one_sweep", "fp16_storage"])
-def test_trace_and_untraced_runs_take_identical_decisions(name, verify):
+def test_trace_and_untraced_runs_take_identical_decisions(name, verify, metric):
     """Traced steps are decided on the host one step at a time; untraced channels run the device solve (row by
     row, counters and model loss rebuilt in step order). Both give the same codes, counters and losses."""
     cfg, run = _split(CONFIGS[name])
     results = []
     for trace in (False, True):
         qs, ks, data, maxq = _problem(**cfg)
-        res = _run(qs, ks, data, maxq, trace=trace, verify=verify, **run)
+        res = _run(qs, ks, data, maxq, trace=trace, verify=verify, readout_metric=metric, **run)
         results.append((qs.W_int.clone(), ks.W_int.clone(), res))
     (q0, k0, r0), (q1, k1, r1) = results
     assert torch.equal(q0, q1) and torch.equal(k0, k1)
@@ -414,12 +449,13 @@ def test_every_greedy_step_moves_every_active_row_within_the_budget(num_sweeps):
     assert res["num_sweeps"] == num_sweeps
 
 
-def test_window_groups_of_the_k_statistics_take_the_same_decisions():
+@pytest.mark.parametrize("metric", ["prenorm", "postnorm"])
+def test_window_groups_of_the_k_statistics_take_the_same_decisions(metric):
     outs = []
     for limit in (gr.STAT_MAX_ELEMENTS, 1):  # all windows at once / one window at a time
         qs, ks, data, maxq = _problem(**DP_PROBLEM)
-        with patch.object(gr, "STAT_MAX_ELEMENTS", limit):
-            res = _run(qs, ks, data, maxq, state_lambda=0.4)
+        with patch.object(gr, "STAT_MAX_ELEMENTS", limit), patch.object(gr, "STATE_MAX_ELEMENTS", max(1, limit)):
+            res = _run(qs, ks, data, maxq, state_lambda=0.4, readout_metric=metric)
         outs.append((qs.W_int.clone(), ks.W_int.clone(), res))
     assert torch.equal(outs[0][0], outs[1][0]) and torch.equal(outs[0][1], outs[1][1])
     assert outs[1][2]["loss_after"] == pytest.approx(outs[0][2]["loss_after"], rel=1e-12)
@@ -540,7 +576,8 @@ def _to_device(qs, ks, data, device):
     sides = [QKSide(move(sd.W_int), move(sd.scale), move(sd.zero), sd.n_heads, sd.head_dim, bias=move(sd.bias),
                     storage_dtype=sd.storage_dtype) for sd in (qs, ks)]
     data = GLAReadoutData(move(data.X), move(data.v), move(data.glog), move(data.target), data.scale, move(data.mu),
-                          move(data.teacher_k), move(data.teacher_v), move(data.teacher_glog))
+                          move(data.teacher_k), move(data.teacher_v), move(data.teacher_glog), norm_eps=data.norm_eps,
+                          norm_weight=move(data.norm_weight), teacher_q_energy=data.teacher_q_energy)
     return sides[0], sides[1], data
 
 
@@ -548,7 +585,8 @@ def _to_device(qs, ks, data, device):
                     reason="needs a CUDA device and the triton package")
 @pytest.mark.parametrize("dtype", [torch.float32, F64])
 @pytest.mark.parametrize("options", [dict(verify="none"), dict(verify="block"),
-                                     dict(verify="block", state_lambda=0.4, order="kq")])
+                                     dict(verify="block", state_lambda=0.4, order="kq"),
+                                     dict(verify="block", state_lambda=0.4, readout_metric="postnorm")])
 def test_triton_and_torch_greedy_backends_take_identical_decisions_on_cuda(options, dtype):
     outs = []
     for backend in ("torch", "triton"):
@@ -824,7 +862,10 @@ def test_refined_gla_checkpoint_changes_only_qk_codes_on_the_grid(tmp_path, gla_
     assert result["calibration_tokens"] == 48 and result["refinement_s"] > 0
     breakdown = result["refinement_breakdown_s"]
     assert breakdown["q"] > 0 and breakdown["k"] > 0
+    assert result["readout_metric"] == (None if mode == "independent" else "prenorm")
     for layer in result["per_layer"]:
+        assert 0 < layer["calib_postnorm_relative_error_before"] < math.inf
+        assert 0 < layer["calib_postnorm_relative_error_after"] < math.inf
         if mode == "gla_readout_mse":  # the deployed readout MSE never rises (block verification)
             assert layer["calib_readout_mse_after"] < layer["calib_readout_mse_before"]
             kernel = layer["kernel"]
@@ -1142,17 +1183,19 @@ def test_state_surrogate_reproduces_the_two_token_example():
     assert int(ks.W_int) == 2 and int(qs.W_int) == 1
 
 
-def test_zero_state_weight_takes_the_readout_decisions():
+@pytest.mark.parametrize("metric", ["prenorm", "postnorm"])
+def test_zero_state_weight_takes_the_readout_decisions(metric):
     qs, ks, data, maxq = _problem(seed=3, H=2, Hk=1, D=5)
     q0, k0 = qs.W_int.clone(), ks.W_int.clone()
-    plain = _run(qs, ks, data, maxq, verify="block")
+    plain = _run(qs, ks, data, maxq, verify="block", readout_metric=metric)
     ref = qs.W_int.clone(), ks.W_int.clone()
     qs.W_int.copy_(q0)
     ks.W_int.copy_(k0)
-    res = _run(qs, ks, data, maxq, verify="block", state_lambda=0.0)
+    res = _run(qs, ks, data, maxq, verify="block", state_lambda=0.0, readout_metric=metric)
     assert torch.equal(qs.W_int, ref[0]) and torch.equal(ks.W_int, ref[1])
     assert res["loss_after"] == plain["loss_after"] and res["state_loss_before"] == 0.0
     assert res["state_mse_before"] > 0 and plain["objective"] == "gla_readout_mse"
+    assert res["postnorm_mse_after"] == plain["postnorm_mse_after"]
 
 
 @pytest.mark.parametrize("max_elements", [1, 10 ** 9])
@@ -1195,10 +1238,11 @@ def test_state_surrogate_settings_are_validated():
         with pytest.raises(ValueError):
             glr._check_settings(glr.GLARefineSettings(**bad))
     glr._check_settings(glr.GLARefineSettings(mode=mode, state_lambda=0.01))
-    glr._check_settings(glr.GLARefineSettings(mode=mode, state_eta=1.0, verify="none"))
+    glr._check_settings(glr.GLARefineSettings(mode=mode, state_eta=1.0, verify="none", readout_metric="prenorm"))
 
 
-@pytest.mark.parametrize("setting", [dict(state_lambda=0.05), dict(state_eta=2.0)])
+@pytest.mark.parametrize("setting", [dict(state_lambda=0.5), dict(state_lambda=0.05, readout_metric="prenorm"),
+                                     dict(state_eta=2.0, readout_metric="prenorm")])
 def test_state_surrogate_checkpoint_refinement(tmp_path, gla_calibration, setting):
     from auto_quant.calibration import gla_refinement as glr
 
@@ -1206,24 +1250,36 @@ def test_state_surrogate_checkpoint_refinement(tmp_path, gla_calibration, settin
     out = tmp_path / "state"
     settings = glr.GLARefineSettings(mode=gr.GLA_STATE_OBJECTIVE, nsamples=3, seqlen=16, **setting)
     result = glr.refine_gla_checkpoint(str(fp), str(ptq), str(out), settings, "cpu", log=lambda _: None)
+    metric = setting.get("readout_metric", "postnorm")  # the state surrogate's default metric is post-norm
+    assert result["readout_metric"] == metric
     before, after = glr.load_checkpoint_tensors(ptq), glr.load_checkpoint_tensors(out)
     changed = [k for k in before if not torch.equal(before[k], after[k])]
     assert changed and all(k.endswith(("attn.q_proj.weight", "attn.k_proj.weight")) for k in changed)
     for layer in result["per_layer"]:
         kernel, state = layer["kernel"], layer["state"]
         assert kernel["objective"] == gr.GLA_STATE_OBJECTIVE and kernel["strategy"] == "parallel_greedy"
+        assert kernel["readout_metric"] == state["readout_metric"] == metric
         assert kernel["state_lambda"] == state["lambda_per_kv_head"]
         if "state_lambda" in setting:
-            assert state["lambda_per_kv_head"] == [0.05]
+            assert state["lambda_per_kv_head"] == [setting["state_lambda"]]
         else:
             assert state["lambda_per_kv_head"][0] == pytest.approx(2.0 * state["query_unit_per_kv_head"][0])
-        assert state["eta_per_kv_head"][0] * state["query_unit_per_kv_head"][0] == pytest.approx(
-            state["lambda_per_kv_head"][0])
-        # block verification: the deployed J does not rise (float32 recompute); the kernel's state MSE is the measured one
+        # block verification: the deployed J does not rise (float32 recompute); the kernel's state MSE is the
+        # measured (unweighted) one under either metric
         assert kernel["sides"][-1]["deployed_after"] <= kernel["loss_before"] * (1 + 1e-5)
         assert kernel["state_mse_before"] == pytest.approx(layer["calib_state_mse_before"], rel=1e-4)
         assert kernel["state_mse_after"] == pytest.approx(layer["calib_state_mse_after"], rel=1e-4)
-        assert kernel["readout_loss_before"] == pytest.approx(layer["calib_readout_mse_before"], rel=1e-4)
+        # the kernel's exact post-norm error (mu = 1) and the driver's relative one share their reference sum
+        assert kernel["postnorm_mse_before"] > 0
+        assert kernel["postnorm_mse_after"] / kernel["postnorm_mse_before"] == pytest.approx(
+            layer["calib_postnorm_relative_error_after"] / layer["calib_postnorm_relative_error_before"], rel=1e-3)
+        if metric == "prenorm":
+            assert state["eta_per_kv_head"][0] * state["query_unit_per_kv_head"][0] == pytest.approx(
+                state["lambda_per_kv_head"][0])
+            assert kernel["readout_loss_before"] == pytest.approx(layer["calib_readout_mse_before"], rel=1e-4)
+        else:  # lambda is dimensionless; u_p only floors a near-empty state
+            assert "eta_per_kv_head" not in state
+            assert kernel["state_probe_unit"] == pytest.approx(state["query_unit_per_kv_head"], rel=1e-9)
 
 
 def test_heldout_state_mse_matches_a_direct_layer0_computation(tmp_path):
@@ -1258,6 +1314,199 @@ def test_heldout_state_mse_matches_a_direct_layer0_computation(tmp_path):
     assert held["per_layer_state_mse"][0] == pytest.approx(expected, rel=1e-3)
 
 
+# -- post-norm readout metric (readout_metric="postnorm") -------------------------------------------
+
+
+def _post_metric(data) -> torch.Tensor:
+    """``M* = mu* P* diag(w^2) P*`` per (window, token, head) as explicit ``[dv, dv]`` matrices (float64)."""
+    o = data.target
+    dv = o.shape[-1]
+    beta = 1 / (o.pow(2).sum(-1) + dv * data.norm_eps)
+    P = torch.eye(dv, dtype=F64) - beta[..., None, None] * o.unsqueeze(-1) * o.unsqueeze(-2)
+    w2 = torch.ones(dv, dtype=F64) if data.norm_weight is None else data.norm_weight.pow(2)
+    return (dv * beta)[..., None, None] * (P @ torch.diag(w2) @ P)
+
+
+def _ref_post_loss(qs, ks, data) -> float:
+    """The post-norm readout metric by the explicit pair sum: ``(1/C) sum mu r^T M* r``, ``r = o* - o``."""
+    r = data.target - _ref_readout(qs, ks, data)
+    mu = _head_mu(data, qs.n_heads)
+    quad = torch.einsum("stha,sthab,sthb->sth", r, _post_metric(data), r)
+    return float((quad * mu).sum() / (mu.sum() * data.v.shape[-1]))
+
+
+def _ref_post_state_sums(ks, data) -> torch.Tensor:
+    """``sum mu nu ||(S* - S) diag(w)||_F^2`` per KV head, ``nu = dv / (||S*||_F^2 + dv eps / u_p)`` and
+    ``u_p = rho^2 <||q*||^2> / dk`` (explicit recurrences, float64, stored K weights)."""
+    S, T, _ = data.X.shape
+    Hk, dk, dv = ks.n_heads, ks.head_dim, data.v.shape[-1]
+    unit = data.scale ** 2 * data.teacher_q_energy.view(Hk, -1).mean(1) / dk
+    w2 = data.norm_weight.pow(2)
+    k = (data.X @ _stored(ks).t() + (0 if ks.bias is None else ks.bias)).view(S, T, Hk, dk)
+    out = torch.zeros(Hk, dtype=F64)
+    for s in range(S):
+        St = torch.zeros(Hk, dk, dv, dtype=F64)
+        Ss = torch.zeros(Hk, dk, dv, dtype=F64)
+        for t in range(T):
+            St = data.teacher_glog[s, t].exp().unsqueeze(-1) * St \
+                + data.teacher_k[s, t].unsqueeze(-1) * data.teacher_v[s, t].unsqueeze(-2)
+            Ss = data.glog[s, t].exp().unsqueeze(-1) * Ss + k[s, t].unsqueeze(-1) * data.v[s, t].unsqueeze(-2)
+            nu = dv / (St.pow(2).sum((-1, -2)) + dv * data.norm_eps / unit)
+            out += data.mu[s, t] * nu * ((St - Ss).pow(2) * w2).sum((-1, -2))
+    return out
+
+
+def _ref_J_post(qs, ks, data, lam) -> float:
+    """The post-norm readout metric plus ``(1/C) sum_p lambda_p sum mu nu ||E_p diag(w)||_F^2``."""
+    C = float(data.mu.sum()) * qs.n_heads * data.v.shape[-1]
+    lam = torch.as_tensor(lam, dtype=F64).expand(ks.n_heads)
+    return _ref_post_loss(qs, ks, data) + float((lam * _ref_post_state_sums(ks, data)).sum()) / C
+
+
+def _check_replay(qs, ks, data, res, maxq, loss, start, final):
+    worst, mismatches, accepted = _replay(qs, ks, data, res["trace"], maxq, 1e-12, 7, loss=loss)
+    assert mismatches == 0 and worst < 1e-10
+    assert torch.equal(qs.W_int, final[0]) and torch.equal(ks.W_int, final[1])
+    assert accepted == {side: res["stats"][side]["accepted"] for side in "qk"}
+    assert sum(accepted.values()) > 0
+    assert res["loss_before"] == pytest.approx(loss(*start, data), rel=0, abs=1e-10)
+    assert res["loss_after"] == pytest.approx(loss(qs, ks, data), rel=0, abs=1e-10)
+    assert res["loss_after"] < res["loss_before"]
+    assert all(abs(side["drift"]) < 1e-10 for side in res["sides"])
+    assert sum(res["stats"][s]["block_rollbacks"] for s in "qk") == 0
+    if res["verify"] == "block":
+        assert all(abs(side["block_tracked_gap"]) < 1e-10 for side in res["sides"])
+
+
+def _start_sides(qs, ks):
+    """Copies of the sides with their start codes (to score the start state after a run)."""
+    return tuple(dataclasses.replace(sd, W_int=sd.W_int.clone()) for sd in (qs, ks))
+
+
+@pytest.mark.parametrize("verify", ["none", "block"])
+@pytest.mark.parametrize("gram", ["recurrent", "chunked"])
+@pytest.mark.parametrize("name", sorted(CONFIGS))
+def test_postnorm_metric_matches_exhaustive_w3_scoring(name, gram, verify):
+    """Every move is scored by the exact change of the fixed post-norm metric (per-head Q Grams, the
+    ``w^2``-weighted K Gram minus its radial part) against explicit ``mu* P* diag(w^2) P*`` matrices."""
+    cfg, run = _split(CONFIGS[name])
+    qs, ks, data, maxq = _problem(**cfg)
+    start = _start_sides(qs, ks)
+    res = _run(qs, ks, data, maxq, gram=gram, verify=verify, trace=True, readout_metric="postnorm", **run)
+    final = qs.W_int.clone(), ks.W_int.clone()
+    assert res["readout_metric"] == "postnorm" and res["objective"] == "gla_readout_mse"
+    qs.W_int.copy_(start[0].W_int)
+    ks.W_int.copy_(start[1].W_int)
+    _check_replay(qs, ks, data, res, maxq, _ref_post_loss, start, final)
+
+
+@pytest.mark.parametrize("verify", ["none", "block"])
+@pytest.mark.parametrize("name", ["gqa", "bias", "kq"])
+def test_postnorm_metric_with_per_head_weights_matches_exhaustive_w3_scoring(name, verify):
+    cfg, run = _split(CONFIGS[name])
+    qs, ks, data, maxq = _problem(**cfg)
+    data.mu = _per_head_mu(data, qs.n_heads)
+    start = _start_sides(qs, ks)
+    res = _run(qs, ks, data, maxq, verify=verify, trace=True, readout_metric="postnorm", **run)
+    final = qs.W_int.clone(), ks.W_int.clone()
+    qs.W_int.copy_(start[0].W_int)
+    ks.W_int.copy_(start[1].W_int)
+    _check_replay(qs, ks, data, res, maxq, _ref_post_loss, start, final)
+
+
+@pytest.mark.parametrize("verify", ["none", "block"])
+@pytest.mark.parametrize("gram", ["recurrent", "chunked"])
+@pytest.mark.parametrize("name", sorted(CONFIGS))
+def test_postnorm_state_surrogate_matches_exhaustive_scoring(name, gram, verify):
+    """The post-norm readout metric plus the normalized state term (``nu``, value weights ``w^2``): every move's
+    model gain is the exact change of that objective; the reported state MSE stays the unweighted one."""
+    cfg, run = _split(CONFIGS[name])
+    qs, ks, data, maxq = _problem(**cfg)
+    lam = 0.7 if ks.n_heads == 1 else [0.7, 0.2]
+    start = _start_sides(qs, ks)
+    res = _run(qs, ks, data, maxq, gram=gram, verify=verify, trace=True, state_lambda=lam,
+               readout_metric="postnorm", **run)
+    final = qs.W_int.clone(), ks.W_int.clone()
+    qs.W_int.copy_(start[0].W_int)
+    ks.W_int.copy_(start[1].W_int)
+    loss = lambda q, k, d: _ref_J_post(q, k, d, lam)  # noqa: E731
+    _check_replay(qs, ks, data, res, maxq, loss, start, final)
+    assert res["objective"] == gr.GLA_STATE_OBJECTIVE
+    assert res["loss_after"] == pytest.approx(res["readout_loss_after"] + res["state_loss_after"], abs=1e-12)
+    assert res["readout_loss_after"] == pytest.approx(_ref_post_loss(qs, ks, data), abs=1e-10)
+    Hk, dk, dv = ks.n_heads, ks.head_dim, data.v.shape[-1]
+    raw = float(_ref_state_sums(ks, data).sum()) / (float(data.mu.sum()) * Hk * dk * dv)
+    assert res["state_mse_after"] == pytest.approx(raw, rel=1e-10)
+    unit = data.scale ** 2 * data.teacher_q_energy.view(Hk, -1).mean(1) / dk
+    assert res["state_probe_unit"] == pytest.approx(unit.tolist(), rel=1e-12)
+
+
+def test_postnorm_metric_is_the_first_order_rmsnorm_error():
+    """``r^T M* r`` is the squared error after the per-head RMSNorm (affine weight included) to first order, and a
+    rescaled readout (the radial direction) costs nothing when ``eps = 0``."""
+    qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
+    ref = GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, dtype=F64, readout_metric="postnorm")
+    delta = torch.randn(data.target.shape, generator=torch.Generator().manual_seed(3), dtype=F64)
+    errors = []
+    for size in (1e-4, 1e-6):
+        exact = ref._postnorm_mse(ref.target + size * delta)
+        model = ref._mean_sq(size * delta)
+        errors.append(abs(exact / model - 1))
+    assert errors[0] < 1e-2 and errors[1] < 1e-4 and errors[1] < errors[0] / 10  # first-order agreement
+    flat = GLAReadoutRefiner(qs, ks, dataclasses.replace(data, norm_eps=0.0), min_int=0, max_int=maxq, dtype=F64,
+                             readout_metric="postnorm")
+    assert float(flat._quad(0.3 * flat.target).abs().max()) < 1e-20
+    assert flat._postnorm_mse(1.3 * flat.target) < 1e-20
+    assert flat._mean_sq(delta) > 0
+    # the pre-norm metric counts the same rescaling in full
+    pre = GLAReadoutRefiner(qs, ks, data, min_int=0, max_int=maxq, dtype=F64)
+    assert pre._mean_sq(0.3 * pre.target) > 0.01 * pre._mean_sq(pre.target)
+
+
+def test_postnorm_metric_options_are_validated():
+    qs, ks, data, maxq = _problem(H=2, Hk=1, D=5)
+    with pytest.raises(ValueError, match="readout_metric must be one of"):
+        _run(qs, ks, data, maxq, readout_metric="logits")
+    with pytest.raises(ValueError, match="verify='code'"):
+        _run(qs, ks, data, maxq, readout_metric="postnorm", verify="code")
+    no_norm = dataclasses.replace(data, norm_eps=None, norm_weight=None)
+    with pytest.raises(ValueError, match="needs the output RMSNorm's eps"):
+        _run(qs, ks, no_norm, maxq, readout_metric="postnorm")
+    res = _run(qs, ks, no_norm, maxq)  # the pre-norm metric needs no norm (and reports no post-norm error)
+    assert "postnorm_mse_before" not in res and res["readout_metric"] == "prenorm"
+    no_energy = dataclasses.replace(data, teacher_q_energy=None)
+    with pytest.raises(ValueError, match="teacher query energy"):
+        _run(qs, ks, no_energy, maxq, readout_metric="postnorm", state_lambda=0.5)
+    _run(qs, ks, no_energy, maxq, readout_metric="postnorm")  # the readout metric alone needs no query energy
+    _run(qs, ks, no_energy, maxq, state_lambda=0.5)  # nor does the pre-norm state term
+    _run(qs, ks, dataclasses.replace(data, norm_weight=None), maxq, readout_metric="postnorm", state_lambda=0.5)
+    dv = data.v.shape[-1]
+    for bad in (dict(norm_weight=torch.ones(dv + 1, dtype=F64)), dict(norm_eps=-1.0), dict(norm_eps=float("nan")),
+                dict(teacher_q_energy=torch.ones(3, dtype=F64)), dict(teacher_q_energy=-torch.ones(2, dtype=F64))):
+        with pytest.raises(ValueError):
+            _run(qs, ks, dataclasses.replace(data, **bad), maxq, readout_metric="postnorm", state_lambda=0.5)
+
+
+def test_readout_metric_settings_defaults_and_rejections():
+    from auto_quant.calibration import gla_refinement as glr
+
+    state, S = gr.GLA_STATE_OBJECTIVE, glr.GLARefineSettings
+    assert glr.readout_metric_of(S(mode=state, state_lambda=1.0)) == "postnorm"
+    assert glr.readout_metric_of(S()) == "prenorm"
+    assert glr.readout_metric_of(S(mode="independent")) is None
+    assert glr.readout_metric_of(S(readout_metric="postnorm")) == "postnorm"
+    assert glr.readout_metric_of(S(mode=state, state_lambda=1.0, readout_metric="prenorm")) == "prenorm"
+    for bad in (dict(readout_metric="logits"), dict(mode="independent", readout_metric="prenorm"),
+                dict(mode=state, state_eta=1.0), dict(mode=state, state_lambda=1.0, verify="code"),
+                dict(readout_metric="postnorm", weighting="rmsnorm"), dict(readout_metric="postnorm", verify="code"),
+                dict(mode=state, state_lambda=1.0, weighting="rmsnorm")):
+        with pytest.raises(ValueError):
+            glr._check_settings(S(**bad))
+    for good in (dict(mode=state, state_eta=1.0, readout_metric="prenorm"), dict(readout_metric="postnorm"),
+                 dict(mode=state, state_lambda=0.5), dict(weighting="rmsnorm"), dict(mode="independent")):
+        glr._check_settings(S(**good))
+
+
 # -- data parallel (gloo on CPU; one process per rank) ---------------------------------------------
 
 
@@ -1282,8 +1531,10 @@ def _shard_data(data, idx):
     def pick(t):
         return None if t is None else t[idx]
 
+    # the norm and the (global) teacher query energy are not per window
     return GLAReadoutData(pick(data.X), pick(data.v), pick(data.glog), pick(data.target), data.scale, pick(data.mu),
-                          pick(data.teacher_k), pick(data.teacher_v), pick(data.teacher_glog))
+                          pick(data.teacher_k), pick(data.teacher_v), pick(data.teacher_glog), norm_eps=data.norm_eps,
+                          norm_weight=data.norm_weight, teacher_q_energy=data.teacher_q_energy)
 
 
 def _dp_kernel_worker(rank, world, port, out_dir, options):
@@ -1305,7 +1556,9 @@ def _dp_kernel_worker(rank, world, port, out_dir, options):
 @pytest.mark.parametrize("world", [2, 3])
 @pytest.mark.parametrize("options", [dict(verify="block", state_lambda=0.7),
                                      dict(verify="none", state_lambda=0.4, order="kq", gram="recurrent"),
-                                     dict(verify="block", num_sweeps=1)])
+                                     dict(verify="block", num_sweeps=1),
+                                     dict(verify="block", state_lambda=0.7, readout_metric="postnorm"),
+                                     dict(verify="none", order="kq", gram="recurrent", readout_metric="postnorm")])
 def test_data_parallel_kernel_takes_the_single_process_decisions(tmp_path, world, options):
     """Windows split over ranks (uneven for 3), statistics summed by the reducer: same codes, losses, checks (float64)."""
     import torch.multiprocessing as mp
@@ -1325,6 +1578,7 @@ def test_data_parallel_kernel_takes_the_single_process_decisions(tmp_path, world
                 assert res["stats"][side][key] == single["stats"][side][key]
         if "state_lambda" in options:
             assert res["state_mse_after"] == pytest.approx(single["state_mse_after"], rel=1e-12)
+        assert res["postnorm_mse_after"] == pytest.approx(single["postnorm_mse_after"], rel=1e-12)
 
 
 def _dp_refine_worker(rank, world, port, fp, ptq, out_dir, settings_kw):
@@ -1354,8 +1608,10 @@ def _without_timings(records):
 
 
 @pytest.mark.parametrize("mode,extra", [("independent", dict(rounds=2, min_gain_eps=0.0)),
-                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.05)),
-                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.05, solver_dtype="float64"))])
+                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.5)),
+                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.5, solver_dtype="float64")),
+                                        (gr.GLA_STATE_OBJECTIVE, dict(state_lambda=0.05, readout_metric="prenorm",
+                                                                      solver_dtype="float64"))])
 def test_data_parallel_checkpoint_refinement_matches_one_process(tmp_path, mode, extra):
     import json
 
@@ -1383,7 +1639,7 @@ def test_data_parallel_checkpoint_refinement_matches_one_process(tmp_path, mode,
     # every rank holds the same (global) records; only its own timings differ
     assert _without_timings(ranks[0]["per_layer"]) == _without_timings(ranks[1]["per_layer"])
     for a, b in zip(one["per_layer"], two["per_layer"]):
-        for key in ("calib_readout_mse_before", "calib_state_mse_before"):
+        for key in ("calib_readout_mse_before", "calib_state_mse_before", "calib_postnorm_relative_error_before"):
             assert b[key] == pytest.approx(a[key], rel=1e-5)
     w1, w2 = glr.load_checkpoint_tensors(tmp_path / "one"), glr.load_checkpoint_tensors(tmp_path / "two")
     qk = [k for k in w1 if k.endswith(("attn.q_proj.weight", "attn.k_proj.weight"))]

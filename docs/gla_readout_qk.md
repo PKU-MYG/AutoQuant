@@ -5,7 +5,11 @@ with affine Q/K projections. Each move is scored exactly, and a move is accepted
 one of two objectives:
 
 - `gla_readout_mse`: the teacher–student **pre-normalization head-output MSE**;
-- `gla_state_surrogate`: that MSE plus a **recurrent-state** term.
+- `gla_state_surrogate`: a readout term plus a **recurrent-state** term.
+
+The readout term can measure the error before the per-head RMSNorm (`readout_metric="prenorm"`, Eq. 1)
+or, to first order, after it (`"postnorm"`; see [Post-norm readout metric](#post-norm-readout-metric)).
+On saved checkpoints the state surrogate defaults to `postnorm` and `gla_readout_mse` to `prenorm`.
 
 The kernel is `auto_quant/kernels/gla_readout.py`. It runs in two places:
 
@@ -79,8 +83,113 @@ token and query head, `[S, T, H]`. Per-head weights enter Eq. 8 per query head,
 and enter Eqs. 9–10 inside the sum over the query heads that share a KV head.
 `C = Σ μ · d_v` either way. `--weighting rmsnorm` (`gla_readout_mse`) uses
 `μ = d_v / (‖o*‖² + d_v·eps)` per (token, head), normalized to mean 1 per layer.
-To first order, this weights a readout error by its size after the per-head RMSNorm.
+To first order, this weights a readout error by its size after the per-head RMSNorm, but it keeps the
+radial part of the error and ignores the affine weight; the post-norm metric below does neither.
 The state surrogate needs per-token weights.
+
+## Post-norm readout metric
+
+`readout_metric="postnorm"` (`--readout-metric postnorm`; the default of `--mode gla_state_surrogate`).
+
+### Why the pre-norm state surrogate went wrong on layer 0
+
+The user's 4-GPU GLA-340M W3 run (`λ = 0.01`, 128 × 2048 calibration tokens, seed 0) reported the
+following on layer 0. These numbers were measured by the user before this change; nothing in this
+change was run.
+
+- The pre-norm readout term fell from 74.76 M to 18.03 M, but the error **after** the per-head
+  RMSNorm grew about 109×.
+- The Q pass gave 96% of the readout improvement. The K pass added little and nearly doubled the
+  state MSE.
+- The run changed about 69× as many codes as independent ReQuant.
+
+Three properties of the objective explain this:
+
+1. **λ cannot reach the Q pass.** The state does not depend on Q, so a Q move is scored by the
+   readout term alone. The state weight only acts on K moves. Raising `λ` would make K more
+   conservative and leave untouched the Q edits that did most of the damage.
+2. **The pre-norm readout MSE is not the error the model sees.** The layer applies
+   `n(o) = w ⊙ o / σ(o)` with `σ(o)² = ‖o‖²/d_v + eps` before the output gate and `o_proj`. To first
+   order, `n(o) − n(o*) = σ*⁻¹ diag(w) P* (o − o*)`, where `P* = I − β* o* o*ᵀ` and
+   `β* = 1/(‖o*‖² + d_v·eps)`. The norm therefore
+   - divides each (token, head) error by the readout's RMS. The pre-norm MSE instead weights it by
+     `‖o*‖²`, which spans three orders of magnitude on layers 0–1. A few high-norm tokens then
+     dominate the objective.
+   - deletes the component along `o*`. That component only rescales the head, and the norm removes
+     it. The pre-norm MSE pays full price for it, so a Q move that shrinks a radial error on
+     high-norm tokens can score as a large gain while the angular (post-norm) error on the other
+     tokens grows. This mechanism is consistent with the reported numbers; it has not been isolated
+     by an experiment.
+3. **The absolute state term is dominated by large states.** `‖S*_t − S_t‖²` weights each token by
+   the state's energy, which grows along each window. In the run it was 0.2–1.7% of `J` on layer 0
+   (0.163 M → 0.316 M against a readout term of 74.76 M → 18.03 M).
+
+The fix changes what the objective measures, not how hard one term is weighted.
+
+### The metric
+
+The readout term becomes the first-order post-norm error, linearized at the teacher readout:
+
+```
+L = (1/C) Σ_{window,t,h} μ_t r_{t,h}ᵀ M*_{t,h} r_{t,h},   r = o* − o,
+M* = μ* P* diag(w²) P*,   μ* = d_v β* = 1/σ*²
+```
+
+`L` is the mean squared post-norm error per readout entry, to first order (affine weight included,
+output gate and `o_proj` excluded). `M*` depends on the teacher only, so every finite move is still
+scored **exactly** by `ΔL = a² H_jj − 2a G_j`. The greedy rule, the step choice, the acceptance test,
+block verification and the Triton / torch solvers are unchanged. Only the construction of `G` and `H`
+changes:
+
+- **Q side.** Per query head, `G = (1/C) Σ μ (yᵀ M* r) ξ` and `H = (1/C) Σ μ (yᵀ M* y) ξξᵀ`. `M*` is
+  per head, so each query row gets its own Gram even with per-token `μ`.
+- **K side.** `rr = μ Σ_h λ_h M*_h r_h`. The curvature `Σ Uᵀ(Σ_h μ λ_h² M*_h) U` uses
+  `P* D P* = D − β*(o* aᵀ + a o*ᵀ)` with `D = diag(w²)` and `a = D o* − (β*/2)(o*ᵀ D o*) o*`. It is
+  the `w²`-weighted Gram of Eqs. 9–10 (weight `μ λ² μ*`) minus a rank-two term per token and head,
+  `μ λ² μ* β* (F_o F_aᵀ + F_a F_oᵀ)` with `F_o = Uᵀo*`, `F_a = Uᵀa`. The chunked path forms `F`
+  chunk by chunk, as `E_t U_inᵀ A_t + Ξᵀ(W_t· ∘ (V A_t))` (`KChannelChunks._radial`).
+
+**The normalized state term.** With this metric the state term is normalized in the same way:
+
+```
+(1/C) Σ μ_t Σ_p λ_p ν_{t,p} ‖(S*_{t,p} − S_{t,p}) diag(w)‖_F²,
+ν_{t,p} = d_v / (‖S*_{t,p}‖_F² + d_v·eps/u_p),   u_p = ρ² ⟨‖q*‖²⟩ / d_k.
+```
+
+Read the state with a random probe query of the teacher's mean energy (covariance
+`⟨‖q*‖²⟩/d_k · I`). The probe readout's post-norm error is then about
+`d_v ‖E diag(w)‖_F² / ‖S*‖_F²`: the ratio of the expectations, with the probe's own radial projection
+dropped. `λ` is therefore **dimensionless**: at `λ = 1`, one probe readout per KV head counts as much
+as one query head's readout, on every layer. `u_p` and `eps` only floor `ν` for a near-empty state.
+`--state-eta` (which compensated the pre-norm term's scale per layer) has no role here and is refused.
+
+### Diagnostics
+
+Each kernel result now records:
+
+- `readout_metric`;
+- `postnorm_mse_before` / `_after`: the **exact** post-norm MSE of the calibration readout, using the
+  RMSNorm with its affine weight and no output gate. It is reported for either metric, whenever the
+  data carry the norm's `eps`;
+- `state_mse_*`: still the unweighted per-entry state MSE;
+- `state_probe_unit`: `u_p`, for the post-norm state term.
+
+Every layer of every mode records `calib_postnorm_relative_error_before` / `_after`, the calibration
+counterpart of the held-out `heldout_postnorm_readout_relative_error`.
+
+### Limits
+
+- `M*` is a linearization at the teacher readout. A student far from the teacher has larger
+  higher-order terms; the exact diagnostics above show how far the metric and the real error diverge.
+- The output gate `swish(g)` and `o_proj` are not in the metric.
+- The metric adds no code-change penalty. Removing the scale-weighted and radial errors should
+  remove the gains that drove the over-editing, but this has not been measured; `--budget` still
+  matches another run's code counts.
+- **float32.** In columns whose readout change is nearly radial, the K-side curvature subtracts two
+  close numbers and loses digits. Block verification judges every row on the deployed metric, so
+  such a column cannot raise the deployed objective. `verify="code"`, whose rounding estimate
+  assumes Eq. 1, is refused with this metric, and so is `--weighting rmsnorm` (it would count the
+  norm twice).
 
 ## Solver: parallel greedy
 
@@ -192,7 +301,9 @@ in the working dtype, the same function the model runs.
   do not interact. A row's moves are kept only if its deployed loss (`J` for the state surrogate)
   falls by more than `τ × (number of accepted moves)`. Otherwise that row's channel is rolled back.
   The same forward then becomes the kept heads' readout and residual, so the residual cannot drift
-  from the deployed one. One check costs one forward per channel that has moves.
+  from the deployed one. One check costs one forward per channel that has moves. With the post-norm
+  metric the check uses `M*` too (`(before − after)ᵀ M* (2o* − before − after)`), and the state change
+  uses `ν` and `w²`.
 - **`verify="code"`** certifies every greedy step. Sometimes the intervals `ΔL ± ε` over a row's legal
   moves do not settle its choice or acceptance. The deployed forward at the current committed state
   then re-scores every plausible move, with
@@ -206,7 +317,9 @@ in the working dtype, the same function the model runs.
 - **`verify="none"`** trusts Eq. 4.
 
 **Data parallelism.** A `reduce` sums `C`, `L`, `G`, `H`, the state sums and the deployed loss
-changes over ranks. Every rank therefore takes the same greedy steps.
+changes over ranks. Every rank therefore takes the same greedy steps. The post-norm metric, `ν` and
+the radial vectors are per token and need no reduction. The teacher query energy that sets `u_p` is
+reduced by the caller before the kernel runs.
 
 ## Usage
 
@@ -230,7 +343,8 @@ grids. Only q/k codes move; every other tensor is copied.
 python scripts/refine_gla_checkpoint.py --mode independent|gla_readout_mse|gla_state_surrogate \
     --fp-model /path/to/gla --checkpoint ckpt --output-dir out --device cuda:0 \
     --dataset wikitext2 --dataset-root /path/to/datasets --n-samples 16 --seq-len 1024 --seed 0 \
-    [--rounds 4] [--radius 2] [--verify block] [--state-lambda L | --state-eta E]
+    [--rounds 4] [--radius 2] [--verify block] [--readout-metric prenorm|postnorm] \
+    [--state-lambda L | --state-eta E]   # --state-eta with --readout-metric prenorm only
 torchrun --nproc_per_node 4 scripts/refine_gla_checkpoint.py --device cuda ...   # 4-GPU data parallel
 python scripts/eval_gla_checkpoint.py --checkpoint out --fp-model /path/to/gla \
     --dataset-root /path/to/datasets --device cuda:0 --output out/eval.json
@@ -258,8 +372,9 @@ The refinement JSON (`gla_qk_refinement.json`) records:
 - the refinement time: construction, then per-side statistics, greedy steps, verification and
   residual refresh, then write-back. The shared stream capture / propagation is reported separately.
 - the peak device memory, and per-rank runtime and memory under data parallelism;
+- `readout_metric` (kernel modes);
 - per layer:
-  - the calibration readout and state MSE before and after;
+  - the calibration readout MSE, post-norm relative error and state MSE before and after;
   - the kernel statistics: `steps`, `accepted`, `retired`, `budget_stops`, `block_rollbacks`,
     `verified`, …;
   - the `independent` move counts.
@@ -324,6 +439,13 @@ That is why `verify="block"` is the default.
     GQA, float16 stored weights and biases.
   - Coverage: both Gram paths and all three verification modes. The state surrogate is checked the
     same way against direct `J_λ`, and so are per-head loss weights.
+- **Post-norm metric.**
+  - The weighted / radial K statistics match explicit sums (recurrent and chunked).
+  - Exhaustive W3 scoring matches explicit `μ* P* diag(w²) P*` matrices on every configuration above,
+    for both Gram paths and `verify` none / block. So does the normalized state term, against
+    explicit `ν` and state recurrences, and so do per-head weights.
+  - The metric equals the exact RMSNorm error to first order, and is zero for a rescaled readout when
+    `eps = 0`. `λ = 0` gives the readout decisions. The options and settings are validated.
 - **Greedy structure.** Every step moves every active row once. A rejection retires the row. The
   step count stays within `num_sweeps × D`.
 - **Edge decisions.** Threshold equality keeps the code, and zero curvature keeps the code.
@@ -337,7 +459,8 @@ That is why `verify="block"` is the default.
 - **The `independent` arm.** It equals a direct float64 replay of ReQuant's parallel greedy rule,
   including its relative threshold and its step budget.
 - **Section 6's two-token example** (K accepts `+1`, the next K step and the Q step stop).
-- **Data parallelism** (gloo, 2 and 3 ranks). It takes the single-process decisions.
+- **Data parallelism** (gloo, 2 and 3 ranks). It takes the single-process decisions, with either
+  readout metric.
 - **Model level.**
   - the GLA model: pair sum, save/load, unsupported options;
   - the Phase-2 pipeline: codes stay on their grids, the readout MSE falls;

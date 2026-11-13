@@ -34,7 +34,21 @@ solve):
   row they write (teacher state streamed from the teacher's own keys, values
   and gates). ``state_lambda`` sets ``lambda`` directly; ``state_eta`` sets
   ``lambda_p = eta rho^2 <||q*_t||^2> / d_k`` per KV head (teacher queries,
-  averaged over the query heads sharing it).
+  averaged over the query heads sharing it; pre-norm metric only).
+
+``readout_metric`` (kernel modes): how the kernel measures a readout error.
+``prenorm`` is Eq. 1, the squared error of the head readout before the
+per-head RMSNorm. ``postnorm`` is the first-order error after that norm
+(affine weight included, output gate excluded): each (token, head) error is
+divided by the teacher readout's mean square and loses its component along
+the teacher readout, which the norm removes (module docstring of
+:mod:`auto_quant.kernels.gla_readout`). With ``postnorm`` the state term is
+normalized per token and KV head the same way, so ``state_lambda`` is
+dimensionless (``1``: one probe readout per KV head weighs as much as one
+query head's readout). Default: ``postnorm`` for ``gla_state_surrogate``,
+``prenorm`` for ``gla_readout_mse``. Every layer reports the calibration
+post-norm relative error before and after (``calib_postnorm_relative_error_*``)
+for every mode.
 
 ``budget`` (``gla_readout_mse`` / ``gla_state_surrogate``): a refinement JSON
 (this module's ``gla_qk_refinement.json``, e.g. of an ``independent`` run)
@@ -52,7 +66,9 @@ statistic that sums over tokens is summed over ranks before it is used: the
 ReQuant Hessians ``H`` / ``dXXT`` (token-weighted merge, as the pipeline's
 drivers), the kernel's ``C``, ``G``, ``H``, losses, block checks and state
 sums (its ``reduce``), the ``rmsnorm`` weight mean, the teacher query energy
-of ``state_eta`` and every reported calibration MSE. Every rank then takes the
+(``state_eta``, the post-norm state term's probe energy) and every reported
+calibration error. The post-norm metric itself is per token and needs no
+reduction. Every rank then takes the
 same greedy steps, so the objective, update order, verification and
 calibration data are those of the single-GPU run (up to floating-point
 summation order); codes are compared across ranks after every layer
@@ -65,8 +81,8 @@ carried block by block. Timings separate the shared stream work (capture and
 block propagation, identical for every mode) from each mode's refinement:
 statistics construction, per-side solve (for the kernel modes split into
 statistics construction, greedy steps, residual refresh and verification) and
-write-back. Measurements (calibration readout / state MSE before / after, the
-mapping check) are excluded from the refinement time.
+write-back. Measurements (calibration readout / post-norm / state errors before /
+after, the mapping check) are excluded from the refinement time.
 """
 
 from __future__ import annotations
@@ -99,6 +115,7 @@ from auto_quant.kernels.gla_readout import (
     DEFAULT_GLA_ORDER,
     DEFAULT_GLA_VERIFY,
     DEFAULT_STAT_CHUNK,
+    GLA_READOUT_METRICS,
     GLA_STATE_OBJECTIVE,
     GLA_STRATEGY,
     GLAReadoutData,
@@ -147,7 +164,11 @@ class GLARefineSettings:
     state_lambda: Optional[float] = None
     """``gla_state_surrogate``: the state weight ``lambda`` of ``J_lambda`` (same for every layer and KV head)."""
     state_eta: Optional[float] = None
-    """``gla_state_surrogate``: ``lambda_p = eta rho^2 <||q*||^2> / d_k`` per layer and KV head instead."""
+    """``gla_state_surrogate`` with ``readout_metric="prenorm"``: ``lambda_p = eta rho^2 <||q*||^2> / d_k`` per layer
+    and KV head instead."""
+    readout_metric: Optional[str] = None
+    """Kernel modes: ``prenorm`` (Eq. 1) or ``postnorm`` (first-order per-head RMSNorm error, normalized state term).
+    ``None``: ``postnorm`` for ``gla_state_surrogate``, ``prenorm`` for ``gla_readout_mse``."""
     budget_rtol: float = 0.03
     """Relative tolerance of a matched code-change count (at least 10 codes)."""
     budget_max_trials: int = 16
@@ -165,9 +186,34 @@ class GLARefineSettings:
     calibration_file: Optional[str] = None
 
 
+def readout_metric_of(s: GLARefineSettings) -> Optional[str]:
+    """The kernel's readout metric of ``s`` (``None`` for ``independent``, which has no readout objective)."""
+    if s.mode not in GLA_KERNEL_MODES:
+        return None
+    if s.readout_metric is not None:
+        return s.readout_metric
+    return "postnorm" if s.mode == GLA_STATE_OBJECTIVE else "prenorm"
+
+
 def _check_settings(s: GLARefineSettings) -> None:
     if s.mode not in GLA_REFINE_MODES:
         raise ValueError(f"mode must be one of {GLA_REFINE_MODES}; got {s.mode!r}")
+    if s.readout_metric is not None:
+        if s.readout_metric not in GLA_READOUT_METRICS:
+            raise ValueError(f"readout_metric must be one of {GLA_READOUT_METRICS}; got {s.readout_metric!r}")
+        if s.mode not in GLA_KERNEL_MODES:
+            raise ValueError(f"readout_metric applies only to modes {GLA_KERNEL_MODES}")
+    if readout_metric_of(s) == "postnorm":
+        if s.weighting != "none":
+            raise ValueError("weighting='rmsnorm' approximates the post-norm error by a per-token weight; the "
+                             "post-norm metric already contains it (use one or the other)")
+        if s.verify == "code":
+            raise ValueError("readout_metric='postnorm' supports verify 'block' / 'none' (the code-verification "
+                             "rounding estimate assumes the pre-norm metric)")
+        if s.state_eta is not None:
+            raise ValueError("state_eta scales lambda by the teacher query energy of the pre-norm state term; the "
+                             "post-norm state term is normalized already (state_lambda is dimensionless): use "
+                             "state_lambda, or readout_metric='prenorm' with state_eta")
     if s.mode in GLA_KERNEL_MODES:
         resolve_gla_options(GLA_QK_OBJECTIVE, order=s.order, tau=s.tau, verify=s.verify, bound_factor=s.bound_factor)
     if s.mode == GLA_STATE_OBJECTIVE:
@@ -334,11 +380,14 @@ def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, in
         stats={side: chosen[side]["stats"][side] for side in order}, timers=timers,
         seconds=sum(res["seconds"] for res in runs), C=chosen[order[0]]["C"], budget=search,
         greedy_backend="+".join(sorted({res["greedy_backend"] for res in runs}, reverse=True)),
+        readout_metric=chosen[order[0]]["readout_metric"],
     )
     notes = [n for res in runs for n in res.get("greedy_backend_notes", ())]
     if notes:
         out["greedy_backend_notes"] = sorted(set(notes))
     first, last = chosen[order[0]], chosen[order[-1]]
+    if "postnorm_mse_before" in first:
+        out.update(postnorm_mse_before=first["postnorm_mse_before"], postnorm_mse_after=last["postnorm_mse_after"])
     if "state_lambda" in first:  # J = readout + state; the first side's run starts, the last side's run ends
         out.update(state_lambda=first["state_lambda"],
                    **{f"{key}_before": first[f"{key}_before"] for key in ("readout_loss", "state_loss", "state_mse")},
@@ -444,6 +493,21 @@ def readout_mse(attn, X: torch.Tensor, target: torch.Tensor, chunk: int = 4, red
 
 
 @torch.no_grad()
+def postnorm_relative_error(attn, X: torch.Tensor, target: torch.Tensor, chunk: int = 4, reduce=None) -> float:
+    """``sum ||n(o) - n(o*)||^2 / sum ||n(o*)||^2`` of the module's current weights on ``X`` against ``target``.
+
+    ``n`` is the per-head output RMSNorm with its affine weight, without the output gate (the held-out
+    post-norm metric of :func:`heldout_gla_metrics`). With ``reduce`` both sums are summed over ranks.
+    """
+    err = ref = 0.0
+    for s in range(0, X.shape[0], chunk):
+        n_t = attn.output_norm(target[s:s + chunk])
+        err, ref = err + _sq(attn.output_norm(attn.readout(X[s:s + chunk])) - n_t), ref + _sq(n_t)
+    err, ref = _rank_totals([err, ref], reduce)
+    return _ratio(err, ref)
+
+
+@torch.no_grad()
 def check_readout_mapping(attn, X: torch.Tensor, prefix: int = 48) -> float:
     """Relative error of the chunked readout vs the explicit causal pair sum on a short prefix."""
     q, k, v, g = attn.streams(X[:1, :prefix], dtype=torch.float32)
@@ -454,13 +518,16 @@ def check_readout_mapping(attn, X: torch.Tensor, prefix: int = 48) -> float:
     return float((out - ref).abs().max() / ref.abs().max().clamp_min(1e-30))
 
 
-def _state_lambda(attn, q_energy: torch.Tensor, settings: GLARefineSettings):
+def _state_lambda(attn, q_energy: torch.Tensor, settings: GLARefineSettings, metric: str = "prenorm"):
     """``lambda`` per KV head of ``gla_state_surrogate`` and its record.
 
     ``unit_p = rho^2 <||q*_t||^2> / d_k`` (teacher queries of the heads reading
-    KV head ``p``) is the weight at which the state term equals the readout
-    error of isotropic queries with the teacher's mean energy; ``eta =
-    lambda / unit`` is reported for either setting.
+    KV head ``p``). Pre-norm metric: the weight at which the state term equals
+    the readout error of isotropic queries with the teacher's mean energy;
+    ``eta = lambda / unit`` is reported for either setting. Post-norm metric:
+    ``lambda`` is already dimensionless (the kernel divides each state error
+    by the state's energy) and ``unit_p`` only sets the floor of a near-empty
+    state, so no ``eta`` is reported.
     """
     groups = attn.num_heads // attn.num_kv_heads
     per_kv = q_energy.view(attn.num_kv_heads, groups).mean(1)
@@ -469,9 +536,12 @@ def _state_lambda(attn, q_energy: torch.Tensor, settings: GLARefineSettings):
         lam = [float(settings.state_lambda)] * attn.num_kv_heads
     else:
         lam = [float(settings.state_eta) * u for u in unit]
-    return lam, dict(source="state_lambda" if settings.state_lambda is not None else "state_eta",
-                     lambda_per_kv_head=lam, eta_per_kv_head=[x / u if u > 0 else float("nan") for x, u in zip(lam, unit)],
-                     query_unit_per_kv_head=unit, teacher_query_energy_per_head=[float(e) for e in q_energy])
+    record = dict(source="state_lambda" if settings.state_lambda is not None else "state_eta", readout_metric=metric,
+                  lambda_per_kv_head=lam, query_unit_per_kv_head=unit,
+                  teacher_query_energy_per_head=[float(e) for e in q_energy])
+    if metric == "prenorm":
+        record["eta_per_kv_head"] = [x / u if u > 0 else float("nan") for x, u in zip(lam, unit)]
+    return lam, record
 
 
 def _sync_codes(sides, dpc: DPContext, dev) -> int:
@@ -539,6 +609,7 @@ def refine_gla_checkpoint(
         log = lambda _message: None  # noqa: E731
     gla = settings.mode in GLA_KERNEL_MODES
     state = settings.mode == GLA_STATE_OBJECTIVE
+    metric = readout_metric_of(settings)  # None for independent
     budgets = load_budget(settings.budget) if settings.budget else None
     tau_ratio: Dict[str, Optional[float]] = {"q": None, "k": None}  # budget search seed: tau / loss of the last layer
     dev = torch.device(device)
@@ -622,6 +693,7 @@ def refine_gla_checkpoint(
         start_codes = (q_side.W_int.clone(), k_side.W_int.clone())
         timer.lap("construction")
         record["calib_readout_mse_before"] = readout_mse(attn, X_s, target, reduce=reduce)
+        record["calib_postnorm_relative_error_before"] = postnorm_relative_error(attn, X_s, target, reduce=reduce)
         err, ref, entries = state_mse(attn, X_s, teacher_state, reduce=reduce)
         record["calib_state_mse_before"], record["calib_state_relative_error_before"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
@@ -638,16 +710,21 @@ def refine_gla_checkpoint(
         if gla:
             v, glog = _student_streams(attn, X_s)
             mu = rmsnorm_weights(target, attn.output_norm_eps, reduce) if settings.weighting == "rmsnorm" else None
-            data = GLAReadoutData(X_s, v, glog, target, float(attn.scale), mu)
+            norm_w = attn.output_norm_weight
+            # The output RMSNorm (post-norm metric / diagnostics) and the global teacher query energy (post-norm
+            # state term: the probe energy u_p; already summed over ranks).
+            data = GLAReadoutData(X_s, v, glog, target, float(attn.scale), mu, norm_eps=attn.output_norm_eps,
+                                  norm_weight=None if norm_w is None else norm_w.detach().float(),
+                                  teacher_q_energy=q_energy)
             lam = None
             if state:
                 data.teacher_k, data.teacher_v, data.teacher_glog = teacher_state
-                lam, record["state"] = _state_lambda(attn, q_energy, settings)
+                lam, record["state"] = _state_lambda(attn, q_energy, settings, metric)
             timer.lap("construction")
             opts = dict(min_int=bounds[0], max_int=bounds[1], radius=settings.radius, num_sweeps=settings.rounds,
                         tau=settings.tau, verify=settings.verify, bound_factor=settings.bound_factor,
                         chunk=settings.chunk, dtype=getattr(torch, settings.solver_dtype), mem_probe=mem.probe,
-                        state_lambda=lam, reduce=reduce, backend=settings.greedy_backend)
+                        state_lambda=lam, reduce=reduce, backend=settings.greedy_backend, readout_metric=metric)
             if budgets is None:
                 res = gla_readout_refine(q_side, k_side, data, order=settings.order, **opts)
             else:
@@ -662,7 +739,9 @@ def refine_gla_checkpoint(
                                                        "budget", "tau", "state_lambda", "readout_loss_before",
                                                        "readout_loss_after", "state_loss_before", "state_loss_after",
                                                        "state_mse_before", "state_mse_after", "greedy_backend",
-                                                       "greedy_backend_notes") if k in res})
+                                                       "greedy_backend_notes", "readout_metric",
+                                                       "postnorm_mse_before", "postnorm_mse_after",
+                                                       "state_probe_unit") if k in res})
             if mu is not None:
                 record["weighting"] = dict(kind=settings.weighting, eps=attn.output_norm_eps,
                                            mu_max=float(mu.max()), mu_min=float(mu.min()))
@@ -686,6 +765,7 @@ def refine_gla_checkpoint(
                                   for s, side, start in (("q", q_side, start_codes[0]), ("k", k_side, start_codes[1]))}
         timer.lap("write_back")
         record["calib_readout_mse_after"] = readout_mse(attn, X_s, target, reduce=reduce)
+        record["calib_postnorm_relative_error_after"] = postnorm_relative_error(attn, X_s, target, reduce=reduce)
         err, ref, entries = state_mse(attn, X_s, teacher_state, reduce=reduce)
         record["calib_state_mse_after"], record["calib_state_relative_error_after"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
@@ -703,10 +783,16 @@ def refine_gla_checkpoint(
                                            for s in settings.order)
         lam_note = ""
         if state:
-            lam_note = " | lambda " + ",".join(f"{x:.3g}" for x in record["state"]["lambda_per_kv_head"]) + \
-                " (eta " + ",".join(f"{x:.3g}" for x in record["state"]["eta_per_kv_head"]) + ")"
+            lam_note = " | lambda " + ",".join(f"{x:.3g}" for x in record["state"]["lambda_per_kv_head"])
+            if "eta_per_kv_head" in record["state"]:
+                lam_note += " (eta " + ",".join(f"{x:.3g}" for x in record["state"]["eta_per_kv_head"]) + ")"
+            else:
+                lam_note += f" ({metric})"
         log(f"layer {li:2d}: calib readout MSE {record['calib_readout_mse_before']:.5e} -> "
-            f"{record['calib_readout_mse_after']:.5e} | calib state MSE {record['calib_state_mse_before']:.5e} -> "
+            f"{record['calib_readout_mse_after']:.5e} | calib post-norm rel "
+            f"{record['calib_postnorm_relative_error_before']:.5e} -> "
+            f"{record['calib_postnorm_relative_error_after']:.5e} | calib state MSE "
+            f"{record['calib_state_mse_before']:.5e} -> "
             f"{record['calib_state_mse_after']:.5e}{lam_note} | code changes q{record['code_changes']['q']} "
             f"k{record['code_changes']['k']} | {timer.timed_total:.1f}s" + taus
             + (" | " + " ".join(f"{k}={v:.1f}" for k, v in record["kernel"]["timers"].items()) if gla else ""))
@@ -731,6 +817,7 @@ def refine_gla_checkpoint(
     result = dict(
         mode=settings.mode,
         strategy=GLA_STRATEGY,
+        readout_metric=metric,
         settings=asdict(settings),
         device=str(dev),
         source_checkpoint=str(ckpt_dir),

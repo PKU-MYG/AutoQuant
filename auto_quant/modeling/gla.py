@@ -246,6 +246,11 @@ class GatedLinearAttention(nn.Module):
         """``eps`` of the per-head output RMSNorm."""
         return float((self.g_norm_swish_gate if self.fuse_norm_and_gate else self.g_norm).eps)
 
+    @property
+    def output_norm_weight(self) -> Optional[torch.Tensor]:
+        """Affine weight ``[head_v_dim]`` of the per-head output RMSNorm (``None`` without one)."""
+        return (self.g_norm_swish_gate if self.fuse_norm_and_gate else self.g_norm).weight
+
     def output_norm(self, o: torch.Tensor) -> torch.Tensor:
         """The per-head output RMSNorm (with its affine weight) of the readout ``o``, without the output gate."""
         return GLARMSNorm.forward(self.g_norm_swish_gate if self.fuse_norm_and_gate else self.g_norm, o)

@@ -103,9 +103,53 @@ stored-weight projection) is added to its heads' readout change before the
 keep / roll-back decision. ``verify="code"`` re-scores the readout only and is
 rejected with the state term; its loss weights must be per token.
 
+Post-norm readout metric (``readout_metric="postnorm"``; default ``"prenorm"``,
+Eq. 1). The layer feeds each head's readout through the per-head RMSNorm
+``n(o) = w * o / sigma(o)``, ``sigma(o)^2 = |o|^2 / d_v + eps``, before the
+output gate and ``o_proj``. To first order at the teacher readout,
+``n(o) - n(o*) = sigma*^-1 diag(w) P* (o - o*)`` with ``P* = I - beta* o* o*^T``
+and ``beta* = 1 / (|o*|^2 + d_v eps)``: the norm divides an error by the
+readout's RMS and deletes its component along ``o*``, which only rescales the
+head. The pre-norm MSE weights each (token, head) by ``|o*|^2`` and counts that
+radial part. On GLA layer 0, where readout norms span three orders of
+magnitude, it is dominated by a few high-norm tokens and their rescaling. The
+post-norm metric scores the readout error with the fixed per-(token, head)
+matrix ``M* = mu* P* diag(w^2) P*``, ``mu* = d_v beta*``:
+
+    L = (1/C) sum_(window, t, h) mu_t r_(t,h)^T M*_(t,h) r_(t,h),   r = o* - o,
+
+the mean squared post-norm error per readout entry, to first order. ``M*``
+depends on the teacher only, so a finite move is still scored exactly
+(``dL = a^2 H_jj - 2 a G_j``) and verified on the same objective. Q side: per
+query head, ``G = (1/C) sum mu (y^T M* r) xi`` and ``H = (1/C) sum mu (y^T M* y)
+xi xi^T``. K side: ``rr = mu sum_h lambda_h M*_h r_h``, and the curvature
+``sum U^T (sum_h mu lambda_h^2 M*_h) U`` is the ``w^2``-weighted Gram of the
+pre-norm statistics minus a rank-two radial part per token and head,
+``mu lambda^2 mu* beta* (F_o F_a^T + F_a F_o^T)`` with ``F_o = U^T o*`` and
+``F_a = U^T (w^2 o* - (beta*/2) (o*^T w^2 o*) o*)``. ``verify="code"`` (whose
+rounding estimate assumes Eq. 1) is rejected with this metric. Note: in a
+float32 run, columns whose readout change is nearly radial lose digits in the
+subtraction; block verification judges every row on the deployed metric.
+
+With the post-norm metric the state term is normalized the same way:
+
+    (1/C) sum_(window, t) mu_t sum_p lambda_p nu_(t,p) ||(S*_(t,p) - S_(t,p)) diag(w)||_F^2,
+    nu_(t,p) = d_v / (||S*_(t,p)||_F^2 + d_v eps / u_p),   u_p = rho^2 <||q*||^2> / d_k.
+
+Read the states with a random probe query ``xi`` (mean 0, covariance
+``<||q*||^2> / d_k I``, the teacher's mean query energy). The probe readout's
+post-norm error is about ``d_v ||E diag(w)||_F^2 / ||S*||_F^2`` (ratio of the
+expectations; the probe's own radial projection is dropped). ``lambda`` is
+then dimensionless: at ``lambda_p = 1`` one probe readout per KV head counts
+as much as one query head's readout. The pre-norm state term weighted states
+by ``||S*_t||^2``, which grows along each window. ``u_p`` (and ``eps``) only set
+the floor of a near-empty state. ``GLAReadoutData.teacher_q_energy`` supplies
+``<||q*||^2>``.
+
 Data parallel: ``reduce`` sums the token statistics (``C``, ``L``, ``G``,
 ``H``, deployed loss changes) over ranks, so every rank takes the same
-decisions.
+decisions. The metric, ``nu`` and the radial vectors are per token; the
+caller reduces ``teacher_q_energy``.
 
 Execution: a channel's ``G`` and ``H`` stay on the device in float64
 (converted, summed over ranks and divided by ``C`` there) and the greedy
@@ -148,6 +192,9 @@ GLA_ORDERS = ("qk", "kq")
 GLA_SOLVE_ORDERS = (*GLA_ORDERS, "q", "k")
 GLA_VERIFY = ("block", "code", "none")
 GLA_GRAM = ("chunked", "recurrent")
+#: How the readout term measures an error: Eq. 1 (``prenorm``) or the first-order per-head RMSNorm metric.
+GLA_READOUT_METRICS = ("prenorm", "postnorm")
+DEFAULT_GLA_READOUT_METRIC = "prenorm"
 #: The solver's update strategy (ReQuant's ``parallel_greedy``; the only one).
 GLA_STRATEGY = "parallel_greedy"
 DEFAULT_GLA_ORDER = "qk"
@@ -298,12 +345,15 @@ def state_rows(k_c: torch.Tensor, v: torch.Tensor, glog_c: torch.Tensor, chunk: 
 
 @torch.no_grad()
 def state_error_sums(teacher, student, *, mu: Optional[torch.Tensor] = None, chunk: int = DEFAULT_STAT_CHUNK,
-                     max_elements: int = STATE_MAX_ELEMENTS) -> Tuple[torch.Tensor, torch.Tensor]:
+                     max_elements: int = STATE_MAX_ELEMENTS,
+                     value_weight: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
     """Recurrent-state error of a student against a teacher, per key channel and KV head (Eq. 2).
 
     ``teacher`` / ``student``: ``(k, v, glog)`` streams, each from its own
     inputs, ``k`` / ``glog`` ``[S, T, Hk, dk]``, ``v`` ``[S, T, Hk, dv]``;
-    ``mu`` ``[S, T]`` token weights (``None``: ones). Returns ``(err, ref)``,
+    ``mu`` ``[S, T]`` token weights or ``[S, T, Hk]`` weights per token and KV
+    head (``None``: ones); ``value_weight`` ``[dv]`` weights each value
+    channel's squared entries (``None``: ones). Returns ``(err, ref)``,
     float64 on the CPU, ``[dk, Hk]``: ``err[c, p] = sum_(s,t) mu_t ||S*_t[c] -
     S_t[c]||^2`` (row ``c`` of KV head ``p``'s state) and ``ref[c, p] = sum
     mu_t ||S*_t[c]||^2``; ``err.sum()`` is ``sum mu ||E_t||_F^2``. Channels
@@ -316,14 +366,19 @@ def state_error_sums(teacher, student, *, mu: Optional[torch.Tensor] = None, chu
         raise ValueError(f"teacher / student streams differ in shape: k {tuple(kt.shape)} / {tuple(ks.shape)}, "
                          f"v {tuple(vt.shape)} / {tuple(vs.shape)}")
     group = max(1, int(max_elements) // max(1, S * T * Hk * vt.shape[-1]))
-    w = None if mu is None else mu.reshape(S, T, 1, 1)
+    if mu is not None and mu.dim() == 3 and tuple(mu.shape) != (S, T, Hk):
+        raise ValueError(f"state weights shaped {tuple(mu.shape)}; expected [S, T] or [S, T, {Hk}]")
+    w = None if mu is None else (mu.reshape(S, T, 1, 1) if mu.dim() == 2 else mu.reshape(S, T, Hk, 1))
     err = torch.zeros(dk, Hk, dtype=FP64)
     ref = torch.zeros(dk, Hk, dtype=FP64)
     for c0 in range(0, dk, group):
         cs = slice(c0, min(dk, c0 + group))
         zt = state_rows(kt[..., cs], vt, gt[..., cs], chunk)  # [S, T, Hk, n, dv]
         zs = state_rows(ks[..., cs], vs, gs[..., cs], chunk)
-        e, r = (zt - zs).pow(2).sum(-1), zt.pow(2).sum(-1)  # [S, T, Hk, n]
+        if value_weight is None:
+            e, r = (zt - zs).pow(2).sum(-1), zt.pow(2).sum(-1)  # [S, T, Hk, n]
+        else:
+            e, r = ((zt - zs).pow(2) * value_weight).sum(-1), (zt.pow(2) * value_weight).sum(-1)
         del zt, zs
         if w is not None:
             e, r = e * w, r * w
@@ -351,6 +406,13 @@ class GLAReadoutData:
     ``teacher_glog`` ``[S, T, Hk, dk]``: the teacher's keys, values and log
     gates on its own inputs, which stream the reference state ``S*_t`` of the
     state surrogate (needed only with ``state_lambda``).
+
+    ``norm_eps`` and ``norm_weight`` ``[dv]``: the per-head output RMSNorm's
+    ``eps`` and affine weight (``None``: no affine weight). The post-norm
+    readout metric needs them, and any run that has them reports the
+    calibration post-norm error. ``teacher_q_energy`` ``[H]``: ``<||q*_t||^2>``
+    per query head over every rank's tokens. It sets the probe energy of the
+    post-norm state term.
     """
 
     X: torch.Tensor
@@ -362,6 +424,9 @@ class GLAReadoutData:
     teacher_k: Optional[torch.Tensor] = None
     teacher_v: Optional[torch.Tensor] = None
     teacher_glog: Optional[torch.Tensor] = None
+    norm_eps: Optional[float] = None
+    norm_weight: Optional[torch.Tensor] = None
+    teacher_q_energy: Optional[torch.Tensor] = None
 
 
 def _sync(device: torch.device) -> None:
@@ -384,17 +449,23 @@ def _total(t: torch.Tensor, reduce: Reducer) -> torch.Tensor:
 # -- K-side statistics (Eqs. 9-10) -------------------------------------------------------
 
 
-def k_block_statistics_recurrent(glog, v, xi, w, rr) -> Tuple[torch.Tensor, torch.Tensor]:
+def k_block_statistics_recurrent(glog, v, xi, w, rr, w2=None, radial=None) -> Tuple[torch.Tensor, torch.Tensor]:
     """Eqs. 9-10 token by token for one channel and the input columns ``xi`` (summed over windows).
 
     ``glog`` ``[S, T, G]`` (this channel's log gate per KV head), ``v``
     ``[S, T, G, dv]``, ``xi`` ``[S, T, b]``, ``w`` ``[S, T, G]`` (``mu sum_h
     lambda_h^2``), ``rr`` ``[S, T, G, dv]`` (``mu sum_h lambda_h r_h``).
     Returns ``(G, H)`` without the ``1/C`` factor: ``[G, b]``, ``[G, b, b]``.
+
+    Post-norm metric (module docstring): ``w2`` ``[dv]`` turns ``U^T U`` into
+    ``U^T diag(w2) U``. ``radial = (A_o, A_a, s)`` (``[S, T, G, h, dv]`` twice,
+    ``[S, T, G, h]``) subtracts ``sum s (F_o F_a^T + F_a F_o^T)`` with
+    ``F = U_t^T A_t``, per token and query head ``h`` of the group.
     """
     S, T, Gk, dv = v.shape
     b = xi.shape[-1]
     alpha = glog.clamp_min(GLOG_FLOOR).exp()
+    vw = v if w2 is None else v * w2
     U = torch.zeros(S, Gk, dv, b, dtype=v.dtype, device=v.device)
     P = torch.zeros(S, Gk, b, b, dtype=v.dtype, device=v.device)
     Gs = torch.zeros(Gk, b, dtype=v.dtype, device=v.device)
@@ -403,13 +474,20 @@ def k_block_statistics_recurrent(glog, v, xi, w, rr) -> Tuple[torch.Tensor, torc
         a = alpha[:, t]
         vt = v[:, t]
         x = xi[:, t]
-        ell = torch.einsum("sgdb,sgd->sgb", U, vt)  # U_(t-1)^T v_t, before U is overwritten
+        ell = torch.einsum("sgdb,sgd->sgb", U, vw[:, t])  # U_(t-1)^T diag(w2) v_t, before U is overwritten
         U = a[..., None, None] * U + vt.unsqueeze(-1) * x[:, None, None, :]
         cross = torch.einsum("sgb,sc->sgbc", ell, x)
+        vsq = vt.pow(2).sum(-1) if w2 is None else (vt * vw[:, t]).sum(-1)
         P = (a * a)[..., None, None] * P + a[..., None, None] * (cross + cross.transpose(-1, -2)) \
-            + vt.pow(2).sum(-1)[..., None, None] * (x[:, :, None] * x[:, None, :])[:, None]
+            + vsq[..., None, None] * (x[:, :, None] * x[:, None, :])[:, None]
         Gs += torch.einsum("sgdb,sgd->gb", U, rr[:, t])
         Hs += torch.einsum("sg,sgbc->gbc", w[:, t], P)
+        if radial is not None:
+            A_o, A_a, s = radial
+            F_o = torch.einsum("sgdb,sghd->sghb", U, A_o[:, t])
+            F_a = torch.einsum("sgdb,sghd->sghb", U, A_a[:, t])
+            X = torch.einsum("sgh,sghb,sghc->gbc", s[:, t], F_o, F_a)
+            Hs -= X + X.transpose(-1, -2)
     return Gs, Hs
 
 
@@ -429,6 +507,13 @@ class KChannelChunks:
       ``gamma_u = sum_(t>=u) W_tu <v_u, rr_t>``;
 
     and the carry ``U_out = E_L U_in + V^T diag(W_(L,.)) Xi``.
+
+    Post-norm metric: a value-channel weight ``w2`` replaces every value inner
+    product of the curvature by ``<., diag(w2) .>`` (``U_in^T D U_in``,
+    ``M = U_in^T D V^T`` and ``V D V^T`` from :func:`k_value_gram`; ``G`` is
+    unchanged). The radial part needs ``F_t = U_t^T A_t`` for per-token vectors
+    ``A_t``, which is ``E_t U_in^T A_t + Xi^T (W_t. o (V A_t))`` per chunk
+    (:meth:`_radial`).
     """
 
     def __init__(self, glog, v, VV, w, L: int):
@@ -458,8 +543,13 @@ class KChannelChunks:
             t = F.pad(t, (0, 0, 0, self.pad))
         return t.reshape(*t.shape[:-2], self.n, self.L, t.shape[-1])
 
-    def block(self, xi: torch.Tensor, rr: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """``(G, H)`` of columns ``xi`` (``[S, T, b]``) without ``1/C``: ``[G, b]``, ``[G, b, b]``."""
+    def block(self, xi: torch.Tensor, rr: torch.Tensor, w2: Optional[torch.Tensor] = None,
+              radial=None) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(G, H)`` of columns ``xi`` (``[S, T, b]``) without ``1/C``: ``[G, b]``, ``[G, b, b]``.
+
+        ``w2`` / ``radial``: the post-norm metric (as in :func:`k_block_statistics_recurrent`; ``VV`` must then
+        be the ``w2``-weighted Gram).
+        """
         Xc = self._chunks(xi)  # [S, n, L, b]
         R = self._chunks(rr.permute(0, 2, 1, 3))  # [S, G, n, L, dv]
         delta = torch.einsum("sgnld,sgnl,snlb->sgndb", self.Vc, self.Wlast, Xc)
@@ -468,34 +558,54 @@ class KChannelChunks:
         for i in range(1, self.n):
             U[:, :, i] = self.Elast[:, :, i - 1, None, None] * U[:, :, i - 1] + delta[:, :, i - 1]
         del delta
-        H = torch.einsum("sgn,sgndb,sgndc->gbc", self.coef, U, U)
-        M = torch.einsum("sgndb,sgnld->sgnbl", U, self.Vc)
+        Uw = U if w2 is None else U * w2.unsqueeze(-1)  # diag(w2) U_in: the curvature's value inner product
+        H = torch.einsum("sgn,sgndb,sgndc->gbc", self.coef, Uw, U)
+        M = torch.einsum("sgndb,sgnld->sgnbl", Uw, self.Vc)
+        del Uw
         H2 = torch.einsum("sgnbl,sgnl,snlc->gbc", M, self.beta, Xc)
         H = H + H2 + H2.transpose(-1, -2)
         H = H + torch.einsum("snlb,sgnlc->gbc", Xc, self.K @ Xc.unsqueeze(1))
         G = torch.einsum("sgndb,sgnd->gb", U, (self.E.unsqueeze(-1) * R).sum(-2))
         gamma = (self.W * (R @ self.Vc.transpose(-1, -2))).sum(-2)  # [S, G, n, L(u)]
         G = G + torch.einsum("sgnl,snlb->gb", gamma, Xc)
+        if radial is not None:
+            H = H - self._radial(U, Xc, *radial)
         return G, H
 
+    def _radial(self, U, Xc, A_o, A_a, s) -> torch.Tensor:
+        """``sum_t s_t (F_o F_a^T + F_a F_o^T)`` with ``F = U_t^T A_t`` (``A`` ``[S, T, G, h, dv]``, ``s``
+        ``[S, T, G, h]``): ``[G, b, b]``."""
+        F_ = []
+        for A in (A_o, A_a):
+            Ac = self._chunks(A.permute(0, 2, 3, 1, 4))  # [S, G, h, n, L, dv]
+            # E_t U_in^T A_t (incoming state) + sum_(u<=t) W_tu <v_u, A_t> xi_u (this chunk's writes)
+            Fc = torch.einsum("sghnld,sgndb->sghnlb", Ac, U) * self.E[:, :, None, :, :, None]
+            AV = torch.einsum("sghnld,sgnud->sghnlu", Ac, self.Vc) * self.W.unsqueeze(2)
+            F_.append(Fc + torch.einsum("sghnlu,snub->sghnlb", AV, Xc))
+            del Ac, Fc, AV
+        sc = self._chunks(s.permute(0, 2, 3, 1).unsqueeze(-1)).squeeze(-1)  # [S, G, h, n, L]
+        X = torch.einsum("sghnl,sghnlb,sghnlc->gbc", sc, F_[0], F_[1])
+        return X + X.transpose(-1, -2)
 
-def k_block_statistics(glog, v, xi, w, rr, *, chunk: int = 64, VV=None) -> Tuple[torch.Tensor, torch.Tensor]:
+
+def k_block_statistics(glog, v, xi, w, rr, *, chunk: int = 64, VV=None, w2=None,
+                       radial=None) -> Tuple[torch.Tensor, torch.Tensor]:
     """Chunked form of :func:`k_block_statistics_recurrent` (same arguments, same sums)."""
     L = max(1, min(int(chunk), v.shape[1]))
     if VV is None:
-        VV = k_value_gram(v, L)
-    return KChannelChunks(glog, v, VV, w, L).block(xi, rr)
+        VV = k_value_gram(v, L, w2)
+    return KChannelChunks(glog, v, VV, w, L).block(xi, rr, w2, radial)
 
 
-def k_value_gram(v: torch.Tensor, L: int) -> torch.Tensor:
-    """Per-chunk value Gram ``V V^T``, ``[S, G, n, L, L]`` (``v``: ``[S, T, G, dv]``)."""
+def k_value_gram(v: torch.Tensor, L: int, w2: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Per-chunk value Gram ``V V^T`` (``V diag(w2) V^T`` with ``w2``), ``[S, G, n, L, L]`` (``v``: ``[S, T, G, dv]``)."""
     S, T, Gk, dv = v.shape
     n = -(-T // L)
     vc = v.permute(0, 2, 1, 3)
     if n * L - T:
         vc = F.pad(vc, (0, 0, 0, n * L - T))
     vc = vc.reshape(S, Gk, n, L, dv)
-    return vc @ vc.transpose(-1, -2)
+    return vc @ (vc if w2 is None else vc * w2).transpose(-1, -2)
 
 
 # -- Solver -----------------------------------------------------------------------------
@@ -547,10 +657,13 @@ class GLAReadoutRefiner:
         mem_probe: Optional[Callable[[], None]] = None,
         state_lambda: Optional[Union[float, Sequence[float]]] = None,
         backend: str = "auto",
+        readout_metric: str = DEFAULT_GLA_READOUT_METRIC,
     ):
         self.order = _check_option("order", order, GLA_SOLVE_ORDERS)
         self.verify = _check_option("verify", verify, GLA_VERIFY)
         self.gram = _check_option("gram", gram, GLA_GRAM)
+        self.readout_metric = _check_option("readout_metric", readout_metric, GLA_READOUT_METRICS)
+        self.norm_metric = self.readout_metric == "postnorm"
         if int(radius) < 1 or int(num_sweeps) < 1 or int(chunk) < 1:
             raise ValueError(f"radius / num_sweeps / chunk must be >= 1; got {radius} / {num_sweeps} / {chunk}")
         if not (math.isfinite(float(tau)) and float(tau) >= 0):
@@ -612,6 +725,7 @@ class GLAReadoutRefiner:
                   else float(_total(mu.sum(), reduce)) * self.H * self.dv)
         if not self.C > 0:
             raise ValueError("no scored readout (sum of mu is 0)")
+        self._init_norm(data)
         self._init_state(data, state_lambda)
         self.timers: Dict[str, float] = {}
         self.records: List[dict] = []
@@ -620,6 +734,35 @@ class GLAReadoutRefiner:
                                  rolled_back_moves=0, code_changes=0, model_gain=0.0) for side in ("q", "k")}
         self._dep: Optional[torch.Tensor] = None  # verify="block": deployed readout of the committed state
         self._t = None
+
+    def _init_norm(self, data: GLAReadoutData) -> None:
+        """Per-head output RMSNorm: its parameters (true post-norm error) and the post-norm metric (module docstring).
+
+        The metric is stored as ``beta* = 1 / (|o*|^2 + d_v eps)`` per (window, token, head) (``mu* = d_v beta*``;
+        a zero teacher readout with ``eps = 0`` gets a zero metric) and ``w^2`` per value channel.
+        """
+        self._norm_eps = None if data.norm_eps is None else float(data.norm_eps)
+        self._norm_w = self._nw2 = self._nbeta = None
+        if self._norm_eps is not None:
+            if not (math.isfinite(self._norm_eps) and self._norm_eps >= 0):
+                raise ValueError(f"norm_eps must be a finite number >= 0; got {data.norm_eps}")
+            if data.norm_weight is not None:
+                w = data.norm_weight.detach().to(device=self.dev, dtype=self.dtype).flatten()
+                if w.numel() != self.dv or not bool(torch.isfinite(w).all()):
+                    raise ValueError(f"norm_weight must hold {self.dv} finite values (one per value channel); got "
+                                     f"shape {tuple(data.norm_weight.shape)}")
+                self._norm_w = w
+        if not self.norm_metric:
+            return
+        if self._norm_eps is None:
+            raise ValueError("readout_metric='postnorm' needs the output RMSNorm's eps (GLAReadoutData.norm_eps)")
+        if self.verify == "code":
+            raise ValueError("verify='code' estimates the rounding of the pre-norm metric only; use verify 'block' or "
+                             "'none' with readout_metric='postnorm'")
+        self._nw2 = (torch.ones(self.dv, dtype=self.dtype, device=self.dev) if self._norm_w is None
+                     else self._norm_w * self._norm_w)
+        den = self.target.pow(2).sum(-1) + self.dv * self._norm_eps
+        self._nbeta = torch.where(den > 0, 1.0 / den, torch.zeros_like(den))  # [S, T, H]
 
     def _init_state(self, data: GLAReadoutData, state_lambda) -> None:
         """State-surrogate setup: ``lambda_S`` per KV head and the teacher's state streams (module docstring)."""
@@ -652,7 +795,33 @@ class GLAReadoutRefiner:
                              f"{tuple(self.tglog.shape)}; expected [S, T, {Hk}, {dk}] / [S, T, {Hk}, {dv}]")
         self.lam_state = [float(x) for x in lam]
         self._lam_cpu = lam.clone()  # [Hk] float64
-        self._w_state = self._mu_tok * lam.to(device=self.dev, dtype=self.dtype)  # [S, T, Hk]: mu lambda_S
+        # Per-token weight of the state term ([S, T, 1] or [S, T, Hk]) and its value-channel weight.
+        self._state_tok, self._state_vw = self._mu_tok, None
+        if self.norm_metric:  # nu_(t,p) = d_v / (||S*_(t,p)||_F^2 + d_v eps / u_p), value channels weighted by w^2
+            if data.teacher_q_energy is None:
+                raise ValueError("the post-norm state term needs the teacher query energy per query head "
+                                 "(GLAReadoutData.teacher_q_energy)")
+            qe = torch.as_tensor(data.teacher_q_energy, dtype=FP64).detach().cpu().flatten()
+            if qe.numel() != self.H or not bool(torch.isfinite(qe).all()) or bool((qe < 0).any()):
+                raise ValueError(f"teacher_q_energy must hold {self.H} finite values >= 0 (one per query head); "
+                                 f"got {data.teacher_q_energy}")
+            unit = self.scale ** 2 * qe.view(Hk, self.groups).mean(1) / dk  # u_p = rho^2 <||q*||^2> / d_k
+            floor = torch.where(unit > 0, dv * self._norm_eps / unit, torch.full_like(unit, math.inf))
+            den = self._teacher_state_energy() + floor.to(device=self.dev, dtype=self.dtype)
+            nu = torch.where(den > 0, dv / den, torch.zeros_like(den))  # [S, T, Hk]
+            self._state_tok, self._state_vw = self._mu_tok * nu, self._nw2
+            self.state_probe_unit = [float(x) for x in unit]
+        self._w_state = self._state_tok * lam.to(device=self.dev, dtype=self.dtype)  # [S, T, Hk]: mu (nu) lambda_S
+
+    def _teacher_state_energy(self) -> torch.Tensor:
+        """``||S*_(t,p)||_F^2`` per window, token and KV head (``[S, T, Hk]``; teacher rows in channel groups)."""
+        S, T, Hk, dv = self.S, self.T, self.Hk, self.dv
+        group = max(1, STATE_MAX_ELEMENTS // max(1, S * T * Hk * dv))
+        energy = torch.zeros(S, T, Hk, dtype=self.dtype, device=self.dev)
+        for c0 in range(0, self.dk, group):
+            cs = slice(c0, min(self.dk, c0 + group))
+            energy += state_rows(self.tk[..., cs], self.tv, self.tglog[..., cs], self.chunk).pow(2).sum((-1, -2))
+        return energy
 
     # -- recurrent-state term --------------------------------------------------------------
 
@@ -661,17 +830,27 @@ class GLAReadoutRefiner:
         return self._zt - state_rows(k_c, self.v, self.glog[..., c], self.chunk)
 
     def _row_error_sums(self, eps: torch.Tensor) -> torch.Tensor:
-        """``sum mu ||eps||^2`` per KV head (``[Hk]``, float64 on the CPU, over windows and ranks)."""
-        return self._rank_sum((eps.pow(2).sum(-1) * self._mu_tok).sum(1))
+        """``sum mu (nu) ||eps (w)||^2`` per KV head (``[Hk]``, float64 on the CPU, over windows and ranks)."""
+        sq = eps.pow(2) if self._state_vw is None else eps.pow(2) * self._state_vw
+        return self._rank_sum((sq.sum(-1) * self._state_tok).sum(1))
 
-    def _state_sums(self, k: torch.Tensor) -> torch.Tensor:
-        """``[dk, Hk]``: ``sum mu ||S*_t[c] - S_t[c]||^2`` of the student keys ``k`` (``[S, T, Hk, dk]``), over ranks."""
-        err, _ = state_error_sums((self.tk, self.tv, self.tglog), (k, self.v, self.glog), mu=self._mu_tok[..., 0],
-                                  chunk=self.chunk)
+    def _state_sums(self, k: torch.Tensor, weighted: bool = True) -> torch.Tensor:
+        """``[dk, Hk]``: ``sum mu ||S*_t[c] - S_t[c]||^2`` of the student keys ``k`` (``[S, T, Hk, dk]``), over ranks.
+
+        ``weighted``: with the weights of ``J``'s state term (``nu`` and ``w^2`` under the post-norm metric);
+        otherwise the plain sums of the state MSE.
+        """
+        if weighted:
+            mu = self._state_tok[..., 0] if self._state_tok.shape[-1] == 1 else self._state_tok
+            vw = self._state_vw
+        else:
+            mu, vw = self._mu_tok[..., 0], None
+        err, _ = state_error_sums((self.tk, self.tv, self.tglog), (k, self.v, self.glog), mu=mu, chunk=self.chunk,
+                                  value_weight=vw)
         return _total(err, self.reduce)
 
     def _state_loss(self, sums: torch.Tensor) -> float:
-        """State term of ``J`` (``(1/C) sum_p lambda_S,p sum mu ||E_p||_F^2``) from :meth:`_state_sums`."""
+        """State term of ``J`` (``(1/C) sum_p lambda_S,p sum mu (nu) ||E_p (w)||_F^2``) from :meth:`_state_sums`."""
         return float((sums * self._lam_cpu).sum()) / self.C
 
     def _state_mse(self, sums: torch.Tensor) -> float:
@@ -737,9 +916,56 @@ class GLAReadoutRefiner:
         return self._readout(self.q, self.k.repeat_interleave(self.groups, dim=2),
                              [h // self.groups for h in range(self.H)])
 
+    # -- readout metric (Eq. 1, or the post-norm metric M* of the module docstring) ------------
+    # Arguments are readout-shaped ``[S, T, H, dv]`` (every query head; ``M*`` is the teacher's per head).
+
+    def _proj(self, t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``(P* t, mu*)``: ``t`` without its component along the teacher readout, and ``mu* = d_v beta*``."""
+        o, beta = self.target, self._nbeta
+        return t - (beta * (o * t).sum(-1)).unsqueeze(-1) * o, beta * self.dv
+
+    def _quad(self, t: torch.Tensor) -> torch.Tensor:
+        """``t^T M t`` per (window, token, head): ``|t|^2`` or ``mu* |w P* t|^2``."""
+        if not self.norm_metric:
+            return t.pow(2).sum(-1)
+        p, mu_n = self._proj(t)
+        return mu_n * (p.pow(2) * self._nw2).sum(-1)
+
+    def _bilinear(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """``x^T M y`` per (window, token, head)."""
+        if not self.norm_metric:
+            return (x * y).sum(-1)
+        px, mu_n = self._proj(x)
+        py, _ = self._proj(y)
+        return mu_n * (px * py * self._nw2).sum(-1)
+
+    def _metric(self, t: torch.Tensor) -> torch.Tensor:
+        """``M* t = mu* P* (w^2 o P* t)`` (post-norm metric only)."""
+        p, mu_n = self._proj(t)
+        return mu_n.unsqueeze(-1) * self._proj(p * self._nw2)[0]
+
+    def _postnorm_mse(self, out: torch.Tensor) -> float:
+        """Exact mean squared post-norm error ``(1/C) sum mu |n(o*) - n(o)|^2`` of the readout ``out`` (over ranks).
+
+        ``n`` is the per-head RMSNorm with its affine weight (no output gate), the error the post-norm metric
+        approximates to first order; reported whenever the norm's ``eps`` is known.
+        """
+        eps, tiny = self._norm_eps, torch.finfo(self.dtype).tiny
+
+        def norm(o):  # a zero readout with eps = 0 maps to 0 (not 0/0)
+            o = o * torch.rsqrt((o.pow(2).mean(-1, keepdim=True) + eps).clamp_min(tiny))
+            return o if self._norm_w is None else o * self._norm_w
+
+        per = torch.zeros(self.S, dtype=self.dtype, device=self.dev)
+        for s0 in range(0, self.S, 8):
+            sl = slice(s0, s0 + 8)
+            err = (norm(self.target[sl]) - norm(out[sl])).pow(2).sum(-1)
+            per[sl] = (err * self.mu[sl]).sum(dim=(1, 2))
+        return float(self._rank_sum(per)) / self.C
+
     def _mean_sq(self, t: torch.Tensor) -> float:
-        """``(1/C) sum mu |t|^2`` over ranks (``t``: ``[S, T, heads, dv]``)."""
-        per = (t.pow(2).sum(-1) * self.mu).sum(dim=(1, 2))
+        """``(1/C) sum mu t^T M t`` over ranks (``t``: ``[S, T, H, dv]``; ``|t|^2`` for Eq. 1)."""
+        per = (self._quad(t) * self.mu).sum(dim=(1, 2))
         return float(self._rank_sum(per)) / self.C
 
     def deployed_loss(self) -> float:
@@ -817,19 +1043,28 @@ class GLAReadoutRefiner:
         w = weight.reshape(-1, weight.shape[-1])
         return torch.stack([(X * w[:, i:i + 1]).t() @ X for i in range(w.shape[1])])
 
-    def _k_statistics(self, glog_c, VV, weight, rr, L: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _k_statistics(self, glog_c, VV, weight, rr, L: int, radial=None) -> Tuple[torch.Tensor, torch.Tensor]:
         """Eqs. 9-10 of one channel over every input column, ``(G, H)`` without ``1/C`` (``[Hk, D]``,
-        ``[Hk, D, D]``); the windows are summed a group at a time, every term being a sum over windows."""
+        ``[Hk, D, D]``); the windows are summed a group at a time, every term being a sum over windows.
+
+        Post-norm metric: ``VV`` is the ``w^2``-weighted value Gram and ``radial = (o*, a, s)`` the per-token
+        radial vectors and weights (``[S, T, Hk, g, dv]`` twice, ``[S, T, Hk, g]``; module docstring).
+        """
         n = -(-self.T // L)
         per_window = self.Hk * self.D * (self.D if VV is None else n * (self.dv + L))
+        if radial is not None and VV is not None:  # F_o, F_a and their chunked temporaries
+            per_window += 4 * self.H * self.T * self.D
         group = max(1, STAT_MAX_ELEMENTS // max(1, per_window))
         G = H = None
         for s0 in range(0, self.S, group):
             sl = slice(s0, s0 + group)
+            rad = None if radial is None else tuple(t[sl] for t in radial)
             if VV is None:
-                Gs, Hs = k_block_statistics_recurrent(glog_c[sl], self.v[sl], self.X[sl], weight[sl], rr[sl])
+                Gs, Hs = k_block_statistics_recurrent(glog_c[sl], self.v[sl], self.X[sl], weight[sl], rr[sl],
+                                                      w2=self._nw2, radial=rad)
             else:
-                Gs, Hs = KChannelChunks(glog_c[sl], self.v[sl], VV[sl], weight[sl], L).block(self.X[sl], rr[sl])
+                Gs, Hs = KChannelChunks(glog_c[sl], self.v[sl], VV[sl], weight[sl], L).block(
+                    self.X[sl], rr[sl], w2=self._nw2, radial=rad)
             G, H = (Gs, Hs) if G is None else (G + Gs, H + Hs)
         return G, H
 
@@ -841,19 +1076,26 @@ class GLAReadoutRefiner:
 
     def _run_q(self) -> None:
         S, T, Hk, g, dk, dv = self.S, self.T, self.Hk, self.groups, self.dk, self.dv
-        # Row h's curvature: its own Gram (per-head mu) or its KV head's (per-token mu).
+        # Row h's curvature: its own Gram (per-head mu, or the post-norm metric, which is the teacher's per
+        # head) or its KV head's (per-token mu, Eq. 1).
         h_index = torch.arange(self.H, device=self.sdev)
-        if not self.mu_per_head:
+        if not (self.mu_per_head or self.norm_metric):
             h_index = torch.div(h_index, g, rounding_mode="floor")
         for c in range(dk):
             self._lap(None)
             y = self._q_channel(c)  # [S, T, Hk, dv]
-            ysq = y.pow(2).sum(-1)  # [S, T, Hk]
-            # Eq. 8 weights per KV head (per-token mu) or per query head (per-head mu)
-            weight = self.mu * ysq.repeat_interleave(g, dim=2) if self.mu_per_head else self._mu_tok * ysq
             rows = [h * dk + c for h in range(self.H)]
             tables = self._row_tables(self.q_side, rows)
-            e = (y.unsqueeze(3) * self.r.view(S, T, Hk, g, dv)).sum(-1).view(S, T, self.H)
+            if self.norm_metric:  # G = <mu (y^T M* r) xi>, H = <mu (y^T M* y) xi xi^T> per query head
+                yh = y.repeat_interleave(g, dim=2)  # [S, T, H, dv]
+                weight = self.mu * self._quad(yh)
+                e = self._bilinear(yh, self.r)
+                del yh
+            else:
+                ysq = y.pow(2).sum(-1)  # [S, T, Hk]
+                # Eq. 8 weights per KV head (per-token mu) or per query head (per-head mu)
+                weight = self.mu * ysq.repeat_interleave(g, dim=2) if self.mu_per_head else self._mu_tok * ysq
+                e = (y.unsqueeze(3) * self.r.view(S, T, Hk, g, dv)).sum(-1).view(S, T, self.H)
             Gv = torch.einsum("sth,sti->hi", e * self.mu, self.X)  # Eq. 8
             Gv, HT = self._fetch(Gv, self._weighted_gram(weight))
             self._lap("q_build")
@@ -869,13 +1111,28 @@ class GLAReadoutRefiner:
         S, T, Hk, g, dk, dv = self.S, self.T, self.Hk, self.groups, self.dk, self.dv
         self._lap(None)
         L = max(1, min(self.chunk, T))
-        VV = k_value_gram(self.v, L) if self.gram == "chunked" else None
+        VV = k_value_gram(self.v, L, self._nw2) if self.gram == "chunked" else None
         h_index = torch.arange(Hk, device=self.sdev)
+        radial = None
+        if self.norm_metric:  # P* D P* = D - beta* (o* a^T + a o*^T), a = D o* - (beta*/2)(o*^T D o*) o*
+            o = self.target.view(S, T, Hk, g, dv)
+            do = o * self._nw2
+            beta = self._nbeta.view(S, T, Hk, g)
+            a_vec = do - (0.5 * beta * (o * do).sum(-1)).unsqueeze(-1) * o
+            del do
         self._lap("k_build")
         for c in range(dk):
             self._lap(None)
             lam = (self.scale * self.q[..., c]).view(S, T, Hk, g)
-            if self.mu_per_head:  # mu sum_h lambda_h^2 over the query heads sharing the KV head
+            if self.norm_metric:
+                # H: sum_h mu lambda_h^2 U^T M*_h U, the w^2 Gram weighted by mu lambda^2 mu* minus the radial part
+                # mu lambda^2 mu* beta* (F_o F_a^T + F_a F_o^T); G: rr = mu sum_h lambda_h M*_h r_h.
+                mu_g = self.mu.reshape(S, T, Hk, g)
+                coef = mu_g * lam.pow(2) * (self.dv * beta)  # [S, T, Hk, g]
+                weight = coef.sum(-1)  # [S, T, Hk]
+                rr = (mu_g.unsqueeze(-1) * lam.unsqueeze(-1) * self._metric(self.r).view(S, T, Hk, g, dv)).sum(3)
+                radial = (o, a_vec, coef * beta)
+            elif self.mu_per_head:  # mu sum_h lambda_h^2 over the query heads sharing the KV head
                 mu_g = self.mu.view(S, T, Hk, g)
                 weight = (mu_g * lam.pow(2)).sum(-1)  # [S, T, Hk]
                 rr = (mu_g.unsqueeze(-1) * lam.unsqueeze(-1) * self.r.view(S, T, Hk, g, dv)).sum(3)
@@ -887,10 +1144,13 @@ class GLAReadoutRefiner:
                 weight = weight + self._w_state
                 self._zt = state_rows(self.tk[..., c], self.tv, self.tglog[..., c], self.chunk)
                 self._eps_c = self._state_row_error(c, self.k[..., c])
-                rr = rr + self._w_state.unsqueeze(-1) * self._eps_c
+                # post-norm: the state term's value inner product is weighted by w^2 too (nu is in _w_state)
+                eps_w = self._eps_c if self._state_vw is None else self._eps_c * self._state_vw
+                rr = rr + self._w_state.unsqueeze(-1) * eps_w
+                del eps_w
             rows = [p * dk + c for p in range(Hk)]
             tables = self._row_tables(self.k_side, rows)
-            Gv, HT = self._fetch(*self._k_statistics(gc, VV, weight, rr, L))
+            Gv, HT = self._fetch(*self._k_statistics(gc, VV, weight, rr, L, radial))
             self._lap("k_build")
             u = self._solve_channel("k", rows, tables, Gv, HT, h_index, c)
             if u is not None and self.verify != "block":
@@ -1099,16 +1359,19 @@ class GLAReadoutRefiner:
         before = self._dep
         after = self._full_readout()
         st["deployed_forwards"] += 1
-        per = (((before - after) * (2 * self.target - before - after)).sum(-1) * self.mu).sum(1)
+        # |t - after|_M^2 - |t - before|_M^2 = (before - after)^T M (2 t - before - after), per head
+        per = (self._bilinear(before - after, 2 * self.target - before - after) * self.mu).sum(1)
         change = self._rank_sum(per) / self.C  # [H]
         state_change = eps_new = None
         if side == "k" and self.state_on:
             # J's state term: K row p changes only row `channel` of KV head p's state.
             eps_new = self._state_row_error(channel, new)
-            diff = eps_new - self._eps_c
-            per_s = ((diff * (eps_new + self._eps_c)).sum(-1) * self._mu_tok).sum(1)  # [S, Hk]
+            prod = (eps_new - self._eps_c) * (eps_new + self._eps_c)
+            if self._state_vw is not None:
+                prod = prod * self._state_vw
+            per_s = (prod.sum(-1) * self._state_tok).sum(1)  # [S, Hk]
             state_change = self._rank_sum(per_s) * self._lam_cpu / self.C  # [Hk]
-            del diff
+            del prod
         kept = []
         for p in checked:
             heads, gains = self._heads(side, p), committed[p]
@@ -1154,10 +1417,13 @@ class GLAReadoutRefiner:
         self._lap(None)
         self._resync()
         readout = readout_start = self._mean_sq(self.r)
+        post_start = None if self._norm_eps is None else self._postnorm_mse(self.out)
         self.L_start = readout_start
         if self.state_on:
             self._serr = self._state_sums(self.k)
             state_start = self._serr.clone()
+            # the unweighted state sums (equal to J's under Eq. 1) for the reported state MSE
+            raw_start = self._state_sums(self.k, weighted=False) if self.norm_metric else state_start
             self.L_start += self._state_loss(self._serr)
         self.L_model = self.L_start
         sides = []
@@ -1186,22 +1452,33 @@ class GLAReadoutRefiner:
             self._dep = None
             # The next side starts from the deployed loss of the committed weights.
             self.L_model = deployed
+        self._lap(None)
+        post_end = None if self._norm_eps is None else self._postnorm_mse(self.out)
+        if self.state_on:
+            raw_end = self._state_sums(self.k, weighted=False) if self.norm_metric else self._serr
+        self._lap("measure")
         result = dict(
             objective=self.objective, strategy=GLA_STRATEGY, num_sweeps=self.num_sweeps, order=self.order,
             tau=self.tau, verify=self.verify, bound_factor=self.bound_factor, radius=self.radius, chunk=self.chunk,
             gram=self.gram, dtype=str(self.dtype).replace("torch.", ""), loss_before=self.L_start,
             loss_after=self.L_model, sides=sides, stats=self.stats, timers=dict(self.timers),
-            seconds=time.perf_counter() - started, C=self.C,
+            seconds=time.perf_counter() - started, C=self.C, readout_metric=self.readout_metric,
             # the backend whose results were used ("triton+torch" if a Triton check failed for some shape)
             greedy_backend="+".join(sorted(self.backends_used, reverse=True)) or self.backend,
         )
+        if post_start is not None:
+            # exact per-entry post-norm (RMSNorm with its affine weight, no gate) MSE of the calibration readout
+            result.update(postnorm_mse_before=post_start, postnorm_mse_after=post_end)
         if self.backend_notes:
             result["greedy_backend_notes"] = list(self.backend_notes)
         if self.state_on:
-            # J = readout_loss + state_loss (both / C); state_mse is the unweighted per-entry state MSE (Eq. 2 / dk dv).
+            # J = readout_loss + state_loss (both / C, in the readout metric's units); state_mse is the unweighted
+            # per-entry state MSE (Eq. 2 / dk dv).
             result.update(state_lambda=self.lam_state, readout_loss_before=readout_start, readout_loss_after=readout,
                           state_loss_before=self._state_loss(state_start), state_loss_after=self._state_loss(self._serr),
-                          state_mse_before=self._state_mse(state_start), state_mse_after=self._state_mse(self._serr))
+                          state_mse_before=self._state_mse(raw_start), state_mse_after=self._state_mse(raw_end))
+            if self.norm_metric:
+                result["state_probe_unit"] = self.state_probe_unit
         if self.trace_on:
             result["trace"] = self.records
         return result

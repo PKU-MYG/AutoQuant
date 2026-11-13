@@ -10,7 +10,7 @@ Both directories are outputs of ``scripts/refine_gla_checkpoint.py``. The script
   (``calibration_sha256``, ``calibration_tokens``) and settings;
 * counts the q/k codes that differ (both checkpoints keep the start's fixed grids, so equal stored weights
   are equal codes), per layer and in total;
-* lists per layer the code changes and the calibration readout / state MSE after refinement of both runs;
+* lists per layer the code changes and the calibration readout / post-norm / state errors of both runs;
 * reports runtime (refinement, end-to-end, wall) and peak memory per GPU (max over ranks) of both runs, and
   ``rank_code_mismatches`` of a data-parallel run;
 * with the eval JSONs of ``scripts/eval_gla_checkpoint.py``: WikiText-2 PPL and the held-out state / readout
@@ -111,8 +111,8 @@ def main():
     rows, worst = [], {}
     for lr, lc in zip(ref["per_layer"], cand["per_layer"]):
         row = dict(layer=lr["layer"], **per_layer.get(lr["layer"], {}))
-        for key in ("calib_readout_mse_before", "calib_readout_mse_after", "calib_state_mse_before",
-                    "calib_state_mse_after"):
+        for key in ("calib_readout_mse_before", "calib_readout_mse_after", "calib_postnorm_relative_error_before",
+                    "calib_postnorm_relative_error_after", "calib_state_mse_before", "calib_state_mse_after"):
             if key in lr and key in lc:
                 row[key] = (lr[key], lc[key])
                 worst[key] = max(worst.get(key, 0.0), _rel(lr[key], lc[key]))

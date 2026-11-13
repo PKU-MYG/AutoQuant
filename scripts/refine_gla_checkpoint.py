@@ -32,9 +32,22 @@ takes at most --rounds * in_features steps.
                           state from the teacher's own keys / values / gates).
                           Exactly one of --state-lambda (lambda, every layer and
                           KV head) or --state-eta (lambda_p = eta rho^2
-                          <||q*||^2> / d_k per layer and KV head). --verify block
-                          checks J (readout + state) per channel; --verify code is
-                          not available for this mode.
+                          <||q*||^2> / d_k per layer and KV head; pre-norm
+                          metric only). --verify block checks J (readout +
+                          state) per channel; --verify code is not available for
+                          this mode.
+
+--readout-metric {prenorm,postnorm} (kernel modes) sets how a readout error is
+measured. prenorm is the head-readout MSE before the per-head RMSNorm. postnorm is
+the first-order error after that norm (affine weight included, output gate
+excluded): each (token, head) error is divided by the teacher readout's mean square
+and loses its component along the teacher readout, which the norm removes. With
+postnorm, the state term divides each state error by the teacher state's energy, so
+--state-lambda is dimensionless: 1 weighs one random-probe readout per KV head like
+one query head's readout. Default: postnorm for gla_state_surrogate, prenorm for
+gla_readout_mse. postnorm excludes --weighting rmsnorm, --verify code and
+--state-eta. Every layer reports the calibration post-norm relative error
+(calib_postnorm_relative_error_before / _after) for every mode.
 
 --budget PATH (gla_readout_mse / gla_state_surrogate) takes the per-layer q / k code-change
 counts of another refinement JSON (e.g. an independent run's gla_qk_refinement.json)
@@ -68,7 +81,7 @@ The checkpoint must come from ``scripts/run_quantization.py --disk-layerwise``
 checkpoint format with refined q/k weights and ``gla_qk_refinement.json``
 (settings, strategy, source / output hashes, calibration-token hash, refinement
 time with per-side statistics / greedy steps / refresh / verification, peak memory,
-per-layer calibration readout / state MSE, moves and kernel statistics).
+per-layer calibration readout / post-norm / state errors, moves and kernel statistics).
 
   python scripts/refine_gla_checkpoint.py --mode gla_readout_mse \\
       --fp-model /path/to/gla-fp --checkpoint /path/to/gla-gptq-w3 --output-dir /path/to/out \\
@@ -93,7 +106,7 @@ from auto_quant.calibration.gla_refinement import (  # noqa: E402
     refine_gla_checkpoint,
 )
 from auto_quant.kernels.gla_greedy import GREEDY_BACKENDS  # noqa: E402
-from auto_quant.kernels.gla_readout import GLA_ORDERS, GLA_VERIFY  # noqa: E402
+from auto_quant.kernels.gla_readout import GLA_ORDERS, GLA_READOUT_METRICS, GLA_VERIFY  # noqa: E402
 from auto_quant.utils.distributed import (  # noqa: E402
     DPContext,
     cleanup_distributed,
@@ -144,9 +157,15 @@ def main():
     parser.add_argument("--weighting", choices=GLA_WEIGHTINGS, default=defaults.weighting,
                         help="gla_readout_mse loss weights: none (Eq. 1) or rmsnorm (first-order post-norm weights)")
     parser.add_argument("--state-lambda", type=float, default=None,
-                        help="gla_state_surrogate: state weight lambda of J_lambda (same for every layer and KV head)")
+                        help="gla_state_surrogate: state weight lambda of J_lambda (same for every layer and KV head; "
+                             "dimensionless with --readout-metric postnorm)")
     parser.add_argument("--state-eta", type=float, default=None,
-                        help="gla_state_surrogate: lambda_p = eta rho^2 <||q*||^2> / d_k per layer and KV head instead")
+                        help="gla_state_surrogate with --readout-metric prenorm: lambda_p = eta rho^2 <||q*||^2> / d_k "
+                             "per layer and KV head instead")
+    parser.add_argument("--readout-metric", choices=GLA_READOUT_METRICS, default=None,
+                        help="kernel modes: prenorm (head-readout MSE) or postnorm (first-order per-head RMSNorm "
+                             "error, normalized state term); default postnorm for gla_state_surrogate, prenorm for "
+                             "gla_readout_mse")
     parser.add_argument("--budget", default=None,
                         help="refinement JSON whose per-layer code_changes are the q / k code-change targets")
     parser.add_argument("--budget-rtol", type=float, default=defaults.budget_rtol)
@@ -171,7 +190,8 @@ def main():
         mode=args.mode, radius=args.radius, rounds=args.rounds, beta=args.beta, min_gain_eps=args.min_gain_eps,
         order=args.order, tau=args.tau, verify=args.verify, bound_factor=args.bound_factor, chunk=args.chunk,
         weighting=args.weighting, budget=args.budget, budget_rtol=args.budget_rtol,
-        state_lambda=args.state_lambda, state_eta=args.state_eta, solver_dtype=args.solver_dtype,
+        state_lambda=args.state_lambda, state_eta=args.state_eta, readout_metric=args.readout_metric,
+        solver_dtype=args.solver_dtype,
         greedy_backend=args.greedy_backend,
         budget_max_trials=args.budget_max_trials, nsamples=args.n_samples, seqlen=args.seq_len, seed=args.seed, dataset=args.dataset,
         dataset_root=args.dataset_root, calibration_file=args.calibration_file,
@@ -189,8 +209,8 @@ def main():
 
 
 def _report(args, result) -> None:
-    summary = {k: result[k] for k in ("mode", "strategy", "refinement_s", "refinement_breakdown_s", "end_to_end_s",
-                                      "peak_allocated_bytes", "source_sha256", "calibration_sha256")}
+    summary = {k: result[k] for k in ("mode", "strategy", "readout_metric", "refinement_s", "refinement_breakdown_s",
+                                      "end_to_end_s", "peak_allocated_bytes", "source_sha256", "calibration_sha256")}
     summary["code_changes"] = {s: sum(layer["code_changes"][s] for layer in result["per_layer"]) for s in "qk"}
     backends = {layer["kernel"].get("greedy_backend") for layer in result["per_layer"] if "kernel" in layer}
     if backends - {None}:  # kernel modes: where the greedy solve ran (notes explain a fallback to torch)
@@ -198,9 +218,10 @@ def _report(args, result) -> None:
         notes = sorted({n for layer in result["per_layer"] for n in layer["kernel"].get("greedy_backend_notes", ())})
         if notes:
             summary["greedy_backend_notes"] = notes
-    for when in ("before", "after"):
-        summary[f"calib_state_mse_{when}_mean_over_layers"] = (
-            sum(layer[f"calib_state_mse_{when}"] for layer in result["per_layer"]) / len(result["per_layer"]))
+    for key in ("calib_state_mse", "calib_state_relative_error", "calib_postnorm_relative_error"):
+        for when in ("before", "after"):
+            summary[f"{key}_{when}_mean_over_layers"] = (
+                sum(layer[f"{key}_{when}"] for layer in result["per_layer"]) / len(result["per_layer"]))
     summary["output_sha256"] = result.get("output_sha256")
     dp = result["data_parallel"]
     summary["data_parallel"] = {k: dp[k] for k in ("world_size", "backend", "max_refinement_s", "max_end_to_end_s",
