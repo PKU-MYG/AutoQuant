@@ -26,6 +26,15 @@ solve):
   by ``mu = d_v / (||o*||^2 + d_v eps)`` (mean 1 per layer; ``eps`` of the
   per-head output RMSNorm), the first-order weight of an error after that
   norm.
+
+``order="kvq"`` (``independent`` / ``gla_readout_mse``, opt-in) also refines
+``attn.v_proj``. ``gla_readout_mse`` then runs the K -> V -> Q sweep: K with the
+current Q and V, V's codes with the committed keys (column blocks of
+``v_block``, each scored on the readout MSE and checked by the deployed
+forward), and Q on the state formed by the committed K and V (module docstring
+of :mod:`auto_quant.kernels.gla_readout`). ``independent`` runs ReQuant on
+``k_proj``, ``v_proj`` and ``q_proj``, each separately, as above.
+
 * ``gla_state_surrogate`` - the same solver on the recurrent-state surrogate
   ``J_lambda = <lambda ||S*_t - S_t||_F^2 + ||o*_t - o_t||^2>`` (spec "A
   recurrent-state objective for discrete Q/K refinement in GLA", Eq. 7): Q
@@ -125,9 +134,12 @@ from auto_quant.kernels.gla_readout import (
     DEFAULT_GLA_ORDER,
     DEFAULT_GLA_VERIFY,
     DEFAULT_STAT_CHUNK,
+    DEFAULT_V_BLOCK,
+    GLA_ORDERS,
     GLA_READOUT_METRICS,
     GLA_STATE_OBJECTIVE,
     GLA_STRATEGY,
+    GLA_V_ORDERS,
     GLAReadoutData,
     GLAReadoutRefiner,
     gla_chunk_readout,
@@ -169,6 +181,11 @@ class GLARefineSettings:
     min_gain_eps: float = 0.2
     """``independent`` only: ReQuant relative acceptance threshold."""
     order: str = DEFAULT_GLA_ORDER
+    """``qk`` / ``kq``: the sides of the kernel sweep (``independent``: q_proj and k_proj). ``kvq``
+    (``independent`` / ``gla_readout_mse``): also v_proj; the kernel runs K, then V, then Q."""
+    v_block: int = DEFAULT_V_BLOCK
+    """``gla_readout_mse`` with ``order="kvq"``: input columns per V-stage block (one quadratic, greedy solve
+    and deployed check per block; the next block scores against the committed residual)."""
     tau: float = 0.0
     verify: str = DEFAULT_GLA_VERIFY
     bound_factor: float = DEFAULT_BOUND_FACTOR
@@ -234,8 +251,21 @@ def _check_settings(s: GLARefineSettings) -> None:
             raise ValueError("state_eta scales lambda by the teacher query energy of the pre-norm state term; the "
                              "post-norm state term is normalized already (state_lambda is dimensionless): use "
                              "state_lambda, or readout_metric='prenorm' with state_eta")
-    if s.mode in GLA_KERNEL_MODES:
-        resolve_gla_options(GLA_QK_OBJECTIVE, order=s.order, tau=s.tau, verify=s.verify, bound_factor=s.bound_factor)
+    if s.mode in GLA_KERNEL_MODES:  # (the pipeline's options: two-side orders only; kvq is checked below)
+        resolve_gla_options(GLA_QK_OBJECTIVE, order=s.order if s.order in GLA_ORDERS else None, tau=s.tau,
+                            verify=s.verify, bound_factor=s.bound_factor)
+    if s.order in GLA_V_ORDERS:
+        if s.mode not in ("independent", GLA_QK_OBJECTIVE):
+            raise ValueError(f"order {s.order!r} (v_proj refinement) applies only to modes 'independent' and "
+                             f"{GLA_QK_OBJECTIVE!r}; got {s.mode!r}")
+        if s.mode == GLA_QK_OBJECTIVE:
+            if readout_metric_of(s) != "prenorm":
+                raise ValueError(f"order {s.order!r}: the V stage scores the pre-norm readout MSE; use "
+                                 "readout_metric='prenorm'")
+            if s.verify == "code":
+                raise ValueError(f"order {s.order!r} supports verify 'block' / 'none'")
+    if s.v_block < 1:
+        raise ValueError(f"v_block must be >= 1; got {s.v_block}")
     if s.mode == GLA_STATE_OBJECTIVE:
         if (s.state_lambda is None) == (s.state_eta is None):
             raise ValueError(f"mode {GLA_STATE_OBJECTIVE!r} needs exactly one of state_lambda / state_eta")
@@ -255,8 +285,8 @@ def _check_settings(s: GLARefineSettings) -> None:
         raise ValueError(f"weighting applies only to mode {GLA_QK_OBJECTIVE!r}")
     if s.budget is not None and s.mode not in GLA_KERNEL_MODES:
         raise ValueError(f"budget applies only to modes {GLA_KERNEL_MODES}")
-    if s.order not in ("qk", "kq"):
-        raise ValueError(f"order must be 'qk' or 'kq'; got {s.order!r}")
+    if s.order not in (*GLA_ORDERS, *GLA_V_ORDERS):
+        raise ValueError(f"order must be one of {(*GLA_ORDERS, *GLA_V_ORDERS)}; got {s.order!r}")
     if not (s.budget_rtol > 0 and s.budget_max_trials >= 1):
         raise ValueError("budget_rtol must be > 0 and budget_max_trials >= 1")
     if not (math.isfinite(s.tau) and s.tau >= 0):
@@ -300,13 +330,14 @@ def _rank_totals(values, reduce) -> List[float]:
 
 
 def load_budget(path: str) -> List[Dict[str, int]]:
-    """Per-layer code-change targets ``[{"q": n, "k": n}, ...]`` from a refinement JSON."""
+    """Per-layer code-change targets ``[{"q": n, "k": n}, ...]`` from a refinement JSON (``"v"`` too when the
+    JSON refined ``v_proj``)."""
     with open(path, encoding="utf-8") as f:
         record = json.load(f)
     layers = record.get("per_layer")
     if not layers or any("code_changes" not in layer for layer in layers):
         raise ValueError(f"{path}: expected a refinement JSON with per_layer[*].code_changes")
-    return [{side: int(layer["code_changes"][side]) for side in "qk"} for layer in layers]
+    return [{side: int(n) for side, n in layer["code_changes"].items() if side in "qkv"} for layer in layers]
 
 
 def search_tau(trial: Callable[[float], tuple], budget: int, tau0: float, *, rtol: float = 0.03,
@@ -365,7 +396,9 @@ def _budgeted_readout(q_side, k_side, data: GLAReadoutData, budget: Dict[str, in
     """
     chosen, runs, search = {}, [], {}
     for side in settings.order:
-        sd = q_side if side == "q" else k_side
+        sd = {"q": q_side, "k": k_side, "v": opts.get("v_side")}[side]
+        if side not in budget:
+            raise ValueError(f"the budget JSON has no {side}_proj code changes (order {settings.order!r})")
         start = sd.W_int.clone()
         target = int(budget[side])
 
@@ -635,8 +668,11 @@ def refine_gla_checkpoint(
     exact = settings.mode == GLA_EXACT_OBJECTIVE
     state = settings.mode == GLA_STATE_OBJECTIVE
     metric = readout_metric_of(settings)  # None for independent
+    # The refined projections: q / k, plus v_proj for the K -> V -> Q orders.
+    use_v = settings.order in GLA_V_ORDERS
+    projs = ("q", "k", "v") if use_v else ("q", "k")
     budgets = load_budget(settings.budget) if settings.budget else None
-    tau_ratio: Dict[str, Optional[float]] = {"q": None, "k": None}  # budget search seed: tau / loss of the last layer
+    tau_ratio: Dict[str, Optional[float]] = {s: None for s in projs}  # budget search seed: tau / loss of the last layer
     dev = torch.device(device)
     if exact:
         if dpc.enabled:
@@ -682,7 +718,7 @@ def refine_gla_checkpoint(
     hs_t, hs_s, context = _capture_streams(model, analyzer, shard, settings.seqlen, dev, saved)
     timer.lap("capture")
     per_layer, updates = [], {}
-    side_s = {"q": 0.0, "k": 0.0}
+    side_s = {s: 0.0 for s in projs}
     kernel_timers: Dict[str, float] = {}
     for li in range(n_layers):
         args, kwargs = context.resized(li, 1)
@@ -692,7 +728,7 @@ def refine_gla_checkpoint(
         attn = layer.attn
         if not is_gla_attention(attn):
             raise NotImplementedError(f"layer {li}: {type(attn).__name__} is not a Gated Linear Attention layer")
-        names = {"q": prefix + "attn.q_proj", "k": prefix + "attn.k_proj"}
+        names = {s: prefix + f"attn.{s}_proj" for s in projs}
         X_t = layer.attn_norm(hs_t)
         timer.lap("propagation")
         target = _windows_readout(attn, X_t)
@@ -708,7 +744,7 @@ def refine_gla_checkpoint(
             if not record["mapping_error"] <= 1e-3:
                 raise RuntimeError(f"chunked GLA readout differs from the pair sum by {record['mapping_error']:.2e}")
             timer.lap("measure")
-        fp = {side: getattr(attn, f"{side}_proj").weight.detach().clone() for side in "qk"}
+        fp = {side: getattr(attn, f"{side}_proj").weight.detach().clone() for side in projs}
         _forward_all(layer, hs_t, args, kwargs, dev)
         timer.lap("propagation")
 
@@ -723,7 +759,16 @@ def refine_gla_checkpoint(
             raise ValueError(f"{names['q']} and {names['k']} use different code ranges {bounds} / {k_bounds}")
         q_side.storage_dtype = saved[names["q"] + ".weight"].dtype
         k_side.storage_dtype = saved[names["k"] + ".weight"].dtype
-        start_codes = (q_side.W_int.clone(), k_side.W_int.clone())
+        v_side = None
+        if use_v:  # v_proj rows: value coordinate p of KV head g is row g * head_v_dim + p
+            v_side, v_bounds = _side_from_checkpoint(attn.v_proj, quantizers[names["v"]],
+                                                     saved[names["v"] + ".weight"], attn.num_kv_heads,
+                                                     attn.head_v_dim, None, dev)
+            if v_bounds != bounds:
+                raise ValueError(f"{names['v']} uses the code range {v_bounds}, q/k use {bounds}")
+            v_side.storage_dtype = saved[names["v"] + ".weight"].dtype
+        sides = {"q": q_side, "k": k_side, "v": v_side}
+        start_codes = {s: sides[s].W_int.clone() for s in projs}
         timer.lap("construction")
         record["calib_readout_mse_before"] = readout_mse(attn, X_s, target, reduce=reduce)
         record["calib_postnorm_relative_error_before"] = postnorm_relative_error(attn, X_s, target, reduce=reduce)
@@ -758,6 +803,8 @@ def refine_gla_checkpoint(
                         tau=settings.tau, verify=settings.verify, bound_factor=settings.bound_factor,
                         chunk=settings.chunk, dtype=getattr(torch, settings.solver_dtype), mem_probe=mem.probe,
                         state_lambda=lam, reduce=reduce, backend=settings.greedy_backend, readout_metric=metric)
+            if use_v:  # K -> V -> Q: the kernel refines v_proj's codes too (calibration windows are unpadded)
+                opts.update(v_side=v_side, v_block=settings.v_block)
             if budgets is None:
                 res = gla_readout_refine(q_side, k_side, data, order=settings.order, **opts)
             else:
@@ -765,9 +812,10 @@ def refine_gla_checkpoint(
             timer.lap("refine")
             for name, value in res["timers"].items():
                 kernel_timers[name] = kernel_timers.get(name, 0.0) + value
-            for side in "qk":
+            for side in projs:
                 side_s[side] += sum(v for k, v in res["timers"].items() if k.startswith(side + "_"))
-            record.update(kernel={k: res[k] for k in ("objective", "strategy", "num_sweeps", "loss_before",
+            record.update(kernel={k: res[k] for k in ("objective", "strategy", "num_sweeps", "order", "v_block",
+                                                       "loss_before",
                                                        "loss_after", "sides", "stats", "timers", "seconds", "C",
                                                        "budget", "tau", "state_lambda", "readout_loss_before",
                                                        "readout_loss_after", "state_loss_before", "state_loss_after",
@@ -799,29 +847,30 @@ def refine_gla_checkpoint(
             record["exact"] = res
             del data, v, glog
         else:
-            for side_name, side, W_fp in (("q", q_side, fp["q"]), ("k", k_side, fp["k"])):
-                record[f"{side_name}_moves"] = _greedy_requant(side, W_fp, H, dXXT, bounds, settings)
+            # Each projection on its own objective (same inputs X_s, so the same H / dXXT); kvq: k, v, then q.
+            for side_name in (settings.order if use_v else projs):
+                record[f"{side_name}_moves"] = _greedy_requant(sides[side_name], fp[side_name], H, dXXT, bounds,
+                                                               settings)
                 timer.lap(f"{side_name}_refine")
             del H, dXXT
         if dpc.enabled:
-            record["rank_code_mismatches"] = _sync_codes([q_side, k_side], dpc, dev)
+            record["rank_code_mismatches"] = _sync_codes([sides[s] for s in projs], dpc, dev)
             if record["rank_code_mismatches"]:
                 log(f"layer {li}: WARNING {record['rank_code_mismatches']} codes differed between ranks; "
                     "rank 0's codes are kept")
-        for side_name, side in (("q", q_side), ("k", k_side)):
+        for side_name in projs:
             name = names[side_name]
-            W_new = side.dequant(torch.float32).to(saved[name + ".weight"].dtype)
+            W_new = sides[side_name].dequant(torch.float32).to(saved[name + ".weight"].dtype)
             getattr(attn, f"{side_name}_proj").weight.data.copy_(W_new.float())
             updates[name + ".weight"] = W_new.cpu()
-        record["code_changes"] = {s: int((side.W_int != start).sum())
-                                  for s, side, start in (("q", q_side, start_codes[0]), ("k", k_side, start_codes[1]))}
+        record["code_changes"] = {s: int((sides[s].W_int != start_codes[s]).sum()) for s in projs}
         timer.lap("write_back")
         record["calib_readout_mse_after"] = readout_mse(attn, X_s, target, reduce=reduce)
         record["calib_postnorm_relative_error_after"] = postnorm_relative_error(attn, X_s, target, reduce=reduce)
         err, ref, entries = state_mse(attn, X_s, teacher_state, reduce=reduce)
         record["calib_state_mse_after"], record["calib_state_relative_error_after"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
-        del X_t, X_s, target, q_side, k_side, fp, teacher_state
+        del X_t, X_s, target, q_side, k_side, v_side, sides, fp, teacher_state
         _forward_all(layer, hs_s, args, kwargs, dev)
         layer.to("cpu")
         mem.probe()
@@ -854,15 +903,16 @@ def refine_gla_checkpoint(
             f"{record['calib_postnorm_relative_error_before']:.5e} -> "
             f"{record['calib_postnorm_relative_error_after']:.5e} | calib state MSE "
             f"{record['calib_state_mse_before']:.5e} -> "
-            f"{record['calib_state_mse_after']:.5e}{lam_note} | code changes q{record['code_changes']['q']} "
-            f"k{record['code_changes']['k']} | {timer.timed_total:.1f}s" + taus + exact_note
+            f"{record['calib_state_mse_after']:.5e}{lam_note} | code changes "
+            + " ".join(f"{s}{record['code_changes'][s]}" for s in projs)
+            + f" | {timer.timed_total:.1f}s" + taus + exact_note
             + (" | " + " ".join(f"{k}={v:.1f}" for k, v in record["kernel"]["timers"].items()) if gla else ""))
     mem.stop()
 
     totals = dict(timer.totals)
     if not gla and not exact:
-        side_s = {"q": totals.get("q_refine", 0.0), "k": totals.get("k_refine", 0.0)}
-    refine_keys = ("construction", "refine", "q_refine", "k_refine", "write_back")
+        side_s = {s: totals.get(f"{s}_refine", 0.0) for s in projs}
+    refine_keys = ("construction", "refine", "q_refine", "k_refine", "v_refine", "write_back")
     refinement_s = sum(totals.get(k, 0.0) for k in refine_keys)
     ranks = all_gather_objects(dict(  # [this rank] single-process
         rank=dpc.rank, device=str(dev), calibration_windows=len(shard),
@@ -887,9 +937,8 @@ def refine_gla_checkpoint(
         refinement_s=refinement_s,
         refinement_breakdown_s=dict(
             construction=totals.get("construction", 0.0),
-            q=side_s["q"],
-            k=side_s["k"],
-            kernel_other=(totals.get("refine", 0.0) - side_s["q"] - side_s["k"]) if gla or exact else 0.0,
+            **{s: side_s[s] for s in projs},
+            kernel_other=(totals.get("refine", 0.0) - sum(side_s.values())) if gla or exact else 0.0,
             write_back=totals.get("write_back", 0.0),
         ),
         refinement_definition=(
@@ -988,8 +1037,10 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
     * before the RMSNorm: the head-output MSE (Eq. 1 with ``mu = 1``: mean
       over windows, tokens, heads and value channels of ``||o* - o||^2``) and
       its value relative to ``||o*||^2``;
-    * after the RMSNorm: ``||n(o) - n(o*)||^2 / ||n(o*)||^2`` with ``n`` the
-      per-head output RMSNorm (affine weight included, output gate excluded);
+    * after the RMSNorm: the MSE ``||n(o) - n(o*)||^2 / elements`` (same
+      element count as before the norm) and ``||n(o) - n(o*)||^2 /
+      ||n(o*)||^2`` with ``n`` the per-head output RMSNorm (affine weight
+      included, output gate excluded);
     * the attention block's output error after the per-head norm, output gate
       and ``o_proj`` (``||A - A*||^2 / ||A*||^2``);
     * the recurrent state (Eq. 2 of the state surrogate, ``mu = 1``): the
@@ -1011,7 +1062,7 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
     saved = load_checkpoint_tensors(ckpt_dir) if saved is None else saved
     seqlen = int(windows[0].shape[1])
     hs_t, hs_s, context = _capture_streams(model, analyzer, windows, seqlen, dev, saved)
-    mse, rel, norm_rel, out_rel, sums, state_mse_l, state_rel = [], [], [], [], [], [], []
+    mse, rel, norm_rel, norm_mse, out_rel, sums, state_mse_l, state_rel = [], [], [], [], [], [], [], []
     total_err = total_ref = total_norm_err = total_norm_ref = total_out_err = total_out_ref = 0.0
     total_s_err = total_s_ref = 0.0
     count = s_count = 0
@@ -1045,6 +1096,7 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
         mse.append(err / n)
         rel.append(err / ref)
         norm_rel.append(norm_err / norm_ref)
+        norm_mse.append(norm_err / o_t.numel())
         out_rel.append(out_err / out_ref)
         sums.append(dict(readout_error_squared_sum=err, teacher_readout_squared_sum=ref, elements=n,
                          postnorm_error_squared_sum=norm_err, teacher_postnorm_squared_sum=norm_ref,
@@ -1062,6 +1114,7 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
         heldout_head_output_mse_mean_over_layers=sum(mse) / len(mse),
         heldout_head_output_relative_error=total_err / total_ref,
         heldout_head_output_relative_error_mean_over_layers=sum(rel) / len(rel),
+        heldout_postnorm_readout_mse=total_norm_err / count,
         heldout_postnorm_readout_relative_error=total_norm_err / total_norm_ref,
         heldout_postnorm_readout_relative_error_mean_over_layers=sum(norm_rel) / len(norm_rel),
         heldout_attention_output_relative_error=total_out_err / total_out_ref,
@@ -1071,7 +1124,7 @@ def heldout_gla_metrics(fp_model_path: str, ckpt_dir: str, windows, device: str,
         heldout_state_relative_error_mean_over_layers=sum(state_rel) / len(state_rel),
         per_layer_state_mse=state_mse_l, per_layer_state_relative_error=state_rel,
         per_layer_head_output_mse=mse, per_layer_head_output_relative_error=rel,
-        per_layer_postnorm_readout_relative_error=norm_rel,
+        per_layer_postnorm_readout_relative_error=norm_rel, per_layer_postnorm_readout_mse=norm_mse,
         per_layer_attention_output_relative_error=out_rel, per_layer_sums=sums,
         metric=("head-output MSE: sum_layer,window,token,head,channel (o_student - o_teacher)^2 / element count, "
                 "pre-normalization readout, each side on its own propagated stream; post-norm readout: per-head "

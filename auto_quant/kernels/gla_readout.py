@@ -15,8 +15,9 @@ displacement.
 Solver: ReQuant's ``parallel_greedy`` strategy
 (:func:`~auto_quant.kernels.requant.requant_from_config`) on this objective.
 The sides run in the configured order (``"qk"``: all of Q with the current K,
-then all of K with the updated Q; ``"kq"``; ``"q"`` / ``"k"`` run one side
-only, the other side's current codes being the opposite projection). The
+then all of K with the updated Q; ``"kq"``; ``"kvq"`` adds a V stage between
+K and Q, see below; ``"q"`` / ``"k"`` / ``"v"`` run one side only, the other
+sides' current codes being fixed). The
 output channels of one head share its readout, so a side solves its channels
 ``c`` one after another; the rows of one channel (query heads on the Q side,
 KV heads on the K side) write different heads and do not interact. With the
@@ -51,6 +52,41 @@ the ``eta`` replay ``eta_t = alpha eta_(t-1) + delta_t v_t``, ``r -= lambda
 eta`` (K). ReQuant picks a column's step as ``clamp(round(num / den))``; with
 stored-weight displacements the best of the ``2R`` candidates is taken
 instead, which is the same step on an exact grid (ties aside).
+
+K -> V -> Q sweep (``order="kvq"``, opt-in; needs ``v_side``, the codes of
+``v_proj``). The K stage is the K side above with the current Q and V. The V
+stage then refines ``v_proj``'s codes with the committed keys and the current
+Q, and the Q stage runs the Q side above on the state written by the committed
+K and V (``_resync`` re-projects both). The readout is linear in V: a weight
+``W_V[p, j]`` of KV head ``g`` (row ``g * d_v + p``) moves only readout
+coordinate ``p`` of the query heads reading ``g``, along
+
+    u_(0,j) = 0,   u_(t,j) = D_(t,g) u_(t-1,j) + x_(t,j) k_(t,g),
+    d_(t,h,j) = rho (q_(t,h)^T u_(t,j)) e_p
+
+(``D`` the diagonal forget gate, the recurrence restarting with every window;
+``x_(t,j)`` is zero for a token that writes nothing, ``write_mask``). The
+scalar ``phi_(t,h,j) = rho q_(t,h)^T u_(t,j)`` is the GLA readout of the values
+``x_(t,j)`` with the current Q, K and gates, so the directions are streamed by
+:func:`gla_chunk_readout`, a group of windows and a block of input columns at
+a time, and never stored. Per block of ``v_block`` input columns (in order),
+
+    G_(g d_v + p, j) = (1/C) sum_(t, h in g) mu phi_(t,h,j) r_(t,h,p),
+    H^g_(j l)       = (1/C) sum_(t, h in g) mu phi_(t,h,j) phi_(t,h,l),
+
+one curvature per KV head shared by its ``d_v`` value rows. Value rows write
+different readout coordinates and never interact, so all ``Hk d_v`` rows of a
+block descend together with the same parallel greedy rule, step candidates,
+stored-weight displacements, tie rule and threshold as the Q / K channels
+(``G <- G - a H[:, j]`` after every accepted move, at most ``num_sweeps * b``
+steps for ``b`` columns). The next block scores against the committed
+residual: ``verify="block"`` checks each moved row on its own readout
+coordinate with one deployed forward (rolling back a row whose deployed loss
+does not fall by more than ``tau`` per move) and takes that forward as the
+residual; ``verify="none"`` subtracts the readout of the value change ``X_b
+u^T``, which is exact because the readout is linear in V. The V stage scores
+the pre-norm readout MSE (Eq. 1) and supports neither the state surrogate nor
+``verify="code"``.
 
 Numerical verification (Section 7, ``verify``). The deployed forward
 computation is :func:`gla_chunk_readout` on the stored weights in the working
@@ -188,8 +224,12 @@ from auto_quant.kernels.qk_refine import QKSide
 
 FP64 = torch.float64
 GLA_ORDERS = ("qk", "kq")
-#: Orders the solver accepts: both sides (``GLA_ORDERS``) or one side only.
-GLA_SOLVE_ORDERS = (*GLA_ORDERS, "q", "k")
+#: Orders that also refine ``v_proj`` (``v_side``): the K -> V -> Q sweep. Saved-checkpoint refinement only.
+GLA_V_ORDERS = ("kvq",)
+#: Orders the solver accepts: the sweeps (``GLA_ORDERS``, ``GLA_V_ORDERS``) or one side only.
+GLA_SOLVE_ORDERS = (*GLA_ORDERS, *GLA_V_ORDERS, "q", "k", "v")
+#: Input columns per V-stage block (one quadratic and one ``verify="block"`` check per block).
+DEFAULT_V_BLOCK = 128
 GLA_VERIFY = ("block", "code", "none")
 GLA_GRAM = ("chunked", "recurrent")
 #: How the readout term measures an error: Eq. 1 (``prenorm``) or the first-order per-head RMSNorm metric.
@@ -413,6 +453,11 @@ class GLAReadoutData:
     calibration post-norm error. ``teacher_q_energy`` ``[H]``: ``<||q*_t||^2>``
     per query head over every rank's tokens. It sets the probe energy of the
     post-norm state term.
+
+    ``write_mask`` ``[S, T]``: 1 where a token writes the state, 0 where the
+    model writes nothing (``None``: every token writes). Used only with a
+    ``v_side``: the refiner then computes the values from ``v_proj``'s codes as
+    ``write_mask * W_V x`` instead of taking ``v``.
     """
 
     X: torch.Tensor
@@ -427,6 +472,7 @@ class GLAReadoutData:
     norm_eps: Optional[float] = None
     norm_weight: Optional[torch.Tensor] = None
     teacher_q_energy: Optional[torch.Tensor] = None
+    write_mask: Optional[torch.Tensor] = None
 
 
 def _sync(device: torch.device) -> None:
@@ -618,11 +664,13 @@ class _RowTables:
     * ``r_idx``: the row indices.
     * ``lv`` (int32 ``[P, D]``): the current levels ``code - min_int``.
     * ``grid`` (float64 ``[P, D, levels]``): the stored weight of every grid level.
+    * ``cols``: the input columns the tables cover (all of them on the Q / K sides; one block on the V side).
     """
 
     r_idx: torch.Tensor
     lv: torch.Tensor
     grid: torch.Tensor
+    cols: slice = slice(None)
 
 
 def _check_option(name: str, value: str, allowed: Sequence[str]) -> str:
@@ -658,6 +706,8 @@ class GLAReadoutRefiner:
         state_lambda: Optional[Union[float, Sequence[float]]] = None,
         backend: str = "auto",
         readout_metric: str = DEFAULT_GLA_READOUT_METRIC,
+        v_side: Optional[QKSide] = None,
+        v_block: int = DEFAULT_V_BLOCK,
     ):
         self.order = _check_option("order", order, GLA_SOLVE_ORDERS)
         self.verify = _check_option("verify", verify, GLA_VERIFY)
@@ -709,6 +759,7 @@ class GLAReadoutRefiner:
                 raise ValueError(f"codes shaped {tuple(side.W_int.shape)}, expected [{side.n_heads * self.dk}, {D}]")
             if bool(((side.W_int < self.min_int) | (side.W_int > self.max_int)).any()):
                 raise ValueError(f"{name} codes lie outside the code range [{self.min_int}, {self.max_int}]")
+        self._init_values(data, v_side, v_block)
         mu = (torch.ones(S, T, dtype=dtype, device=self.dev) if data.mu is None
               else data.mu.to(device=self.dev, dtype=dtype))
         self.mu_per_head = mu.dim() == 3
@@ -727,13 +778,46 @@ class GLAReadoutRefiner:
             raise ValueError("no scored readout (sum of mu is 0)")
         self._init_norm(data)
         self._init_state(data, state_lambda)
+        if self.v_on and self.state_on:
+            raise ValueError("the V stage scores the readout MSE only; the state surrogate does not support it")
         self.timers: Dict[str, float] = {}
         self.records: List[dict] = []
+        sides = ("q", "k", "v") if self.v_side is not None else ("q", "k")
         self.stats = {side: dict(steps=0, scored=0, accepted=0, retired=0, budget_stops=0, uncertain=0, verified=0,
                                  verify_flips=0, deployed_forwards=0, block_checks=0, block_rollbacks=0,
-                                 rolled_back_moves=0, code_changes=0, model_gain=0.0) for side in ("q", "k")}
+                                 rolled_back_moves=0, code_changes=0, model_gain=0.0) for side in sides}
         self._dep: Optional[torch.Tensor] = None  # verify="block": deployed readout of the committed state
         self._t = None
+
+    def _init_values(self, data: GLAReadoutData, v_side: Optional[QKSide], v_block) -> None:
+        """``v_proj``'s codes (``v_side``): with them the values are the projection of their stored weights
+        (``write_mask * W_V x``), and orders containing ``v`` refine them (module docstring)."""
+        self.v_side = v_side
+        self.v_on = "v" in self.order
+        self.v_block = int(v_block)
+        self._wmask = None
+        if v_side is None:
+            if self.v_on:
+                raise ValueError(f"order {self.order!r} refines v_proj and needs its codes (v_side)")
+            return
+        if self.v_block < 1:
+            raise ValueError(f"v_block must be >= 1; got {v_block}")
+        rows = self.Hk * self.dv
+        if tuple(v_side.W_int.shape) != (rows, self.D):
+            raise ValueError(f"v codes shaped {tuple(v_side.W_int.shape)}, expected [{rows}, {self.D}]")
+        if bool(((v_side.W_int < self.min_int) | (v_side.W_int > self.max_int)).any()):
+            raise ValueError(f"v codes lie outside the code range [{self.min_int}, {self.max_int}]")
+        if data.write_mask is not None:
+            mask = data.write_mask.to(device=self.dev, dtype=self.dtype)
+            if tuple(mask.shape) != (self.S, self.T):
+                raise ValueError(f"write_mask shaped {tuple(mask.shape)}; expected [{self.S}, {self.T}]")
+            self._wmask = mask
+        if self.v_on:
+            if self.norm_metric:
+                raise ValueError("the V stage scores the pre-norm readout MSE; use readout_metric='prenorm'")
+            if self.verify == "code":
+                raise ValueError("the V stage supports verify 'block' (deployed check per block) or 'none'")
+        self.v = self._values()
 
     def _init_norm(self, data: GLAReadoutData) -> None:
         """Per-head output RMSNorm: its parameters (true post-norm error) and the post-norm metric (module docstring).
@@ -891,8 +975,18 @@ class GLAReadoutRefiner:
         path, always on all ``P`` rows, so an unchanged row projects to the same values)."""
         return self._project(side, rows)
 
+    def _values(self) -> torch.Tensor:
+        """Student values ``[S, T, Hk, dv]`` of ``v_side``'s stored weights (zero where a token writes nothing)."""
+        rows = torch.arange(self.Hk * self.dv, device=self.dev)
+        v = self._project(self.v_side, rows).view(self.S, self.T, self.Hk, self.dv)
+        return v if self._wmask is None else v * self._wmask[..., None, None]
+
     def _heads(self, side: str, p: int) -> List[int]:
-        return [p] if side == "q" else list(range(p * self.groups, (p + 1) * self.groups))
+        """Query heads whose readout row ``p`` of ``side`` changes (a V row: one coordinate of each)."""
+        if side == "q":
+            return [p]
+        kv = p // self.dv if side == "v" else p
+        return list(range(kv * self.groups, (kv + 1) * self.groups))
 
     def _rank_sum(self, per: torch.Tensor) -> torch.Tensor:
         """``per`` (``[S, ...]``) summed over its windows and over ranks, in float64 on the CPU.
@@ -902,19 +996,23 @@ class GLAReadoutRefiner:
         """
         return _total(_to_cpu64(per).sum(0, keepdim=True), self.reduce)[0]
 
-    def _readout(self, q: torch.Tensor, k: torch.Tensor, kv: Sequence[int]) -> torch.Tensor:
-        """Deployed readout of the query heads ``q`` (``[S, T, h, dk]``) reading the KV heads ``kv``."""
+    def _readout(self, q: torch.Tensor, k: torch.Tensor, kv: Sequence[int],
+                 values: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Deployed readout of the query heads ``q`` (``[S, T, h, dk]``) reading the KV heads ``kv``.
+
+        ``values`` (``[S, T, Hk, dv]``) replaces the current values ``self.v``.
+        """
         idx = torch.tensor(list(kv), device=self.dev)
-        v = self.v.index_select(2, idx)
+        v = (self.v if values is None else values).index_select(2, idx)
         g = self.glog.index_select(2, idx)
         if k.shape[2] != q.shape[2]:
             rep = q.shape[2] // k.shape[2]
             k, v, g = (t.repeat_interleave(rep, dim=2) for t in (k, v, g))
         return gla_chunk_readout(q, k, v, g, self.scale)
 
-    def _full_readout(self) -> torch.Tensor:
+    def _full_readout(self, values: Optional[torch.Tensor] = None) -> torch.Tensor:
         return self._readout(self.q, self.k.repeat_interleave(self.groups, dim=2),
-                             [h // self.groups for h in range(self.H)])
+                             [h // self.groups for h in range(self.H)], values)
 
     # -- readout metric (Eq. 1, or the post-norm metric M* of the module docstring) ------------
     # Arguments are readout-shaped ``[S, T, H, dv]`` (every query head; ``M*`` is the teacher's per head).
@@ -970,12 +1068,16 @@ class GLAReadoutRefiner:
 
     def deployed_loss(self) -> float:
         """``L`` (``J`` with the state term) of the sides' current stored weights by the deployed forward."""
+        if self.v_side is not None:
+            self.v = self._values()
         q, k = self._project_side(self.q_side), self._project_side(self.k_side)
         loss = self._mean_sq(self.target - self._readout(q, k.repeat_interleave(self.groups, dim=2),
                                                           [h // self.groups for h in range(self.H)]))
         return loss + self._state_loss(self._state_sums(k)) if self.state_on else loss
 
     def _resync(self) -> None:
+        if self.v_side is not None:  # the state of the committed values (K -> V -> Q: what the Q stage scores with)
+            self.v = self._values()
         self.q = self._project_side(self.q_side)
         self.k = self._project_side(self.k_side)
         self.out = self._full_readout()
@@ -1167,19 +1269,73 @@ class GLAReadoutRefiner:
                 self._zt = self._eps_c = None
             self._lap("k_refresh")
 
+    def _v_statistics(self, kh: torch.Tensor, gh: torch.Tensor, xb: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """V-stage ``(G, H)`` of the input columns ``xb`` (``[S, T, b]``, writes masked) without ``1/C``.
+
+        ``phi_(t,h,j) = rho q_(t,h)^T u_(t,j)`` is the readout of the values ``x_(t,j)`` (the same for every
+        head) with the current Q, keys ``kh`` and log gates ``gh`` (both expanded to the query heads), streamed
+        a group of windows at a time. Returns ``G`` ``[Hk * dv, b]`` (row ``g * dv + p``: ``sum mu phi_j
+        r_p`` over the query heads of KV head ``g``) and ``H`` ``[Hk, b, b]`` (``sum mu phi_j phi_l`` over the
+        same heads, shared by the KV head's ``dv`` rows).
+        """
+        S, T, H, Hk, g, dv = self.S, self.T, self.H, self.Hk, self.groups, self.dv
+        b = xb.shape[-1]
+        group = max(1, STAT_MAX_ELEMENTS // max(1, T * H * (b + dv)))
+        Gs = Hs = None
+        for s0 in range(0, S, group):
+            sl = slice(s0, s0 + group)
+            phi = gla_chunk_readout(self.q[sl], kh[sl], xb[sl].unsqueeze(2).expand(-1, -1, H, -1), gh[sl],
+                                    self.scale)  # [s, T, H, b]
+            wphi = phi * self.mu[sl].unsqueeze(-1)
+            G_part = torch.einsum("sthj,sthp->hpj", wphi, self.r[sl])  # [H, dv, b]
+            H_part = torch.einsum("sthj,sthl->hjl", wphi, phi)  # [H, b, b]
+            Gs, Hs = (G_part, H_part) if Gs is None else (Gs + G_part, Hs + H_part)
+            del phi, wphi
+        # (einsum outputs may be permuted views: reshape, not view)
+        return Gs.reshape(Hk, g, dv, b).sum(1).reshape(Hk * dv, b), Hs.reshape(Hk, g, b, b).sum(1)
+
+    def _run_v(self) -> None:
+        """V stage: ``v_proj``'s codes, one block of input columns after another (module docstring)."""
+        S, T, Hk, g, dv, D = self.S, self.T, self.Hk, self.groups, self.dv, self.D
+        self._lap(None)
+        P = Hk * dv
+        rows = list(range(P))
+        # Row g * dv + p writes value coordinate p of KV head g. The coordinates of one KV head move their
+        # readout coordinate along the same directions phi, so they share that KV head's curvature.
+        h_index = torch.div(torch.arange(P, device=self.sdev), dv, rounding_mode="floor")
+        kh = self.k.repeat_interleave(g, dim=2)  # the committed keys (K stage) and the gates, per query head
+        gh = self.glog.repeat_interleave(g, dim=2)
+        xw = self.X if self._wmask is None else self.X * self._wmask.unsqueeze(-1)
+        self._lap("v_build")
+        for block, j0 in enumerate(range(0, D, self.v_block)):
+            self._lap(None)
+            cols = slice(j0, min(D, j0 + self.v_block))
+            xb = xw[..., cols]
+            tables = self._row_tables(self.v_side, rows, cols)
+            Gv, HT = self._fetch(*self._v_statistics(kh, gh, xb))
+            self._lap("v_build")
+            u = self._solve_channel("v", rows, tables, Gv, HT, h_index, block)
+            if u is not None and self.verify != "block":  # block checks re-stream r from the deployed forward
+                dval = (xb @ u.to(device=self.dev, dtype=self.dtype).t()).reshape(S, T, Hk, dv)
+                self.r.sub_(self._full_readout(dval))  # the readout is linear in the values
+                self.v = self._values()
+            self._lap("v_refresh")
+        del kh, gh, xw
+
     # -- greedy solve ----------------------------------------------------------------------
 
-    def _row_tables(self, sd: QKSide, rows: List[int]) -> "_RowTables":
-        """Levels and stored grid weights of whole rows, built on the device (no host transfer)."""
+    def _row_tables(self, sd: QKSide, rows: List[int], cols: slice = slice(None)) -> "_RowTables":
+        """Levels and stored grid weights of rows (their columns ``cols``), built on the device (no host
+        transfer)."""
         r_idx = torch.tensor(rows, device=self.dev)
-        lv = (sd.W_int.index_select(0, r_idx) - self.min_int).to(device=self.sdev, dtype=torch.int32)  # [P, D]
-        sc = sd.scale.index_select(0, r_idx).to(self.dtype).unsqueeze(-1)
-        zp = sd.zero.index_select(0, r_idx).to(self.dtype).unsqueeze(-1)
+        lv = (sd.W_int.index_select(0, r_idx)[:, cols] - self.min_int).to(device=self.sdev, dtype=torch.int32)
+        sc = sd.scale.index_select(0, r_idx)[:, cols].to(self.dtype).unsqueeze(-1)
+        zp = sd.zero.index_select(0, r_idx)[:, cols].to(self.dtype).unsqueeze(-1)
         levels = torch.arange(self.min_int, self.max_int + 1, device=self.dev).to(self.dtype)
         # Section 7: a move's displacement is the difference of the two stored weights.
         w = (levels - zp) * sc  # [P, D, levels]
         grid = self._solver64(w if sd.storage_dtype is None else w.to(sd.storage_dtype).to(self.dtype))
-        return _RowTables(r_idx, lv.contiguous(), grid)
+        return _RowTables(r_idx, lv.contiguous(), grid, cols)
 
     def _codes(self, sd: QKSide, lv: torch.Tensor) -> torch.Tensor:
         """Integer codes of the levels ``lv``, in ``sd.W_int``'s dtype and device."""
@@ -1199,7 +1355,7 @@ class GLAReadoutRefiner:
         (:func:`~auto_quant.kernels.gla_greedy.greedy_solve`). The counters and the model loss are rebuilt in
         the step-synchronous loop's order, so they equal the hooked loop's.
         """
-        sd = self.q_side if side == "q" else self.k_side
+        sd = {"q": self.q_side, "k": self.k_side, "v": self.v_side}[side]
         st = self.stats[side]
         budget = self.num_sweeps * G.shape[1]
         entry = tables.lv.clone()
@@ -1219,10 +1375,11 @@ class GLAReadoutRefiner:
             u, committed = out.u, out.gains
         self._lap(f"{side}_solve")
         if self.verify == "block" and any(committed):
-            self._check_block(side, sd, rows, tables, entry, committed, u, channel)
+            check = self._check_block_v if side == "v" else self._check_block
+            check(side, sd, rows, tables, entry, committed, u, channel)
             self._lap(f"{side}_verify")
-        # Final codes of every row (code verification may have written intermediate ones).
-        sd.W_int.index_copy_(0, tables.r_idx, self._codes(sd, tables.lv))
+        # Final codes of every row (code verification may have written intermediate ones), in the tables' columns.
+        sd.W_int[:, tables.cols].index_copy_(0, tables.r_idx, self._codes(sd, tables.lv))
         st["code_changes"] += int((tables.lv != entry).sum())
         return u if bool((u != 0).any()) else None
 
@@ -1241,6 +1398,7 @@ class GLAReadoutRefiner:
         committed: List[List[float]] = [[] for _ in range(P)]
         tau, check = self.tau, self.verify == "code" and self.bound_factor > 0
         frac = len(self._heads(side, 0)) / self.H
+        col0 = tb.cols.start or 0  # traces record global input columns (a V block starts at col0)
         diag_h = diag.cpu().numpy() if check else None
         active = list(range(P))
         steps, budget = 0, self.num_sweeps * D
@@ -1256,7 +1414,8 @@ class GLAReadoutRefiner:
                 if not math.isfinite(val_h[p]):  # no legal move with curvature
                     st["retired"] += 1
                     if self.trace_on:
-                        self._record(side, p, rows[p], channel, None, None, None, 0.0, False, "no_move", dL_h[p])
+                        self._record(side, p, rows[p], channel, None, None, None, 0.0, False, "no_move", dL_h[p],
+                                     col0)
                     continue
                 st["scored"] += 1
                 flat = dL_h[p].reshape(-1)
@@ -1269,7 +1428,7 @@ class GLAReadoutRefiner:
                 gain = float(flat[xi])
                 if self.trace_on:
                     self._record(side, p, rows[p], channel, j, int(codes[p, j]), self.ks[kx], gain, ok_move, decided,
-                                 dL_h[p])
+                                 dL_h[p], col0)
                 if not ok_move:
                     st["retired"] += 1
                     continue
@@ -1399,15 +1558,67 @@ class GLAReadoutRefiner:
             self._dep.index_copy_(2, h_idx, kept_out)
             self.r.index_copy_(2, h_idx, self.target.index_select(2, h_idx) - kept_out)
 
-    def _record(self, side, p, row, channel, col, code, step, gain, accepted, decided, dL) -> None:
-        """Trace one row's greedy step; ``candidates`` maps column -> {step: model dL} over its legal moves."""
+    def _check_block_v(self, side, sd, rows, tables, entry, committed, u, block) -> None:
+        """``verify="block"`` of one V block: keep a value row's moves only if the deployed loss falls by more
+        than ``tau`` per move.
+
+        One deployed forward with the block's new codes checks every moved row. Row ``g * dv + p`` changes
+        only readout coordinate ``p`` of the query heads of KV head ``g``, so it is judged on that coordinate
+        of those heads alone. A kept row's coordinate of the forward becomes the readout and residual; a
+        rolled-back row keeps its old codes, values and readout (``self._dep``: the deployed readout of the
+        committed state, kept current block by block).
+        """
+        st = self.stats[side]
+        S, T, Hk, g, dv = self.S, self.T, self.Hk, self.groups, self.dv
+        checked = [p for p, gains in enumerate(committed) if gains]
+        st["block_checks"] += len(checked)
+        codes = sd.W_int[:, tables.cols]  # a view: writes reach the side's codes
+        idx = torch.tensor(checked, device=self.dev)
+        codes.index_copy_(0, tables.r_idx.index_select(0, idx),
+                          self._codes(sd, tables.lv.index_select(0, idx.to(self.sdev))))
+        old, new = self.v, self._values()
+        before = self._dep
+        after = self._full_readout(new)
+        st["deployed_forwards"] += 1
+        # |t - after|^2 - |t - before|^2 = (before - after) (2 t - before - after), per readout coordinate
+        per = (before - after) * (2 * self.target - before - after) * self.mu.unsqueeze(-1)  # [S, T, H, dv]
+        per = per.reshape(S, T, Hk, g, dv).sum(dim=(1, 3))  # [S, Hk, dv]: coordinate p of KV head g's heads
+        change = (self._rank_sum(per) / self.C).reshape(-1)  # [Hk * dv], one entry per value row
+        keep = torch.zeros(Hk * dv, dtype=torch.bool)
+        for p in checked:
+            gains = committed[p]
+            delta = float(change[p])
+            if delta < -self.tau * len(gains):
+                keep[p] = True
+                self.L_dep += delta
+                continue
+            tables.lv[p] = entry[p]
+            u[p] = 0.0
+            self.L_model -= sum(gains)
+            st["accepted"] -= len(gains)
+            st["model_gain"] -= sum(gains)
+            st["block_rollbacks"] += 1
+            st["rolled_back_moves"] += len(gains)
+            codes[rows[p]] = self._codes(sd, entry[p])
+        mask = keep.to(self.dev).view(1, 1, Hk, dv)
+        self.v = torch.where(mask, new, old)
+        self._dep.copy_(torch.where(mask.repeat_interleave(g, dim=2), after, before))
+        self.r.copy_(self.target - self._dep)
+
+    def _record(self, side, p, row, channel, col, code, step, gain, accepted, decided, dL, col0: int = 0) -> None:
+        """Trace one row's greedy step; ``candidates`` maps column -> {step: model dL} over its legal moves.
+
+        Columns are the layer's input columns: ``dL`` covers columns ``col0 ..`` (``cols``; a V block).
+        """
         candidates = {}
         for j in range(dL.shape[0]):
             finite = np.flatnonzero(np.isfinite(dL[j]))
             if finite.size:
-                candidates[j] = {self.ks[x]: float(dL[j, x]) for x in finite}
-        self.records.append(dict(side=side, head=p, row=row, channel=channel, col=col, code=code, step=step,
-                                 gain=gain, accepted=bool(accepted), decided_by=decided, candidates=candidates))
+                candidates[col0 + j] = {self.ks[x]: float(dL[j, x]) for x in finite}
+        self.records.append(dict(side=side, head=p, row=row, channel=channel,
+                                 col=None if col is None else col0 + col, code=code, step=step, gain=gain,
+                                 accepted=bool(accepted), decided_by=decided, candidates=candidates,
+                                 cols=(col0, col0 + dL.shape[0])))
 
     # -- driver --------------------------------------------------------------------------
 
@@ -1433,7 +1644,7 @@ class GLAReadoutRefiner:
             # The full forward of the side-start state, kept current by the block checks (aliases self.out).
             self._dep = self.out if self.verify == "block" else None
             before = self.L_dep = self.L_model
-            (self._run_q if side == "q" else self._run_k)()
+            {"q": self._run_q, "k": self._run_k, "v": self._run_v}[side]()
             self._lap(None)
             self._resync()
             deployed = readout = self._mean_sq(self.r)
@@ -1474,6 +1685,8 @@ class GLAReadoutRefiner:
             result.update(postnorm_mse_before=post_start, postnorm_mse_after=post_end)
         if self.backend_notes:
             result["greedy_backend_notes"] = list(self.backend_notes)
+        if self.v_on:
+            result["v_block"] = self.v_block
         if self.state_on:
             # J = readout_loss + state_loss (both / C, in the readout metric's units); state_mse is the unweighted
             # per-entry state MSE (Eq. 2 / dk dv).
@@ -1488,5 +1701,5 @@ class GLAReadoutRefiner:
 
 
 def gla_readout_refine(q_side: QKSide, k_side: QKSide, data: GLAReadoutData, **kwargs) -> dict:
-    """Run :class:`GLAReadoutRefiner`; codes of ``q_side`` / ``k_side`` are updated in place."""
+    """Run :class:`GLAReadoutRefiner`; codes of ``q_side`` / ``k_side`` (and ``v_side``) are updated in place."""
     return GLAReadoutRefiner(q_side, k_side, data, **kwargs).run()

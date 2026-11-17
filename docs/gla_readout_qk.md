@@ -298,6 +298,68 @@ pipeline's deferred job builds them. It is solved by `requant_from_config(...,
 strategy="parallel_greedy")`. There every output row is independent, so all rows of a projection
 descend in parallel. The acceptance threshold is ReQuant's relative
 `min_gain_eps · L_row / in_features`. The step budget is again `rounds × in_features`.
+With `--order kvq` it also refines `v_proj`, on the same `H` and `dXXT`, since `v_proj` shares the
+layer inputs.
+
+## K → V → Q sweep (`--order kvq`)
+
+This sweep is opt-in and available on saved checkpoints only (`scripts/refine_gla_checkpoint.py
+--mode gla_readout_mse --order kvq`). The pipeline keeps the `qk` / `kq` orders. The sweep also
+refines the integer codes of `v_proj`. The objective is the pre-RMSNorm readout MSE of Eq. 1,
+
+```
+L = (1/C) Σ_{t,h} μ ‖r_{t,h}‖²,   r_{t,h} = o*_{t,h} − ρ Ŝ_{t,g(h)}ᵀ q̂_{t,h},
+```
+
+The layer inputs, gates, scales and zero points stay frozen throughout.
+
+1. **K stage.** The K side above, scored with the current Q and V (the K scorer already propagates
+   each move through the state and reads it with Q). The committed keys go to the V stage.
+2. **V stage.** Take a weight `W_V[p, j]` of KV head `g`, which is row `g·d_v + p` of `v_proj`. With
+   `D_{t,g}` the diagonal forget gate,
+
+   ```
+   u_{0,j} = 0,   u_{t,j} = D_{t,g} u_{t−1,j} + x_{t,j} k̂_{t,g},   d_{t,h,j} = ρ (q̂_{t,h}ᵀ u_{t,j}) e_p
+   ```
+
+   for every query head `h` reading `g`. The recurrence restarts with every calibration window, and
+   `x_{t,j} = 0` for a token that writes nothing (`GLAReadoutData.write_mask`). The scalar
+   `φ_{t,h,j} = ρ q̂ᵀu` is the GLA readout of the values `x_{t,j}` under the current Q, the committed
+   K and the gates. It is streamed by `gla_chunk_readout`, one group of windows and one block of
+   input columns at a time, and is never stored.
+
+   For each block of `--v-block` input columns (default 128, in column order):
+
+   ```
+   G_{g·d_v+p, j} = (1/C) Σ_{t, h∈g} μ φ_{t,h,j} r_{t,h,p}
+   H^g_{jl}       = (1/C) Σ_{t, h∈g} μ φ_{t,h,j} φ_{t,h,l}
+   ```
+
+   `H` depends only on the KV head, so the `d_v` value rows of a KV head share it. A value row moves
+   only its own readout coordinate, so rows never interact. All `Hk·d_v` rows of the block therefore
+   descend together with the same parallel greedy rule as a Q/K channel:
+   - candidates `−R..R`;
+   - stored-weight displacements `a` and `ΔL = a² H_jj − 2a G_j`;
+   - the first minimum on ties;
+   - `ΔL < −τ`, and `G ← G − a H[:, j]` after each commit;
+   - at most `rounds × block` steps (Triton or torch backend).
+
+   **Block check.** Under `--verify block` (the default), one deployed forward with the block's new
+   codes checks every row that moved, on its own coordinate of its own heads. A row is rolled back
+   unless its deployed loss falls by more than `τ` per move, and that forward becomes the residual
+   for the next block. Under `--verify none`, the readout of the value change `X_b uᵀ` is subtracted
+   from the residual instead; this is exact because the readout is linear in V. No candidate needs
+   a forward.
+3. **Q stage.** The values are re-projected from the committed V codes and the state is refreshed
+   with the committed K and V. The Q side above then runs with that state fixed.
+
+The V stage needs the pre-norm metric. It does not support the state surrogate, `--verify code` or
+the exact post-norm mode. The kernel result records `stats.v` (steps, accepted moves, block checks
+and rollbacks), the timers `v_build`, `v_solve`, `v_verify` and `v_refresh`, and `v_block`. The
+refinement JSON adds `code_changes.v` per layer and `refinement_breakdown_s.v`.
+`scripts/summarize_gla_runs.py` prints several runs of one start side by side: held-out pre- and
+post-RMSNorm MSE, refinement time and WikiText-2 PPL. It also checks that the runs share their start,
+calibration windows and evaluation data. No result of this sweep has been measured yet.
 
 ## Numerical verification (Section 7)
 
@@ -376,7 +438,8 @@ least 10 codes), for at most `--budget-max-trials` solves. The search time count
 - `wikitext2_ppl`;
 - the held-out readout error before the RMSNorm (`heldout_head_output_mse`,
   `heldout_head_output_relative_error`, per layer);
-- the error after the per-head RMSNorm (`heldout_postnorm_readout_relative_error`);
+- the error after the per-head RMSNorm (`heldout_postnorm_readout_mse`, per readout entry, and
+  `heldout_postnorm_readout_relative_error`);
 - the attention block's output error (`heldout_attention_output_relative_error`);
 - the recurrent-state error (`heldout_state_mse`, `heldout_state_relative_error`).
 

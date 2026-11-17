@@ -23,6 +23,15 @@ takes at most --rounds * in_features steps.
                           --weighting rmsnorm weights every (token, head) by
                           d_v / (||o*||^2 + d_v eps) (mean 1), the first-order
                           weight of an error after the per-head RMSNorm.
+                          --order kvq (opt-in) also refines v_proj: K with the
+                          current Q and V, then V's codes with the committed keys
+                          (--v-block input columns at a time, each block scored on
+                          the readout MSE and checked by the deployed forward,
+                          the residual carried to the next block), then Q on the
+                          state of the committed K and V. Pre-norm metric,
+                          --verify block or none.
+  --mode independent --order kvq
+                          ReQuant on k_proj, v_proj and q_proj, each separately.
   --mode gla_state_surrogate
                           the same solver on J_lambda = <lambda ||S*_t - S_t||_F^2
                           + ||o*_t - o_t||^2> (recurrent-state surrogate): Q
@@ -124,7 +133,12 @@ from auto_quant.calibration.gla_refinement import (  # noqa: E402
     refine_gla_checkpoint,
 )
 from auto_quant.kernels.gla_greedy import GREEDY_BACKENDS  # noqa: E402
-from auto_quant.kernels.gla_readout import GLA_ORDERS, GLA_READOUT_METRICS, GLA_VERIFY  # noqa: E402
+from auto_quant.kernels.gla_readout import (  # noqa: E402
+    GLA_ORDERS,
+    GLA_READOUT_METRICS,
+    GLA_V_ORDERS,
+    GLA_VERIFY,
+)
 from auto_quant.utils.distributed import (  # noqa: E402
     DPContext,
     cleanup_distributed,
@@ -165,7 +179,11 @@ def main():
     parser.add_argument("--beta", type=float, default=defaults.beta, help="independent: activation-mismatch weight")
     parser.add_argument("--min-gain-eps", type=float, default=defaults.min_gain_eps,
                         help="independent: relative acceptance threshold")
-    parser.add_argument("--order", choices=GLA_ORDERS, default=defaults.order)
+    parser.add_argument("--order", choices=(*GLA_ORDERS, *GLA_V_ORDERS), default=defaults.order,
+                        help="qk / kq: q_proj and k_proj (kernel side order); kvq (independent / gla_readout_mse): "
+                             "also v_proj, the kernel running K, then V, then Q")
+    parser.add_argument("--v-block", type=int, default=defaults.v_block,
+                        help="gla_readout_mse --order kvq: input columns per V-stage block")
     parser.add_argument("--tau", type=float, default=defaults.tau,
                         help="minimum decrease of the kernel objective per move (readout MSE, or J for "
                              "gla_state_surrogate; mean units)")
@@ -211,7 +229,7 @@ def main():
 
     settings = GLARefineSettings(
         mode=args.mode, radius=args.radius, rounds=args.rounds, beta=args.beta, min_gain_eps=args.min_gain_eps,
-        order=args.order, tau=args.tau, verify=args.verify, bound_factor=args.bound_factor, chunk=args.chunk,
+        order=args.order, v_block=args.v_block, tau=args.tau, verify=args.verify, bound_factor=args.bound_factor, chunk=args.chunk,
         weighting=args.weighting, budget=args.budget, budget_rtol=args.budget_rtol,
         state_lambda=args.state_lambda, state_eta=args.state_eta, readout_metric=args.readout_metric,
         solver_dtype=args.solver_dtype,
@@ -235,7 +253,9 @@ def main():
 def _report(args, result) -> None:
     summary = {k: result[k] for k in ("mode", "strategy", "readout_metric", "refinement_s", "refinement_breakdown_s",
                                       "end_to_end_s", "peak_allocated_bytes", "source_sha256", "calibration_sha256")}
-    summary["code_changes"] = {s: sum(layer["code_changes"][s] for layer in result["per_layer"]) for s in "qk"}
+    summary["order"] = result["settings"]["order"]
+    summary["code_changes"] = {s: sum(layer["code_changes"][s] for layer in result["per_layer"])
+                               for s in result["per_layer"][0]["code_changes"]}
     backends = {layer["kernel"].get("greedy_backend") for layer in result["per_layer"] if "kernel" in layer}
     if backends - {None}:  # kernel modes: where the greedy solve ran (notes explain a fallback to torch)
         summary["greedy_backend"] = "+".join(sorted(backends - {None}, reverse=True))

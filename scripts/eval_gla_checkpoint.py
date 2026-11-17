@@ -12,6 +12,7 @@ through their own weights):
   over layers), ``heldout_head_output_relative_error_mean_over_layers``,
   ``per_layer_head_output_relative_error``;
 * after the per-head RMSNorm (gate excluded):
+  ``heldout_postnorm_readout_mse`` (pooled, per readout entry),
   ``heldout_postnorm_readout_relative_error`` (pooled),
   ``heldout_postnorm_readout_relative_error_mean_over_layers``,
   ``per_layer_postnorm_readout_relative_error``;
@@ -98,7 +99,8 @@ def main():
         result["heldout_eval_s"] = time.perf_counter() - start
         print(f"held-out head-output MSE {result['heldout_head_output_mse']:.5e} (relative "
               f"{result['heldout_head_output_relative_error']:.4e}, mean over layers "
-              f"{result['heldout_head_output_relative_error_mean_over_layers']:.4e}) | after RMSNorm relative "
+              f"{result['heldout_head_output_relative_error_mean_over_layers']:.4e}) | after RMSNorm MSE "
+              f"{result['heldout_postnorm_readout_mse']:.5e}, relative "
               f"{result['heldout_postnorm_readout_relative_error']:.4e} (mean over layers "
               f"{result['heldout_postnorm_readout_relative_error_mean_over_layers']:.4e}) | attention-output "
               f"relative error {result['heldout_attention_output_relative_error']:.4e} | recurrent-state MSE "

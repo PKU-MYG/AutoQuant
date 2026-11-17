@@ -37,7 +37,8 @@ FREE_SETTINGS = ("solver_dtype",)
 EVAL_KEYS = ("wikitext2_ppl", "heldout_state_mse", "heldout_state_relative_error",
              "heldout_head_output_relative_error", "heldout_postnorm_readout_relative_error",
              "heldout_attention_output_relative_error")
-QK = re.compile(r"\.(\d+)\.attn\.([qk])_proj\.weight$")
+#: Refined projections (v_proj too with --order kvq).
+QK = re.compile(r"\.(\d+)\.attn\.([qkv])_proj\.weight$")
 
 
 def _load(path):
@@ -123,7 +124,7 @@ def main():
         problems=problems,
         codes_compared=total, codes_differ=differ, codes_identical_fraction=1 - differ / max(total, 1),
         max_relative_difference=worst,
-        code_changes={name: {s: sum(layer["code_changes"][s] for layer in run["per_layer"]) for s in "qk"}
+        code_changes={name: {s: sum(layer["code_changes"].get(s, 0) for layer in run["per_layer"]) for s in "qk"}
                       for name, run in runs.items()},
         runtime={name: _runtime(run) for name, run in runs.items()},
         per_layer=rows,
