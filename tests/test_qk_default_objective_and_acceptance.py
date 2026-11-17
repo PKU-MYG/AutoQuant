@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import sys
 from unittest.mock import patch
 
@@ -68,7 +69,12 @@ def _problem(seed=3, norm=True):
 
 
 def _replay_scalar(P, trace, objective):
-    """Re-score every proposal against the oracle loss of the latest committed codes."""
+    """Re-score every proposal against the oracle loss of the latest committed codes.
+
+    An exactly scored proposal must match the oracle step; a bracket-decided
+    one (cached Q scoring) must bracket it, and its decision must be the one
+    the oracle step takes.
+    """
     codes = {"q": P.q_codes.clone(), "k": P.k_codes.clone()}
     losses = [float(direct(P, codes["q"], codes["k"], objective))]
     for r in trace:
@@ -78,9 +84,17 @@ def _replay_scalar(P, trace, objective):
         trial = {name: c.clone() for name, c in codes.items()}
         trial[r["side"]][r["row"], col] += m
         oracle = float(direct(P, trial["q"], trial["k"], objective)) - losses[-1]
-        assert r["exact"] == pytest.approx(oracle, abs=1e-11)  # scored against the latest commit
-        assert r["accepted"] == (r["exact"] < -ATOL)
+        if r["decided_by"] == "interval":
+            assert math.isnan(r["exact"])
+            lower, upper = r["interval"]
+            assert lower - 1e-12 <= oracle <= upper + 1e-12  # the bracket holds the true step
+            assert r["accepted"] == (upper < -r["tau"]) and (r["accepted"] or lower >= -r["tau"])
+        else:
+            assert r["exact"] == pytest.approx(oracle, abs=1e-11)  # scored against the latest commit
+            assert r["accepted"] == (r["exact"] < -r["tau"])
+        assert r["tau"] == ATOL
         if r["accepted"]:
+            assert oracle < -ATOL
             codes = trial
             losses.append(losses[-1] + oracle)
         else:
@@ -105,10 +119,16 @@ def test_scalar_acceptance_commits_one_exactly_verified_code_at_a_time(objective
     assert torch.equal(codes["q"], q.W_int) and torch.equal(codes["k"], k.W_int)
     committed = result["committed_updates"]
     assert committed["updates"] == committed["codes"] == len(losses) - 1 > 0
-    assert committed["max_codes_per_update"] == 1 and committed["max_exact_delta"] < -ATOL
+    assert committed["max_codes_per_update"] == 1 and committed["max_certified_delta"] < -ATOL
     assert result["strict_descent_every_code"]
     assert result["objective_after"] == pytest.approx(losses[-1], abs=1e-11)
-    assert abs(committed["accounting_error"]) < 1e-11
+    assert abs(committed["accounting_error"]) <= committed["accounting_tolerance"] + 1e-11
+    # attention_kl scores from the caches; Q/K RMSNorm channels fall back to direct scoring.
+    assert result["scoring"] == ("cached" if objective == "attention_kl" else "direct")
+    if objective == "attention_kl":
+        builds = result["cache"]["builds"]
+        assert (builds["q"] + builds["k"] == 0) == norm
+        assert (result["cache"]["fallbacks"].get("rmsnorm", 0) > 0) == norm
     assert result["counts"]["accepted_scalar_commits"] == committed["updates"]
     assert result["counts"]["accepted_blocks"] == result["counts"]["scalar_enumerations"] == 0
 
@@ -263,7 +283,8 @@ def test_saved_checkpoint_cli_default_reaches_full_kl(tmp_path, no_legacy_machin
     assert full_kl_spy == [dict(objective="attention_kl", acceptance="scalar", guard=None)] * 2
     assert result["objective"] == "attention_kl"
     assert result["objective_options"] == dict(objective="attention_kl", topk=None, temperature=None,
-                                               proj_weight=0.0, guard=False, acceptance="scalar")
+                                               proj_weight=0.0, guard=False, acceptance="scalar",
+                                               scoring="cached", q_moment_order=4, min_gain_eps=0.0)
     for layer in result["per_layer"]:
         assert layer["objective"] == "attention_kl" and layer["acceptance"] == "scalar"
         assert layer["strict_descent_every_code"] and layer["committed_updates"]["max_codes_per_update"] <= 1
@@ -349,7 +370,8 @@ def test_old_yaml_softmax_loads_when_unused_and_is_rejected_when_used(tmp_path):
 def _bench_args(tmp_path, acceptance):
     return argparse.Namespace(fp_model="fp", checkpoint="ckpt", device="cpu", rounds=2, radius=2, tile=8,
                               max_displacement=2, near_zero=1e-10, accept_atol=1e-12, profile_probes=4,
-                              n_samples=2, seq_len=8, seed=0, output=tmp_path, acceptance=acceptance)
+                              n_samples=2, seq_len=8, seed=0, output=tmp_path, acceptance=acceptance,
+                              min_gain_eps=0.0, kl_scoring=None, q_moment_order=4)
 
 
 @pytest.mark.parametrize("acceptance", ["scalar", "block"])

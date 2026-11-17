@@ -2030,9 +2030,10 @@ def _run_gptq_family(
             logger.info(
                 "ReQuant Phase-2: q_proj/k_proj -> %s; other linears -> ordinary ReQuant "
                 "(strategy=%s sweeps=%s candidates=%s min_gain_eps=%s)",
-                "joint alternating Q/K (objective=%s acceptance=%s topk=%s proj_weight=%g guard=%s rounds=%d "
-                "radius=%d block=%d, strict decrease)"
-                % (joint_qk.objective, joint_qk.acceptance, joint_qk.topk, joint_qk.proj_weight, joint_qk.guard,
+                "joint alternating Q/K (objective=%s acceptance=%s scoring=%s q_moment_order=%s "
+                "min_gain_eps=%s topk=%s proj_weight=%g guard=%s rounds=%d radius=%d block=%d, strict decrease)"
+                % (joint_qk.objective, joint_qk.acceptance, joint_qk.scoring, joint_qk.q_moment_order,
+                   joint_qk.min_gain_eps, joint_qk.topk, joint_qk.proj_weight, joint_qk.guard,
                    joint_qk.rounds, joint_qk.radius, joint_qk.block)
                 if joint_qk is not None else "ordinary ReQuant",
                 getattr(rq, "strategy", "cyclic"), getattr(rq, "num_sweeps", None),

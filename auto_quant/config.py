@@ -24,6 +24,7 @@ __all__ = [
     "QKObjective",
     "QKRefineMode",
     "QKRefineHParams",
+    "QKScoring",
     "ReQuantHParams",
     "QuantConfig",
     "CalibrationConfig",
@@ -107,6 +108,17 @@ class QKAcceptance(StrEnum):
 
     block = "block"
     """Verify and commit a whole proposed block on its endpoint loss (codes inside it may raise the loss)."""
+
+
+class QKScoring(StrEnum):
+    """How scalar acceptance of ``attention_kl`` scores a proposed code."""
+
+    cached = "cached"
+    """Per-channel caches: exact K steps from cached probabilities and logit directions of every
+    visible pair; Q steps bracketed by central moments, scored exactly only when inconclusive (default)."""
+
+    direct = "direct"
+    """Recompute the candidate projection and every logit it touches for each proposal."""
 
 
 class BaseConfig:
@@ -315,6 +327,24 @@ class QKRefineHParams(BaseConfig):
     acceptance: Optional[QKAcceptance] = None
     """Full objectives only: ``scalar`` (``None``) or ``block`` (see :class:`QKAcceptance`)."""
 
+    scoring: Optional[QKScoring] = None
+    """Full objectives only: ``cached`` (``None`` with ``attention_kl`` + scalar acceptance) or
+    ``direct`` (``None`` otherwise; see :class:`QKScoring`). Same decisions in FP64; with FP32
+    projections near-threshold decisions can differ."""
+
+    q_moment_order: Optional[int] = None
+    """``cached`` scoring only: order of the Q central-moment bracket, 4 (``None``) or 6."""
+
+    min_gain_eps: Optional[float] = None
+    """Full objectives only: relative minimum decrease, as ReQuant's ``min_gain_eps``. An update is
+    accepted only if it lowers the loss by more than ``max(accept_atol, min_gain_eps * L_A / D_A)``,
+    with ``L_A`` the current mean loss of the affected heads and ``D_A = head_dim * in_features``
+    (``None``: 0, the absolute ``accept_atol`` alone). Not the parent ReQuant's ``min_gain_eps``."""
+
+    cache_mb: float = 2048.0
+    """``cached`` scoring: largest packed FP64 pair cache of one channel (MiB). Larger K caches fall
+    back to direct scoring; larger Q caches keep the moment bracket and score inconclusive moves directly."""
+
     tile: int = 32
     max_displacement: Optional[int] = None
     proposal_budget: int = 0
@@ -322,6 +352,7 @@ class QKRefineHParams(BaseConfig):
     diagnostic_limit: int = 0
     near_zero: float = 1e-10
     accept_atol: float = 1e-12
+    """Absolute minimum decrease of the mean loss for an update (equality rejects)."""
 
 
 @dataclass

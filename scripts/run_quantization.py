@@ -332,8 +332,23 @@ def get_args() -> argparse.Namespace:
     )
     qk.add_argument("--requant-qk-acceptance", choices=("scalar", "block"), default=None,
                     help="Full objectives: 'scalar' (default) verifies every proposed code alone "
-                    "against the latest committed state and commits it only on a strict decrease; "
+                    "against the latest committed state and commits it only if it lowers the loss by "
+                    "more than max(--requant-qk-accept-atol, --requant-qk-min-gain-eps * L_A / D_A); "
                     "'block' commits a whole proposed block on one endpoint check.")
+    qk.add_argument("--requant-qk-scoring", choices=("cached", "direct"), default=None,
+                    help="Full objectives: 'cached' (default for attention_kl + scalar acceptance) scores "
+                    "from per-channel caches: exact K steps from the cached probabilities and logit "
+                    "directions of every visible pair, Q central-moment brackets with exact fallback. "
+                    "'direct' recomputes every candidate's logits. Same decisions in FP64; near-threshold "
+                    "decisions can differ with FP32 projections.")
+    qk.add_argument("--requant-qk-q-moment-order", type=int, choices=(4, 6), default=None,
+                    help="Cached scoring: order of the Q central-moment bracket (default 4).")
+    qk.add_argument("--requant-qk-min-gain-eps", type=float, default=None,
+                    help="Full objectives: relative minimum decrease, as ReQuant's min_gain_eps: accept "
+                    "only decreases above max(accept_atol, eps * L_A / (head_dim * in_features)), L_A the "
+                    "current mean loss of the affected heads (default 0: accept_atol alone).")
+    qk.add_argument("--requant-qk-cache-mb", type=float, default=2048.0,
+                    help="Cached scoring: largest packed FP64 pair cache of one channel, MiB.")
     qk.add_argument("--requant-qk-topk", type=int, default=None,
                     help="teacher_topk_kl_surrogate only: teacher keys kept per query (default 32).")
     qk.add_argument("--requant-qk-tile", type=int, default=32)
@@ -342,7 +357,8 @@ def get_args() -> argparse.Namespace:
     qk.add_argument("--requant-qk-exact-budget", type=int, default=0)
     qk.add_argument("--requant-qk-diagnostic-limit", type=int, default=0)
     qk.add_argument("--requant-qk-near-zero", type=float, default=1e-10)
-    qk.add_argument("--requant-qk-accept-atol", type=float, default=1e-12)
+    qk.add_argument("--requant-qk-accept-atol", type=float, default=1e-12,
+                    help="Absolute minimum mean-loss decrease of an update (equality rejects).")
     qk.add_argument("--requant-qk-temperature", type=float, default=None,
                     help="teacher_topk_kl_surrogate only: flattening of the teacher weights within "
                     "the top-k (inf: uniform; default 1).")
@@ -509,6 +525,10 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "requant_qk_near_zero": e.quant.requant.qk.near_zero,
         "requant_qk_accept_atol": e.quant.requant.qk.accept_atol,
         "requant_qk_acceptance": getattr(e.quant.requant.qk, "acceptance", None),
+        "requant_qk_scoring": getattr(e.quant.requant.qk, "scoring", None),
+        "requant_qk_q_moment_order": getattr(e.quant.requant.qk, "q_moment_order", None),
+        "requant_qk_min_gain_eps": getattr(e.quant.requant.qk, "min_gain_eps", None),
+        "requant_qk_cache_mb": getattr(e.quant.requant.qk, "cache_mb", None),
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
@@ -521,7 +541,8 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         # although nothing reads them. An alternating config keeps them, so a
         # stale 'softmax' there is rejected rather than reinterpreted.
         for key in ("requant_qk_objective", "requant_qk_topk", "requant_qk_temperature", "requant_qk_guard",
-                    "requant_qk_acceptance"):
+                    "requant_qk_acceptance", "requant_qk_scoring", "requant_qk_q_moment_order",
+                    "requant_qk_min_gain_eps"):
             defaults.pop(key)
     defaults = {k: v for k, v in defaults.items() if v is not None}
     parser.set_defaults(**defaults)
@@ -639,6 +660,10 @@ def _qk_hparams_dict(args: argparse.Namespace) -> dict:
         "proj_weight": float(getattr(args, "requant_qk_proj_weight", 0.0)),
         "guard": _optional(getattr(args, "requant_qk_guard", None), bool),
         "acceptance": getattr(args, "requant_qk_acceptance", None),
+        "scoring": getattr(args, "requant_qk_scoring", None),
+        "q_moment_order": _optional(getattr(args, "requant_qk_q_moment_order", None), int),
+        "min_gain_eps": _optional(getattr(args, "requant_qk_min_gain_eps", None), float),
+        "cache_mb": float(getattr(args, "requant_qk_cache_mb", 2048.0)),
         "tile": int(getattr(args, "requant_qk_tile", 32)),
         "max_displacement": getattr(args, "requant_qk_max_displacement", None),
         "proposal_budget": int(getattr(args, "requant_qk_proposal_budget", 0)),

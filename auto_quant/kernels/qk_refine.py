@@ -89,6 +89,15 @@ DEFAULT_QK_OBJECTIVE = "attention_kl"
 #: at a time (strict descent at every committed code) or a whole block at once.
 QK_ACCEPTANCE = ("scalar", "block")
 DEFAULT_QK_ACCEPTANCE = "scalar"
+#: How scalar attention-KL acceptance scores a proposed code: from per-channel
+#: caches (exact K steps from cached pair probabilities/directions, Q moment
+#: brackets with exact fallback), or by recomputing the candidate's logits.
+QK_SCORING = ("cached", "direct")
+#: Orders of the Q central-moment bracket (remainder moment).
+QK_MOMENT_ORDERS = (4, 6)
+DEFAULT_Q_MOMENT_ORDER = 4
+#: Largest packed pair cache (FP64 probabilities + directions) of one channel, MiB.
+DEFAULT_QK_CACHE_MB = 2048.0
 #: Values the legacy teacher-top-k surrogate uses when ``topk`` / ``temperature`` are unset.
 SURROGATE_TOPK, SURROGATE_TEMPERATURE = 32, 1.0
 _AMBIGUOUS_SOFTMAX = (
@@ -129,9 +138,10 @@ def normalize_qk_objective(objective) -> str:
 class QKObjectiveOptions:
     """Resolved objective options of the joint (``alternating``) solver.
 
-    ``topk`` / ``temperature`` are set only for ``teacher_topk_kl_surrogate``
-    and ``acceptance`` only for the full objectives. ``guard`` is the legacy
-    attention-output sweep rollback.
+    ``topk`` / ``temperature`` are set only for ``teacher_topk_kl_surrogate``;
+    ``acceptance``, ``scoring`` and ``min_gain_eps`` only for the full
+    objectives, and ``q_moment_order`` only with cached scoring. ``guard`` is
+    the legacy attention-output sweep rollback.
     """
 
     objective: str
@@ -140,14 +150,44 @@ class QKObjectiveOptions:
     proj_weight: float
     guard: bool
     acceptance: Optional[str]
+    scoring: Optional[str] = None
+    q_moment_order: Optional[int] = None
+    min_gain_eps: Optional[float] = None
 
     @property
     def full(self) -> bool:
         return self.objective in FULL_QK_OBJECTIVES
 
 
+def resolve_qk_scoring(objective: str, acceptance: str, scoring=None, q_moment_order=None):
+    """``(scoring, q_moment_order)`` of a full objective; inapplicable choices raise.
+
+    Cached scoring covers scalar acceptance of ``attention_kl`` and is its
+    default; everything else scores directly. The moment order applies only
+    to cached scoring (default 4).
+    """
+    cacheable = objective == "attention_kl" and acceptance == "scalar"
+    if scoring is None:
+        scoring = "cached" if cacheable else "direct"
+    scoring = str(getattr(scoring, "value", scoring))
+    if scoring not in QK_SCORING:
+        raise ValueError(f"unknown scoring {scoring!r}; expected one of {QK_SCORING}")
+    if scoring == "cached" and not cacheable:
+        raise ValueError(f"scoring 'cached' needs objective 'attention_kl' with scalar acceptance; got "
+                         f"objective {objective!r} with {acceptance!r} acceptance (use scoring 'direct')")
+    if scoring == "direct":
+        if q_moment_order is not None:
+            raise ValueError("q_moment_order applies only to scoring 'cached' (the Q moment bracket)")
+        return scoring, None
+    order = DEFAULT_Q_MOMENT_ORDER if q_moment_order is None else int(q_moment_order)
+    if order not in QK_MOMENT_ORDERS:
+        raise ValueError(f"q_moment_order must be one of {QK_MOMENT_ORDERS}; got {q_moment_order}")
+    return scoring, order
+
+
 def resolve_qk_objective(objective=None, *, topk=None, temperature=None, proj_weight=0.0, guard=None,
-                         acceptance=None) -> QKObjectiveOptions:
+                         acceptance=None, scoring=None, q_moment_order=None,
+                         min_gain_eps=None) -> QKObjectiveOptions:
     """Validate the joint solver's objective options and fill in the objective's defaults.
 
     ``None`` means "not given". Options that do not apply to the selected
@@ -155,7 +195,10 @@ def resolve_qk_objective(objective=None, *, topk=None, temperature=None, proj_we
     ``temperature`` with a full objective neither switch the objective to the
     top-k surrogate nor pass silently. Defaults:
 
-    * full objectives: ``acceptance="scalar"``, no guard;
+    * full objectives: ``acceptance="scalar"``, no guard,
+      ``min_gain_eps=0`` (absolute threshold only), and ``scoring="cached"``
+      with ``q_moment_order=4`` for ``attention_kl`` with scalar acceptance,
+      ``scoring="direct"`` otherwise (:func:`resolve_qk_scoring`);
     * ``teacher_topk_kl_surrogate``: ``topk=32``, ``temperature=1``, guard;
     * ``logit``: guard.
     """
@@ -186,12 +229,22 @@ def resolve_qk_objective(objective=None, *, topk=None, temperature=None, proj_we
         if acceptance not in QK_ACCEPTANCE:
             raise ValueError(f"unknown acceptance {acceptance!r}; expected one of {QK_ACCEPTANCE}")
         guard = False if guard is None else bool(guard)
+        scoring, q_moment_order = resolve_qk_scoring(objective, acceptance, scoring, q_moment_order)
+        min_gain_eps = 0.0 if min_gain_eps is None else float(min_gain_eps)
+        if not (min_gain_eps >= 0 and min_gain_eps < float("inf")):
+            raise ValueError(f"min_gain_eps must be finite and >= 0; got {min_gain_eps}")
     else:
         if acceptance is not None:
             raise ValueError(f"acceptance applies only to the full objectives {FULL_QK_OBJECTIVES}; "
                              f"objective {objective!r} has its own acceptance rule")
+        given = [name for name, value in (("scoring", scoring), ("q_moment_order", q_moment_order),
+                                          ("min_gain_eps", min_gain_eps)) if value is not None]
+        if given:
+            raise ValueError(f"{', '.join(given)} apply only to the full objectives {FULL_QK_OBJECTIVES}; "
+                             f"objective {objective!r} has its own acceptance rule")
         guard = True if guard is None else bool(guard)
-    return QKObjectiveOptions(objective, topk, temperature, proj_weight, guard, acceptance)
+    return QKObjectiveOptions(objective, topk, temperature, proj_weight, guard, acceptance,
+                              scoring, q_moment_order, min_gain_eps)
 
 
 @dataclass
@@ -1069,6 +1122,10 @@ def alternating_qk_refine(
     temperature: Optional[float] = None,
     guard=None,
     acceptance: Optional[str] = None,
+    scoring: Optional[str] = None,
+    q_moment_order: Optional[int] = None,
+    min_gain_eps: Optional[float] = None,
+    cache_mb: float = DEFAULT_QK_CACHE_MB,
     tile: int = 32,
     max_displacement: Optional[int] = None,
     proposal_budget: int = 0,
@@ -1083,7 +1140,10 @@ def alternating_qk_refine(
     ``objective`` defaults to ``attention_kl``: full teacher-to-student
     attention KL over every visible key, with exact acceptance
     (:func:`~auto_quant.kernels.qk_attention.refine_attention`; ``acceptance``
-    ``"scalar"`` by default commits one verified code at a time). The legacy
+    ``"scalar"`` by default commits one verified code at a time, accepting
+    only decreases larger than ``tau = max(accept_atol, min_gain_eps * L_A /
+    D_A)``; ``scoring`` / ``q_moment_order`` / ``cache_mb`` select the cached
+    or direct scorer). The legacy
     objectives run only when named: ``teacher_topk_kl_surrogate`` (with
     ``topk`` / ``temperature``) and ``logit`` (``proj_weight=0`` and no guard
     is the original solver); see the module docstring and
@@ -1116,7 +1176,8 @@ def alternating_qk_refine(
     if k.head_dim != h or q.n_heads % k.n_heads:
         raise ValueError("q/k head shapes are incompatible")
     options = resolve_qk_objective(objective, topk=topk, temperature=temperature, proj_weight=proj_weight,
-                                   guard=guard is not None, acceptance=acceptance)
+                                   guard=guard is not None, acceptance=acceptance, scoring=scoring,
+                                   q_moment_order=q_moment_order, min_gain_eps=min_gain_eps)
     objective, topk, temperature = options.objective, options.topk, options.temperature
     if options.full:
         from auto_quant.kernels.qk_attention import refine_attention
@@ -1127,7 +1188,8 @@ def alternating_qk_refine(
             mem_probe=mem_probe, callback=callback, reduce=reduce, guard=guard,
             tile=tile, max_displacement=max_displacement, proposal_budget=proposal_budget,
             exact_budget=exact_budget, proposal_seed=proposal_seed, diagnostic_limit=diagnostic_limit,
-            near_zero=near_zero, accept_atol=accept_atol,
+            near_zero=near_zero, accept_atol=accept_atol, scoring=options.scoring,
+            q_moment_order=options.q_moment_order, min_gain_eps=options.min_gain_eps, cache_mb=cache_mb,
         )
     proj_weight = options.proj_weight
     if (objective != "logit" or proj_weight) and (q.norm_weight is not None or k.norm_weight is not None):

@@ -9,8 +9,15 @@
                          Both propose moves from block statistics (--block) and
                          accept them exactly: --acceptance scalar (default)
                          verifies every proposed code alone against the latest
-                         committed state and commits it only on a strict decrease;
+                         committed state and commits it only if it lowers the loss
+                         by more than max(--accept-atol, --qk-min-gain-eps * L_A / D_A);
                          --acceptance block checks a whole proposed block once.
+                         Scalar attention_kl scores from per-channel caches
+                         (--scoring cached, default): exact K steps from the
+                         cached probabilities and logit directions of every
+                         visible pair, Q central-moment brackets of order
+                         --q-moment-order (4 default, or 6) with exact fallback;
+                         --scoring direct recomputes every candidate's logits.
                        Legacy objectives, only when named explicitly:
                        --objective teacher_topk_kl_surrogate: second-order attention
                          KL at the teacher over each query's --topk keys, plus
@@ -45,10 +52,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from auto_quant.calibration.qk_refinement import QKRefineSettings, refine_checkpoint  # noqa: E402
 from auto_quant.kernels.qk_refine import (  # noqa: E402
+    DEFAULT_QK_CACHE_MB,
     DEFAULT_QK_OBJECTIVE,
     QK_ACCEPTANCE,
     QK_MODES,
+    QK_MOMENT_ORDERS,
     QK_OBJECTIVES,
+    QK_SCORING,
     normalize_qk_objective,
     resolve_qk_objective,
 )
@@ -84,6 +94,17 @@ def main(argv=None):
     parser.add_argument("--acceptance", choices=QK_ACCEPTANCE, default=None,
                         help="full objectives: scalar (default) verifies and commits one code at a time against "
                              "the latest committed state; block commits a whole proposed block on one endpoint check")
+    parser.add_argument("--scoring", choices=QK_SCORING, default=None,
+                        help="full objectives: cached (default for attention_kl + scalar acceptance) scores "
+                             "from per-channel caches; direct recomputes every candidate's logits. Same decisions in FP64; "
+                             "near-threshold ones can differ with FP32 projections")
+    parser.add_argument("--q-moment-order", type=int, choices=QK_MOMENT_ORDERS, default=None,
+                        help="cached scoring: order of the Q central-moment bracket (default 4)")
+    parser.add_argument("--qk-min-gain-eps", type=float, default=None,
+                        help="full objectives: relative minimum decrease (ReQuant min_gain_eps rule): accept only "
+                             "decreases above max(--accept-atol, eps * L_A / (head_dim * in_features)); default 0")
+    parser.add_argument("--cache-mb", type=float, default=DEFAULT_QK_CACHE_MB,
+                        help="cached scoring: largest packed FP64 pair cache of one channel, MiB")
     parser.add_argument("--topk", type=int, default=None,
                         help="teacher_topk_kl_surrogate only: teacher keys per query (default 32)")
     parser.add_argument("--temperature", type=float, default=None,
@@ -103,7 +124,8 @@ def main(argv=None):
                         help="full objectives: exact candidate checks per side/round, including retries (0 = unlimited)")
     parser.add_argument("--diagnostic-limit", type=int, default=0, help="additional single-code proxy probes per layer")
     parser.add_argument("--near-zero", type=float, default=1e-10, help="mean-loss delta threshold for proxy sign comparisons")
-    parser.add_argument("--accept-atol", type=float, default=1e-12, help="minimum exact mean-loss decrease")
+    parser.add_argument("--accept-atol", type=float, default=1e-12,
+                        help="absolute minimum mean-loss decrease of an update (equality rejects)")
     parser.add_argument("--calibration-file", default=None, help="saved [n_samples, seq_len] token tensor; identical across arms")
     parser.add_argument("--n-samples", type=int, default=128)
     parser.add_argument("--seq-len", type=int, default=2048)
@@ -117,15 +139,20 @@ def main(argv=None):
     if args.mode == "alternating":
         try:  # reject options that do not apply to the objective before loading anything
             resolve_qk_objective(args.objective, topk=args.topk, temperature=args.temperature,
-                                 proj_weight=args.proj_weight, guard=args.guard, acceptance=args.acceptance)
+                                 proj_weight=args.proj_weight, guard=args.guard, acceptance=args.acceptance,
+                                 scoring=args.scoring, q_moment_order=args.q_moment_order,
+                                 min_gain_eps=args.qk_min_gain_eps)
         except ValueError as err:
             parser.error(str(err))
+        if not args.cache_mb > 0:
+            parser.error("--cache-mb must be > 0")
 
     settings = QKRefineSettings(
         mode=args.mode, rounds=args.rounds, radius=args.radius, beta=args.beta,
         min_gain_eps=args.min_gain_eps, act_order=not args.no_act_order, block=args.block,
         objective=args.objective, topk=args.topk, temperature=args.temperature, proj_weight=args.proj_weight,
-        guard=args.guard, acceptance=args.acceptance,
+        guard=args.guard, acceptance=args.acceptance, scoring=args.scoring, q_moment_order=args.q_moment_order,
+        qk_min_gain_eps=args.qk_min_gain_eps, cache_mb=args.cache_mb,
         tile=args.tile, max_displacement=args.max_displacement, proposal_budget=args.proposal_budget,
         exact_budget=args.exact_budget, diagnostic_limit=args.diagnostic_limit, near_zero=args.near_zero,
         accept_atol=args.accept_atol, calibration_file=args.calibration_file,
