@@ -77,6 +77,11 @@ python scripts/report_gla_exact.py --audit-json audit.json --independent-json in
 
 On CUDA, set `CUBLAS_WORKSPACE_CONFIG=:4096:8`. The mode disables TF32 itself.
 
+The report fails if the runs differ in source checkpoint, calibration windows, seed, layers or eval settings.
+It also fails if the audit run does not reproduce the timed exact run's codes, decision counts and final
+deployed loss. The audit applies the production decisions, so any difference means non-deterministic
+arithmetic or a side effect of the oracle.
+
 Cost: one visit costs up to `M_*` deployed forwards of all heads, plus `2 radius + 1` more for the audit.
 A GLA-340M layer has `2 x 128 x 1024` visit steps per sweep, so start with one layer, one sweep and a few
 thousand calibration tokens.

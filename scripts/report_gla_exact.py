@@ -92,6 +92,20 @@ def main():
         if r.get("output_sha256") and e.get("sha256") and r["output_sha256"] != e["sha256"]:
             problems.append(f"{name}: eval checkpoint hash {e['sha256'][:12]} != refinement output "
                             f"{r['output_sha256'][:12]}")
+    # The audit run applies the production decisions, so it must reproduce the timed run exactly (deterministic
+    # arithmetic, and an oracle without side effects).
+    la_all, le_all = audit.get("per_layer", []), exa.get("per_layer", [])
+    counters = ("visits", "rescored", "commits", "case1", "case2", "case3")
+    try:
+        reproduced = len(la_all) == len(le_all) > 0 and all(
+            la["code_changes"] == le["code_changes"] and la["exact"]["loss_after"] == le["exact"]["loss_after"]
+            and all(la["exact"]["stats"][s][k] == le["exact"]["stats"][s][k] for s in "qk" for k in counters)
+            for la, le in zip(la_all, le_all))
+    except (KeyError, TypeError):  # not two gla_exact_postnorm runs (reported above)
+        reproduced = False
+    if not reproduced:
+        problems.append("the audit run's codes / decision counts / final deployed loss differ from the timed exact "
+                        "run's (non-deterministic arithmetic or an oracle side effect)")
 
     ex = _exact(audit)
     au = ex["audit"]
@@ -108,6 +122,8 @@ def main():
           f"{au['incumbent_loss_mismatches']} differ from the oracle's fresh evaluation")
     print(f"oracle deployed forwards (excluded from the counts below): {au['oracle_forwards']} | oracle time "
           f"{au['seconds']:.1f}s")
+    print("audit run reproduces the timed run's codes, decision counts and final deployed loss: "
+          + ("yes" if reproduced else "NO"))
     st = ex["stats"]
     print("directly rescored candidates per visit (distinct non-zero stored displacements, zero-fallback visits "
           "included, oracle excluded):")
