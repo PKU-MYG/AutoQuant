@@ -37,6 +37,24 @@ takes at most --rounds * in_features steps.
                           state) per channel; --verify code is not available for
                           this mode.
 
+  --mode gla_exact_postnorm
+                          exact selection on the post-RMSNorm loss
+                          (docs/specs/GLA_QK_EXACT_POSTNORM_REVISED_EN.md): cyclic
+                          coordinate order (--rounds sweeps; sides in --order;
+                          output channels; input columns; heads in parallel),
+                          every legal stored-weight displacement within --radius
+                          scored exactly with the current opposite projection,
+                          smallest code on ties, commit only below -tau.
+                          Candidates the deployed-arithmetic bound cannot discard
+                          are rescored with the deployed forward (--solver-dtype:
+                          float32 = the model's arithmetic). --audit runs the
+                          lockstep oracle (every legal code through the deployed
+                          forward at every visit, compared with the production
+                          decision); its time is excluded from refinement_s.
+                          --exact-tile-bytes bounds the float64 K tile (default
+                          1 GiB). Single process; set
+                          CUBLAS_WORKSPACE_CONFIG=:4096:8 on CUDA.
+
 --readout-metric {prenorm,postnorm} (kernel modes) sets how a readout error is
 measured. prenorm is the head-readout MSE before the per-head RMSNorm. postnorm is
 the first-order error after that norm (affine weight included, output gate
@@ -171,7 +189,12 @@ def main():
     parser.add_argument("--budget-rtol", type=float, default=defaults.budget_rtol)
     parser.add_argument("--budget-max-trials", type=int, default=defaults.budget_max_trials)
     parser.add_argument("--solver-dtype", choices=("float32", "float64"), default=defaults.solver_dtype,
-                        help="kernel modes: working precision (float64 for exact 1-GPU vs N-GPU checks)")
+                        help="kernel modes: working precision (float64 for exact 1-GPU vs N-GPU checks); "
+                             "gla_exact_postnorm: the deployed arithmetic (float32 = the model)")
+    parser.add_argument("--audit", action="store_true",
+                        help="gla_exact_postnorm: lockstep audit oracle at every visit (excluded from refinement_s)")
+    parser.add_argument("--exact-tile-bytes", type=int, default=defaults.exact_tile_bytes,
+                        help="gla_exact_postnorm: float64 working-set budget of one K tile in bytes")
     parser.add_argument("--greedy-backend", choices=GREEDY_BACKENDS, default=defaults.greedy_backend,
                         help="kernel modes: greedy solve on Triton (CUDA) or torch; identical decisions")
     parser.add_argument("--n-samples", type=int, default=defaults.nsamples)
@@ -195,6 +218,7 @@ def main():
         greedy_backend=args.greedy_backend,
         budget_max_trials=args.budget_max_trials, nsamples=args.n_samples, seqlen=args.seq_len, seed=args.seed, dataset=args.dataset,
         dataset_root=args.dataset_root, calibration_file=args.calibration_file,
+        exact_audit=args.audit, exact_tile_bytes=args.exact_tile_bytes,
     )
     dpc, device = _data_parallel(args.device)
     try:
@@ -223,6 +247,16 @@ def _report(args, result) -> None:
             summary[f"{key}_{when}_mean_over_layers"] = (
                 sum(layer[f"{key}_{when}"] for layer in result["per_layer"]) / len(result["per_layer"]))
     summary["output_sha256"] = result.get("output_sha256")
+    if result.get("exact_summary") is not None:
+        ex = result["exact_summary"]
+        summary["audit_s"] = result.get("audit_s")
+        summary["exact"] = dict(
+            mean_rescored_per_visit={s: ex["stats"][s]["mean_rescored_per_visit"] for s in "qk"}
+            | {"overall": ex["overall"]["mean_rescored_per_visit"]},
+            visits={s: ex["stats"][s]["visits"] for s in "qk"} | {"overall": ex["overall"]["visits"]},
+            audit={k: ex["audit"][k] for k in ("enabled", "visits", "mismatches", "decision_mismatches",
+                                               "code_mismatches", "first_mismatch", "incumbent_loss_mismatches",
+                                               "oracle_forwards")})
     dp = result["data_parallel"]
     summary["data_parallel"] = {k: dp[k] for k in ("world_size", "backend", "max_refinement_s", "max_end_to_end_s",
                                                    "max_wall_s", "max_peak_allocated_bytes", "max_peak_reserved_bytes",

@@ -36,6 +36,16 @@ solve):
   ``lambda_p = eta rho^2 <||q*_t||^2> / d_k`` per KV head (teacher queries,
   averaged over the query heads sharing it; pre-norm metric only).
 
+* ``gla_exact_postnorm`` - :mod:`auto_quant.kernels.gla_exact`: exact selection on the
+  post-RMSNorm loss (``docs/specs/GLA_QK_EXACT_POSTNORM_REVISED_EN.md``). Cyclic coordinate
+  order (sweeps, then sides in ``order``, output channels, input columns; the heads of a side in
+  parallel), every legal stored-weight displacement scored by the exact cached difference formula
+  with the current opposite projection, smallest code on ties, strict threshold ``tau``.
+  Candidates the a-priori deployed-arithmetic bound cannot discard are rescored with the deployed
+  forward (``solver_dtype``: the deployed dtype, float32 = the model). ``exact_audit`` adds the
+  lockstep oracle (every legal code through the deployed forward at every visit; its time is
+  reported as ``audit_s`` and excluded from ``refinement_s``). Single process only.
+
 ``readout_metric`` (kernel modes): how the kernel measures a readout error.
 ``prenorm`` is Eq. 1, the squared error of the head readout before the
 per-head RMSNorm. ``postnorm`` is the first-order error after that norm
@@ -125,6 +135,12 @@ from auto_quant.kernels.gla_readout import (
     reference_readout,
     state_error_sums,
 )
+from auto_quant.kernels.gla_exact import (
+    DEFAULT_EXACT_TILE_BYTES,
+    GLA_EXACT_OBJECTIVE,
+    GLAExactData,
+    refine_gla_exact,
+)
 from auto_quant.kernels.gla_greedy import GREEDY_BACKENDS
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import GLA_QK_OBJECTIVE, QKSide, resolve_gla_options
@@ -133,7 +149,7 @@ from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.gla import is_gla_attention
 from auto_quant.utils.distributed import DPContext, all_gather_objects, barrier, broadcast_object, broadcast_tensor_
 
-GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE)
+GLA_REFINE_MODES = ("independent", GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE, GLA_EXACT_OBJECTIVE)
 #: Modes run by the GLA kernel (:class:`~auto_quant.kernels.gla_readout.GLAReadoutRefiner`).
 GLA_KERNEL_MODES = (GLA_QK_OBJECTIVE, GLA_STATE_OBJECTIVE)
 #: Loss weights of ``gla_readout_mse``: none (Eq. 1 with ``mu = 1``) or the first-order RMSNorm weights.
@@ -184,6 +200,10 @@ class GLARefineSettings:
     dataset: str = "wikitext2"
     dataset_root: Optional[str] = None
     calibration_file: Optional[str] = None
+    exact_audit: bool = False
+    """``gla_exact_postnorm``: run the lockstep audit oracle at every visit (excluded from ``refinement_s``)."""
+    exact_tile_bytes: int = DEFAULT_EXACT_TILE_BYTES
+    """``gla_exact_postnorm``: float64 working-set budget of one K tile (bytes)."""
 
 
 def readout_metric_of(s: GLARefineSettings) -> Optional[str]:
@@ -245,6 +265,10 @@ def _check_settings(s: GLARefineSettings) -> None:
         raise ValueError(f"solver_dtype must be 'float32' or 'float64'; got {s.solver_dtype!r}")
     if s.greedy_backend not in GREEDY_BACKENDS:
         raise ValueError(f"greedy_backend must be one of {GREEDY_BACKENDS}; got {s.greedy_backend!r}")
+    if s.exact_audit and s.mode != GLA_EXACT_OBJECTIVE:
+        raise ValueError(f"exact_audit applies only to mode {GLA_EXACT_OBJECTIVE!r}")
+    if s.exact_tile_bytes < 1:
+        raise ValueError("exact_tile_bytes must be >= 1")
 
 
 def rmsnorm_weights(target: torch.Tensor, eps: float, reduce=None) -> torch.Tensor:
@@ -608,11 +632,19 @@ def refine_gla_checkpoint(
     if not dpc.is_main:
         log = lambda _message: None  # noqa: E731
     gla = settings.mode in GLA_KERNEL_MODES
+    exact = settings.mode == GLA_EXACT_OBJECTIVE
     state = settings.mode == GLA_STATE_OBJECTIVE
     metric = readout_metric_of(settings)  # None for independent
     budgets = load_budget(settings.budget) if settings.budget else None
     tau_ratio: Dict[str, Optional[float]] = {"q": None, "k": None}  # budget search seed: tau / loss of the last layer
     dev = torch.device(device)
+    if exact:
+        if dpc.enabled:
+            raise NotImplementedError(f"mode {GLA_EXACT_OBJECTIVE!r} runs on one process (no data parallel)")
+        # The deployed reference is plain float32 / float64: no TF32 in projections or readout matmuls.
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
     reduce = sum_reducer(dpc, dev)  # None single-process
     tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
     model = AutoModelForCausalLM.from_pretrained(fp_model_path, dtype=torch.float32)
@@ -643,6 +675,7 @@ def refine_gla_checkpoint(
         raise ValueError(f"budget {settings.budget} covers {len(budgets)} layers; {n_layers} are refined")
 
     timer = PhaseTimer(dev)
+    timer.EXCLUDED = ("measure", "audit")  # the exact mode's audit oracle is not part of the refinement
     mem = PeakMemory(dev, mem_poll_s)
     mem.start()
     timer.start()
@@ -663,7 +696,7 @@ def refine_gla_checkpoint(
         X_t = layer.attn_norm(hs_t)
         timer.lap("propagation")
         target = _windows_readout(attn, X_t)
-        timer.lap("construction" if gla else "measure")
+        timer.lap("construction" if gla or exact else "measure")
         # The teacher's own keys, values and gates stream the reference state S*_t (state term, state MSE).
         teacher_q, *teacher_state = _all_streams(attn, X_t)
         q_energy = _teacher_query_energy(teacher_q, reduce)  # <||q*_t||^2> per query head
@@ -698,7 +731,7 @@ def refine_gla_checkpoint(
         record["calib_state_mse_before"], record["calib_state_relative_error_before"] = err / entries, _ratio(err, ref)
         timer.lap("measure")
         H = dXXT = None
-        if not gla:
+        if not gla and not exact:
             d = X_s.shape[-1]
             H = torch.zeros(d, d, device=dev)
             dXXT = torch.zeros(d, d, device=dev)
@@ -746,6 +779,25 @@ def refine_gla_checkpoint(
                 record["weighting"] = dict(kind=settings.weighting, eps=attn.output_norm_eps,
                                            mu_max=float(mu.max()), mu_min=float(mu.min()))
             del data, v, glog, mu
+        elif exact:
+            v, glog = _student_streams(attn, X_s)
+            norm_w = attn.output_norm_weight
+            data = GLAExactData(X_s, v, glog, target, float(attn.scale), attn.output_norm_eps,
+                                None if norm_w is None else norm_w.detach().float())
+            timer.lap("construction")
+            res = refine_gla_exact(q_side, k_side, data, min_int=bounds[0], max_int=bounds[1], radius=settings.radius,
+                                   rounds=settings.rounds, order=settings.order, tau=settings.tau,
+                                   deploy_dtype=getattr(torch, settings.solver_dtype), audit=settings.exact_audit,
+                                   tile_bytes=settings.exact_tile_bytes, log=log, mem_probe=mem.probe)
+            timer.lap("refine")
+            for name in ("audit", "measure"):  # the oracle and the final loss are not refinement work
+                moved = res["audit"]["seconds"] if name == "audit" else res["measure_s"]
+                timer.totals["refine"] -= moved
+                timer.totals[name] = timer.totals.get(name, 0.0) + moved
+            for side in "qk":
+                side_s[side] += res["side_s"][side]
+            record["exact"] = res
+            del data, v, glog
         else:
             for side_name, side, W_fp in (("q", q_side, fp["q"]), ("k", k_side, fp["k"])):
                 record[f"{side_name}_moves"] = _greedy_requant(side, W_fp, H, dXXT, bounds, settings)
@@ -788,18 +840,27 @@ def refine_gla_checkpoint(
                 lam_note += " (eta " + ",".join(f"{x:.3g}" for x in record["state"]["eta_per_kv_head"]) + ")"
             else:
                 lam_note += f" ({metric})"
+        exact_note = ""
+        if exact:
+            ex = record["exact"]
+            exact_note = (f" | rescored/visit q {ex['stats']['q']['mean_rescored_per_visit']:.3f} "
+                          f"k {ex['stats']['k']['mean_rescored_per_visit']:.3f} "
+                          f"all {ex['overall']['mean_rescored_per_visit']:.3f}")
+            if settings.exact_audit:
+                au = ex["audit"]
+                exact_note += f" | audit visits {au['visits']} mismatches {au['mismatches']}"
         log(f"layer {li:2d}: calib readout MSE {record['calib_readout_mse_before']:.5e} -> "
             f"{record['calib_readout_mse_after']:.5e} | calib post-norm rel "
             f"{record['calib_postnorm_relative_error_before']:.5e} -> "
             f"{record['calib_postnorm_relative_error_after']:.5e} | calib state MSE "
             f"{record['calib_state_mse_before']:.5e} -> "
             f"{record['calib_state_mse_after']:.5e}{lam_note} | code changes q{record['code_changes']['q']} "
-            f"k{record['code_changes']['k']} | {timer.timed_total:.1f}s" + taus
+            f"k{record['code_changes']['k']} | {timer.timed_total:.1f}s" + taus + exact_note
             + (" | " + " ".join(f"{k}={v:.1f}" for k, v in record["kernel"]["timers"].items()) if gla else ""))
     mem.stop()
 
     totals = dict(timer.totals)
-    if not gla:
+    if not gla and not exact:
         side_s = {"q": totals.get("q_refine", 0.0), "k": totals.get("k_refine", 0.0)}
     refine_keys = ("construction", "refine", "q_refine", "k_refine", "write_back")
     refinement_s = sum(totals.get(k, 0.0) for k in refine_keys)
@@ -828,7 +889,7 @@ def refine_gla_checkpoint(
             construction=totals.get("construction", 0.0),
             q=side_s["q"],
             k=side_s["k"],
-            kernel_other=(totals.get("refine", 0.0) - side_s["q"] - side_s["k"]) if gla else 0.0,
+            kernel_other=(totals.get("refine", 0.0) - side_s["q"] - side_s["k"]) if gla or exact else 0.0,
             write_back=totals.get("write_back", 0.0),
         ),
         refinement_definition=(
@@ -836,8 +897,12 @@ def refine_gla_checkpoint(
             "grids, and for gla_state_surrogate the teacher's key / value / gate streams; independent: grids, H and "
             "dXXT) + per-side solve (gla_readout_mse / gla_state_surrogate: statistics construction + greedy steps "
             "+ residual refresh + verification, summed over every budget-search trial; independent: ReQuant's "
-            "parallel greedy descent) + kernel setup / resync + write-back; excludes the shared stream capture / "
-            "propagation and all measurements"),
+            "parallel greedy descent; gla_exact_postnorm: anchors, deployed-arithmetic bounds, Q directions, K "
+            "tiles, cached scoring, decisions, deployed rescoring and incumbent refreshes, cache updates) + kernel "
+            "setup / resync + write-back; excludes the shared stream capture / propagation, all measurements and "
+            "the gla_exact_postnorm audit oracle (audit_s)"),
+        audit_s=totals.get("audit", 0.0),
+        exact_summary=_exact_summary(per_layer) if exact else None,
         kernel_timers_s=kernel_timers if gla else None,
         shared_stream_s=dict(capture=totals.get("capture", 0.0), propagation=totals.get("propagation", 0.0)),
         measurement_s=totals.get("measure", 0.0),
@@ -860,7 +925,7 @@ def refine_gla_checkpoint(
             rank_code_mismatches=sum(layer.get("rank_code_mismatches", 0) for layer in per_layer),
             ranks=ranks),
         budget_source=settings.budget,
-        solver_dtype=settings.solver_dtype if gla else "float32",
+        solver_dtype=settings.solver_dtype if gla or exact else "float32",
         runtime=runtime_metadata(dev),
         per_layer=per_layer,
     )
@@ -874,6 +939,41 @@ def refine_gla_checkpoint(
     if dpc.enabled:
         barrier()  # the output exists before any rank returns
     return result
+
+
+def _exact_summary(per_layer: List[dict]) -> dict:
+    """Audit and rescoring totals of ``gla_exact_postnorm`` over the refined layers."""
+    out = dict(audit=dict(enabled=False, visits=0, mismatches=0, decision_mismatches=0, code_mismatches=0,
+                          oracle_forwards=0, incumbent_checks=0, incumbent_loss_mismatches=0, first_mismatch=None,
+                          visits_by_side={"q": 0, "k": 0}, mismatches_by_side={"q": 0, "k": 0}, seconds=0.0))
+    sides = {s: dict(visits=0, rescored=0, distinct_nonzero=0, commits=0, case1=0, case2=0, case3=0,
+                     candidate_forwards=0, refresh_forwards=0, max_rescored=0) for s in "qk"}
+    for layer in per_layer:
+        ex = layer["exact"]
+        au = ex["audit"]
+        a = out["audit"]
+        a["enabled"] = a["enabled"] or au["enabled"]
+        for key in ("visits", "mismatches", "decision_mismatches", "code_mismatches", "oracle_forwards",
+                    "incumbent_checks", "incumbent_loss_mismatches", "seconds"):
+            a[key] += au[key]
+        for s in "qk":
+            a["visits_by_side"][s] += au["visits_by_side"][s]
+            a["mismatches_by_side"][s] += au["mismatches_by_side"][s]
+            for key in sides[s]:
+                if key == "max_rescored":
+                    sides[s][key] = max(sides[s][key], ex["stats"][s][key])
+                else:
+                    sides[s][key] += ex["stats"][s][key]
+        if a["first_mismatch"] is None and au["first_mismatch"] is not None:
+            a["first_mismatch"] = dict(au["first_mismatch"], layer=layer["layer"])
+    for s in "qk":
+        v = sides[s]["visits"]
+        sides[s]["mean_rescored_per_visit"] = sides[s]["rescored"] / v if v else 0.0
+    visits = sum(sides[s]["visits"] for s in "qk")
+    rescored = sum(sides[s]["rescored"] for s in "qk")
+    out.update(stats=sides, overall=dict(visits=visits, rescored=rescored,
+                                         mean_rescored_per_visit=rescored / visits if visits else 0.0))
+    return out
 
 
 @torch.no_grad()
