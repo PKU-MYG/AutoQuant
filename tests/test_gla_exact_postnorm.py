@@ -4,7 +4,8 @@ Tiny synthetic layers (teacher = the unquantized weights, student = a 3-bit grid
 the cached scores stay within their certified radius of the deployed differences, the lockstep audit
 finds no mismatch in float32 and float64 deployed arithmetic (one K tile and width-one tiles), the
 absolute-value readout reproduces the chunked readout, and the worked example of the specification
-holds. Set ``AUTOQUANT_TEST_DEVICE=cuda`` to run the layers on a GPU.
+holds. The cached deployed readout used by production rescoring equals ``gla_chunk_readout`` bit for
+bit and leaves every decision unchanged. Set ``AUTOQUANT_TEST_DEVICE=cuda`` to run the layers on a GPU.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from auto_quant.kernels.gla_exact import (
     GLAExactData,
     GLAExactRefiner,
     _Candidate,
+    _DeployedReadout,
     abs_chunk_readout,
     deployed_norm,
 )
@@ -105,10 +107,47 @@ def test_lockstep_audit_has_no_mismatch(dtype, tile_bytes):
     assert au["incumbent_loss_mismatches"] == 0
     assert res["loss_after"] <= res["loss_before"]
     assert res["k_tile_width"] == (1 if tile_bytes == 1 else ref.D)
+    assert res["forward_cache"]["runs"] > 0  # production rescoring ran on the cached readout the oracle checks
     for side in "qk":
         st = res["stats"][side]
         assert st["case1"] + st["case2"] + st["case3"] == st["visits"]
         assert st["rescored"] <= st["distinct_nonzero"]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("shape", [dict(H=2, Hk=1, T=70), dict(H=2, Hk=2, T=64)])
+@pytest.mark.parametrize("side", ["q", "k"])
+def test_cached_deployed_readout_equals_the_reference_bit_for_bit(dtype, shape, side):
+    ref = _refiner(8, dtype, **shape)
+    other = ref._project_dep("k" if side == "q" else "q")
+    max_el = ref.H * ref.T * 32 * ref.dk  # one window per block: several blocks
+    fwd = _DeployedReadout(side, other, ref.v_dep, ref.g_dep, ref.scale, ref.G, max_elements=max_el)
+    W = ref.W_dep[side]
+    for trial in range(3):
+        if trial:
+            W[trial, trial] += 0.25  # a moved weight
+        moving = ref._project_dep(side)
+        q, k = (moving, other) if side == "q" else (other, moving)
+        v, g = ref.v_dep, ref.g_dep
+        if ref.G > 1:
+            k, v, g = (t.repeat_interleave(ref.G, dim=2) for t in (k, v, g))
+        expect = gla_chunk_readout(q, k, v, g, ref.scale, max_elements=max_el)
+        assert torch.equal(fwd.readout(moving), expect)
+
+
+def test_forward_cache_leaves_every_decision_unchanged():
+    runs = []
+    for cache in (0, 1 << 40):
+        ref = _refiner(9, torch.float32, rounds=1, forward_cache_bytes=cache)
+        res = ref.refine()
+        runs.append((ref.q_side.W_int.clone(), ref.k_side.W_int.clone(), res))
+    (q0, k0, r0), (q1, k1, r1) = runs
+    assert r0["forward_cache"]["runs"] == 0 and r1["forward_cache"]["runs"] > 0
+    assert torch.equal(q0, q1) and torch.equal(k0, k1)
+    assert r0["loss_after"] == r1["loss_after"]
+    for side in "qk":
+        for key in ("visits", "rescored", "commits", "case1", "case2", "case3"):
+            assert r0["stats"][side][key] == r1["stats"][side][key]
 
 
 def test_float64_bounds_decide_most_visits_from_the_cache():

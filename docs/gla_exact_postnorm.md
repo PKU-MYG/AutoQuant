@@ -41,8 +41,26 @@ Code: `auto_quant/kernels/gla_exact.py`, mode `gla_exact_postnorm` of `scripts/r
   the incumbent is refreshed lazily after a commit that was not rescored. Section 9.3 explains why a
   valid a-priori bound is wide in float32, so almost every candidate is rescored there. In float64 the
   cache settles most visits.
+* **GPU operators.**
+  * The cached scores of all offsets of all heads of a visit are one batched (R3) evaluation over
+    `[heads, offsets, rows]`.
+  * Q directions are built once per channel and reused for every column. A commit moves only their
+    products, by (R5).
+  * K Grams `K^I, K^W` are built once per tile. A commit updates every remaining column's products with
+    the committed column's Gram column.
+  * Displacements and legality are computed once per run. The row layouts are rebuilt only after a
+    commit.
+  * Deployed rescoring scores one candidate per head per forward, because the head losses are
+    independent. The forward is `_DeployedReadout`: it caches, per run, everything in the readout that
+    does not depend on the moving projection (decay exponentials and their products with the fixed
+    queries, decays, and the chunk states for a moving Q). It keeps the operation order, shapes and
+    layouts of `gla_chunk_readout`, so the result is the same bit for bit.
+  * The audit oracle calls `gla_chunk_readout` itself, so it checks the cache at every visit. The
+    incumbent-loss check compares production's carried incumbent losses with the oracle's.
 * **Memory.** The K tile width follows `--exact-tile-bytes`, which defaults to 1 GiB of float64 working
-  set. The deployed and absolute-value readouts are processed in blocks of 2^25 elements.
+  set. The deployed-readout cache is limited to 4 GiB (about 0.3 GiB for 4 x 512 tokens on GLA-340M);
+above that limit, rescoring falls back to `gla_chunk_readout`. The deployed and absolute-value readouts are
+processed in blocks of 2^25 elements.
 
 ## Lockstep audit (`--audit`)
 

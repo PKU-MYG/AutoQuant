@@ -64,6 +64,17 @@ on the rescored values. A deployed evaluation of the incumbent is refreshed lazi
 that was not rescored. In float32 the a-priori bound is wide (Section 9.3), so nearly every
 candidate is rescored; in float64 it decides most visits from the cache.
 
+**GPU operators.** The cached scores of every offset of every head of a visit are one batched
+evaluation of (R3) over ``[heads, offsets, rows]``. The Q directions are built once per channel and
+only their products move, by (R5), after a commit. The K Grams ``K^I, K^W`` of a tile are built
+once, and after a commit the products of every remaining column of the tile are updated with the
+committed column's Gram column. The displacements and legality of every column are computed once per
+run, and the row layouts of the statistics are rebuilt only after a commit. Deployed rescoring scores
+one candidate per head per forward, since the head losses are independent, through
+:class:`_DeployedReadout`. That class caches every part of the deployed readout that does not depend
+on the moving projection and reproduces ``gla_chunk_readout`` bit for bit. The audit oracle calls
+``gla_chunk_readout`` itself.
+
 **Lockstep audit** (``audit=True``). At every visit, before the production decision and from the
 same pre-commit state, an oracle scores the incumbent and every legal code through the deployed
 forward (``2 radius + 1`` evaluations of all heads) and applies (S). The production solver then
@@ -92,6 +103,8 @@ READOUT_CHUNK = 32
 #: Block length of ``decayed_scan`` (the float64 directions).
 SCAN_CHUNK = 64
 DEFAULT_EXACT_TILE_BYTES = 1 << 30
+#: Memory allowed for the per-run cache of the deployed readout (:class:`_DeployedReadout`).
+DEFAULT_FORWARD_CACHE_BYTES = 4 << 30
 UNIT_ROUNDOFF = {torch.float32: 2.0 ** -24, torch.float64: 2.0 ** -53}
 U64 = 2.0 ** -53
 #: Allowance for one ``exp`` / ``rsqrt`` evaluation, in units of the unit round-off (CUDA: at most 2 ulp).
@@ -203,6 +216,119 @@ def abs_chunk_readout(q, k, v, glog, scale: float, gam: float, *, chunk: int = R
     return out
 
 
+class _DeployedReadout:
+    """``gla_chunk_readout`` of one run with the opposite projection fixed: the same bits at a lower cost.
+
+    Within a run only the moving projection changes (Q run: q; K run: k), and the deployed readout is
+    evaluated for every rescored candidate. This class runs the operations of
+    :func:`~auto_quant.kernels.gla_readout.gla_chunk_readout` (the same windows per block, chunk,
+    operation order, shapes and layouts) and computes the tensors that do not depend on the moving
+    projection once per run:
+
+    * the masked decay exponentials ``exp(cum_t - cum_u)`` of every block (moving Q), or their products
+      with the fixed queries ``exp(.) * q`` (moving K; the reference evaluates ``(exp(.) * q) * k`` in
+      this order);
+    * ``exp(cum)`` (moving Q) or the inter-chunk queries ``q * exp(cum)`` (moving K), the key decays
+      ``exp(cum_L - cum)`` and the block-end decays;
+    * for a moving Q, the chunk-boundary states, which depend only on k, v and the gates.
+
+    Element-wise products are exactly rounded, and every reduction and matmul sees the shapes and
+    layouts of the reference, so the readout equals ``gla_chunk_readout`` bit for bit. The lockstep
+    audit checks this at every visit, because its oracle calls the reference function.
+    """
+
+    def __init__(self, moving: str, other: torch.Tensor, v: torch.Tensor, glog: torch.Tensor, scale: float,
+                 G: int, *, chunk: int = READOUT_CHUNK, max_elements: int = READOUT_MAX_ELEMENTS):
+        self.moving, self.G, self.scale = moving, int(G), scale
+        if self.G > 1:  # the reference expands K, V and the gates to the query heads with repeat_interleave
+            v, glog = (t.repeat_interleave(self.G, dim=2) for t in (v, glog))
+            if moving == "q":
+                other = other.repeat_interleave(self.G, dim=2)
+        self.dtype = FP64 if FP64 in (other.dtype, v.dtype, glog.dtype) else torch.float32
+        B, T, H, dk = other.shape
+        dv = v.shape[-1]
+        self.shape = (B, T, H, dk, dv)
+        L = max(1, min(int(chunk), T))
+        n = -(-T // L)
+        self.L, self.n, self.pad = L, n, n * L - T
+        rows = max(1, int(max_elements) // max(1, H * T * L * dk))
+        dev = other.device
+        upper = torch.ones(L, L, dtype=torch.bool, device=dev).triu(1)
+        self.blocks = []
+        for b0 in range(0, B, rows):
+            sl = slice(b0, b0 + rows)
+            b = min(rows, B - b0)
+            f, vb = self._arrange(other[sl], b), self._arrange(v[sl], b)
+            g = glog[sl].to(self.dtype).transpose(1, 2).clamp_min(GLOG_FLOOR)
+            if self.pad:
+                g = F.pad(g, (0, 0, 0, self.pad))
+            cum = g.reshape(b, H, n, L, dk).cumsum(-2)
+            E = (cum.unsqueeze(-2) - cum.unsqueeze(-3)).masked_fill_(upper[..., None], float("-inf")).exp_()
+            blk = dict(sl=sl, b=b, v=vb, dend=cum[..., L - 1, :].exp())
+            if moving == "q":
+                kd = f * (cum[..., L - 1:, :] - cum).exp()
+                states = [None] * n
+                S = torch.zeros(b, H, dk, dv, dtype=self.dtype, device=dev)
+                for i in range(n):
+                    if i:
+                        states[i] = S
+                    S = blk["dend"][:, :, i, :, None] * S + kd[:, :, i].transpose(-1, -2) @ vb[:, :, i]
+                blk.update(E=E, k=f, cexp=cum.exp(), states=states)
+                del kd, S
+            else:
+                blk.update(Eq=E.mul_(f.unsqueeze(-2)), qe=f * cum.exp(), kdec=(cum[..., L - 1:, :] - cum).exp())
+            self.blocks.append(blk)
+        self.buf = torch.empty(min(rows, B), H, n, L, L, dk, dtype=self.dtype, device=dev)
+
+    def _arrange(self, t: torch.Tensor, b: int) -> torch.Tensor:
+        """``[b, T, H, d]`` -> ``[b, H, n, L, d]`` exactly as the reference arranges its inputs."""
+        t = t.to(self.dtype).transpose(1, 2)
+        if self.pad:
+            t = F.pad(t, (0, 0, 0, self.pad))
+        return t.reshape(b, t.shape[1], self.n, self.L, t.shape[-1])
+
+    @staticmethod
+    def nbytes(B: int, T: int, H: int, dk: int, dv: int, esize: int, *, chunk: int = READOUT_CHUNK,
+               max_elements: int = READOUT_MAX_ELEMENTS) -> int:
+        """Upper estimate of the cache (pair products, buffer, decays and states)."""
+        L = max(1, min(int(chunk), T))
+        n = -(-T // L)
+        rows = max(1, int(max_elements) // max(1, H * T * L * dk))
+        pair = H * n * L * L * dk
+        return esize * ((B + min(rows, B)) * pair + 4 * B * H * n * L * (dk + dv) + B * H * n * dk * dv)
+
+    def readout(self, moving: torch.Tensor) -> torch.Tensor:
+        """The deployed readout ``[B, T, H, dv]`` for the moving projection ``[B, T, P, dk]``."""
+        B, T, H, dk, dv = self.shape
+        n, L = self.n, self.L
+        x_all = moving if (self.moving == "q" or self.G == 1) else moving.repeat_interleave(self.G, dim=2)
+        out = torch.empty(B, T, H, dv, dtype=self.dtype, device=moving.device)
+        for blk in self.blocks:
+            b = blk["b"]
+            x = self._arrange(x_all[blk["sl"]], b)
+            pair = self.buf[:b]
+            if self.moving == "q":
+                torch.mul(blk["E"], x.unsqueeze(-2), out=pair)
+                pair.mul_(blk["k"].unsqueeze(-3))
+            else:
+                torch.mul(blk["Eq"], x.unsqueeze(-3), out=pair)
+            o = pair.sum(-1) @ blk["v"]
+            if self.moving == "q":
+                qe = x * blk["cexp"]
+                for i in range(1, n):
+                    o[:, :, i] += qe[:, :, i] @ blk["states"][i]
+            else:
+                qe, kd, dend, vb = blk["qe"], x * blk["kdec"], blk["dend"], blk["v"]
+                S = torch.zeros(b, H, dk, dv, dtype=self.dtype, device=moving.device)
+                for i in range(n):
+                    if i:
+                        o[:, :, i] += qe[:, :, i] @ S
+                    S = dend[:, :, i, :, None] * S + kd[:, :, i].transpose(-1, -2) @ vb[:, :, i]
+            o = (o * self.scale).reshape(b, H, n * L, dv)[:, :, :T]
+            out[blk["sl"]] = o.transpose(1, 2)
+        return out
+
+
 def _r3(A, B, P, dA, dB, dP, eps: float, d: int):
     """(R3): the exact row-loss difference from the state scalars and the increments."""
     sig = eps + A / d
@@ -235,7 +361,9 @@ class GLAExactRefiner:
     def __init__(self, q_side: QKSide, k_side: QKSide, data: GLAExactData, *, min_int: int, max_int: int,
                  radius: int = 2, rounds: int = 1, order: str = "qk", tau: float = 0.0,
                  deploy_dtype: torch.dtype = torch.float32, audit: bool = False,
-                 tile_bytes: int = DEFAULT_EXACT_TILE_BYTES, log: Optional[Callable[[str], None]] = None,
+                 tile_bytes: int = DEFAULT_EXACT_TILE_BYTES,
+                 forward_cache_bytes: int = DEFAULT_FORWARD_CACHE_BYTES,
+                 log: Optional[Callable[[str], None]] = None,
                  mem_probe: Optional[Callable[[], None]] = None, progress_every: int = 16):
         if order not in ("qk", "kq"):
             raise ValueError(f"order must be 'qk' or 'kq'; got {order!r}")
@@ -253,6 +381,7 @@ class GLAExactRefiner:
         self.dep = deploy_dtype
         self.audit = bool(audit)
         self.tile_bytes = int(tile_bytes)
+        self.forward_cache_bytes = int(forward_cache_bytes)
         self.log = log or (lambda _m: None)
         self.mem_probe = mem_probe
         self.progress_every = max(1, int(progress_every))
@@ -335,6 +464,11 @@ class GLAExactRefiner:
         self.side_s = {"q": 0.0, "k": 0.0}
         self.sweeps_run = 0
         self._cache: Dict = {}
+        self._fwd: Optional[_DeployedReadout] = None
+        self._grid_host: Optional[dict] = None
+        self._gc_cache: Dict[Tuple[int, ...], torch.Tensor] = {}
+        self._x_inf_h = self.x_inf.tolist()
+        self.forward_cache = dict(runs=0, fallback_runs=0, bytes=0)
 
     # -- bookkeeping ---------------------------------------------------------------------------
 
@@ -381,23 +515,31 @@ class GLAExactRefiner:
         sd = self._side(side)
         return F.linear(self.X_dep, self.W_dep[side]).view(self.S, self.T, sd.n_heads, self.dk)
 
-    def _deployed_losses(self, side: str, other: torch.Tensor) -> List[float]:
-        """Per-query-head deployed loss ``(1/C) sum ||n_dep(o) - y*||^2`` of the current ``W_dep`` (float64)."""
+    def _deployed_losses(self, side: str, other: torch.Tensor, reference: bool = False) -> List[float]:
+        """Per-query-head deployed loss ``(1/C) sum ||n_dep(o) - y*||^2`` of the current ``W_dep`` (float64).
+
+        Production uses the run's cached readout (:class:`_DeployedReadout`, bitwise the reference).
+        ``reference=True`` (the audit oracle and the final measurement) calls ``gla_chunk_readout``.
+        """
         moving = self._project_dep(side)
-        q, k = (moving, other) if side == "q" else (other, moving)
-        v, g = self.v_dep, self.g_dep
-        if self.G > 1:
-            k, v, g = (t.repeat_interleave(self.G, dim=2) for t in (k, v, g))
-        o = gla_chunk_readout(q, k, v, g, self.scale)
+        fwd = self._fwd
+        if not reference and fwd is not None and fwd.moving == side:
+            o = fwd.readout(moving)
+        else:
+            q, k = (moving, other) if side == "q" else (other, moving)
+            v, g = self.v_dep, self.g_dep
+            if self.G > 1:
+                k, v, g = (t.repeat_interleave(self.G, dim=2) for t in (k, v, g))
+            o = gla_chunk_readout(q, k, v, g, self.scale)
         e = deployed_norm(o, self.eps_py, self.w_dep).to(FP64) - self.ystar64
         return [x / self.C for x in _host64(e.pow(2).sum(dim=(0, 1, 3)))]
 
     def _forward_with(self, side: str, other: torch.Tensor, rows: torch.Tensor, j: int,
-                      assign: Dict[int, int], codes: torch.Tensor) -> List[float]:
+                      assign: Dict[int, int], codes: torch.Tensor, reference: bool = False) -> List[float]:
         """Deployed losses with ``code`` written at ``(rows[p], j)`` for every ``p -> code`` in ``assign``."""
         sd, Wd = self._side(side), self.W_dep[side]
         if not assign:
-            return self._deployed_losses(side, other)
+            return self._deployed_losses(side, other, reference)
         ps = sorted(assign)
         idx = rows[ps]
         new_codes = torch.tensor([assign[p] for p in ps], dtype=codes.dtype, device=self.dev)
@@ -405,7 +547,7 @@ class GLAExactRefiner:
         saved = Wd[idx, j].clone()
         Wd[idx, j] = vals
         try:
-            return self._deployed_losses(side, other)
+            return self._deployed_losses(side, other, reference)
         finally:
             Wd[idx, j] = saved
 
@@ -479,6 +621,48 @@ class GLAExactRefiner:
         out = decayed_scan(gi.permute(0, 2, 1), x.permute(0, 2, 1, 3), SCAN_CHUNK)
         return out.permute(0, 2, 1, 3)
 
+    # -- run state ---------------------------------------------------------------------------------
+
+    def _begin_run(self, side: str, other: torch.Tensor) -> None:
+        """Cache the deployed readout of this run (the opposite projection is fixed during a run)."""
+        self._fwd = None
+        esize = torch.finfo(self.dep).bits // 8
+        need = _DeployedReadout.nbytes(self.S, self.T, self.H, self.dk, self.dv, esize)
+        if 0 < need <= self.forward_cache_bytes:
+            self._fwd = _DeployedReadout(side, other, self.v_dep, self.g_dep, self.scale, self.G)
+            self.forward_cache["runs"] += 1
+            self.forward_cache["bytes"] = max(self.forward_cache["bytes"], need)
+        else:
+            self.forward_cache["fallback_runs"] += 1
+        # Production keeps its incumbent losses on one evaluation path: they are re-evaluated lazily in this run.
+        self.L0 = [None] * self.H
+
+    def _end_run(self) -> None:
+        self._fwd = None
+        self._grid_host = None
+
+    def _grid(self, sd: QKSide, rows: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Incumbent codes, legal mask and stored displacements of every column and offset of this run.
+
+        A column keeps its codes until it is visited, so these are the values each visit would compute,
+        from the element-wise operations of :meth:`_stored32`. Host copies avoid a transfer per visit.
+        """
+        N = sd.W_int[rows]  # [P, D] (a copy)
+        codes = N[..., None] + self._offsets(N.dtype)  # [P, D, M]
+        legal = (codes >= self.min_int) & (codes <= self.max_int)
+        zero = sd.zero[rows].to(torch.float32)[..., None]
+        scale = sd.scale[rows].to(torch.float32)[..., None]
+
+        def stored(c):
+            w = (c.to(torch.float32) - zero) * scale
+            return w if sd.storage_dtype is None else w.to(sd.storage_dtype).to(torch.float32)
+
+        w0 = stored(N[..., None]).to(FP64)
+        wm = stored(codes.clamp(self.min_int, self.max_int)).to(FP64)
+        a = torch.where(legal, wm - w0, 0.0)  # [P, D, M]
+        self._grid_host = dict(N=[[int(x) for x in r] for r in N.tolist()], a=a.tolist(), legal=legal.tolist())
+        return dict(N=N, a=a, legal=legal)
+
     # -- per-visit scoring ---------------------------------------------------------------------------
 
     def _to_rows(self, side: str, t: torch.Tensor) -> torch.Tensor:
@@ -520,8 +704,14 @@ class GLAExactRefiner:
 
         om_m, om_0 = omega(Am, dt_m), omega(A, base)
 
-        gc = torch.tensor([gamma(self.dv + 8 + 4 * int(k), U64) for k in nupd.tolist()],
-                          dtype=FP64, device=self.dev)[:, None, None]
+        key = tuple(nupd.tolist())
+        gc = self._gc_cache.get(key)
+        if gc is None:
+            if len(self._gc_cache) > 4096:
+                self._gc_cache.clear()
+            gc = torch.tensor([gamma(self.dv + 8 + 4 * k, U64) for k in key], dtype=FP64,
+                              device=self.dev)[:, None, None]
+            self._gc_cache[key] = gc
         env, envB, cn = s["env"][:, None], s["envB"][:, None], s["cn"][:, None]
         envA_m = env + astep * Gam.sqrt()
         envB_m = envB + astep * GamW.sqrt()
@@ -559,8 +749,11 @@ class GLAExactRefiner:
         """Decide every head of one visit; returns ``{p: offset}`` of the commits (production decisions)."""
         tau = self.tau
         P = rows.numel()
-        packed = torch.stack([dhat, E, a, legal.to(FP64)])
-        dh_l, E_l, a_l, lg_l = _host64(packed)
+        dh_l, E_l = _host64(torch.stack([dhat, E]))  # the run's grid already holds codes and displacements
+        host = self._grid_host
+        a_l = [host["a"][p][j] for p in range(P)]
+        lg_l = [host["legal"][p][j] for p in range(P)]
+        N_l = [host["N"][p][j] for p in range(P)]
         st = self.stats[side]
         oracle = None
         if self.audit:
@@ -585,7 +778,6 @@ class GLAExactRefiner:
                 st["case3"] += 1
                 plan[p] = sorted(U, key=lambda c: (c.lower, c.m))
         self._lap("decision")
-        N_l = [int(x) for x in N.tolist()]
         while plan:
             need = {}
             for p in list(plan):
@@ -634,7 +826,7 @@ class GLAExactRefiner:
         """Independent deployed scoring of the incumbent and every legal code of every head of this visit."""
         P = rows.numel()
         N_l = [int(x) for x in N.tolist()]
-        base = self._forward_with(side, other, rows, j, {}, N)
+        base = self._forward_with(side, other, rows, j, {}, N, reference=True)
         fwd = 1
         lg = legal.tolist()
         delta = [dict() for _ in range(P)]
@@ -642,7 +834,7 @@ class GLAExactRefiner:
             assign = {p: N_l[p] + m for p in range(P) if lg[p][idx]}
             if not assign:
                 continue
-            losses = self._forward_with(side, other, rows, j, assign, N)
+            losses = self._forward_with(side, other, rows, j, assign, N, reference=True)
             fwd += 1
             for p in assign:
                 delta[p][m] = self._group_delta(side, p, losses, base)
@@ -691,36 +883,36 @@ class GLAExactRefiner:
         self._refresh_ideal()
         self._anchor_triple()
         delta = self._readout_radius("q", i, rows)
+        # The Q directions z_r = rho S_t^T e_i depend on the channel only: built once, reused by every column.
         zrow = self._scan(self.g64[..., i], self.k64[..., i, None] * self.v64)  # [S, T, Hk, dv]
         z = self.rho * zrow.index_select(2, self.kv_index)  # [S, T, H, dv]
         o, c, W = self.o64, self.c64, self.W64
         rowsd = dict(g=(z * o).sum(-1), gW=(z * W * o).sum(-1), p=(z * c).sum(-1), Gam=z.pow(2).sum(-1),
                      GamW=(z * z * W).sum(-1))
-        del z
+        del z, zrow
         kabs = self.Kabs[..., i]  # [S, T, Hk]
         zabs = self._scan(self.g64[..., i], kabs[..., None] * self.vabs64).pow(2).sum(-1).sqrt()
         zeta = (self.rho * (self.f_u + self.gD64 * (1 + self.f_u)) * zabs.index_select(2, self.kv_index)
                 * (1 + SLACK))
         other = self._project_dep("k")
+        self._begin_run("q", other)
         drift = torch.zeros_like(self.A)
         nupd = torch.zeros(self.H, dtype=torch.long)
         sd = self.q_side
         R = lambda t: self._to_rows("q", t)  # noqa: E731
+        grid = self._grid(sd, rows)
+        fixed = dict(p=R(rowsd["p"]), Gam=R(rowsd["Gam"]), GamW=R(rowsd["GamW"]), cn=R(self.cn), ysq=R(self.ysq))
+        zeta_r = R(zeta)
+        live = None  # row layout of the statistics a commit changes
         self._lap("setup")
         commits = 0
         for j in range(self.D):
-            N = sd.W_int[rows, j]
-            codes = N[:, None] + self._offsets(N.dtype)
-            legal = (codes >= self.min_int) & (codes <= self.max_int)
-            w0 = self._stored32(sd, rows, [j], N[:, None])[:, 0].to(FP64)
-            wm = self._stored32(sd, rows, [j], codes.clamp(self.min_int, self.max_int)).to(FP64)
-            a = torch.where(legal, wm - w0[:, None], 0.0)  # [H, M]
-            xj = self.X64[:, :, j].reshape(1, 1, -1)
-            step = a[:, :, None] * xj  # [H, M, S*T]
-            s = dict(A=R(self.A), B=R(self.B), P=R(self.Pt), g=R(rowsd["g"]), gW=R(rowsd["gW"]), p=R(rowsd["p"]),
-                     Gam=R(rowsd["Gam"]), GamW=R(rowsd["GamW"]), env=R(self.env), envB=R(self.envB), cn=R(self.cn),
-                     ysq=R(self.ysq), base=R(2 * delta + drift))
-            dhat, E = self._score(s, step, R(zeta), nupd)
+            N, a, legal = grid["N"][:, j], grid["a"][:, j], grid["legal"][:, j]  # [H], [H, M], [H, M]
+            step = a[:, :, None] * self.X64[:, :, j].reshape(1, 1, -1)  # [H, M, S*T]
+            if live is None:
+                live = dict(A=R(self.A), B=R(self.B), P=R(self.Pt), g=R(rowsd["g"]), gW=R(rowsd["gW"]),
+                            env=R(self.env), envB=R(self.envB), base=R(2 * delta + drift))
+            dhat, E = self._score({**fixed, **live}, step, zeta_r, nupd)
             self._lap("scoring")
             got = self._visit("q", i, j, rows, N, other, dhat, E, a, legal, dict(coord, column=j))
             for p, m in got.items():
@@ -740,13 +932,15 @@ class GLAExactRefiner:
                 nupd[h] += 1
                 commits += 1
             if got:
+                live = None
                 self._lap("commit")
+        self._end_run()
         return commits
 
     def _tile_width(self) -> int:
         """Largest K tile whose float64 working set (directions, scan buffers, products, Grams) fits ``tile_bytes``."""
         def need(b):
-            return 8 * self.S * self.T * (b * self.Hk * self.dv * (4 + self.G) + 6 * b * self.H
+            return 8 * self.S * self.T * (b * self.Hk * self.dv * (4 + self.G) + 11 * b * self.H
                                           + 2 * b * b * (self.Hk + self.H))
         b = 1
         while b < self.D and need(b + 1) <= self.tile_bytes:
@@ -762,6 +956,7 @@ class GLAExactRefiner:
         xi = (self.rho * (self.q64[..., i].abs() * self.f_u + self.gD64 * self.Qabs[..., i])
               * vabs.index_select(2, self.kv_index) * (1 + SLACK))
         other = self._project_dep("q")
+        self._begin_run("k", other)
         drift = torch.zeros(self.S, self.T, self.H, dtype=FP64, device=self.dev)
         sd = self.k_side
         R = lambda t: self._to_rows("k", t)  # noqa: E731
@@ -769,6 +964,12 @@ class GLAExactRefiner:
         self.k_tile_width = b
         gi = self.g64[..., i]
         o_idx = self.kv_index
+        k2 = kappa * kappa
+        grid = self._grid(sd, rows)
+        fixed = dict(cn=R(self.cn), ysq=R(self.ysq))
+        xi_r = R(xi)
+        nrow = self.S * self.T * self.G
+        M = len(self.offsets)
         commits = 0
         self._lap("setup")
         for J0 in range(0, self.D, b):
@@ -788,35 +989,32 @@ class GLAExactRefiner:
             gt = kap * torch.einsum("sthbd,sthd->sthb", Uh, o)
             gWt = kap * torch.einsum("sthbd,sthd->sthb", Uh, o * self.W64)
             pt = kap * torch.einsum("sthbd,sthd->sthb", Uh, self.c64)
-            k2 = kappa * kappa
+            Gt = k2[..., None] * torch.diagonal(KIh, dim1=-2, dim2=-1)  # [S, T, H, nb]: Gamma of every column
+            GWt = k2[..., None] * torch.diagonal(KWh, dim1=-2, dim2=-1)
+            tile = dict(p=R(pt), Gam=R(Gt), GamW=R(GWt))  # [Hk, rows, nb]
             theta = torch.zeros(self.Hk, nb, dtype=FP64, device=self.dev)
             nupd = torch.zeros(self.Hk, dtype=torch.long)
+            live = None  # row layout of the statistics a commit changes (incl. every column's g, g^W)
             self._lap("setup")
             for jj, j in enumerate(J):
-                N = sd.W_int[rows, j]
-                codes = N[:, None] + self._offsets(N.dtype)
-                legal = (codes >= self.min_int) & (codes <= self.max_int)
-                w0 = self._stored32(sd, rows, [j], N[:, None])[:, 0].to(FP64)
-                wm = self._stored32(sd, rows, [j], codes.clamp(self.min_int, self.max_int)).to(FP64)
-                a = torch.where(legal, wm - w0[:, None], 0.0)  # [Hk, M]
-                nrow = self.S * self.T * self.G
-                step = a[:, :, None].expand(self.Hk, len(self.offsets), nrow)
-                Gam = k2 * KIh[..., jj, jj]
-                GamW = k2 * KWh[..., jj, jj]
-                s = dict(A=R(self.A), B=R(self.B), P=R(self.Pt), g=R(gt[..., jj]), gW=R(gWt[..., jj]),
-                         p=R(pt[..., jj]), Gam=R(Gam), GamW=R(GamW), env=R(self.env), envB=R(self.envB),
-                         cn=R(self.cn), ysq=R(self.ysq), base=R(2 * delta + drift))
-                du = R(xi) * float(self.x_inf[j])
-                dhat, E = self._score(s, step, du, nupd)
+                N, a, legal = grid["N"][:, j], grid["a"][:, j], grid["legal"][:, j]  # [Hk], [Hk, M], [Hk, M]
+                step = a[:, :, None].expand(self.Hk, M, nrow)
+                if live is None:
+                    live = dict(A=R(self.A), B=R(self.B), P=R(self.Pt), env=R(self.env), envB=R(self.envB),
+                                base=R(2 * delta + drift), g=R(gt), gW=R(gWt))
+                s = dict(fixed, A=live["A"], B=live["B"], P=live["P"], env=live["env"], envB=live["envB"],
+                         base=live["base"], g=live["g"][..., jj], gW=live["gW"][..., jj], p=tile["p"][..., jj],
+                         Gam=tile["Gam"][..., jj], GamW=tile["GamW"][..., jj])
+                dhat, E = self._score(s, step, xi_r * self._x_inf_h[j], nupd)
                 self._lap("scoring")
                 got = self._visit("k", i, j, rows, N, other, dhat, E, a, legal, dict(coord, column=j))
                 for p, m in got.items():
                     sd.W_int[rows[p], j] = N[p] + m
                     self.W_dep["k"][rows[p], j] = self._stored32(sd, rows[p:p + 1], [j], (N[p:p + 1] + m)[:, None])[0, 0].to(self.dep)
-                    av = float(a[p, self.offsets.index(m)])
+                    av = self._grid_host["a"][p][j][self.offsets.index(m)]
                     hs = self._heads("k", p)
                     gj, gwj, pj = gt[..., hs, jj], gWt[..., hs, jj], pt[..., hs, jj]
-                    Gj, GWj = Gam[..., hs], GamW[..., hs]
+                    Gj, GWj = Gt[..., hs, jj], GWt[..., hs, jj]
                     self.A[..., hs] += 2 * av * gj + av * av * Gj  # (R1) first
                     self.B[..., hs] += 2 * av * gwj + av * av * GWj
                     self.Pt[..., hs] += av * pj
@@ -826,11 +1024,12 @@ class GLAExactRefiner:
                     gWt[..., hs, :] += av * kk * KWh[..., jj][..., hs, :]
                     self.env[..., hs] += abs(av) * Gj.sqrt()
                     self.envB[..., hs] += abs(av) * GWj.sqrt()
-                    drift[..., hs] += abs(av) * float(self.x_inf[j]) * xi[..., hs]
+                    drift[..., hs] += abs(av) * self._x_inf_h[j] * xi[..., hs]
                     theta[p, jj] += av
                     nupd[p] += 1
                     commits += 1
                 if got:
+                    live = None
                     self._lap("commit")
             if bool((theta != 0).any()):  # (R11): flush the pending key displacements into the readouts
                 th = theta.index_select(0, o_idx)  # [H, nb]
@@ -840,15 +1039,16 @@ class GLAExactRefiner:
                                                + (coef.abs() * torch.diagonal(KIh, dim1=-2, dim2=-1).sqrt()).sum(-1))
                 self.o64 = self.o64 + upd
                 self._lap("commit")
-            del U, KI, KW, Uh, KIh, KWh, gt, gWt, pt
+            del U, KI, KW, Uh, KIh, KWh, gt, gWt, pt, Gt, GWt, tile, live
             if self.mem_probe is not None:
                 self.mem_probe()
+        self._end_run()
         return commits
 
     # -- driver ---------------------------------------------------------------------------------
 
     def deployed_loss(self) -> float:
-        return sum(self._deployed_losses("q", self._project_dep("k")))
+        return sum(self._deployed_losses("q", self._project_dep("k"), reference=True))
 
     def refine(self) -> dict:
         t0 = time.perf_counter()
@@ -901,6 +1101,7 @@ class GLAExactRefiner:
             timers=dict(self.timers), seconds=sum(self.timers.values()), measure_s=self.measure_s,
             side_s=dict(self.side_s),
             k_tile_width=getattr(self, "k_tile_width", None), readout_depth=self.N_readout,
+            forward_cache=dict(self.forward_cache, limit_bytes=self.forward_cache_bytes),
             rescore_definition=("directly rescored candidates per visit: distinct non-zero stored displacements "
                                 "evaluated by the production deployed forward (visits decided from the cache count "
                                 "0); incumbent refreshes and the audit oracle's evaluations are excluded"),

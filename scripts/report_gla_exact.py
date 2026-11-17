@@ -138,6 +138,9 @@ def main():
 
     exs = _exact(exa)
     print("\n== Timed runs (same checkpoint, Q/K scope, calibration windows and seed; audit oracle off) ==")
+    caches = [layer["exact"].get("forward_cache", {}) for layer in exa["per_layer"]]
+    print(f"timed gla_exact_postnorm cached deployed readout: {sum(c.get('runs', 0) for c in caches)} runs, "
+          f"{sum(c.get('fallback_runs', 0) for c in caches)} uncached (memory limit)")
     print("timed gla_exact_postnorm rescored candidates per visit: "
           f"Q {exs['stats']['q']['mean_rescored_per_visit']:.4f}  K {exs['stats']['k']['mean_rescored_per_visit']:.4f}"
           f"  overall {exs['overall']['mean_rescored_per_visit']:.4f}")
