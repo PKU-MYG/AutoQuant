@@ -10,7 +10,11 @@ freezes selections (including the starting checkpoint), then evaluates test.
 exact loss) is passed explicitly to every profile and refinement command and
 checked in each child's JSON. Block sizes are profiled under that acceptance
 mode: the block sets how many columns share one g/H, never how codes are
-accepted unless ``--acceptance block`` is requested.
+accepted unless ``--acceptance block`` is requested. ``--min-gain-eps`` (the
+relative minimum decrease, default 0) is passed to both full objectives, and
+``--kl-scoring`` / ``--q-moment-order`` to ``attention_kl`` (cached scoring
+by default with scalar acceptance; ``attention_prob_mse`` always scores
+directly); the children's JSON must report the same choices.
 The independent arm uses the unchanged ReQuant sweep; its work unit differs
 from attention blocks, so only sweep/radius and calibration are shared with it.
 """
@@ -122,8 +126,25 @@ def _tokens(args, split):
     return tokens.to(torch.int64)
 
 
+def _scoring(args, objective):
+    """``(scoring, q_moment_order)`` of a full-objective arm."""
+    if objective != "attention_kl":
+        return "direct", None
+    scoring = args.kl_scoring or ("cached" if args.acceptance == "scalar" else "direct")
+    return scoring, args.q_moment_order if scoring == "cached" else None
+
+
+def _joint_options(args, objective):
+    if objective == "independent":
+        return []
+    scoring, order = _scoring(args, objective)
+    options = ["--objective", objective, "--acceptance", args.acceptance, "--scoring", scoring,
+               "--qk-min-gain-eps", str(args.min_gain_eps)]
+    return options + (["--q-moment-order", str(order)] if order is not None else [])
+
+
 def _refine_command(args, output, objective, *, block, proposal_budget, exact_budget, profile=False):
-    joint = [] if objective == "independent" else ["--objective", objective, "--acceptance", args.acceptance]
+    joint = _joint_options(args, objective)
     command = [sys.executable, str(ROOT / "scripts/refine_qk_checkpoint.py"),
                "--fp-model", args.fp_model, "--checkpoint", args.checkpoint, "--device", args.device,
                "--mode", "independent" if objective == "independent" else "alternating", *joint,
@@ -141,12 +162,19 @@ def _refine_command(args, output, objective, *, block, proposal_budget, exact_bu
     return command
 
 
-def check_acceptance(result, acceptance, tag):
-    """The child must have run the requested acceptance mode, never a silent default."""
+def check_acceptance(result, acceptance, tag, **expected):
+    """The child must have run the requested acceptance mode (and ``expected`` options), never a silent default."""
     options = result.get("objective_options") or {}
-    used = {options.get("acceptance")} | {layer.get("acceptance") for layer in result.get("per_layer", ())}
-    if used != {acceptance}:
-        raise ValueError(f"{tag} ran acceptance {sorted(map(str, used))}, expected {acceptance!r}")
+    for key, value in dict(acceptance=acceptance, **expected).items():
+        used = {options.get(key)} | {layer.get(key) for layer in result.get("per_layer", ())}
+        if used != {value}:
+            name = "acceptance" if key == "acceptance" else key
+            raise ValueError(f"{tag} ran {name} {sorted(map(str, used))}, expected {value!r}")
+
+
+def _expected(args, objective):
+    scoring, order = _scoring(args, objective)
+    return dict(scoring=scoring, q_moment_order=order, min_gain_eps=float(args.min_gain_eps))
 
 
 def _evaluate(args, checkpoint, split, tag):
@@ -204,6 +232,13 @@ def main():
     p.add_argument("--acceptance", choices=("scalar", "block"), default="scalar",
                    help="acceptance mode of both full objectives, in profiling and refinement (scalar: strict "
                         "descent at every committed code; block: one endpoint check per proposed block)")
+    p.add_argument("--min-gain-eps", type=float, default=0.0,
+                   help="relative minimum decrease of both full objectives: accept only decreases above "
+                        "max(--accept-atol, eps * L_A / (head_dim * in_features))")
+    p.add_argument("--kl-scoring", choices=("cached", "direct"), default=None,
+                   help="attention_kl scorer (default: cached with scalar acceptance, direct with block)")
+    p.add_argument("--q-moment-order", type=int, choices=(4, 6), default=4,
+                   help="cached scoring: order of the Q central-moment bracket")
     p.add_argument("--profile-blocks", default="4,8,16")
     p.add_argument("--profile-proposals", type=int, default=8)
     p.add_argument("--profile-exact-budget", type=int, default=256)
@@ -223,6 +258,10 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     if args.n_samples < 2 or args.metric_windows < 2:
         p.error("use multiple calibration and held-out windows")
+    if args.kl_scoring == "cached" and args.acceptance != "scalar":
+        p.error("--kl-scoring cached needs --acceptance scalar")
+    if not (args.min_gain_eps >= 0 and args.min_gain_eps < float("inf")):
+        p.error("--min-gain-eps must be finite and >= 0")
     quantizers = load_quantizers(args.checkpoint)
     if any(int(q.bits) != 4 for q in quantizers.values()):
         p.error("matched benchmark requires a W4 checkpoint")
@@ -245,7 +284,7 @@ def main():
                 run_child(_refine_command(args, path, objective, block=block,
                     proposal_budget=args.profile_proposals, exact_budget=args.profile_exact_budget, profile=True), args.output, tag)
                 result = json.loads(path.read_text())
-                check_acceptance(result, args.acceptance, tag)
+                check_acceptance(result, args.acceptance, tag, **_expected(args, objective))
                 layer = result["per_layer"][0]
                 profiles.append(dict(objective=objective, block=block, acceptance=args.acceptance,
                     refinement_wall_s=result["refinement_wall_s"],
@@ -291,7 +330,8 @@ def main():
                                   exact_budget=plan["exact_budget"]), args.output, arm + "_refine")
         refinements[arm] = json.loads(path.read_text())
         if arm != "independent":
-            check_acceptance(refinements[arm], args.acceptance, arm + "_refine")  # spec check: = plan
+            check_acceptance(refinements[arm], args.acceptance, arm + "_refine",  # spec check: = plan
+                             **_expected(args, arm))
         if refinements[arm]["source_sha256"] != spec["source_sha256"]:
             raise ValueError("refinement source checkpoint changed")
         if refinements[arm]["calibration_sha256"] != plan["spec"]["calibration_sha256"]:

@@ -15,8 +15,12 @@ modes; every other tensor is copied unchanged:
   jointly on ``q``/``k`` against the teacher. ``objective="attention_kl"``
   (default) is the full teacher-to-student attention KL over every visible
   key; with ``acceptance="scalar"`` (default) every proposed code is verified
-  exactly against the latest committed state and committed alone on a strict
-  decrease (``"block"``: one endpoint check per proposed block). Legacy
+  exactly against the latest committed state and committed alone on a
+  decrease larger than ``max(accept_atol, qk_min_gain_eps * L_A / D_A)``
+  (``"block"``: one endpoint check per proposed block). Scalar KL acceptance
+  scores from per-channel caches by default (``scoring="cached"``), with the
+  same decisions in FP64 as recomputing every candidate's logits (``"direct"``;
+  near-threshold ones can differ with FP32 projections). Legacy
   objectives run only when named: ``teacher_topk_kl_surrogate`` (second-order
   attention KL over the teacher's top-k keys, plus a projection-preserving
   term) and ``logit`` (the original raw pre-softmax logit MSE). The ambiguous
@@ -56,6 +60,7 @@ from auto_quant.calibration.qk_phase2 import (
 from auto_quant.calibration.qk_phase2 import attention_output as _chunked_output
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import (
+    DEFAULT_QK_CACHE_MB,
     DEFAULT_QK_OBJECTIVE,
     QKCalibration,
     QKSide,
@@ -100,6 +105,16 @@ class QKRefineSettings:
     (``None``: off for the full objectives, on for the legacy ones)."""
     acceptance: Optional[str] = None
     """``alternating`` + full objective: ``scalar`` (``None``; commit one verified code at a time) or ``block``."""
+    scoring: Optional[str] = None
+    """``alternating`` + full objective: ``cached`` (``None`` with ``attention_kl`` + scalar acceptance;
+    exact K steps from cached pair probabilities/directions, Q moment brackets) or ``direct``."""
+    q_moment_order: Optional[int] = None
+    """``cached`` scoring only: order of the Q central-moment bracket, 4 (``None``) or 6."""
+    qk_min_gain_eps: Optional[float] = None
+    """``alternating`` + full objective: relative minimum decrease (ReQuant's ``min_gain_eps`` rule on
+    the attention loss): accept only decreases above ``max(accept_atol, eps * L_A / D_A)`` (``None``: 0)."""
+    cache_mb: float = DEFAULT_QK_CACHE_MB
+    """``cached`` scoring: largest packed pair cache of one channel, MiB."""
     nsamples: int = 128
     seqlen: int = 2048
     seed: int = 0
@@ -427,7 +442,10 @@ def refine_checkpoint(
     options = resolve_qk_objective(
         settings.objective, topk=settings.topk, temperature=settings.temperature,
         proj_weight=settings.proj_weight, guard=settings.guard, acceptance=settings.acceptance,
+        scoring=settings.scoring, q_moment_order=settings.q_moment_order, min_gain_eps=settings.qk_min_gain_eps,
     ) if mode == "alternating" else None
+    if mode == "alternating" and not settings.cache_mb > 0:
+        raise ValueError(f"cache_mb must be > 0; got {settings.cache_mb}")
     objective = options.objective if options is not None else None
     full_objective = options is not None and options.full
     label = objective if options is not None else "independent_requant"
@@ -524,7 +542,8 @@ def refine_checkpoint(
                 min_int=bounds[0], max_int=bounds[1], radius=settings.radius, rounds=settings.rounds,
                 block=settings.block, mem_probe=mem.probe, objective=options.objective, topk=options.topk,
                 temperature=options.temperature, proj_weight=options.proj_weight, guard=guard,
-                acceptance=options.acceptance,
+                acceptance=options.acceptance, scoring=options.scoring, q_moment_order=options.q_moment_order,
+                min_gain_eps=options.min_gain_eps, cache_mb=settings.cache_mb,
                 tile=settings.tile, max_displacement=settings.max_displacement,
                 proposal_budget=settings.proposal_budget, exact_budget=settings.exact_budget,
                 proposal_seed=settings.seed, diagnostic_limit=settings.diagnostic_limit,
@@ -534,7 +553,7 @@ def refine_checkpoint(
             for key in ("objective_before", "objective_after", "initial_metrics", "final_metrics", "counts",
                         "proxy_accuracy", "proposal_diagnostics", "max_displacement", "acceptance_probability_dtype", "code_changes",
                         "acceptance", "commit_granularity", "committed_updates", "rolled_back_sweeps",
-                        "strict_descent_every_code"):
+                        "strict_descent_every_code", "scoring", "q_moment_order", "min_gain_eps", "cache"):
                 if key in res:
                     record[key] = res[key]
             if "teacher_mass" in res:

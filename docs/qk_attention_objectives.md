@@ -99,8 +99,23 @@ FP64. On MPS, those tiled calculations run on CPU because MPS does not support
 FP64; projections and proposal statistics remain FP32 on MPS. CPU transfers
 and verification are included in refinement time.
 
-Only a finite decrease exceeding `--accept-atol` is committed, and a rejected
-candidate never modifies the codes or cached projections. `--block` sets the
+Only a finite decrease larger than the threshold
+
+```text
+tau = max(accept_atol, min_gain_eps * L_A / D_A)
+```
+
+is committed (`loss_before - loss_after > tau`; equality rejects), and a
+rejected candidate never modifies the codes or cached projections. This is
+ReQuant's `min_gain_eps * L_row / d_in` rule on the attention loss: `L_A` is
+the current mean loss (over all `N` valid query/head rows) of the affected
+rows, one query head for a Q channel and every query head sharing the KV head
+for a K channel, and `D_A = head_dim * in_features` allocates that head loss
+per weight. `--qk-min-gain-eps` (pipeline: `--requant-qk-min-gain-eps`,
+`quant.requant.qk.min_gain_eps`) sets the coefficient; the default 0 keeps the
+absolute `--accept-atol` (default `1e-12`) alone and skips the `L_A`
+bookkeeping. ReQuant's own default of 0.2 is calibrated for reconstruction
+loss and has not been recalibrated for mean KL. `--block` sets the
 statistics granularity (columns sharing one g/H); `--acceptance` sets what one
 exact check commits:
 
@@ -120,16 +135,184 @@ exact check commits:
   moves and compare with zero; an enumeration that does not fit the remaining
   exact-evaluation budget is discarded.
 
+## Cached scoring (scalar acceptance of `attention_kl`)
+
+`--scoring cached` (the default for `attention_kl` with scalar acceptance)
+scores proposals without recomputing logits; `--scoring direct` recomputes
+the candidate projection and every logit it touches, as before. In FP64 both
+take the same decisions (the tests and `scripts/benchmark_qk_scoring.py`
+compare codes and the proposal decision sequence). With FP32 projections, the
+solver dtype of the pipeline and of checkpoint refinement, they measure the
+step differently and can decide near-threshold moves differently (see
+below). Without Q/K RMSNorm a stored-weight change moves the logits affinely.
+With `y` the raw output-channel shift since the
+anchor, `beta` the RoPE-aware logit direction and `p0` the anchor student
+probabilities, the exact change of the mean KL is
+
+```text
+Phi(y) = (1/N) sum_r [ log sum_u p0_ru exp(beta_ru y) - sum_u pi_ru beta_ru y ]
+```
+
+(`y = y_t` per query for Q, `y = y_u` per key for K), and a move's exact step
+is `Phi(y + a x_j) - Phi(y)`, with `a` the stored-weight displacement after
+storage-dtype rounding. Each statistics block anchors its channel at the
+latest committed state:
+
+* **K**: `p0` and `beta` of every visible pair of the query heads sharing the
+  KV head are cached in FP64, packed per query chunk (each chunk keeps only
+  its causal/window key range). Every proposal is scored exactly from them
+  (`log1p(sum p0 expm1(eta) / mass)` for tilts up to 1, log-sum-exp beyond),
+  with no QK matrix product.
+* **Q**: one shift per query row, so the row potential `g y + log Z(y)` with
+  `Z(y) = E_p0 exp(y b)`, `b = beta - mu`, `g = mu - E_pi beta`, is bracketed
+  by central moments `c_k = E_p0 b^k / k!` and `C = max |b|`:
+  `log A <= log Z <= log A + log1p(E / A)`, `A = max(1, 1 + sum_{k<n} c_k y^k)`,
+  `E = exp(|y| C) c_n |y|^n`. `--q-moment-order` sets `n`: 4 (default) or 6.
+  The step bracket subtracts the incumbent's bracket, so it covers every code
+  accepted since the anchor. A move is accepted if the upper bound is below
+  `-tau`, rejected if the lower bound is at least `-tau`, and otherwise
+  scored exactly from the cached pairs. With `min_gain_eps > 0` the bracket
+  on `L_A` gives `[tau_low, tau_high]`: accept against `tau_high`, reject
+  against `tau_low`.
+
+Brackets are widened by an FP64 rounding allowance. In an FP64 solver the
+cached steps and brackets are those of the stored weights, and both scorers
+take the same decisions. With FP32 projections (the solver dtype of the
+pipeline and of checkpoint refinement) both start from FP32-rounded
+projections: the cache measures the step of that rounded anchor in FP64, the
+direct scorer the difference of two FP32-rounded sets of logits. Neither is
+then the exact step of the FP64 loss, and a bracket certifies the step of the
+rounded anchor only. On layer 0 of a Qwen2.5-1.5B W4 checkpoint (8 x 512
+tokens, 192 proposals) the cached steps were within 2.2e-9 of an FP64
+recomputation (median 3e-11) and took every FP64 decision, the direct FP32
+steps were off by up to 1.8e-8 (median 2e-10) and rejected 2 true decreases,
+and 73 of 100 brackets excluded the FP64 step without changing a decision.
+FP32 runs of the two scorers therefore end with slightly different codes.
+Channels with Q/K RMSNorm
+(nonlinear in `y`), `attention_prob_mse`, block acceptance, a visible pair
+whose FP64 probability underflows, and a K pair cache above `--cache-mb`
+(default 2048 MiB per channel) use the direct scorer. A Q channel above the
+limit keeps the moment bracket and scores inconclusive moves directly.
+Data-parallel runs reduce every sum and take every fallback decision on all
+ranks together. Committed codes are written immediately; their head
+projection is recomputed once, when it is next read (statistics, metrics,
+direct scoring, guard or callbacks), instead of after every commit.
+
+**When it applies.** Only the alternating Q/K solver with `attention_kl`
+and scalar acceptance uses the cache (`requant.qk.mode: alternating`, the
+saved-checkpoint `--mode alternating`). Independent ReQuant of q/k, every
+other linear, the other objectives and block acceptance are unchanged, so
+installing this does not speed up runs that do not use that solver. Within
+it, the pair cache of one channel holds `16 * heads * S * sum_c rows_c *
+keys_c` bytes (`qk_kl_cache.pair_bytes`): for full causal attention with 8
+query chunks per window, about `9 * heads * S * T^2` bytes, with `heads = 1`
+for a Q channel and `heads = n_heads / n_kv_heads` for a K channel, and `S`
+the local windows (per rank under data parallelism). At `T = 2048` that is
+36 MiB per window and head: with 6 query heads per KV head (Qwen2.5-1.5B) a
+K channel needs 216 MiB per window, so the default 2048 MiB limit covers 9
+local windows, and the default calibration of 128 windows (27 GiB per K
+channel, 4.5 GiB per Q channel) runs K with the direct scorer and Q with the
+bracket plus direct scoring of inconclusive moves. Raise `--cache-mb` (it is
+FP64 memory on the scoring device: the GPU, or the CPU under MPS) or shard
+the windows to keep the exact cached K path.
+
+The layer record's `cache` reports builds, fallbacks with reasons, bracket
+accepts/rejects, exact cached evaluations (and those of an incumbent last
+accepted by bracket), log-sum-exp evaluations, direct evaluations, the
+largest pair cache, bracket widths and build/score time. Each proposal in
+`proposal_diagnostics` carries `decided_by` (`interval`, `cached_exact` or
+`direct`), `tau`, the bracket `interval` and `exact` (NaN for a bracket-only
+decision). `--exact-budget` counts every verified proposal however it was
+scored, so a budgeted run visits the same proposals with either scorer.
+
 Each layer record reports `committed_updates`: the number of committed
 updates and codes, the largest number of codes in one update, the largest
-(least negative) exact delta, and `accounting_error`, the end-to-end loss
-change minus the sum of committed exact deltas. It also reports
+(least negative) exact delta, `max_certified_delta` (exact, or the bracket's
+upper bound for bracket-only commits), the bracket sums of bracket-only
+commits, and `accounting_error`, the end-to-end loss change minus the
+committed deltas (bracket midpoints for bracket-only commits;
+`accounting_tolerance` is their summed half-width). It also reports
 `strict_descent_every_code`, which is true when every committed update was a
 single code and no sweep was rolled back. A final module-level check scores the
 actual serialized weights and rolls the layer back if their selected loss did
 not decrease. The legacy attention-output guard is off by default for the full
 objectives; `--guard` re-enables it, and its sweep rollbacks then clear
 `strict_descent_every_code`.
+
+### Scorer benchmark
+
+`scripts/benchmark_qk_scoring.py` times `refine_attention` alone (no model
+loading, propagation, I/O or evaluation) for three arms with identical
+inputs, start codes, dtype, threads, seed, rounds, block and budgets: the
+solver at `--baseline-rev` (default `0c83915`, before cached scoring),
+`--scoring direct` and `--scoring cached`; `--with-fallback` adds cached
+scoring with a ~0 MiB pair limit (the memory fallback). Arms alternate
+order every repetition after a warm-up; accelerator work is synchronized
+around each timed call. It reports median, range and IQR, per-repetition
+speedups, cache build/score time, proposal, accepted-update and fallback
+counts, and whether codes and the proposal decision sequence equal the
+baseline's. `--memory` measures each arm's peak memory in a fresh process,
+`--audit` scores every proposal of a cached run with the cached scorer, the
+direct scorer in the run dtype and an FP64 recomputation, and `--problem`
+replaces the synthetic layer with one captured from a real refinement run.
+
+```bash
+python scripts/benchmark_qk_scoring.py --baseline-rev 0c83915 --device cpu --threads 6 \
+  --dtypes float64 float32 --blocks 4 16 64 --repeats 7 --warmup 1 --samples 4 --tokens 256 \
+  --proposal-budget 4 --rounds 1 --tile 32 --seed 11 --with-fallback --memory --audit \
+  --audit-blocks 16 --audit-storage none bfloat16 --output benchmark.json
+```
+
+Apple M5 Max CPU, 6 threads, torch 2.14.1; synthetic layer with
+Qwen2.5-1.5B attention shapes (1536 inputs, 12 query / 2 KV heads, head
+dim 128, W4 g128 RTN start), 4 x 256 tokens, 4 statistics blocks per side,
+one round; median of 7 repetitions (range of the per-repetition speedup):
+
+| dtype | block | baseline s | direct s | cached s | baseline / cached | no pair cache s |
+|---|---|---|---|---|---|---|
+| FP64 | 4 | 1.339 | 1.325 | 0.737 | 1.82x (1.77-1.85) | 1.197 |
+| FP64 | 16 | 4.618 | 4.562 | 0.850 | 5.43x (5.02-5.94) | 4.034 |
+| FP64 | 64 | 16.749 | 16.668 | 1.636 | 10.24x (9.94-10.54) | 14.023 |
+| FP32 | 4 | 1.190 | 1.197 | 0.659 | 1.80x (1.78-1.88) | 1.099 |
+| FP32 | 16 | 4.131 | 4.148 | 0.759 | 5.44x (5.34-5.54) | 3.628 |
+| FP32 | 64 | 14.938 | 14.945 | 1.132 | 13.20x (12.30-13.71) | 12.528 |
+
+All arms took the baseline's decisions and final codes in every case. The
+direct scorer costs what the baseline did; the saving is the cache. One
+direct evaluation is mostly logits and softmax (88-99%: the candidate
+logits plus the current and teacher logits of every affected head), the
+projection only 1-12%; a cached K step costs about 1/35 of a direct one, a
+cached exact Q step 1/20, a Q bracket 1/400, and a cache build 0.7-0.9
+direct evaluations, so a block pays off from its second proposal. Larger blocks reuse one anchor for
+more proposals, hence the growing speedup. Without the pair cache (K direct,
+Q bracket only) the gain is 1.1-1.2x. Peak process memory did not change
+measurably at this size (the K pair cache is 13.5 MiB).
+
+These are CPU kernel measurements on a synthetic layer. On layer 0 of a
+Qwen2.5-1.5B GPTQ W4 checkpoint (`--problem`, 8 x 512 tokens, FP32 on Apple
+MPS, 2 blocks per side) the same comparison gave 1.6x, 5.3x and 15.2x at
+blocks 4, 16 and 64. At block 64 the runs diverge at proposal 40, a
+near-threshold decrease that the FP32 direct scorer rejects and the cached
+one accepts (see the FP32 note above), and end with 8 codes different.
+
+A whole refinement also includes loading, propagation, the exact module
+verification, diagnostics and saving, which caching does not change. On that
+checkpoint (all 28 layers, `--proposal-budget 2`, block 64, 8 x 512 tokens,
+MPS, FP32), the solver phase took 3540 s direct and 193 s cached, and the run
+from launch to the saved checkpoint 3721 s and 371 s. Held-out PPL (9.7120 for
+both) and attention metrics matched to four digits, and 35 of 6340 changed
+codes differ. With the default 128 x 2048 calibration the K caches exceed
+`--cache-mb` and the gain falls to the 1.1-1.2x of the fallback. On Qwen3
+(Q/K RMSNorm) every channel falls back to the direct scorer: a default and a
+`--scoring direct` refinement of Qwen3-0.6B produced identical checkpoints,
+with no speedup.
+
+CUDA timings have not been measured. [Cached scoring validation](qk_cached_scoring_validation.md)
+records everything measured so far. It also gives the commands, matched
+configurations and pass criteria of the pending CUDA, multi-GPU,
+exhaustive-budget and 128 x 2048 experiments. `scripts/check_qk_checkpoints.py`
+checks refined checkpoints against their start: unchanged non-q/k tensors and
+quantizers, q/k on the grid, and the codes differing between runs.
 
 ## Budgets and diagnostics
 
@@ -229,7 +412,7 @@ The final table uses:
 ```bash
 python -m pytest -q tests/test_qk_full_attention.py tests/test_qk_refinement_runner.py \
   tests/test_qk_refine.py tests/test_qk_softmax_objective.py tests/test_qk_joint_pipeline.py \
-  tests/test_qk_default_objective_and_acceptance.py
+  tests/test_qk_default_objective_and_acceptance.py tests/test_qk_kl_cache.py
 ```
 
 The new FP64 oracle checks Q and K, GQA, unequal teacher/student inputs, bias,
@@ -241,6 +424,15 @@ proposal against an FP64 oracle of the latest committed codes, shows a block
 acceptance that commits a loss-raising code, and checks that the default
 route (kernel, pipeline, CLI) never reaches the top-k or logit machinery and
 that conflicting options fail before any model is loaded.
+`test_qk_kl_cache.py` checks in FP64 that cached scoring makes the same decisions as
+direct scoring. It covers GQA, padding, windows, additive masks, scaling,
+bf16 storage, both moment orders and `min_gain_eps`, under rollback, memory
+fallback and data parallelism. It also checks that every Q bracket holds the
+oracle step through bracket and exact commits and on zero-range rows. Packed
+K steps must equal the direct scorer, including the log-sum-exp branch.
+Equality at `-tau` must reject. Every `tau` must equal
+`max(accept_atol, min_gain_eps * L_A / D_A)` with `L_A` from an oracle of the
+latest committed codes.
 Checkpoint tests execute both public CLI objectives and compare output metrics
 against separate full-model forward passes. Existing raw-logit, surrogate,
 independent and distributed tests remain regression controls.

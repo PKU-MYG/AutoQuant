@@ -15,7 +15,13 @@ attention with the teacher's:
 * ``attention_kl`` (default): the full teacher-to-student attention KL over
   every visible key. Block statistics propose moves and every proposed code is
   verified exactly against the latest committed state (``acceptance=scalar``,
-  default) or a whole block at once (``acceptance=block``);
+  default) or a whole block at once (``acceptance=block``). An update must
+  lower the loss by more than ``max(accept_atol, min_gain_eps * L_A / D_A)``
+  (``min_gain_eps`` default 0). Scalar KL acceptance scores proposals from
+  per-channel caches by default (``scoring=cached``: exact K steps from the
+  cached pair probabilities and directions, Q central-moment brackets of
+  order ``q_moment_order``), with the same decisions as ``scoring=direct`` in
+  FP64 (near-threshold ones can differ with the FP32 kernel dtype);
 * ``attention_prob_mse``: half squared post-softmax probability error, same
   solver;
 * ``teacher_topk_kl_surrogate`` (legacy, explicit only): the second-order
@@ -73,6 +79,7 @@ import torch.nn as nn
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
 from auto_quant.kernels.qk_refine import (
     DEFAULT_QK_ACCEPTANCE,
+    DEFAULT_QK_CACHE_MB,
     DEFAULT_QK_OBJECTIVE,
     FULL_QK_OBJECTIVES,
     QKCalibration,
@@ -109,6 +116,11 @@ class JointQKSettings:
     proj_weight: float = 0.0
     guard: bool = False
     acceptance: Optional[str] = DEFAULT_QK_ACCEPTANCE
+    scoring: Optional[str] = None
+    """``None``: the objective's default (``cached`` for ``attention_kl`` + scalar acceptance)."""
+    q_moment_order: Optional[int] = None
+    min_gain_eps: Optional[float] = None
+    cache_mb: float = DEFAULT_QK_CACHE_MB
     tile: int = 32
     max_displacement: Optional[int] = None
     proposal_budget: int = 0
@@ -164,18 +176,24 @@ def joint_qk_settings(config, *, driver: str) -> Optional[JointQKSettings]:
         options = resolve_qk_objective(
             getattr(qk, "objective", None), topk=getattr(qk, "topk", None),
             temperature=getattr(qk, "temperature", None), proj_weight=getattr(qk, "proj_weight", 0.0),
-            guard=getattr(qk, "guard", None), acceptance=getattr(qk, "acceptance", None))
+            guard=getattr(qk, "guard", None), acceptance=getattr(qk, "acceptance", None),
+            scoring=getattr(qk, "scoring", None), q_moment_order=getattr(qk, "q_moment_order", None),
+            min_gain_eps=getattr(qk, "min_gain_eps", None))
     except ValueError as err:
         raise ValueError(f"requant.qk: {err}") from err
     settings = JointQKSettings(
         int(qk.rounds), int(qk.radius), int(qk.block),
         objective=options.objective, topk=options.topk, temperature=options.temperature,
         proj_weight=options.proj_weight, guard=options.guard, acceptance=options.acceptance,
+        scoring=options.scoring, q_moment_order=options.q_moment_order, min_gain_eps=options.min_gain_eps,
         **{key: getattr(qk, key, field.default) for key, field in JointQKSettings.__dataclass_fields__.items()
-           if key in ("tile", "max_displacement", "proposal_budget", "exact_budget", "diagnostic_limit", "near_zero", "accept_atol")},
+           if key in ("tile", "max_displacement", "proposal_budget", "exact_budget", "diagnostic_limit",
+                      "near_zero", "accept_atol", "cache_mb")},
     )
     if settings.rounds < 1 or settings.radius < 1 or settings.block < 1:
         raise ValueError(f"requant.qk rounds / radius / block must be >= 1; got {settings}")
+    if not settings.cache_mb > 0:
+        raise ValueError(f"requant.qk.cache_mb must be > 0; got {settings.cache_mb}")
     return settings
 
 
@@ -767,7 +785,8 @@ class JointQKStep:
             rounds=settings.rounds, block=settings.block, dtype=dtype, reduce=reduce,
             objective=settings.objective, topk=settings.topk, temperature=settings.temperature,
             proj_weight=settings.proj_weight, guard=guard, acceptance=settings.acceptance,
-            tile=settings.tile, max_displacement=settings.max_displacement,
+            scoring=settings.scoring, q_moment_order=settings.q_moment_order, min_gain_eps=settings.min_gain_eps,
+            cache_mb=settings.cache_mb, tile=settings.tile, max_displacement=settings.max_displacement,
             proposal_budget=settings.proposal_budget, exact_budget=settings.exact_budget,
             diagnostic_limit=settings.diagnostic_limit, near_zero=settings.near_zero, accept_atol=settings.accept_atol,
         )
@@ -785,7 +804,8 @@ class JointQKStep:
         )
         self.stats.update(acceptance=settings.acceptance, guard_enabled=settings.guard)
         for key in ("objective_before", "objective_after", "proxy_accuracy", "counts", "initial_metrics", "final_metrics",
-                    "commit_granularity", "committed_updates", "strict_descent_every_code"):
+                    "commit_granularity", "committed_updates", "strict_descent_every_code", "scoring",
+                    "q_moment_order", "min_gain_eps", "cache", "timers"):
             if key in result:
                 self.stats[key] = result[key]
         if settings.objective == "logit":
@@ -801,7 +821,16 @@ class JointQKStep:
 def describe(stats: dict) -> str:
     moves = " ".join(f"r{r['round']}:q{r['q_moves']}/k{r['k_moves']}" for r in stats.get("rounds", ()))
     text = f"[{stats.get('objective', 'logit')}"
-    text += f", {stats['acceptance']} acceptance] " if stats.get("acceptance") else "] "
+    if stats.get("acceptance"):
+        text += f", {stats['acceptance']} acceptance"
+    if stats.get("scoring"):
+        text += f", {stats['scoring']} scoring"
+    cache = stats.get("cache")
+    if cache:  # this layer's cache route (every rank takes the same one): builds and each fallback reason
+        builds = cache.get("builds") or {}
+        fallbacks = ",".join(f"{k}={v}" for k, v in sorted((cache.get("fallbacks") or {}).items())) or "none"
+        text += f" (cache builds q{builds.get('q', 0)}/k{builds.get('k', 0)}, fallbacks {fallbacks})"
+    text += "] "
     if "teacher_mass" in stats:
         text += f"top-k mass {stats['teacher_mass']:.3f} | "
     if "attn_out_err_before" in stats:
