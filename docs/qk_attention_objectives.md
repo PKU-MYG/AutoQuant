@@ -302,8 +302,17 @@ MPS, FP32), the solver phase took 3540 s direct and 193 s cached, and the run
 from launch to the saved checkpoint 3721 s and 371 s. Held-out PPL (9.7120 for
 both) and attention metrics matched to four digits, and 35 of 6340 changed
 codes differ. With the default 128 x 2048 calibration the K caches exceed
-`--cache-mb` and the gain falls to the 1.1-1.2x of the fallback.
-CUDA timings have not been measured.
+`--cache-mb` and the gain falls to the 1.1-1.2x of the fallback. On Qwen3
+(Q/K RMSNorm) every channel falls back to the direct scorer: a default and a
+`--scoring direct` refinement of Qwen3-0.6B produced identical checkpoints,
+with no speedup.
+
+CUDA timings have not been measured. [Cached scoring validation](qk_cached_scoring_validation.md)
+records everything measured so far. It also gives the commands, matched
+configurations and pass criteria of the pending CUDA, multi-GPU,
+exhaustive-budget and 128 x 2048 experiments. `scripts/check_qk_checkpoints.py`
+checks refined checkpoints against their start: unchanged non-q/k tensors and
+quantizers, q/k on the grid, and the codes differing between runs.
 
 ## Budgets and diagnostics
 

@@ -821,7 +821,16 @@ class JointQKStep:
 def describe(stats: dict) -> str:
     moves = " ".join(f"r{r['round']}:q{r['q_moves']}/k{r['k_moves']}" for r in stats.get("rounds", ()))
     text = f"[{stats.get('objective', 'logit')}"
-    text += f", {stats['acceptance']} acceptance] " if stats.get("acceptance") else "] "
+    if stats.get("acceptance"):
+        text += f", {stats['acceptance']} acceptance"
+    if stats.get("scoring"):
+        text += f", {stats['scoring']} scoring"
+    cache = stats.get("cache")
+    if cache:  # this layer's cache route (every rank takes the same one): builds and each fallback reason
+        builds = cache.get("builds") or {}
+        fallbacks = ",".join(f"{k}={v}" for k, v in sorted((cache.get("fallbacks") or {}).items())) or "none"
+        text += f" (cache builds q{builds.get('q', 0)}/k{builds.get('k', 0)}, fallbacks {fallbacks})"
+    text += "] "
     if "teacher_mass" in stats:
         text += f"top-k mass {stats['teacher_mass']:.3f} | "
     if "attn_out_err_before" in stats:

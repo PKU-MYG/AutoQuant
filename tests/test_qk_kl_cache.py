@@ -498,6 +498,24 @@ def test_pipeline_settings_and_cli_resolve_scoring_options(tmp_path):
     assert (qk.scoring, qk.q_moment_order, qk.min_gain_eps) == (None, None, None)
 
 
+@pytest.mark.parametrize("options,expected,absent", [
+    (dict(), ["scalar acceptance, cached scoring (cache builds q", "fallbacks none)"], []),
+    (dict(cache_mb=1e-9), ["cached scoring (cache builds q", "/k0, fallbacks memory=", ",memory_q_pairs="], []),
+    (dict(scoring="direct"), ["scalar acceptance, direct scoring] "], ["cache builds"]),
+], ids=["cached", "memory-fallback", "direct"])
+def test_pipeline_log_reports_the_scoring_and_cache_route(options, expected, absent):
+    """The pipeline's per-layer line shows the scorer and the cache route (builds, fallback reasons)."""
+    from tests.test_qk_joint_pipeline import _batches, _config, _llama, _Recorder, _run
+
+    model = _llama(layers=1, hidden=16, heads=2, kv_heads=1)
+    with _Recorder() as rec:
+        _run(model, _config(proposal_budget=4, block=4, **options), _batches(n=2))
+    stats = rec.stats[0]
+    text = qk_phase2.describe(stats)
+    assert stats["scoring"] == options.get("scoring", "cached")
+    assert all(part in text for part in expected) and not any(part in text for part in absent), text
+
+
 def test_benchmark_passes_and_checks_scoring_options(tmp_path):
     import scripts.benchmark_qk_objectives as bench
     from tests.test_qk_default_objective_and_acceptance import _bench_args
