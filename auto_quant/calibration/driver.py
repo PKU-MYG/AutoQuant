@@ -15,7 +15,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from typing import Sequence
 
@@ -29,6 +29,16 @@ from auto_quant.algorithms.quantization.act import (
     unwrap_block_actquant,
     unwrap_weight_module,
     wrap_block_actquant,
+)
+from auto_quant.calibration.qk_phase2 import (
+    GLAReadoutStep,
+    JointQKSettings,
+    JointQKStep,
+    describe as _describe_joint_qk,
+    find_gla_pair,
+    find_qk_pair,
+    joint_qk_requested,
+    joint_qk_settings,
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.kernels.gptaq import GPTAQ
@@ -567,7 +577,14 @@ def _fasterquant(
     *,
     defer_requant: bool = False,
     linear_name: str = "",
+    phase2: bool = True,
 ):
+    """Phase-1 solve of one wrapper (plus its ReQuant Phase-2 job when ``phase2``).
+
+    ``phase2=False`` (q_proj / k_proj under joint Q/K refinement) runs Phase-1
+    only: no ReQuant job is created, so ordinary ReQuant can never touch the
+    linear; its Phase-1 weights are published to the module.
+    """
     common = dict(
         blocksize=getattr(config, "block_size", 128),
         percdamp=getattr(config, "damp_percent", 0.01),
@@ -580,7 +597,7 @@ def _fasterquant(
         wrapper.fasterquant(
             **common,
             alpha=getattr(config, "alpha", 0.25),
-            requant_sweeps=rq.num_sweeps,
+            requant_sweeps=rq.num_sweeps if phase2 else 0,
             requant_candidates=rq.num_candidates,
             requant_anchor_lambda=rq.lambda_anchor,
             requant_beta=rq.beta,
@@ -588,6 +605,7 @@ def _fasterquant(
             requant_early_stop_consecutive_cols=rq.early_stop_consecutive_cols,
             defer_requant=defer_requant,
             linear_name=linear_name,
+            requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         )
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
@@ -864,6 +882,15 @@ def _config_fingerprint(config) -> str:
         payload = dataclasses.asdict(config)
     else:
         payload = dict(vars(config))
+    requant = payload.get("requant")
+    if isinstance(requant, dict) and str(requant.get("strategy", "cyclic")) == "cyclic":
+        # Added after checkpoints existed: at its default the fingerprint stays
+        # what it was, so runs started before the field can still resume.
+        requant.pop("strategy", None)
+    if isinstance(requant, dict) and str((requant.get("qk") or {}).get("mode", "independent")) == "independent":
+        # Same for the q_proj / k_proj solver: ``independent`` is the original
+        # behavior, and its rounds / radius / block are unused.
+        requant.pop("qk", None)
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -1071,7 +1098,7 @@ class _StageTimer:
     cost of the host/device overlap it removes.
     """
 
-    STAGES = ("load", "fp", "stats", "merge", "solve", "sync", "requant", "update", "persist")
+    STAGES = ("load", "fp", "stats", "merge", "solve", "sync", "requant", "qk", "update", "persist")
 
     def __init__(self, device: torch.device | None = None):
         self.seconds = dict.fromkeys(self.STAGES, 0.0)
@@ -1151,6 +1178,8 @@ class _Block:
     qkeys: list = dataclasses.field(default_factory=list)
     fp_cache: FPInputsCache | None = None
     timer: _StageTimer = dataclasses.field(default_factory=_StageTimer)
+    #: A joint Q/K step whose solve waits for later groups it does not affect (GLA gates).
+    pending_qk: tuple | None = None
 
 
 def _quantizer_key(layer_idx: int, name: str) -> str:
@@ -1381,6 +1410,9 @@ class _GPTQPolicy:
     #: Stop statistics-only forwards once their hooked linears have fired
     #: (``AUTOQUANT_STATS_EARLY_STOP=0`` disables). See :class:`_StatisticsPass`.
     early_stop: bool = True
+    #: Joint Q/K refinement replaces ReQuant Phase-2 of q_proj / k_proj
+    #: (``requant.qk.mode=alternating``); ``None`` keeps ordinary ReQuant.
+    joint_qk: JointQKSettings | None = None
 
 
 def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, names, *, routed_expert: bool):
@@ -1662,20 +1694,61 @@ def _sync_phase2(session: _Session, policy: _GPTQPolicy, block: _Block, names, o
         )
 
 
+def _joint_qk_step(session: _Session, policy: _GPTQPolicy, block: _Block, names) -> JointQKStep | None:
+    """The joint Q/K step of this group, or ``None`` (not joint mode / no q_proj, k_proj here)."""
+    if policy.joint_qk is None or _is_routed_expert_group(names):
+        return None
+    gla = policy.joint_qk.gla
+    pair = (find_gla_pair if gla else find_qk_pair)(block.layer, block.linears, names)
+    if pair is None:
+        return None
+    if block.fp_cache is None:
+        raise RuntimeError("joint Q/K refinement needs the full-precision input cache (ReQuant dXXT)")
+    return (GLAReadoutStep if gla else JointQKStep)(
+        pair,
+        block.linears,
+        policy.joint_qk,
+        layer_idx=block.index,
+        dev=block.dev,
+        store_device=session.plan.inps_device,
+        dpc=session.dpc,
+    )
+
+
 def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, names) -> None:
-    """Collect, merge, solve and synchronize one sequential group."""
+    """Collect, merge, solve and synchronize one sequential group.
+
+    Under joint Q/K refinement the group holding ``q_proj`` / ``k_proj`` also
+    records the teacher (before Phase-1) and student inputs of the pair, runs
+    their Phase-1 without a ReQuant job, and refines them jointly on every
+    rank after the group's ordinary ReQuant jobs, before the next group.
+    """
     dpc, config, timer = session.dpc, session.config, block.timer
+    if block.pending_qk is not None and not block.pending_qk[0].defers_past(names):
+        _finish_joint_qk(session, block)
     routed_expert = _is_routed_expert_group(names)
+    joint = _joint_qk_step(session, policy, block, names)
+    joint_names = set(joint.names) if joint is not None else set()
     wrappers, shared, collect_dxxt = _make_group_wrappers(
         session, policy, block, names, routed_expert=routed_expert
     )
+    if joint is not None:
+        with timer.stage("qk"):
+            # The FP cache list is consumed by the statistics forward; keep the entries.
+            joint.prepare(
+                block.fp_cache.fp_cache[names[0]],
+                session.ctx,
+                len(session.local_rows),
+                session.inps.shape[1],
+            )
     with timer.stage("stats"):
-        _collect_statistics(
-            session,
-            block,
-            [(names, wrappers, shared, collect_dxxt)],
-            early_stop=policy.early_stop and not routed_expert,
-        )
+        with joint.capture_student() if joint is not None else nullcontext():
+            _collect_statistics(
+                session,
+                block,
+                [(names, wrappers, shared, collect_dxxt)],
+                early_stop=policy.early_stop and not routed_expert,
+            )
     with timer.stage("merge"):
         _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, block.dev)
 
@@ -1686,7 +1759,14 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
     with timer.stage("solve"):
         for name in names:
             if owned:
-                _fasterquant(wrappers[name], config, defer_requant=policy.use_requant, linear_name=name)
+                _fasterquant(
+                    wrappers[name],
+                    config,
+                    defer_requant=policy.use_requant,
+                    linear_name=name,
+                    # q / k under joint mode: Phase-1 only (the joint solver is their Phase-2).
+                    **({"phase2": False} if name in joint_names else {}),
+                )
             else:
                 _drop_solve_buffers({name: wrappers[name]})
             session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
@@ -1696,14 +1776,47 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
     # sync the quantizer. Without ReQuant, sync both once.
     with timer.stage("sync"):
         _sync_phase1(session, policy, block, names, owners, qkeys)
+        if joint is not None and session.ep_solve:
+            # Every rank refines q / k on its own shard: all need the Phase-1 codes.
+            dpc.sync_solved_state_(
+                block.linears,
+                list(joint.names),
+                owners,
+                include_weight=True,
+                include_quantizer=False,
+                device=block.dev,
+                label=f"layer{block.index}.qk-p1",
+            )
     if policy.use_requant and owned:
         jobs = _collect_pending_requant_jobs([(names, wrappers)])
         if jobs:
             with timer.stage("requant"):
                 _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
     with timer.stage("sync"):
-        _sync_phase2(session, policy, block, names, owners)
+        # Before the joint step, so its attention-output guard sees the final v_proj on
+        # every rank; q / k need no sync (every rank takes the same decisions).
+        _sync_phase2(session, policy, block, [n for n in names if n not in joint_names], owners)
+    if joint is not None:
+        block.pending_qk = (joint, qkeys[joint.pair.q], qkeys[joint.pair.k])
+        if not joint.deferrable:
+            _finish_joint_qk(session, block)
     _free_group_wrappers(wrappers, empty_cache=False)
+
+
+def _finish_joint_qk(session: _Session, block: _Block) -> None:
+    """Run the pending joint Q/K solve of ``block``.
+
+    Softmax attention solves right after its group. A GLA step waits until
+    the later groups whose inputs do not depend on the readout (the output
+    and forget gate projections) are quantized, so its student gates are the
+    deployed ones, and still finishes before ``o_proj`` statistics.
+    """
+    joint, q_key, k_key = block.pending_qk
+    block.pending_qk = None
+    with block.timer.stage("qk"):
+        stats = joint.solve(session.quantizers[q_key], session.quantizers[k_key])
+    if session.dpc.is_main:
+        logger.info("layer %d: joint Q/K refinement %s", block.index, _describe_joint_qk(stats))
 
 
 def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, groups) -> None:
@@ -1799,7 +1912,11 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
         if kind == "serial":
             _solve_serial_group(session, policy, block, groups[0])
         else:
+            if block.pending_qk is not None:
+                _finish_joint_qk(session, block)
             _solve_expert_stage(session, policy, block, groups)
+    if block.pending_qk is not None:
+        _finish_joint_qk(session, block)
     with timer.stage("update"):
         _forward_calibration_batches(
             block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
@@ -1888,6 +2005,8 @@ def _run_gptq_family(
     # Shape-batched Phase-1/2: auto = all same-shaped owned linears on this rank.
     phase1_auto = dp.resolve_solve_intra_parallel(solve_intra_parallel, 64, cap=None)
     phase2_auto = dp.resolve_solve_intra_parallel(solve_intra_parallel, 64, cap=None)
+    # Validate before any rotation / capture work.
+    joint_qk = joint_qk_settings(config, driver="gptq_family")
     session = _open_session(
         model,
         config,
@@ -1911,6 +2030,7 @@ def _run_gptq_family(
         workers=solve_intra_parallel,
         share_plain_hessian=_env_flag("AUTOQUANT_GPTQ_SHARE_HESSIAN", True),
         early_stop=_env_flag("AUTOQUANT_STATS_EARLY_STOP", True),
+        joint_qk=joint_qk,
     )
     if session.dpc.is_main:
         logger.info(
@@ -1931,13 +2051,33 @@ def _run_gptq_family(
             "ReQuant alignment: collect_dxxt=%s phase2_dxxt=%s a_bits=%d (%s)",
             policy.collect_dxxt, use_requant and not use_phase1_dxxt, a_bits, dxxt_kind,
         )
+        rq = getattr(config, "requant", None)
+        if use_requant and rq is not None:
+            logger.info(
+                "ReQuant Phase-2: q_proj/k_proj -> %s; other linears -> ordinary ReQuant "
+                "(strategy=%s sweeps=%s candidates=%s min_gain_eps=%s)",
+                ("GLA readout-MSE Q/K (objective=%s order=%s tau=%g verify=%s bound_factor=%g radius=%d "
+                 "block=%d, one sweep, commit only dL < -tau)"
+                 % (joint_qk.objective, joint_qk.order, joint_qk.tau, joint_qk.verify, joint_qk.bound_factor,
+                    joint_qk.radius, joint_qk.block))
+                if joint_qk is not None and joint_qk.gla else
+                "joint alternating Q/K (objective=%s acceptance=%s topk=%s proj_weight=%g guard=%s rounds=%d "
+                "radius=%d block=%d, strict decrease)"
+                % (joint_qk.objective, joint_qk.acceptance, joint_qk.topk, joint_qk.proj_weight, joint_qk.guard,
+                   joint_qk.rounds, joint_qk.radius, joint_qk.block)
+                if joint_qk is not None else "ordinary ReQuant",
+                getattr(rq, "strategy", "cyclic"), getattr(rq, "num_sweeps", None),
+                getattr(rq, "num_candidates", None), getattr(rq, "min_gain_eps", None),
+            )
     _capture_calibration(session, batches, seqlen, keep_fp=policy.collect_dxxt)
     _resume_session(session, batches, seqlen, needs_activations=True)
 
     n_layers = session.n_layers
     progress.start()
     task = progress.add_task(
-        "Quantizing · %s%s" % (config.algorithm, "+ReQuant" if use_requant else ""),
+        "Quantizing · %s%s%s" % (
+            config.algorithm, "+ReQuant" if use_requant else "", "+jointQK" if joint_qk else ""
+        ),
         total=n_layers - session.start_layer,
     )
     totals = _StageTimer()
@@ -2039,6 +2179,7 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_beta=rq.beta,
         requant_min_gain_eps=rq.min_gain_eps,
         requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
+        requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )
@@ -2059,6 +2200,9 @@ def _run_rtn(
     expert_parallel_solve,
     solve_intra_parallel,
 ):
+    if joint_qk_requested(config):
+        # Raises: joint Q/K refinement is a GPTQ-family Phase-2 solver.
+        joint_qk_settings(config, driver="rtn")
     session = _open_session(
         model,
         config,

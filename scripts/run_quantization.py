@@ -293,6 +293,93 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--requant-beta", type=float, default=0.25)
     parser.add_argument("--requant-min-gain-eps", type=float, default=0.2)
     parser.add_argument(
+        "--requant-strategy",
+        choices=("cyclic", "parallel_greedy"),
+        default="cyclic",
+        help="ReQuant descent order: 'cyclic' sweeps columns --requant-sweeps times; "
+        "'parallel_greedy' applies every output channel's best move per step until "
+        "none improves (at most --requant-sweeps * in_features steps).",
+    )
+    qk = parser.add_argument_group(
+        "joint Q/K refinement",
+        "Phase-2 solver of q_proj / k_proj (needs --requant and --algorithm gptq|gptaq). "
+        "The --requant-sweeps/--requant-candidates/--requant-beta/--requant-min-gain-eps/"
+        "--requant-strategy options configure ordinary ReQuant; with "
+        "--requant-qk-mode alternating they apply to every linear except q_proj / k_proj, "
+        "and only the --requant-qk-* options below apply to the joint solver.",
+    )
+    qk.add_argument(
+        "--requant-qk-mode",
+        choices=("independent", "alternating"),
+        default="independent",
+        help="'independent': q_proj / k_proj get ordinary ReQuant like every linear "
+        "(default). 'alternating': replace it with joint refinement of their integer "
+        "codes against the full-precision attention (Q sweep with K fixed, then K with "
+        "the updated Q; see --requant-qk-objective), right after Phase-1 inside each "
+        "block; a move is accepted only on a strict decrease.",
+    )
+    qk.add_argument(
+        "--requant-qk-objective",
+        type=_qk_objective_arg,
+        default="attention_kl",
+        metavar="{attention_kl,attention_prob_mse,teacher_topk_kl_surrogate,logit,gla_readout_mse}",
+        help="'attention_kl' (default): full teacher-to-student attention KL over every "
+        "visible key, exact acceptance. 'attention_prob_mse': post-softmax probability "
+        "MSE, same solver. Legacy, only when named: 'teacher_topk_kl_surrogate' "
+        "(second-order KL over each query's top-k teacher keys) and 'logit' (raw "
+        "pre-softmax logit MSE; can wreck attention when q/k carry large biases). The "
+        "old name 'softmax' is rejected as ambiguous. 'gla_readout_mse' (Gated Linear "
+        "Attention layers only): ReQuant's parallel greedy descent of the teacher-student "
+        "pre-normalization head-readout MSE with exact per-move gains (see "
+        "--requant-qk-order/-tau/-verify/-rounds).",
+    )
+    qk.add_argument("--requant-qk-order", choices=("qk", "kq"), default=None,
+                    help="gla_readout_mse: side order (default qk: Q with the current K, then K).")
+    qk.add_argument("--requant-qk-tau", type=float, default=None,
+                    help="gla_readout_mse: accept a move only if the readout MSE falls by more than tau "
+                    "(mean-MSE units; default 0: any strict decrease).")
+    qk.add_argument("--requant-qk-verify", choices=("block", "code", "none"), default=None,
+                    help="gla_readout_mse: 'block' (default) checks each channel's moves per head with the "
+                    "deployed forward and rolls back failures; 'code' re-scores every greedy step the rounding estimate "
+                    "cannot settle with the deployed forward (practical in float64 only); 'none' trusts "
+                    "the exact quadratic.")
+    qk.add_argument("--requant-qk-bound-factor", type=float, default=None,
+                    help="gla_readout_mse: multiplier of the rounding estimate that triggers "
+                    "--requant-qk-verify code (default 16).")
+    qk.add_argument("--requant-qk-acceptance", choices=("scalar", "block"), default=None,
+                    help="Full objectives: 'scalar' (default) verifies every proposed code alone "
+                    "against the latest committed state and commits it only on a strict decrease; "
+                    "'block' commits a whole proposed block on one endpoint check.")
+    qk.add_argument("--requant-qk-topk", type=int, default=None,
+                    help="teacher_topk_kl_surrogate only: teacher keys kept per query (default 32).")
+    qk.add_argument("--requant-qk-tile", type=int, default=32)
+    qk.add_argument("--requant-qk-max-displacement", type=int, default=None)
+    qk.add_argument("--requant-qk-proposal-budget", type=int, default=0)
+    qk.add_argument("--requant-qk-exact-budget", type=int, default=0)
+    qk.add_argument("--requant-qk-diagnostic-limit", type=int, default=0)
+    qk.add_argument("--requant-qk-near-zero", type=float, default=1e-10)
+    qk.add_argument("--requant-qk-accept-atol", type=float, default=1e-12)
+    qk.add_argument("--requant-qk-temperature", type=float, default=None,
+                    help="teacher_topk_kl_surrogate only: flattening of the teacher weights within "
+                    "the top-k (inf: uniform; default 1).")
+    qk.add_argument("--requant-qk-proj-weight", type=float, default=0.0,
+                    help="Legacy objectives: weight of a term keeping the q/k projections near the "
+                    "teacher's, relative to the attention term's curvature (0: off).")
+    qk.add_argument("--requant-qk-guard", dest="requant_qk_guard", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="Roll back a joint Q/K sweep when it raises the block's attention-output "
+                    "error on the calibration windows (default: on for the legacy objectives, off "
+                    "for the full ones, whose acceptance loss is the objective itself).")
+    qk.add_argument("--requant-qk-rounds", type=int, default=4,
+                    help="Joint Q/K rounds (one Q sweep + one K sweep each; stops early when idle). "
+                    "gla_readout_mse: greedy budget, at most rounds * in_features steps per output channel.")
+    qk.add_argument("--requant-qk-radius", type=int, default=2,
+                    help="Largest integer step |delta code| of one joint Q/K move.")
+    qk.add_argument("--requant-qk-block", type=int, default=64,
+                    help="Columns per statistics block of the joint solver (full objectives: columns "
+                    "sharing one g/H; acceptance is set by --requant-qk-acceptance). Not used by "
+                    "gla_readout_mse.")
+    parser.add_argument(
         "--solve-intra-parallel",
         type=int,
         default=1,
@@ -422,11 +509,43 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "requant_candidates": e.quant.requant.num_candidates,
         "requant_beta": e.quant.requant.beta,
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
+        "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
+        "requant_qk_mode": str(e.quant.requant.qk.mode),
+        "requant_qk_rounds": e.quant.requant.qk.rounds,
+        "requant_qk_radius": e.quant.requant.qk.radius,
+        "requant_qk_block": e.quant.requant.qk.block,
+        "requant_qk_objective": str(e.quant.requant.qk.objective),
+        "requant_qk_topk": e.quant.requant.qk.topk,
+        "requant_qk_temperature": e.quant.requant.qk.temperature,
+        "requant_qk_proj_weight": e.quant.requant.qk.proj_weight,
+        "requant_qk_guard": e.quant.requant.qk.guard,
+        "requant_qk_tile": e.quant.requant.qk.tile,
+        "requant_qk_max_displacement": e.quant.requant.qk.max_displacement,
+        "requant_qk_proposal_budget": e.quant.requant.qk.proposal_budget,
+        "requant_qk_exact_budget": e.quant.requant.qk.exact_budget,
+        "requant_qk_diagnostic_limit": e.quant.requant.qk.diagnostic_limit,
+        "requant_qk_near_zero": e.quant.requant.qk.near_zero,
+        "requant_qk_accept_atol": e.quant.requant.qk.accept_atol,
+        "requant_qk_acceptance": getattr(e.quant.requant.qk, "acceptance", None),
+        "requant_qk_order": getattr(e.quant.requant.qk, "order", None),
+        "requant_qk_tau": getattr(e.quant.requant.qk, "tau", None),
+        "requant_qk_verify": getattr(e.quant.requant.qk, "verify", None),
+        "requant_qk_bound_factor": getattr(e.quant.requant.qk, "bound_factor", None),
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
         "dataset": e.calibration.dataset,
     }
+    if str(e.quant.requant.qk.mode) != "alternating":
+        # Joint-solver objective options are unused in independent mode. Configs
+        # saved before attention_kl became the default carry objective 'softmax'
+        # (plus topk / temperature / guard), which would fail the objective check
+        # although nothing reads them. An alternating config keeps them, so a
+        # stale 'softmax' there is rejected rather than reinterpreted.
+        for key in ("requant_qk_objective", "requant_qk_topk", "requant_qk_temperature", "requant_qk_guard",
+                    "requant_qk_acceptance", "requant_qk_order", "requant_qk_tau", "requant_qk_verify",
+                    "requant_qk_bound_factor"):
+            defaults.pop(key)
     defaults = {k: v for k, v in defaults.items() if v is not None}
     parser.set_defaults(**defaults)
     # Args the preset already supplies no longer need to be on the CLI.
@@ -463,6 +582,8 @@ def _experiment_from_args(args: argparse.Namespace):
             "num_candidates": args.requant_candidates,
             "beta": args.requant_beta,
             "min_gain_eps": args.requant_min_gain_eps,
+            "strategy": getattr(args, "requant_strategy", "cyclic"),
+            "qk": _qk_hparams_dict(args),
         },
         "rotation": {
             "enabled": args.rotate,
@@ -512,9 +633,52 @@ def _experiment_from_args(args: argparse.Namespace):
     )
 
 
+def _optional(value, kind):
+    return None if value is None else kind(value)
+
+
+def _qk_objective_arg(value: str) -> str:
+    """``--requant-qk-objective``; the ambiguous ``softmax`` gets an explanation."""
+    from auto_quant.kernels.qk_refine import normalize_qk_objective
+
+    try:
+        return normalize_qk_objective(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from err
+
+
+def _qk_hparams_dict(args: argparse.Namespace) -> dict:
+    """``quant.requant.qk`` from the ``--requant-qk-*`` options."""
+    return {
+        "mode": getattr(args, "requant_qk_mode", "independent"),
+        "rounds": int(getattr(args, "requant_qk_rounds", 4)),
+        "radius": int(getattr(args, "requant_qk_radius", 2)),
+        "block": int(getattr(args, "requant_qk_block", 64)),
+        "objective": getattr(args, "requant_qk_objective", "attention_kl"),
+        # None: the objective's default (see resolve_qk_objective); never a value
+        # that would conflict with the full objectives.
+        "topk": _optional(getattr(args, "requant_qk_topk", None), int),
+        "temperature": _optional(getattr(args, "requant_qk_temperature", None), float),
+        "proj_weight": float(getattr(args, "requant_qk_proj_weight", 0.0)),
+        "guard": _optional(getattr(args, "requant_qk_guard", None), bool),
+        "acceptance": getattr(args, "requant_qk_acceptance", None),
+        "order": getattr(args, "requant_qk_order", None),
+        "tau": _optional(getattr(args, "requant_qk_tau", None), float),
+        "verify": getattr(args, "requant_qk_verify", None),
+        "bound_factor": _optional(getattr(args, "requant_qk_bound_factor", None), float),
+        "tile": int(getattr(args, "requant_qk_tile", 32)),
+        "max_displacement": getattr(args, "requant_qk_max_displacement", None),
+        "proposal_budget": int(getattr(args, "requant_qk_proposal_budget", 0)),
+        "exact_budget": int(getattr(args, "requant_qk_exact_budget", 0)),
+        "diagnostic_limit": int(getattr(args, "requant_qk_diagnostic_limit", 0)),
+        "near_zero": float(getattr(args, "requant_qk_near_zero", 1e-10)),
+        "accept_atol": float(getattr(args, "requant_qk_accept_atol", 1e-12)),
+    }
+
+
 def _build_standalone_quant_config(args: argparse.Namespace):
     from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig, RotationConfig
-    from auto_quant.config import ReQuantHParams
+    from auto_quant.config import QKRefineHParams, ReQuantHParams
 
     rotation = RotationConfig(
         enabled=args.rotate,
@@ -537,6 +701,8 @@ def _build_standalone_quant_config(args: argparse.Namespace):
         num_candidates=args.requant_candidates,
         beta=args.requant_beta,
         min_gain_eps=args.requant_min_gain_eps,
+        strategy=getattr(args, "requant_strategy", "cyclic"),
+        qk=QKRefineHParams(**_qk_hparams_dict(args)),
     )
     common = dict(
         bits=args.bits,
@@ -554,10 +720,22 @@ def _build_standalone_quant_config(args: argparse.Namespace):
     if getattr(args, "clip_scale_search_chunk", None) is not None:
         common["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
     if args.algorithm == "rtn":
-        return RTNConfig(**common)
-    if args.algorithm == "gptaq":
-        return GPTAQConfig(**common, alpha=args.alpha)
-    return GPTQConfig(**common)
+        config = RTNConfig(**common)
+    elif args.algorithm == "gptaq":
+        config = GPTAQConfig(**common, alpha=args.alpha)
+    else:
+        config = GPTQConfig(**common)
+    _validate_joint_qk(config)
+    return config
+
+
+def _validate_joint_qk(config) -> None:
+    """Fail before any model loading when --requant-qk-mode cannot run with these settings."""
+    from auto_quant.calibration.qk_phase2 import joint_qk_requested, joint_qk_settings
+
+    if joint_qk_requested(config):
+        driver = "rtn" if str(config.algorithm) in ("rtn", "requant") else "gptq_family"
+        joint_qk_settings(config, driver=driver)
 
 
 @torch.no_grad()
@@ -568,6 +746,7 @@ def eval_wikitext2_ppl(
     seqlen=2048,
     max_batches=16,
     dataset_root=None,
+    split="test",
 ) -> float:
     from datasets import load_dataset
 
@@ -580,10 +759,10 @@ def eval_wikitext2_ppl(
     # huggingface_hub rejects the legacy bare ``wikitext`` dataset id).
     wiki_local = datasets_dir / "wikitext" if datasets_dir is not None else None
     if wiki_local is not None and wiki_local.is_dir():
-        data = load_dataset(str(wiki_local), "wikitext-2-raw-v1", split="test")
+        data = load_dataset(str(wiki_local), "wikitext-2-raw-v1", split=split)
     else:
         data = load_dataset(
-            "Salesforce/wikitext", "wikitext-2-raw-v1", split="test"
+            "Salesforce/wikitext", "wikitext-2-raw-v1", split=split
         )
     text = "\n\n".join(data["text"])
     enc = tokenizer(text, return_tensors="pt")
@@ -898,6 +1077,9 @@ def main() -> None:
         args.device = f"cuda:{local_rank}"
         args.device_map = f"{local_rank},cpu"
 
+    # Unsupported joint Q/K combinations fail here, before the model is loaded.
+    _build_standalone_quant_config(args)
+
     out_dir = Path(args.quantized_model_dir)
     if dp.is_main():
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -931,7 +1113,10 @@ def main() -> None:
         print(f"[Info] tokens_cache={cache_path or args.tokens_cache or 'auto'}")
         print(
             f"[Info] algorithm={args.algorithm} W{args.bits} rotate={int(args.rotate)} "
-            f"requant={int(args.requant)} n_samples={args.n_samples} seq_len={args.seq_len}"
+            f"requant={int(args.requant)}"
+            + (f" requant_strategy={args.requant_strategy}" if args.requant else "")
+            + (f" requant_qk_mode={args.requant_qk_mode}" if args.requant else "")
+            + f" n_samples={args.n_samples} seq_len={args.seq_len}"
         )
 
     run_summary = _run_standalone(args, out_dir, model_name, cache_path)
@@ -948,6 +1133,7 @@ def main() -> None:
             "clip_scale_search": args.clip_scale_search,
             "rotate": args.rotate,
             "requant": args.requant,
+            "requant_qk_mode": args.requant_qk_mode if args.requant else None,
             "n_samples": args.n_samples,
             "seq_len": args.seq_len,
             "tokens_cache": str(cache_path) if cache_path else None,

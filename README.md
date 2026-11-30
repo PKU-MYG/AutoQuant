@@ -26,6 +26,43 @@ PTQ in AutoQuant is a **two-stage** pipeline when ReQuant is enabled:
 
 ReQuant reuses phase-1 scales/zero-points and only refines **integer weight codes** — it does not re-search scale. See the ReQuant repository for the full objective and acceptance rule.
 
+Two descent orders share that objective (`quant.requant.strategy`): `cyclic` (default) sweeps the columns `num_sweeps` times; `parallel_greedy` evaluates every coordinate's best integer step in closed form, applies the best move of every output channel at once (channels are independent), updates the gradient incrementally, and stops when no channel has an acceptable move (`num_sweeps * in_features` steps at most). `scripts/bench_requant_strategies.py` compares them.
+
+**Q/K refinement of a saved checkpoint** (`scripts/refine_qk_checkpoint.py`, `auto_quant/kernels/qk_refine.py`): refines only the `q_proj` / `k_proj` codes of a checkpoint quantized with `--disk-layerwise` (its `quantizers.pt` holds the fixed grid). `--mode independent` runs the original ReQuant Phase-2 on each projection. `--mode alternating` scores every integer move by its effect on the joint attention scores `q̂·k̂` against the teacher's (causal mask, GQA, bias and RoPE). Each round sweeps Q with K fixed, then K with the updated Q. The objective (`--objective`) is one of:
+- `attention_kl` (default): full teacher-to-student attention KL over every visible key, with student-based block curvature and exact full-key acceptance.
+- `attention_prob_mse`: half squared **post-softmax probability** error, with Gauss–Newton block proposals and exact full-key acceptance. Both full objectives support Q/K RMSNorm, including changes to its denominator.
+- `teacher_topk_kl_surrogate` (legacy, only when named): the second-order expansion of the attention KL at the teacher, `Σ_t Σ_{u∈top-k} p*_tu (δ_tu − δ̄_t)²` with `δ = (q̂·k̂ − q*·k*)/√h` and `δ̄_t` its `p*`-weighted mean, over each query's `--topk` largest teacher probabilities. Q moves use the exact curvature. K moves use a majorizer that guarantees a cumulative decrease from each row's start.
+- `logit` (legacy, only when named): the original raw squared logit error `Σ (q̂·k̂ − q*·k*)²` over all visible pairs, computed with running sums instead of a `T×T` score matrix.
+
+The old name `softmax` (it meant the top-k surrogate) is rejected as ambiguous, both on the command line and in configs, so a stale setting can neither silently run the surrogate nor silently become full KL. `--topk` / `--temperature` apply only to `teacher_topk_kl_surrogate` and `--proj-weight` only to the legacy objectives; giving them with a full objective is an error, not a no-op.
+
+Full objectives separate the statistics block from the acceptance granularity (`--acceptance`). `--block` sets how many columns share one gradient/curvature estimate. With `scalar` (default), each column's move is proposed from that block's statistics, accounting for the moves already committed in the block. The proposed code is scored exactly as a one-code change of the latest committed state, and committed alone only on a strict decrease, so every committed update lowers the exact loss. With `block`, a whole proposed block is committed on one endpoint check: the block's total loss decreases, but individual codes inside it can raise it. The result JSON records `acceptance`, `commit_granularity`, `committed_updates` (count, codes per update, the largest exact delta and how well the summed deltas account for the end-to-end change) and `strict_descent_every_code`. See [full attention objectives and the matched benchmark](docs/qk_attention_objectives.md) for formulas, budgets, validation selection, metric definitions and reproducible commands.
+
+`--proj-weight` adds a term that keeps the q/k projections near the teacher's (legacy objectives). `--guard` rolls back any sweep that raises the attention block's output error `‖O − O*‖²/‖O*‖²` on the calibration windows. It is on by default for the legacy objectives, and off for the full ones, whose acceptance loss is the objective itself; `--guard` / `--no-guard` override this. `scripts/eval_qk_checkpoint.py` reports wikitext-2 PPL (`--split validation` for selection, `test` for final numbers) and, per layer on held-out windows, the q/k logit MSE, the attention KL and the attention-output error.
+
+Why `logit` is no longer the default: on Qwen2.5-1.5B (GPTQ W4), the `logit` objective cut layer 0's logit MSE but raised test PPL from 13.70 to 16837. Most of that layer's logit error is constant along each query's row (large q/k biases), and the softmax ignores that component. Reducing it moved 72% of q codes and 92% of k codes, and attention KL rose about 14,000×.
+
+**Joint Q/K Phase-2 inside the pipeline** (`quant.requant.qk.mode: alternating`, `--requant-qk-mode alternating`; GPTQ / GPTAQ + ReQuant only, opt-in). `q_proj` / `k_proj` get GPTQ Phase-1 followed by the joint alternating solver above, instead of ordinary ReQuant. The objective defaults to `attention_kl` with scalar acceptance and no guard. Every other linear keeps ordinary ReQuant (`quant.requant.strategy`), all in the same block-wise run. Per block, the update order is:
+1. FP-stream forward: teacher inputs, captured before anything in the block is quantized.
+2. q/k/v statistics: the student's actual q/k inputs.
+3. Phase-1 of q, k and v.
+4. Ordinary ReQuant of v.
+5. Joint q/k solve. The guard (legacy objectives, or `guard: true`) compares the block's output (student inputs, current q/k, final v, o_proj still FP) with the FP block on the FP stream.
+6. o_proj statistics (these see the final q/k).
+7. The rest of the block.
+
+The teacher uses the FP weights on the FP stream. Under QuaRot both streams are the rotated model, including the online `down_proj` Hadamard. The solver's attention formula is checked against the attention module (mask, GQA, bias, RMSNorm, RoPE, scaling); unsupported variants raise.
+
+Under `torchrun` each rank keeps its calibration shard. The solver's token sums are all-reduced, so every rank takes the same decisions, and a checksum confirms identical codes. Per-rank memory grows with the local tokens: the student inputs, fp32 teacher q*/k*, and the solver's fp32 working copy.
+
+Settings:
+- `rounds`, `radius`, `block`, `objective`, `acceptance`, `topk`, `temperature`, `proj_weight`, `guard` apply only to the joint solver. Unset (`null`) options take the objective's defaults. Options that do not apply to the selected objective are rejected: `topk` / `temperature` (surrogate only), `proj_weight` (legacy only), `acceptance` (full objectives only). `teacher_topk_kl_surrogate` and `proj_weight > 0` reject per-head q/k RMSNorm (Qwen3); `logit`, `attention_kl` and `attention_prob_mse` support it.
+- `num_sweeps`, `num_candidates`, `beta`, `min_gain_eps`, `lambda_anchor`, `strategy` apply only to the other linears. The joint solver accepts a move only when it strictly decreases its objective.
+
+Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, fused QKV and gated attention. Validate PPL before relying on it (see the saved-checkpoint results above).
+
+**Gated Linear Attention (GLA) Q/K refinement** (`--requant-qk-objective gla_readout_mse`, `auto_quant/kernels/gla_readout.py`; `scripts/refine_gla_checkpoint.py` / `scripts/eval_gla_checkpoint.py` for saved checkpoints). For GLA layers with affine Q/K projections (`auto_quant/modeling/gla.py` loads `fla-hub` GLA checkpoints in plain PyTorch), q/k codes descend with ReQuant's parallel greedy strategy. Each step applies the best legal (column, step) move of every head's row of one output channel, and a move is scored by the exact change of the teacher–student pre-normalization head-output MSE: the current student K scores Q, and the current student Q scores K. A move is accepted only when the MSE falls by more than `--requant-qk-tau`, and a channel takes at most `--requant-qk-rounds × in_features` steps. Gram statistics are streamed with the state recurrences, so no `T×T` matrix is formed. Moves use stored-weight displacements. By default each channel's moves are checked against the deployed forward and rolled back on failure (`--requant-qk-verify block`). Saved-checkpoint refinement adds the recurrent-state surrogate (`--mode gla_state_surrogate`), the `independent` ReQuant baseline (also parallel greedy) and 4-GPU data parallelism (`torchrun`). See [GLA readout refinement](docs/gla_readout_qk.md) for the equations, the solver, verification, usage, earlier results and the checks.
+
 **Recommended for Qwen3.5-35B-A3B:** `RTN + ReQuant`, no rotation (`configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml`). GPTQ / GPTAQ block drivers do not yet support hybrid Qwen3.5 decoders.
 
 ---
@@ -299,6 +336,14 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--config` | — | YAML preset under `configs/` |
 | `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
 | `--requant` | off | Enable ReQuant phase-2 |
+| `--requant-strategy` | `cyclic` | `cyclic` (column sweeps) or `parallel_greedy` (every output channel applies its best move per step until none improves; YAML: `quant.requant.strategy`) |
+| `--requant-qk-mode` | `independent` | `independent`: q/k get ordinary ReQuant like every linear. `alternating`: joint Q/K refinement replaces it for q/k (GPTQ/GPTAQ + `--requant`; YAML: `quant.requant.qk.mode`) |
+| `--requant-qk-rounds` / `--requant-qk-radius` / `--requant-qk-block` | `4` / `2` / `64` | Joint solver only (`alternating`): max Q-then-K rounds, integer search radius, columns per statistics block |
+| `--requant-qk-objective` | `attention_kl` | `attention_kl`: full KL; `attention_prob_mse`: post-softmax MSE; legacy, only when named: `teacher_topk_kl_surrogate` (top-k quadratic surrogate), `logit` (raw logit MSE). `softmax` is rejected as ambiguous |
+| `--requant-qk-acceptance` | `scalar` | Full objectives: `scalar` commits one exactly verified code at a time (strict descent at every committed code); `block` commits a proposed block on one endpoint check |
+| `--requant-qk-topk` / `--requant-qk-temperature` | `32` / `1.0` | `teacher_topk_kl_surrogate` only (an error with other objectives): teacher keys per query; flattening of their weights (`inf`: uniform) |
+| `--requant-qk-proj-weight` | `0.0` | Legacy objectives: projection-preserving term, relative to the attention term's curvature |
+| `--requant-qk-guard` / `--no-requant-qk-guard` | per objective | Roll back sweeps that raise the block's attention-output error (default: on for legacy objectives, off for full ones) |
 | `--clip-scale-search` / `--no-clip-scale-search` | on | Clip-based per-channel scale search (phase-1; YAML: `quant.clip_scale_search`) |
 | `--bits` | 4 | Weight bit width |
 | `--group-size` | `-1` | `-1` = per-output-channel; `128` = group-wise |
@@ -361,6 +406,15 @@ quant:
   requant:
     num_sweeps: 2
     num_candidates: 2
+    # strategy: parallel_greedy   # optional; default cyclic
+    # qk:                         # optional, GPTQ/GPTAQ only; default mode: independent
+    #   mode: alternating         # joint Q/K Phase-2 for q_proj / k_proj
+    #   objective: attention_kl   # default; or attention_prob_mse, teacher_topk_kl_surrogate, logit
+    #   acceptance: scalar        # full objectives; or block
+    #   guard: null               # null: off for full objectives, on for legacy ones
+    #   rounds: 4
+    #   radius: 2
+    #   block: 64
   rotation:
     enabled: false
 
@@ -405,6 +459,7 @@ auto_quant/
     analyzer.py     # block / linear discovery, MoE grouping
     disk_layerwise.py
     fused_moe/      # Qwen3.5 MoE unfuse / refuse
+    gla.py          # plain-PyTorch Gated Linear Attention (fla-hub GLA checkpoints)
   export/           # HF export, int4 pack / runtime
 scripts/
   run_quantization.py
@@ -431,6 +486,9 @@ PYTHONPATH=$PWD python tests/test_spinquant_moe.py
 
 # RMSNorm fuse
 PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
+
+# GLA readout-MSE Q/K refinement (exhaustive W3 scoring, verification, pipeline, checkpoints)
+python -m pytest tests/test_gla_readout.py
 ```
 
 ---
