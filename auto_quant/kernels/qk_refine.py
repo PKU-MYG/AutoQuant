@@ -446,7 +446,7 @@ def _softmax_pairs(q_ref, k_ref, *, topk, temperature, valid, window, h) -> _Sof
         w[:, s * T:(s + 1) * T] = vals
         mass += float(vals.sum())
     queries = Hq * (N if valid is None else int(valid.sum()))
-    return _SoftmaxPairs(idx, w, w.sum(-1), mass / max(queries, 1))
+    return _SoftmaxPairs(idx, w, w.sum(-1), min(1.0, mass / max(queries, 1)))
 
 
 @torch.no_grad()
