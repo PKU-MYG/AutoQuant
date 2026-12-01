@@ -1,0 +1,11 @@
+{
+  "dataset": "wikitext2",
+  "split": "train",
+  "seed": 0,
+  "shape": [
+    512,
+    2048
+  ],
+  "tokens_sha256": "85daf19b367bea1ab1bf76972bc77bd65117694b01d002bd5809107d247dc0d5",
+  "gla_calibration_sha256": "12389f92e2b37523603f77f903418d026b404664a99d0c07ef267c89023f565d"
+}

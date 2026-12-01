@@ -1,0 +1,7 @@
+{
+  "a_asym": true,
+  "a_bits": 16,
+  "a_clip_ratio": 0.9,
+  "algorithm": "gptq",
+  "bits": 4
+}

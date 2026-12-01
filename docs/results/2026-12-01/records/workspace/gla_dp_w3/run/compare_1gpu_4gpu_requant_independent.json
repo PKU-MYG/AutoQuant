@@ -1,0 +1,909 @@
+{
+  "problems": [],
+  "codes_compared": 25165824,
+  "codes_differ": 1032217,
+  "codes_identical_fraction": 0.9589833815892538,
+  "max_relative_difference": {
+    "calib_readout_mse_before": 0.004544503916497116,
+    "calib_readout_mse_after": 0.019904120325666182,
+    "calib_state_mse_before": 0.0039797778482553335,
+    "calib_state_mse_after": 0.02019231098682259
+  },
+  "code_changes": {
+    "reference": {
+      "q": 701512,
+      "k": 698208
+    },
+    "candidate": {
+      "q": 701462,
+      "k": 697833
+    }
+  },
+  "runtime": {
+    "reference": {
+      "world_size": 1,
+      "backend": null,
+      "device": "cuda:0",
+      "hardware": "NVIDIA GeForce RTX 4090",
+      "refinement_s": 60.766239032149315,
+      "end_to_end_s": 65.52376573253423,
+      "wall_s": null,
+      "peak_allocated_gib_per_gpu": 1.6955366134643555,
+      "peak_reserved_gib_per_gpu": null,
+      "rank_code_mismatches": null,
+      "ranks": null
+    },
+    "candidate": {
+      "world_size": 4,
+      "backend": "nccl",
+      "device": "cuda:0",
+      "hardware": "NVIDIA GeForce RTX 4090",
+      "refinement_s": 62.528528991155326,
+      "end_to_end_s": 65.33123525697738,
+      "wall_s": 71.96497501712292,
+      "peak_allocated_gib_per_gpu": 1.3674116134643555,
+      "peak_reserved_gib_per_gpu": 1.4453125,
+      "rank_code_mismatches": 0,
+      "ranks": [
+        {
+          "rank": 0,
+          "device": "cuda:0",
+          "calibration_windows": 4,
+          "calibration_tokens": 4096,
+          "refinement_s": 62.509089505299926,
+          "end_to_end_s": 65.10049678757787,
+          "wall_s": 71.96497501712292,
+          "peak_allocated_bytes": 1468247040,
+          "peak_reserved_bytes": 1551892480
+        },
+        {
+          "rank": 1,
+          "device": "cuda:1",
+          "calibration_windows": 4,
+          "calibration_tokens": 4096,
+          "refinement_s": 62.528528991155326,
+          "end_to_end_s": 65.33123525697738,
+          "wall_s": 71.94280996825546,
+          "peak_allocated_bytes": 1468247040,
+          "peak_reserved_bytes": 1551892480
+        },
+        {
+          "rank": 2,
+          "device": "cuda:2",
+          "calibration_windows": 4,
+          "calibration_tokens": 4096,
+          "refinement_s": 62.517478694207966,
+          "end_to_end_s": 65.29295996762812,
+          "wall_s": 71.94536417908967,
+          "peak_allocated_bytes": 1468247040,
+          "peak_reserved_bytes": 1551892480
+        },
+        {
+          "rank": 3,
+          "device": "cuda:3",
+          "calibration_windows": 4,
+          "calibration_tokens": 4096,
+          "refinement_s": 62.5224139187485,
+          "end_to_end_s": 65.22181718517095,
+          "wall_s": 71.94217494875193,
+          "peak_allocated_bytes": 1468247040,
+          "peak_reserved_bytes": 1551892480
+        }
+      ]
+    }
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "k_codes_differ": 9,
+      "k_codes": 524288,
+      "q_codes_differ": 0,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        21610250.19791519,
+        21610250.19791519
+      ],
+      "calib_readout_mse_after": [
+        18606063.631330393,
+        18606993.138967834
+      ],
+      "calib_state_mse_before": [
+        24852.843363782453,
+        24852.843363782453
+      ],
+      "calib_state_mse_after": [
+        23587.6812706172,
+        23591.721893343838
+      ],
+      "code_changes": [
+        {
+          "q": 19199,
+          "k": 19386
+        },
+        {
+          "q": 19199,
+          "k": 19383
+        }
+      ]
+    },
+    {
+      "layer": 1,
+      "k_codes_differ": 48,
+      "k_codes": 524288,
+      "q_codes_differ": 0,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        89021.24146165531,
+        89021.41321936839
+      ],
+      "calib_readout_mse_after": [
+        79972.16808129004,
+        79972.27499334165
+      ],
+      "calib_state_mse_before": [
+        66.4212323032848,
+        66.42023135813145
+      ],
+      "calib_state_mse_after": [
+        60.04410401014653,
+        60.04322814369885
+      ],
+      "code_changes": [
+        {
+          "q": 23722,
+          "k": 23460
+        },
+        {
+          "q": 23722,
+          "k": 23446
+        }
+      ]
+    },
+    {
+      "layer": 2,
+      "k_codes_differ": 21,
+      "k_codes": 524288,
+      "q_codes_differ": 32,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        102.88624520544795,
+        102.88650447467116
+      ],
+      "calib_readout_mse_after": [
+        78.9873636677946,
+        78.9905733027841
+      ],
+      "calib_state_mse_before": [
+        2.644486486290832,
+        2.6444913306841578
+      ],
+      "calib_state_mse_after": [
+        2.208168367783891,
+        2.2081723531619852
+      ],
+      "code_changes": [
+        {
+          "q": 26224,
+          "k": 25671
+        },
+        {
+          "q": 26220,
+          "k": 25672
+        }
+      ]
+    },
+    {
+      "layer": 3,
+      "k_codes_differ": 42,
+      "k_codes": 524288,
+      "q_codes_differ": 39,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        1309.5509524010272,
+        1309.5487775268825
+      ],
+      "calib_readout_mse_after": [
+        1131.6000871142078,
+        1131.598551201008
+      ],
+      "calib_state_mse_before": [
+        4.353430611089603,
+        4.353386203829126
+      ],
+      "calib_state_mse_after": [
+        3.8612655512761878,
+        3.861203220750187
+      ],
+      "code_changes": [
+        {
+          "q": 27190,
+          "k": 26582
+        },
+        {
+          "q": 27197,
+          "k": 26586
+        }
+      ]
+    },
+    {
+      "layer": 4,
+      "k_codes_differ": 0,
+      "k_codes": 524288,
+      "q_codes_differ": 12,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        8.072831509414664,
+        8.072735312294718
+      ],
+      "calib_readout_mse_after": [
+        6.144511710276339,
+        6.144419408579054
+      ],
+      "calib_state_mse_before": [
+        0.7717249257797022,
+        0.771710881375467
+      ],
+      "calib_state_mse_after": [
+        0.6400536896532614,
+        0.6400407421321395
+      ],
+      "code_changes": [
+        {
+          "q": 25589,
+          "k": 25834
+        },
+        {
+          "q": 25583,
+          "k": 25834
+        }
+      ]
+    },
+    {
+      "layer": 5,
+      "k_codes_differ": 32,
+      "k_codes": 524288,
+      "q_codes_differ": 241,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        1.5966352965533468,
+        1.5966003386602317
+      ],
+      "calib_readout_mse_after": [
+        1.2622943100579174,
+        1.2613363429080648
+      ],
+      "calib_state_mse_before": [
+        0.15461877060259566,
+        0.15461761815507724
+      ],
+      "calib_state_mse_after": [
+        0.13687652066434328,
+        0.13703165363765882
+      ],
+      "code_changes": [
+        {
+          "q": 25263,
+          "k": 25667
+        },
+        {
+          "q": 25260,
+          "k": 25675
+        }
+      ]
+    },
+    {
+      "layer": 6,
+      "k_codes_differ": 1989,
+      "k_codes": 524288,
+      "q_codes_differ": 2084,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        3.0931417147462748,
+        3.087075370132076
+      ],
+      "calib_readout_mse_after": [
+        2.3064204544236953,
+        2.3532600251212896
+      ],
+      "calib_state_mse_before": [
+        0.2510289009371327,
+        0.25037965274116186
+      ],
+      "calib_state_mse_after": [
+        0.20035634242411707,
+        0.20243093892537975
+      ],
+      "code_changes": [
+        {
+          "q": 25758,
+          "k": 25332
+        },
+        {
+          "q": 25741,
+          "k": 25385
+        }
+      ]
+    },
+    {
+      "layer": 7,
+      "k_codes_differ": 11082,
+      "k_codes": 524288,
+      "q_codes_differ": 10119,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        0.7090799872791569,
+        0.7073977624227658
+      ],
+      "calib_readout_mse_after": [
+        0.5778991970046574,
+        0.5790003114807046
+      ],
+      "calib_state_mse_before": [
+        0.3820488925824452,
+        0.38158689863250705
+      ],
+      "calib_state_mse_after": [
+        0.3332101366104722,
+        0.3343171940716978
+      ],
+      "code_changes": [
+        {
+          "q": 26046,
+          "k": 26193
+        },
+        {
+          "q": 25891,
+          "k": 26285
+        }
+      ]
+    },
+    {
+      "layer": 8,
+      "k_codes_differ": 20752,
+      "k_codes": 524288,
+      "q_codes_differ": 20221,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        1.4504758329394076,
+        1.4471126739355018
+      ],
+      "calib_readout_mse_after": [
+        1.1328159564914844,
+        1.1510815929641174
+      ],
+      "calib_state_mse_before": [
+        0.4251182340045535,
+        0.42342635787397276
+      ],
+      "calib_state_mse_after": [
+        0.34911379921007324,
+        0.35630849106898366
+      ],
+      "code_changes": [
+        {
+          "q": 26952,
+          "k": 27637
+        },
+        {
+          "q": 26884,
+          "k": 27262
+        }
+      ]
+    },
+    {
+      "layer": 9,
+      "k_codes_differ": 26476,
+      "k_codes": 524288,
+      "q_codes_differ": 27962,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        0.2960545323919884,
+        0.2967556120918808
+      ],
+      "calib_readout_mse_after": [
+        0.27765139073747896,
+        0.2766016954392876
+      ],
+      "calib_state_mse_before": [
+        0.04978102390425947,
+        0.04974812134392684
+      ],
+      "calib_state_mse_after": [
+        0.0472633662268387,
+        0.0468238178864686
+      ],
+      "code_changes": [
+        {
+          "q": 28157,
+          "k": 27813
+        },
+        {
+          "q": 28086,
+          "k": 27642
+        }
+      ]
+    },
+    {
+      "layer": 10,
+      "k_codes_differ": 25930,
+      "k_codes": 524288,
+      "q_codes_differ": 26035,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        0.4278526645762938,
+        0.4278687456913871
+      ],
+      "calib_readout_mse_after": [
+        0.4088302534257968,
+        0.4086937614267645
+      ],
+      "calib_state_mse_before": [
+        0.07211483652095355,
+        0.07216005227529543
+      ],
+      "calib_state_mse_after": [
+        0.06923751173772073,
+        0.06915681605628804
+      ],
+      "code_changes": [
+        {
+          "q": 26508,
+          "k": 26621
+        },
+        {
+          "q": 26373,
+          "k": 26661
+        }
+      ]
+    },
+    {
+      "layer": 11,
+      "k_codes_differ": 26475,
+      "k_codes": 524288,
+      "q_codes_differ": 28019,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        3.5663198637209357,
+        3.563549927405224
+      ],
+      "calib_readout_mse_after": [
+        3.502094282373699,
+        3.494237966593217
+      ],
+      "calib_state_mse_before": [
+        0.3803913385140663,
+        0.37891070571973984
+      ],
+      "calib_state_mse_after": [
+        0.3737914338176804,
+        0.37036273038890594
+      ],
+      "code_changes": [
+        {
+          "q": 26726,
+          "k": 26680
+        },
+        {
+          "q": 26841,
+          "k": 26262
+        }
+      ]
+    },
+    {
+      "layer": 12,
+      "k_codes_differ": 28671,
+      "k_codes": 524288,
+      "q_codes_differ": 28655,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        0.915472745116001,
+        0.915678526474458
+      ],
+      "calib_readout_mse_after": [
+        0.8710180020864096,
+        0.8724032038924581
+      ],
+      "calib_state_mse_before": [
+        0.27882568601866026,
+        0.27824255494953715
+      ],
+      "calib_state_mse_after": [
+        0.26126609598442363,
+        0.2611381983483724
+      ],
+      "code_changes": [
+        {
+          "q": 29977,
+          "k": 30272
+        },
+        {
+          "q": 29857,
+          "k": 30232
+        }
+      ]
+    },
+    {
+      "layer": 13,
+      "k_codes_differ": 28767,
+      "k_codes": 524288,
+      "q_codes_differ": 29529,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        0.8669803061927679,
+        0.8677286360448995
+      ],
+      "calib_readout_mse_after": [
+        0.837670437364137,
+        0.8375683223193311
+      ],
+      "calib_state_mse_before": [
+        0.22076202862362015,
+        0.22081710801375784
+      ],
+      "calib_state_mse_after": [
+        0.20904218478439734,
+        0.2085944683023523
+      ],
+      "code_changes": [
+        {
+          "q": 31079,
+          "k": 31143
+        },
+        {
+          "q": 31186,
+          "k": 30931
+        }
+      ]
+    },
+    {
+      "layer": 14,
+      "k_codes_differ": 29061,
+      "k_codes": 524288,
+      "q_codes_differ": 29123,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        3.803204786047576,
+        3.799735821783949
+      ],
+      "calib_readout_mse_after": [
+        3.5605635919756056,
+        3.5577786351567986
+      ],
+      "calib_state_mse_before": [
+        3.9056480618392597,
+        3.905381146451979
+      ],
+      "calib_state_mse_after": [
+        3.5611389914557643,
+        3.5583396394958307
+      ],
+      "code_changes": [
+        {
+          "q": 31657,
+          "k": 31233
+        },
+        {
+          "q": 31622,
+          "k": 31451
+        }
+      ]
+    },
+    {
+      "layer": 15,
+      "k_codes_differ": 30409,
+      "k_codes": 524288,
+      "q_codes_differ": 30341,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        9.508078986942287,
+        9.49966639914321
+      ],
+      "calib_readout_mse_after": [
+        8.91535764343898,
+        8.891357708687938
+      ],
+      "calib_state_mse_before": [
+        6.002596004740044,
+        6.000307529067056
+      ],
+      "calib_state_mse_after": [
+        5.436657939773165,
+        5.423963050783303
+      ],
+      "code_changes": [
+        {
+          "q": 33478,
+          "k": 33887
+        },
+        {
+          "q": 33591,
+          "k": 33804
+        }
+      ]
+    },
+    {
+      "layer": 16,
+      "k_codes_differ": 30810,
+      "k_codes": 524288,
+      "q_codes_differ": 31130,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        12.98360884519672,
+        12.924604783949457
+      ],
+      "calib_readout_mse_after": [
+        11.788415620088124,
+        11.815219900859852
+      ],
+      "calib_state_mse_before": [
+        9.620806854300579,
+        9.595916402681926
+      ],
+      "calib_state_mse_after": [
+        8.464400587264208,
+        8.466037719429924
+      ],
+      "code_changes": [
+        {
+          "q": 34035,
+          "k": 33793
+        },
+        {
+          "q": 34229,
+          "k": 33823
+        }
+      ]
+    },
+    {
+      "layer": 17,
+      "k_codes_differ": 32605,
+      "k_codes": 524288,
+      "q_codes_differ": 32760,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        4.793392293374225,
+        4.799220348895934
+      ],
+      "calib_readout_mse_after": [
+        4.602538041041996,
+        4.611652477450319
+      ],
+      "calib_state_mse_before": [
+        1.612640787292174,
+        1.6148271531888683
+      ],
+      "calib_state_mse_after": [
+        1.4973563938875405,
+        1.4995782664591137
+      ],
+      "code_changes": [
+        {
+          "q": 34100,
+          "k": 34158
+        },
+        {
+          "q": 34300,
+          "k": 34165
+        }
+      ]
+    },
+    {
+      "layer": 18,
+      "k_codes_differ": 32253,
+      "k_codes": 524288,
+      "q_codes_differ": 33204,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        14.181720466614054,
+        14.185699293826163
+      ],
+      "calib_readout_mse_after": [
+        13.464997132541741,
+        13.478216402582285
+      ],
+      "calib_state_mse_before": [
+        7.896511167444563,
+        7.898645321029715
+      ],
+      "calib_state_mse_after": [
+        7.224230232917568,
+        7.215553379481358
+      ],
+      "code_changes": [
+        {
+          "q": 33827,
+          "k": 32950
+        },
+        {
+          "q": 33697,
+          "k": 32811
+        }
+      ]
+    },
+    {
+      "layer": 19,
+      "k_codes_differ": 38250,
+      "k_codes": 524288,
+      "q_codes_differ": 38882,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        25.827699892489953,
+        25.734858070335115
+      ],
+      "calib_readout_mse_after": [
+        24.276013438371983,
+        24.195007422149715
+      ],
+      "calib_state_mse_before": [
+        6.816240121170277,
+        6.805161573777034
+      ],
+      "calib_state_mse_after": [
+        5.91960003391274,
+        5.90156723281415
+      ],
+      "code_changes": [
+        {
+          "q": 35681,
+          "k": 35079
+        },
+        {
+          "q": 35600,
+          "k": 35125
+        }
+      ]
+    },
+    {
+      "layer": 20,
+      "k_codes_differ": 38714,
+      "k_codes": 524288,
+      "q_codes_differ": 38723,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        18.794153693397178,
+        18.770925221833394
+      ],
+      "calib_readout_mse_after": [
+        17.93505943276186,
+        17.811566169832027
+      ],
+      "calib_state_mse_before": [
+        4.010249272145371,
+        3.996917444313448
+      ],
+      "calib_state_mse_after": [
+        3.5076667894505533,
+        3.4971613746022827
+      ],
+      "code_changes": [
+        {
+          "q": 34428,
+          "k": 34017
+        },
+        {
+          "q": 34367,
+          "k": 34134
+        }
+      ]
+    },
+    {
+      "layer": 21,
+      "k_codes_differ": 38702,
+      "k_codes": 524288,
+      "q_codes_differ": 38768,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        14.892474024298751,
+        14.899679974494143
+      ],
+      "calib_readout_mse_after": [
+        14.49394099731875,
+        14.488998715521724
+      ],
+      "calib_state_mse_before": [
+        1.5585077410757218,
+        1.5613106144950732
+      ],
+      "calib_state_mse_after": [
+        1.4094377748726372,
+        1.402171632123403
+      ],
+      "code_changes": [
+        {
+          "q": 34067,
+          "k": 33788
+        },
+        {
+          "q": 33952,
+          "k": 33980
+        }
+      ]
+    },
+    {
+      "layer": 22,
+      "k_codes_differ": 38499,
+      "k_codes": 524288,
+      "q_codes_differ": 39475,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        31.09691071860334,
+        31.01402971049443
+      ],
+      "calib_readout_mse_after": [
+        29.168505592200017,
+        29.279057824820903
+      ],
+      "calib_state_mse_before": [
+        4.114855148500002,
+        4.108041677408159
+      ],
+      "calib_state_mse_after": [
+        3.4874270341755604,
+        3.520307710752819
+      ],
+      "code_changes": [
+        {
+          "q": 33722,
+          "k": 33259
+        },
+        {
+          "q": 33865,
+          "k": 33312
+        }
+      ]
+    },
+    {
+      "layer": 23,
+      "k_codes_differ": 33204,
+      "k_codes": 524288,
+      "q_codes_differ": 34062,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        31.253898914957304,
+        31.202458073585007
+      ],
+      "calib_readout_mse_after": [
+        30.800052548494353,
+        30.693354876640566
+      ],
+      "calib_state_mse_before": [
+        4.17454937727433,
+        4.170161927204163
+      ],
+      "calib_state_mse_after": [
+        4.0583041834240365,
+        4.05925402443073
+      ],
+      "code_changes": [
+        {
+          "q": 28127,
+          "k": 27753
+        },
+        {
+          "q": 28199,
+          "k": 27972
+        }
+      ]
+    }
+  ],
+  "eval": {
+    "reference": {
+      "wikitext2_ppl": 17.229419708251953,
+      "heldout_state_mse": 6133.70296429431,
+      "heldout_state_relative_error": 5.366780115056755e-05,
+      "heldout_head_output_relative_error": 0.0007181766349433269,
+      "heldout_postnorm_readout_relative_error": 0.03737989388886326,
+      "heldout_attention_output_relative_error": 0.04517185307318144,
+      "heldout_windows_sha256": "f6fe47b10e909b35a9fc6d2e2a9b46ce310176a16362789434d23f3203ae9d52"
+    },
+    "candidate": {
+      "wikitext2_ppl": 17.226926803588867,
+      "heldout_state_mse": 6134.65007862599,
+      "heldout_state_relative_error": 5.3676088076738474e-05,
+      "heldout_head_output_relative_error": 0.0007182159634617827,
+      "heldout_postnorm_readout_relative_error": 0.03744206903452987,
+      "heldout_attention_output_relative_error": 0.04516234700313451,
+      "heldout_windows_sha256": "f6fe47b10e909b35a9fc6d2e2a9b46ce310176a16362789434d23f3203ae9d52"
+    }
+  }
+}

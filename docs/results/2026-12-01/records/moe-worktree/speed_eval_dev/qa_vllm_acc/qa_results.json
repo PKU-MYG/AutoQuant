@@ -1,0 +1,707 @@
+{
+  "schema": "autoquant-qa-v1",
+  "backend": "vllm",
+  "tasks": {
+    "arc_challenge": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.6160409556313993,
+      "percent": 61.6,
+      "stderr": 0.014212444980651792,
+      "metrics": {
+        "acc,none": 0.5947098976109215,
+        "acc_stderr,none": 0.01434686906022932,
+        "acc_norm,none": 0.6160409556313993,
+        "acc_norm_stderr,none": 0.014212444980651792
+      },
+      "examples": {
+        "original": 1172,
+        "effective": 1172
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "arc_easy": {
+      "status": "completed",
+      "metric": "acc_norm,none",
+      "value": 0.7912457912457912,
+      "percent": 79.12,
+      "stderr": 0.00833952892981405,
+      "metrics": {
+        "acc,none": 0.8379629629629629,
+        "acc_stderr,none": 0.007561148218715682,
+        "acc_norm,none": 0.7912457912457912,
+        "acc_norm_stderr,none": 0.00833952892981405
+      },
+      "examples": {
+        "original": 2376,
+        "effective": 2376
+      },
+      "n_shot": 0,
+      "version": 1.0,
+      "higher_is_better": {
+        "acc": true,
+        "acc_norm": true
+      }
+    },
+    "boolq": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "ceval-valid": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "hellaswag": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "lambada_openai": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "openbookqa": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "piqa": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "social_iqa": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    },
+    "winogrande": {
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "metric": null,
+      "value": null,
+      "percent": null
+    }
+  },
+  "coverage": {
+    "requested": [
+      "piqa",
+      "hellaswag",
+      "arc_easy",
+      "arc_challenge",
+      "winogrande",
+      "openbookqa",
+      "social_iqa",
+      "boolq",
+      "lambada_openai",
+      "ceval-valid"
+    ],
+    "resolved": [
+      "arc_challenge",
+      "arc_easy",
+      "boolq",
+      "ceval-valid",
+      "hellaswag",
+      "lambada_openai",
+      "openbookqa",
+      "piqa",
+      "social_iqa",
+      "winogrande"
+    ],
+    "unmatched": [],
+    "completed": [
+      "arc_challenge",
+      "arc_easy"
+    ],
+    "failed": [
+      "boolq",
+      "ceval-valid",
+      "hellaswag",
+      "lambada_openai",
+      "openbookqa",
+      "piqa",
+      "social_iqa",
+      "winogrande"
+    ],
+    "skipped": [],
+    "complete": false
+  },
+  "average": {
+    "name": "acc_avg",
+    "value": 70.36,
+    "tasks": [
+      "arc_challenge",
+      "arc_easy"
+    ],
+    "excluded": {
+      "boolq": "failed: error",
+      "ceval-valid": "failed: error",
+      "hellaswag": "failed: error",
+      "lambada_openai": "failed: error",
+      "openbookqa": "failed: error",
+      "piqa": "failed: error",
+      "social_iqa": "failed: error",
+      "winogrande": "failed: error"
+    }
+  },
+  "accuracy": {
+    "arc_challenge": 61.6,
+    "arc_easy": 79.12,
+    "acc_avg": 70.36
+  },
+  "task_config": {
+    "num_fewshot": null,
+    "num_fewshot_note": "None = each task's own default (see tasks.<name>.n_shot)",
+    "limit": null,
+    "seeds": {
+      "random_seed": 0,
+      "numpy_random_seed": 1234,
+      "torch_random_seed": 1234,
+      "fewshot_random_seed": 1234
+    },
+    "apply_chat_template": false,
+    "fewshot_as_multiturn": false,
+    "log_samples": false,
+    "include_path": null,
+    "lm_eval_version": "0.4.13"
+  },
+  "backend_config": {
+    "requested": {
+      "backend": "vllm",
+      "batch_size": 4,
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": null,
+      "seed": null,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": null,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": null,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.9,
+      "max_num_seqs": null,
+      "max_num_batched_tokens": null,
+      "enforce_eager": false,
+      "engine_args": {},
+      "python": "<root-home>/miniconda3/envs/vllm/bin/python",
+      "env": {},
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    },
+    "resolved": {
+      "backend": "vllm",
+      "batch_size": 4,
+      "max_batch_size": null,
+      "limit": null,
+      "num_fewshot": null,
+      "seed": null,
+      "apply_chat_template": false,
+      "fewshot_as_multiturn": null,
+      "log_samples": false,
+      "max_length": null,
+      "gpus": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "num_gpus": null,
+      "tp_size": 4,
+      "dp_size": 1,
+      "dp_mode": "replicas",
+      "dtype": "bfloat16",
+      "gpu_memory_utilization": 0.9,
+      "max_num_seqs": null,
+      "max_num_batched_tokens": null,
+      "enforce_eager": false,
+      "engine_args": {},
+      "python": "<root-home>/miniconda3/envs/vllm/bin/python",
+      "env": {},
+      "revision": null,
+      "device_type": "cuda",
+      "timeout_s": 21600.0
+    },
+    "effective": {
+      "engine_in_worker": true,
+      "quantization": null,
+      "dtype": "bfloat16",
+      "max_model_len": 4096,
+      "enable_prefix_caching": true,
+      "max_num_seqs": 256,
+      "max_num_batched_tokens": 8192,
+      "tensor_parallel_size": 4,
+      "batch_size": 4,
+      "data_parallel_size": 1,
+      "max_length": 4096,
+      "max_gen_toks": 256,
+      "add_bos_token": null,
+      "model_args": {
+        "model": "/share/models/Qwen3.5-35B-A3B",
+        "revision": null,
+        "dtype": "bfloat16",
+        "tokenizer": "/share/models/Qwen3.5-35B-A3B",
+        "tokenizer_mode": "auto",
+        "tokenizer_revision": null,
+        "trust_remote_code": true,
+        "tensor_parallel_size": 4,
+        "max_model_len": 4096,
+        "max_num_seqs": null,
+        "quantization": null,
+        "seed": 1234,
+        "enable_lora": false,
+        "max_lora_rank": 16,
+        "gpu_memory_utilization": 0.9,
+        "enforce_eager": false,
+        "limit_mm_per_prompt": {
+          "image": 0,
+          "video": 0
+        }
+      },
+      "engine_construction": "once per replica, before the common start (part of setup_s)"
+    }
+  },
+  "performance": {
+    "durations": {
+      "setup_s": 217.13666254794225,
+      "tasks_s": 311.90476137865335,
+      "inference_s": 293.4545728075318,
+      "unfinished_tasks_s": 48.52777437772602,
+      "total_s": 579.9090842199512
+    },
+    "counts": {
+      "completed_tasks": 2,
+      "examples": 3548,
+      "requests": 14188,
+      "scored_tokens": 71113,
+      "generated_tokens": null
+    },
+    "throughput": {
+      "examples_per_s": 11.375267194759868,
+      "requests_per_s": 48.348198715259045,
+      "scored_tokens_per_s": 242.3305226415433,
+      "generated_tokens_per_s": null
+    },
+    "tasks": {
+      "arc_challenge": {
+        "examples": 1172,
+        "task_s": 109.64443020196632,
+        "inference_s": 101.71555079473183,
+        "other_s": 7.92887940723449,
+        "requests": {
+          "loglikelihood": 4687,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 4687,
+        "executed_per_replica": [
+          4687
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 4687,
+        "scored_tokens": 28423,
+        "input_tokens": 175614,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          100.26678197644651
+        ],
+        "examples_per_s": 10.689097456579987,
+        "requests_per_s": 46.07948306211949,
+        "scored_tokens_per_s": 279.4361312299173,
+        "generated_tokens_per_s": null
+      },
+      "arc_easy": {
+        "examples": 2376,
+        "task_s": 202.26033117668703,
+        "inference_s": 191.73902201279998,
+        "other_s": 10.521309163887054,
+        "requests": {
+          "loglikelihood": 9501,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 9501,
+        "executed_per_replica": [
+          9501
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 9501,
+        "scored_tokens": 42690,
+        "input_tokens": 304854,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          189.86192679032683
+        ],
+        "examples_per_s": 11.747236772416908,
+        "requests_per_s": 49.551728700096,
+        "scored_tokens_per_s": 222.64638440238906,
+        "generated_tokens_per_s": null
+      },
+      "boolq": {
+        "examples": null,
+        "task_s": 5.368082318920642,
+        "inference_s": 0.0,
+        "other_s": 5.368082318920642,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 6540,
+        "scored_tokens": 6540,
+        "input_tokens": 972386,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "ceval-valid": {
+        "examples": null,
+        "task_s": 4.449258103966713,
+        "inference_s": 0.0,
+        "other_s": 4.449258103966713,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 5384,
+        "scored_tokens": 5384,
+        "input_tokens": 479640,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "hellaswag": {
+        "examples": null,
+        "task_s": 19.64111849712208,
+        "inference_s": 0.0,
+        "other_s": 19.64111849712208,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 40168,
+        "scored_tokens": 1181655,
+        "input_tokens": 3162503,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "lambada_openai": {
+        "examples": null,
+        "task_s": 10.27656339481473,
+        "inference_s": 0.0,
+        "other_s": 10.27656339481473,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 5153,
+        "scored_tokens": 6435,
+        "input_tokens": 399206,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "openbookqa": {
+        "examples": null,
+        "task_s": 0.8576232609339058,
+        "inference_s": 0.0,
+        "other_s": 0.8576232609339058,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 2000,
+        "scored_tokens": 6799,
+        "input_tokens": 30191,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "piqa": {
+        "examples": null,
+        "task_s": 2.458602965809405,
+        "inference_s": 0.0,
+        "other_s": 2.458602965809405,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 3676,
+        "scored_tokens": 83437,
+        "input_tokens": 132483,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "social_iqa": {
+        "examples": null,
+        "task_s": 4.5487139550969005,
+        "inference_s": 0.0,
+        "other_s": 4.5487139550969005,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 5862,
+        "scored_tokens": 22814,
+        "input_tokens": 189467,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      },
+      "winogrande": {
+        "examples": null,
+        "task_s": 0.9278118810616434,
+        "inference_s": 0.0,
+        "other_s": 0.9278118810616434,
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "requests_total": 0,
+        "executed_per_replica": [
+          0
+        ],
+        "distribution_exact": true,
+        "scored_sequences": 2534,
+        "scored_tokens": 14200,
+        "input_tokens": 55645,
+        "generated_tokens": 0,
+        "engine_s_per_replica": [
+          0.0
+        ],
+        "examples_per_s": null,
+        "requests_per_s": null,
+        "scored_tokens_per_s": null,
+        "generated_tokens_per_s": null
+      }
+    },
+    "cache_policy": {
+      "lm_eval_response_cache": "off",
+      "lm_eval_request_cache": "off",
+      "vllm_prefix_caching": true,
+      "note": "prefix-cache hits, where vLLM serves them, are part of the measured throughput"
+    },
+    "warmup_policy": "none: every request is measured; engines are built and CUDA graphs captured before the common start",
+    "definitions": {
+      "task_s": "per task: earliest process start to latest process end of its simple_evaluate call (request building, inference, metric computation); tasks run one after another",
+      "inference_s": "per task: earliest start to latest end of the request-method calls (loglikelihood / loglikelihood_rolling / generate_until) over all replicas",
+      "examples_per_s": "completed documents (lm-eval effective sample count) / task_s",
+      "requests_per_s": "evaluator requests (one per answer choice of a multiple-choice question; repeats included) / inference_s",
+      "scored_tokens_per_s": "continuation tokens whose log-probabilities are summed (rolling windows included; counted before truncation to the context length) / inference_s",
+      "generated_tokens_per_s": "token ids the engine returned for generate_until requests / inference_s; null where the backend does not expose them (HF)",
+      "setup_s": "hf: HFLM wrapping and task indexing; vllm: worker start to the last replica's ready signal (engine construction, weight loading, KV-cache profiling, CUDA graph capture)"
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "engine_setup_s": 208.43765967478976,
+        "task_indexing_s": 6.882246043998748,
+        "executed_requests": 14188,
+        "engine_s": 290.12870876677334
+      }
+    ]
+  },
+  "role": "fp",
+  "checkpoint": {
+    "path": "/share/models/Qwen3.5-35B-A3B",
+    "source": "local",
+    "role": "fp",
+    "tokenizer": "/share/models/Qwen3.5-35B-A3B",
+    "revision": null,
+    "restore": {
+      "rotate": false,
+      "rotation_mode": "quarot",
+      "online_compensation": false,
+      "a_bits": 16,
+      "wrappers": []
+    },
+    "fingerprint_sha256": "e255cb032df16eb2a7245f726939e2aaf67d6b9868031798922d03b99f31802d",
+    "files_unchanged_during_qa": true
+  },
+  "runtime_format": {
+    "summary": "unquantized bfloat16; dense bfloat16 GEMMs (no low-bit kernels)",
+    "weights": "unquantized bfloat16",
+    "kernels": "dense bfloat16 GEMMs (no low-bit kernels)",
+    "low_bit_kernels": false,
+    "parameter_dtypes": {
+      "bfloat16": 0
+    },
+    "autoquant_quantization": null,
+    "hf_quantization_config": null,
+    "online_hadamard_wrappers": 0,
+    "act_quant_wrappers": 0,
+    "int4_pack": {
+      "present": false,
+      "used": false,
+      "note": "packed int4 shards are a storage format here; no int4 inference kernels consume them"
+    }
+  },
+  "parallelism": {
+    "dp_mode": "replicas",
+    "replicas": 1,
+    "tp_size": 4,
+    "total_gpus": 4,
+    "worker_processes": 1,
+    "distribution": "single engine",
+    "allocation": [
+      {
+        "replica": 0,
+        "gpus": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "physical_gpus": [
+          "0",
+          "1",
+          "2",
+          "3"
+        ],
+        "environment": {
+          "CUDA_VISIBLE_DEVICES": "0,1,2,3",
+          "CONDA_PREFIX": "<root-home>/miniconda3/envs/vllm",
+          "VLLM_USE_FLASHINFER_SAMPLER": "0",
+          "TOKENIZERS_PARALLELISM": "false",
+          "HF_DATASETS_TRUST_REMOTE_CODE": "1",
+          "TQDM_DISABLE": "1",
+          "HF_HUB_OFFLINE": "1",
+          "HF_DATASETS_OFFLINE": "1"
+        },
+        "engine_setup_s": 208.43765967478976,
+        "executed_requests": 14188
+      }
+    ]
+  },
+  "versions": {
+    "lm_eval": "0.4.13",
+    "vllm": "0.31.0+cu129",
+    "torch": "2.13.0+cu129",
+    "transformers": "5.17.0"
+  },
+  "worker_python": {
+    "path": "<root-home>/miniconda3/envs/vllm/bin/python",
+    "selected_by": "--qa-vllm-python"
+  },
+  "logs": "<moe-worktree>/outputs/speed_eval_dev/qa_vllm_acc/qa_workers/fp",
+  "lm_eval_output": "<moe-worktree>/outputs/speed_eval_dev/qa_vllm_acc/lm_eval/fp"
+}

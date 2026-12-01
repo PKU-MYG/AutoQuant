@@ -1,0 +1,55 @@
+run_name: run
+pretrained_model: <local-home>/GPTQ_plus-main/modelzoo/Qwen3/Qwen3-0.6B
+output_dir: <moe-worktree>/outputs/_resume_test_gpu/run
+backend: standalone
+device_map: '0'
+device: cuda:0
+disk_layerwise: true
+seed: 0
+eval_ppl: false
+eval_max_batches: 16
+gptq_plus_root: null
+quant:
+  bits: 4
+  group_size: -1
+  sym: false
+  algorithm: gptaq
+  quant_lm_head: false
+  ignore_layers: []
+  layer_config: {}
+  mse: false
+  block_size: 128
+  damp_percent: 0.01
+  act_order: true
+  static_groups: false
+  use_requant: true
+  requant:
+    num_sweeps: 1
+    num_candidates: 2
+    beta: 0.25
+    lambda_anchor: 0.0
+    min_gain_eps: 0.2
+    early_stop_consecutive_cols: 0
+  rotation:
+    enabled: false
+    mode: hadamard
+    fuse_layer_norms: true
+    rotate_embeddings: true
+    rotate_attention: true
+    rotate_mlp: true
+    rotate_head: true
+    optimized_rotation_path: null
+    online_compensation: false
+    gptq_plus_tie_gating: true
+    spinquant_r1: true
+    spinquant_r2: true
+    spinquant_r3: false
+    spinquant_r4: false
+    spinquant_online_r1: false
+    spinquant_rotation_size: null
+calibration:
+  nsamples: 2
+  seqlen: 64
+  batch_size: 1
+  collect_moe_routing: true
+  fill_uncalibrated_experts: true

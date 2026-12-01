@@ -1,0 +1,59 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Qwen3-8B/w4a16-quarot-gptq-requant-bitexact/run.log",
+    "source_bytes": 2911549,
+    "source_sha256": "52a80b8d8d62a7655084025e40ef13c24d42ece88704d022d235943973f93738",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[08-27 06:19:32] INFO     DP rank 0/8 handling 64/512 calibration samples.                                  driver.py:1035"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Qwen3-8B/w4a16-quarot-gptq-requant/run.log",
+    "source_bytes": 16200157,
+    "source_sha256": "3fe7dd8efe07382b0f7d3ce6c8474caf840f6d0856d853eb299a6b0da949c1e8",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 10.1363"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[09-10 03:26:32] INFO     DP rank 0/8 handling 64/512 calibration samples.                              driver.py:1035"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Qwen3-8B/w4a16-quarot-gptq/run.log",
+    "source_bytes": 3658114,
+    "source_sha256": "1cdbeae75460844d9147ab39f803878a86e6d7beed2af86428790db45658fc3a",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 10.1048"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[08-27 03:24:47] INFO     DP rank 0/8 handling 64/512 calibration samples.                                                           driver.py:1025"
+        ]
+      }
+    }
+  }
+]

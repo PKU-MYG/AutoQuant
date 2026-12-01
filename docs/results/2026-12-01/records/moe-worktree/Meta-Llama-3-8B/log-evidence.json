@@ -1,0 +1,86 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Meta-Llama-3-8B/w3a16-quarot-gptq-rq-wikitext2-n512/run.log",
+    "source_bytes": 14253581,
+    "source_sha256": "3c900d1eeafd92651ae7801c7b5845941cdbaf73b46f7d681d1858bbbc3b3158",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 7.5547"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[09-24 12:24:56] INFO     DP rank 0/8 handling 2/16 calibration samples.                                                       driver.py:1051"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Meta-Llama-3-8B/w4a4-quarot-gptq-base-wikitext2-n512/run.log",
+    "source_bytes": 3311381,
+    "source_sha256": "967df0db5133d35ac9feb8148210da3b72d0e69ff520d09925aec48924407d0b",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 7.8587"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[09-24 23:13:27] INFO     DP rank 0/8 handling 64/512 calibration samples.                                                                                        driver.py:1086"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Meta-Llama-3-8B/w4a4-quarot-gptq-rq-wikitext2-n512/run.log",
+    "source_bytes": 19882337,
+    "source_sha256": "446cd7a8e709d01250560fb9b3bd71d2f98b823ad1a6e653953262e6ba9f104e",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 7.3646"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[09-25 13:03:48] INFO     DP rank 0/8 handling 64/512 calibration samples.                        driver.py:1086"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/Meta-Llama-3-8B/w4a4-quarot-gptq-rq_noqk-wikitext2-n512/run.log",
+    "source_bytes": 13583133,
+    "source_sha256": "8c656d5efc0d9bc58dd1cb43a70a37b095b0a823df2298a696da4e36ffffbd6a",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 7.5931"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "[09-24 16:01:04] INFO     DP rank 0/8 handling 2/16 calibration samples.                                                                                          driver.py:1086"
+        ]
+      }
+    }
+  }
+]

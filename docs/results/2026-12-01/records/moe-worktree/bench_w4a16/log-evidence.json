@@ -1,0 +1,32 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/bench_w4a16/w4a16_fla.log",
+    "source_bytes": 8804,
+    "source_sha256": "7ceb0f03788a5c2bf91875355d37d2347b43fdef7244d3cd89ca431228e17866",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "[INFO] W4A16 wikitext-2 PPL = 6.7376 (4s)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/bench_w4a16/w4a16_torch.log",
+    "source_bytes": 6166,
+    "source_sha256": "5f02ba307141e72220e32b56bf4ddb4e7e914d52d8556f94fb757fcd763abb25",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "[INFO] W4A16 wikitext-2 PPL = 6.7213 (9s)"
+        ]
+      }
+    }
+  }
+]

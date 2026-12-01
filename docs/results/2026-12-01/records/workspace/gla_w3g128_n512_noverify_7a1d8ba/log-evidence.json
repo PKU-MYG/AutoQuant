@@ -1,0 +1,18 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/gla_w3g128_n512_noverify_7a1d8ba/logs/requant_qk_default_allocator_oom/requant_qk.log",
+    "source_bytes": 6958,
+    "source_sha256": "74c4e6651ae421c7920eb04899e43f2e9f4c48d753e1dfc078632487d3198387",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 2,
+        "lines": [
+          "[rank0]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 0 has a total capacity of 23.64 GiB of which 978.69 MiB is free. Process 4016604 has 22.67 GiB memory in use. Of the allocated memory 18.10 GiB is allocated by PyTorch, and 4.00 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+          "[rank1]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB. GPU 1 has a total capacity of 23.64 GiB of which 978.69 MiB is free. Process 4016605 has 22.67 GiB memory in use. Of the allocated memory 18.10 GiB is allocated by PyTorch, and 4.00 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+        ]
+      }
+    }
+  }
+]

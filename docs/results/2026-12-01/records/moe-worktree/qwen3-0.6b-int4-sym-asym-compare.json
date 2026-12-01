@@ -1,0 +1,23 @@
+{
+  "sym": {
+    "fq_mse": 2.2402065626790447e-05,
+    "fq_max": 0.0881696343421936,
+    "pack_vs_fake_mse": 2.3022717933143676e-09,
+    "pack_vs_fake_max": 0.0029296875,
+    "pack_vs_fp_mse": 2.2406587526174483e-05,
+    "pack_vs_fp_max": 0.08984375,
+    "n_tensors": 196,
+    "numel": 440401920
+  },
+  "asym": {
+    "fq_mse": 1.6827404332226642e-05,
+    "fq_max": 0.07591146230697632,
+    "pack_vs_fake_mse": 2.125626223978404e-09,
+    "pack_vs_fake_max": 0.002278625965118408,
+    "pack_vs_fp_mse": 1.682906608298903e-05,
+    "pack_vs_fp_max": 0.076171875,
+    "n_tensors": 196,
+    "numel": 440401920
+  },
+  "ratio_asym_over_sym_fq_mse": 0.7511541396478585
+}

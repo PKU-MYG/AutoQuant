@@ -1,0 +1,51 @@
+{
+  "start": "<workspace>/outputs/qk_cache_cuda_24da33a/gptq_w4g128",
+  "refined": {
+    "<workspace>/outputs/qk_cache_cuda_24da33a/budget32_direct": {
+      "missing": [],
+      "extra": [],
+      "non_qk_tensors": 282,
+      "non_qk_changed": [],
+      "qk_tensors": 56,
+      "qk_codes_changed": {
+        "q": 3024,
+        "k": 2499
+      },
+      "qk_elements": {
+        "q": 66060288,
+        "k": 11010048
+      },
+      "dtype_or_shape_changes": [],
+      "off_grid": [],
+      "quantizers_identical": true
+    },
+    "<workspace>/outputs/qk_cache_cuda_24da33a/budget32_cached": {
+      "missing": [],
+      "extra": [],
+      "non_qk_tensors": 282,
+      "non_qk_changed": [],
+      "qk_tensors": 56,
+      "qk_codes_changed": {
+        "q": 3077,
+        "k": 2525
+      },
+      "qk_elements": {
+        "q": 66060288,
+        "k": 11010048
+      },
+      "dtype_or_shape_changes": [],
+      "off_grid": [],
+      "quantizers_identical": true
+    }
+  },
+  "pairs": {
+    "<workspace>/outputs/qk_cache_cuda_24da33a/budget32_direct vs <workspace>/outputs/qk_cache_cuda_24da33a/budget32_cached": {
+      "differing_codes": 621,
+      "limit": 56.02
+    }
+  },
+  "problems": [
+    "<workspace>/outputs/qk_cache_cuda_24da33a/budget32_direct vs <workspace>/outputs/qk_cache_cuda_24da33a/budget32_cached: 621 q/k codes differ (limit 56.02)"
+  ],
+  "passed": false
+}

@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "/share/models/Meta-Llama-3-8B",
+  "quantized_model_dir": "outputs/Meta-Llama-3-8B/w3a16-quarot-gptq-rq-wikitext2-n512",
+  "algorithm": "gptq",
+  "bits": 3,
+  "group_size": -1,
+  "w_asym": true,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": true,
+  "requant": true,
+  "n_samples": 512,
+  "seq_len": 2048,
+  "tokens_cache": "<local-home>/dataset/cache/tokens/Meta-Llama-3-8B-wikitext2_s16_blk2048.pt",
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 224,
+  "elapsed_min": 85.30649342536927,
+  "disk_layerwise": true,
+  "wikitext2_ppl_subset": 7.554738998413086
+}

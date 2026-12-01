@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "<workspace>/gla_w3/gla-340M-15B",
+  "quantized_model_dir": "<workspace>/outputs/gla_w3g128_n512_noverify_7a1d8ba/requant_full",
+  "algorithm": "gptq",
+  "bits": 3,
+  "group_size": 128,
+  "w_asym": true,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": false,
+  "requant": true,
+  "requant_qk_mode": "independent",
+  "n_samples": 512,
+  "seq_len": 2048,
+  "tokens_cache": "<workspace>/outputs/gla_w3g128_n512_noverify_7a1d8ba/calibration_cache.pt",
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 240,
+  "elapsed_min": 18.571380718549094,
+  "disk_layerwise": true
+}

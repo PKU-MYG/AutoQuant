@@ -1,0 +1,167 @@
+{
+  "fp_model": null,
+  "quant_model": "outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix",
+  "eval_mode": "ppl,speed",
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": 4,
+  "rotate": true,
+  "eval_fp": false,
+  "auto_config": true,
+  "checkpoint_config": {
+    "pretrained_model": "/share/models/Qwen3.5-35B-A3B",
+    "rotation_mode": "quarot",
+    "online_compensation": true,
+    "a_bits": 16,
+    "a_asym": false
+  },
+  "quant": {
+    "PPL-wikitext2": 7.572315692901611,
+    "rotation_mode": "quarot"
+  },
+  "speed": {
+    "w4a16_model": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix-w4a16",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "gated_deltanet_kernels": "fla",
+    "config": {
+      "w4a16_model": null,
+      "export_device": "cuda",
+      "modes": [
+        "w4a16_graph",
+        "w4a16_hf",
+        "bf16_hf"
+      ],
+      "batch_sizes": [
+        1
+      ],
+      "prompt_lens": [
+        128
+      ],
+      "gen_tokens": 64,
+      "runs": 5,
+      "warmup": 2,
+      "check_windows": 4,
+      "check_decode_tokens": 32,
+      "tolerances": {
+        "ppl_rel": 0.01,
+        "kl_mean": 0.02,
+        "top1_min": 0.95,
+        "decode_kl_mean": 0.007,
+        "decode_top1_min": 0.95
+      }
+    },
+    "load_s": 4.001488262088969,
+    "weights_gb": 17.78395366668701,
+    "active_decode_gb": 2.275976192,
+    "platform": {
+      "mode": "w4a16_graph",
+      "batch_size": 1,
+      "prompt_len": 128,
+      "ttft_ms": 101.68509292416275,
+      "tps": 198.47030821645248,
+      "latency_ms": 322.4663707893342,
+      "memory_gb": 18.097697734832764
+    },
+    "results": [
+      {
+        "ttft_ms": 101.68509292416275,
+        "latency_ms": 322.4663707893342,
+        "tps": 198.47030821645248,
+        "decode_tok_s": 285.3502824568004,
+        "decode_ms_per_step": 3.5044647280185943,
+        "prefill_tok_s": 1258.7882482977425,
+        "capture_s": 11.536671029170975,
+        "memory_gb": 18.097697734832764,
+        "bandwidth_gb_s": 649.4504492521529,
+        "mode": "w4a16_graph",
+        "batch_size": 1,
+        "prompt_len": 128,
+        "gen_tokens": 64
+      },
+      {
+        "ttft_ms": 102.47765239328146,
+        "latency_ms": 3869.8386169970036,
+        "tps": 16.538157358526757,
+        "decode_tok_s": 16.72258129547902,
+        "decode_ms_per_step": 59.79938039053527,
+        "memory_gb": 18.085285186767578,
+        "bandwidth_gb_s": 38.060196897294766,
+        "mode": "w4a16_hf",
+        "batch_size": 1,
+        "prompt_len": 128,
+        "gen_tokens": 64
+      },
+      {
+        "ttft_ms": 235.96308822743595,
+        "latency_ms": 5015.018898900598,
+        "tps": 12.761666763415429,
+        "decode_tok_s": 13.182520249983444,
+        "decode_ms_per_step": 75.85802874084384,
+        "memory_gb": 64.84035539627075,
+        "mode": "bf16_hf",
+        "batch_size": 1,
+        "prompt_len": 128,
+        "gen_tokens": 64
+      }
+    ],
+    "speedup_vs_bf16": [
+      {
+        "mode": "w4a16_graph",
+        "batch_size": 1,
+        "prompt_len": 128,
+        "tps_x": 15.552067915252122,
+        "decode_x": 21.646109927815875,
+        "ttft_x": 2.3205278319745295,
+        "memory_x": 3.58279579791368
+      },
+      {
+        "mode": "w4a16_hf",
+        "batch_size": 1,
+        "prompt_len": 128,
+        "tps_x": 1.2959245579063075,
+        "decode_x": 1.2685420525335451,
+        "ttft_x": 2.3025809307367187,
+        "memory_x": 3.585254792869529
+      }
+    ],
+    "checks": {
+      "export_exact": {
+        "exact_match": true,
+        "source": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix",
+        "source_matches": true,
+        "passed": true
+      },
+      "int4_vs_fake_quant": {
+        "windows": 4,
+        "seq_len": 2048,
+        "ppl_int4": 7.603066645803726,
+        "ppl_fake_quant": 7.572849324638266,
+        "ppl_rel_diff": 0.003990218195303097,
+        "tokens": 8188,
+        "top1_agreement": 0.9725207620908647,
+        "kl_mean": 0.0065499367633708,
+        "kl_max": 7.155643463134766,
+        "max_abs_logit_diff": 16.51171875,
+        "passed": true
+      },
+      "fused_vs_reference": {
+        "cases": [
+          {
+            "tokens": 32,
+            "top1_agreement": 1.0,
+            "kl_mean": 0.0009451497409451726,
+            "kl_max": 0.0033072547521442175,
+            "max_abs_logit_diff": 1.25,
+            "batch_size": 1,
+            "prompt_len": 128
+          }
+        ],
+        "passed": true
+      }
+    },
+    "passed": true,
+    "bf16_model": "/share/models/Qwen3.5-35B-A3B"
+  }
+}

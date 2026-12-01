@@ -1,0 +1,63 @@
+{
+  "parent_pid": 3396980,
+  "store_port": 34677,
+  "world": 1,
+  "timeout_s": 21600.0,
+  "config": {
+    "backend": "vllm",
+    "batch_size": "auto",
+    "max_batch_size": null,
+    "limit": 4,
+    "num_fewshot": null,
+    "seed": null,
+    "apply_chat_template": false,
+    "fewshot_as_multiturn": null,
+    "log_samples": false,
+    "max_length": null,
+    "gpus": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "num_gpus": null,
+    "tp_size": 4,
+    "dp_size": 1,
+    "dp_mode": "replicas",
+    "dtype": "bfloat16",
+    "gpu_memory_utilization": 0.9,
+    "max_num_seqs": null,
+    "max_num_batched_tokens": null,
+    "enforce_eager": false,
+    "engine_args": {},
+    "python": "<root-home>/miniconda3/envs/vllm/bin/python",
+    "env": {},
+    "revision": null,
+    "device_type": "cuda",
+    "timeout_s": 21600.0
+  },
+  "adapter": {
+    "pretrained": "/share/models/Qwen3.5-35B-A3B",
+    "tokenizer": "/share/models/Qwen3.5-35B-A3B",
+    "revision": null,
+    "tokenizer_revision": null,
+    "trust_remote_code": true,
+    "dtype": "bfloat16",
+    "tensor_parallel_size": 4,
+    "data_parallel_size": 1,
+    "batch_size": "auto",
+    "max_model_len": 4096,
+    "gpu_memory_utilization": 0.9,
+    "enforce_eager": false,
+    "limit_mm_per_prompt": {
+      "image": 0,
+      "video": 0
+    }
+  },
+  "tasks": [
+    "piqa"
+  ],
+  "include_path": null,
+  "output_dir": "<moe-worktree>/outputs/speed_eval_dev/qa_vllm_smoke/lm_eval/fp",
+  "replica": 0
+}

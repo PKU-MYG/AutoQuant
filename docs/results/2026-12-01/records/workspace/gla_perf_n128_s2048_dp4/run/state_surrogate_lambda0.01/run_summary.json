@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "<workspace>/gla_w3/gla-340M-15B",
+  "quantized_model_dir": "<workspace>/gla_w3/run/gptq_w3g128",
+  "algorithm": "gptq",
+  "bits": 3,
+  "group_size": 128,
+  "w_asym": true,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": false,
+  "requant": false,
+  "requant_qk_mode": null,
+  "n_samples": 128,
+  "seq_len": 2048,
+  "tokens_cache": null,
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 240,
+  "elapsed_min": 4.945331251621246,
+  "disk_layerwise": true
+}

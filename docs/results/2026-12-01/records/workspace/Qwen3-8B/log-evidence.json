@@ -1,0 +1,24 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/Qwen3-8B/w4a16-quarot-gptq-requant/run.log",
+    "source_bytes": 12084830,
+    "source_sha256": "981bc02288ddeaa5573a34ccd6514b8c6b2dfe73cd8eeba33f158f79aa073d00",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 10.1234"
+        ]
+      },
+      "scope": {
+        "matches": 2,
+        "lines": [
+          "[08-29 02:17:05] INFO     DP rank 0/8 handling 64/512 calibration samples.                                       driver.py:1031",
+          "[08-29 08:51:43] INFO     DP rank 0/8 handling 64/512 calibration samples.                                       driver.py:1031"
+        ]
+      }
+    }
+  }
+]

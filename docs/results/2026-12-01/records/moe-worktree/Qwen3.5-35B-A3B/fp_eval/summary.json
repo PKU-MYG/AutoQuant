@@ -1,0 +1,16 @@
+{
+  "fp_model": "/share/models/Qwen3.5-35B-A3B",
+  "quant_model": null,
+  "eval_mode": "ppl",
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": 16,
+  "rotate": null,
+  "eval_fp": false,
+  "auto_config": false,
+  "fp": {
+    "PPL-wikitext2": 6.451890468597412
+  }
+}

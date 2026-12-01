@@ -1,0 +1,159 @@
+{
+  "timestamp": "2026-11-18T10:45:10+00:00",
+  "commit": "24da33a3b468642ad68adc5e925e9589903a71a3",
+  "hardware": "NVIDIA GeForce RTX 4090",
+  "model": "Qwen/Qwen2.5-1.5B @ 8faed761d45a263340a0528343f099c05c9a4323",
+  "gptq_process_seconds": 190.03197163622826,
+  "runs": {
+    "direct": {
+      "layers_refined": 28,
+      "solver_seconds": 2413.3772503510118,
+      "refinement_wall_seconds": 2476.255060129799,
+      "process_seconds": 2554.381263691932,
+      "gptq_plus_refinement_seconds": 2744.41323532816,
+      "peak_cuda_allocated_mib": 3896.9375,
+      "calibration_sha256": "d029250923f28b2567b46b982c55121c8356aca7ad85428feb22cef5bcf5da8a",
+      "source_sha256": "b8dd2bb587665c15424ea3aa24434d86753e57dcb8d3eae078366413e67a852a",
+      "output_sha256": "d87a7ff079f1d49fb5d6248e8a3e0a4b3b34f890311dc954a36a20073ad66a15",
+      "builds_all_layers": false,
+      "pair_cache_max_mib": 0,
+      "fallbacks": [],
+      "all_strict_descent": true,
+      "all_module_verifications_kept": true
+    },
+    "cached": {
+      "layers_refined": 28,
+      "solver_seconds": 169.51292646024376,
+      "refinement_wall_seconds": 231.69809454865754,
+      "process_seconds": 309.5920500801876,
+      "gptq_plus_refinement_seconds": 499.6240217164159,
+      "peak_cuda_allocated_mib": 1822.0546875,
+      "calibration_sha256": "d029250923f28b2567b46b982c55121c8356aca7ad85428feb22cef5bcf5da8a",
+      "source_sha256": "b8dd2bb587665c15424ea3aa24434d86753e57dcb8d3eae078366413e67a852a",
+      "output_sha256": "e7c8fac9cc1d956fc2b8178e38d31b8fc6e71993aa551bdb49b16cd9be57d9b6",
+      "builds_all_layers": true,
+      "pair_cache_max_mib": 108.0,
+      "fallbacks": [],
+      "all_strict_descent": true,
+      "all_module_verifications_kept": true
+    },
+    "cached_repeat": {
+      "layers_refined": 28,
+      "solver_seconds": 337.8267731787637,
+      "refinement_wall_seconds": 407.27727198787034,
+      "process_seconds": 489.163404119201,
+      "gptq_plus_refinement_seconds": 679.1953757554293,
+      "peak_cuda_allocated_mib": 1821.0546875,
+      "calibration_sha256": "d029250923f28b2567b46b982c55121c8356aca7ad85428feb22cef5bcf5da8a",
+      "source_sha256": "b8dd2bb587665c15424ea3aa24434d86753e57dcb8d3eae078366413e67a852a",
+      "output_sha256": "e7c8fac9cc1d956fc2b8178e38d31b8fc6e71993aa551bdb49b16cd9be57d9b6",
+      "builds_all_layers": true,
+      "pair_cache_max_mib": 108.0,
+      "fallbacks": [],
+      "all_strict_descent": true,
+      "all_module_verifications_kept": true
+    }
+  },
+  "scoring_speedup": 14.237128110209497,
+  "process_speedup": 8.250797341308733,
+  "combined_speedup": 5.492956935697291,
+  "eval": {
+    "gptq_w4g128": {
+      "wikitext2_ppl": 9.718160629272461,
+      "heldout_logit_mse": 7.625444470472488,
+      "mean_kl": 0.02058446945596275,
+      "max_kl": 0.05029076789921754,
+      "mean_attn_out_err": 0.03771610158204237
+    },
+    "direct": {
+      "wikitext2_ppl": 9.717912673950195,
+      "heldout_logit_mse": 7.622745067157576,
+      "mean_kl": 0.020564179069906128,
+      "max_kl": 0.050243664326564186,
+      "mean_attn_out_err": 0.037670386033504914
+    },
+    "cached": {
+      "wikitext2_ppl": 9.717914581298828,
+      "heldout_logit_mse": 7.622862648378981,
+      "mean_kl": 0.020564279304527512,
+      "max_kl": 0.05024414987628844,
+      "mean_attn_out_err": 0.03767066813817142
+    }
+  },
+  "checks": {
+    "check_direct_cached": {
+      "passed": true,
+      "pairs": [
+        {
+          "differing_codes": 30,
+          "limit": 63.67
+        }
+      ],
+      "problems": []
+    },
+    "check": {
+      "passed": true,
+      "pairs": [
+        {
+          "differing_codes": 30,
+          "limit": 63.67
+        },
+        {
+          "differing_codes": 30,
+          "limit": 63.67
+        },
+        {
+          "differing_codes": 0,
+          "limit": 63.67
+        }
+      ],
+      "problems": []
+    },
+    "check_repeat": {
+      "passed": true,
+      "pairs": [
+        {
+          "differing_codes": 0,
+          "limit": 0.0
+        }
+      ],
+      "problems": []
+    },
+    "check_budget2": {
+      "passed": false,
+      "pairs": [
+        {
+          "differing_codes": 17,
+          "limit": 3.92
+        }
+      ],
+      "problems": [
+        "<workspace>/outputs/qk_cache_cuda_24da33a/budget2_direct vs <workspace>/outputs/qk_cache_cuda_24da33a/budget2_cached: 17 q/k codes differ (limit 3.92)"
+      ]
+    },
+    "check_budget8": {
+      "passed": false,
+      "pairs": [
+        {
+          "differing_codes": 125,
+          "limit": 15.14
+        }
+      ],
+      "problems": [
+        "<workspace>/outputs/qk_cache_cuda_24da33a/budget8_direct vs <workspace>/outputs/qk_cache_cuda_24da33a/budget8_cached: 125 q/k codes differ (limit 15.14)"
+      ]
+    },
+    "check_budget32": {
+      "passed": false,
+      "pairs": [
+        {
+          "differing_codes": 621,
+          "limit": 56.02
+        }
+      ],
+      "problems": [
+        "<workspace>/outputs/qk_cache_cuda_24da33a/budget32_direct vs <workspace>/outputs/qk_cache_cuda_24da33a/budget32_cached: 621 q/k codes differ (limit 56.02)"
+      ]
+    }
+  }
+}

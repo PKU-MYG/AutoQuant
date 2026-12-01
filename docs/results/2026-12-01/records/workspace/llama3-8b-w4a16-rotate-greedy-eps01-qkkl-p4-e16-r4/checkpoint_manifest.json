@@ -1,0 +1,50 @@
+{
+ "format": "autoquant-disk-layerwise-manifest-v1",
+ "generations": [],
+ "layers": {},
+ "needs_activations": true,
+ "run_identity": {
+  "calibration_tokens": "1b9552739c304151c768b715d2a6eba2807cc34cd408dd2b4da06819d9b7f651",
+  "config": "18b7113dca85ab59008d7a96e6c08f817cc136218aff6bbe997f0e64b50a2e9e",
+  "dtype": "torch.bfloat16",
+  "model": "/share/models_tyx/Meta-llama-3-8b-hf",
+  "model_semantics": {
+   "class": "transformers.models.llama.modeling_llama.LlamaForCausalLM",
+   "config": "e2620a31a25c4f44abac4536ff5411f268bd9e90add684a3ab68490368b3f395"
+  },
+  "nsamples": 128,
+  "revision": "",
+  "seqlen": 2048,
+  "source": {
+   "files": {
+    "config.json": "af429b7435169767c1745e963c50f4a3d73e6a86f1bda2ba8de1e5c89724c35e",
+    "model.safetensors.index.json": "146776fce3f6db1103aa6f249e65ee5544c5923ce6f971b092eee79aa6e5d37b"
+   },
+   "shards": [
+    [
+     "model-00001-of-00004.safetensors",
+     4976698672,
+     "66560060abc1d3189c2a9b5901bacc07efeefa88938cf610911cb70559d6e449"
+    ],
+    [
+     "model-00002-of-00004.safetensors",
+     4999802720,
+     "b8c0007d0621f11ec3b060d3553092579e73eca95a8804fca325749eafdbf751"
+    ],
+    [
+     "model-00003-of-00004.safetensors",
+     4915916176,
+     "8f1292bbc3df3bd6e0e62603a072df9c535f53999d8c77835dcf6ec5ffbc12e7"
+    ],
+    [
+     "model-00004-of-00004.safetensors",
+     1168138808,
+     "a06a171a964c61fa52b4bab4d5321764b2a2c9c6536af6f9007c9564be933d64"
+    ]
+   ]
+  },
+  "version": 2,
+  "world_size": 4
+ },
+ "world_size": 4
+}

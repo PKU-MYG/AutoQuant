@@ -1,0 +1,33 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a16-rotate-greedy-eps01-qkkl-p4-e16-r4.launcher.log",
+    "source_bytes": 6044,
+    "source_sha256": "77ba19697dd1cb29d25080c46e2d3a2cd534c1dd3333e74ffc95f138c9d60137",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-11-09 15:16:53 - INFO - auto_quant - DP rank 0/4 handling 32/128 calibration samples."
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a16-rotate-greedy-eps01-qkkl-p4-e16-r4.log",
+    "source_bytes": 1108678,
+    "source_sha256": "468b03a3eeaed413682ffb7354dea81f76762af92fa8065257a1b9e6fdbc7178",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 2,
+        "lines": [
+          "2026-11-09 15:16:53 - INFO - auto_quant - DP rank 0/4 handling 32/128 calibration samples.",
+          "INFO     DP rank 0/4 handling 32/128 calibration samples.                                                                                                                                            driver.py:1255"
+        ]
+      }
+    }
+  }
+]

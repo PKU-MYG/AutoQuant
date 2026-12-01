@@ -1,5 +1,7 @@
 # 量化结果汇总
 
+[December 1 evaluation summary](evaluation_results_2026-12-01.md) · [December 1 experiment archive](results/2026-12-01/README.md)
+
 更新时间：2026-11-03 10:26:45 UTC。范围：本项目 `outputs/` 中全部已保存的量化运行及评测记录。数值来自现有 JSON；缺失指标以 `—` 表示，失败或部分完成的评测单独列出。
 
 **实验约定：所有量化运行必须开启 ClipSearch（`clip_scale_search=true`；命令行显式使用 `--clip-scale-search`）。** 下表分别标注基础算法、旋转、ReQuant 与 ClipSearch。ReQuant 是附加的 refinement，基础算法仍按 RTN / GPTQ / GPTAQ 记录；BF16 原始模型不适用这些量化选项。当前保存了 RTN、GPTQ 结果，未发现 GPTAQ 运行结果。

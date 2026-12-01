@@ -1,0 +1,33 @@
+[
+  {
+    "source": "workspace",
+    "path": "gla_w3/run/logs/summarize.log",
+    "source_bytes": 19678,
+    "source_sha256": "6aeb792b8cb199b1999959813fbb1e8396ab0c2448ad30a9b0656f46cd9cc050",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "## Arms (WikiText-2 PPL on every 2048-token test window; held-out metrics on windows 0-7)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "gla_w3/tests.log",
+    "source_bytes": 3411,
+    "source_sha256": "989d2f5459520dda546bc339b41b0c5ebe145550154eb29d3f07b896bd20019f",
+    "kind": "log-evidence",
+    "evidence": {
+      "tests": {
+        "matches": 2,
+        "lines": [
+          "FAILED tests/test_gla_readout.py::test_requant_sweep_matches_a_direct_coordinate_descent[0.3]",
+          "1 failed, 101 passed, 3 warnings in 21.25s"
+        ]
+      }
+    }
+  }
+]

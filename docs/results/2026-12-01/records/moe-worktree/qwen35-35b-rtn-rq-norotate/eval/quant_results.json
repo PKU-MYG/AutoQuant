@@ -1,0 +1,16 @@
+{
+  "qa": {
+    "arc_challenge": 61.77,
+    "arc_easy": 79.76,
+    "boolq": 88.99,
+    "ceval-valid": 81.13,
+    "hellaswag": 80.91,
+    "lambada_openai": 70.87,
+    "openbookqa": 42.8,
+    "piqa": 82.54,
+    "social_iqa": 52.92,
+    "winogrande": 73.88,
+    "acc_avg": 71.56
+  },
+  "rotation_mode": "quarot"
+}

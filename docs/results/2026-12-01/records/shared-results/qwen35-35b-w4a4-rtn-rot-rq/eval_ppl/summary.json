@@ -1,0 +1,24 @@
+{
+  "fp_model": null,
+  "quant_model": "<shared-results>/qwen35-35b-w4a4-rtn-rot-rq",
+  "eval_mode": "ppl",
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": 16,
+  "rotate": true,
+  "eval_fp": false,
+  "auto_config": true,
+  "checkpoint_config": {
+    "pretrained_model": "/share/models/Qwen3.5-35B-A3B",
+    "rotation_mode": "quarot",
+    "online_compensation": true,
+    "a_bits": 4,
+    "a_asym": true
+  },
+  "quant": {
+    "PPL-wikitext2": 13.551255226135254,
+    "rotation_mode": "quarot"
+  }
+}

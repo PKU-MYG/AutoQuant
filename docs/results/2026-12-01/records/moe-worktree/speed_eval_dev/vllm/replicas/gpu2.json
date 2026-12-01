@@ -1,0 +1,46 @@
+{
+  "gpu": "2",
+  "load_s": 59.93880643276498,
+  "results": [
+    {
+      "batch_size": 16,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "ttft_ms": 196.57129803672433,
+      "latency_ms": 941.6359300725162,
+      "tps": 1087.4691239969368,
+      "decode_tok_s": 1352.9027639464935,
+      "decode_ms_per_step": 11.826422730726856
+    },
+    {
+      "batch_size": 16,
+      "prompt_len": 1024,
+      "gen_tokens": 64,
+      "ttft_ms": 839.1102566383779,
+      "latency_ms": 1646.633101720363,
+      "tps": 621.8750242116166,
+      "decode_tok_s": 1248.2618988911222,
+      "decode_ms_per_step": 12.817822937809284
+    },
+    {
+      "batch_size": 32,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "ttft_ms": 348.10492089018226,
+      "latency_ms": 1848.6052966676652,
+      "tps": 1107.8622373806718,
+      "decode_tok_s": 1343.551812811384,
+      "decode_ms_per_step": 23.817466282182266
+    },
+    {
+      "batch_size": 32,
+      "prompt_len": 1024,
+      "gen_tokens": 64,
+      "ttft_ms": 1657.2838469408453,
+      "latency_ms": 3481.7455664277077,
+      "tps": 588.2107009046215,
+      "decode_tok_s": 1104.9834471544893,
+      "decode_ms_per_step": 28.959709833124798
+    }
+  ]
+}

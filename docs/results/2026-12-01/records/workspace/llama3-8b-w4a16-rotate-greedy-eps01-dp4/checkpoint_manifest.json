@@ -1,0 +1,245 @@
+{
+ "format": "autoquant-disk-layerwise-manifest-v1",
+ "generations": [
+  {
+   "activations": [
+    {
+     "bytes": 1073743615,
+     "file": "layer_0030_acts_rank0.bin",
+     "rank": 0
+    },
+    {
+     "bytes": 1073743626,
+     "file": "layer_0030_acts_rank1.bin",
+     "rank": 1
+    },
+    {
+     "bytes": 1073743626,
+     "file": "layer_0030_acts_rank2.bin",
+     "rank": 2
+    },
+    {
+     "bytes": 1073743654,
+     "file": "layer_0030_acts_rank3.bin",
+     "rank": 3
+    }
+   ],
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "boundary": 30,
+   "final": false
+  },
+  {
+   "activations": null,
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "boundary": 31,
+   "final": true
+  }
+ ],
+ "layers": {
+  "0": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0000.pt"
+  },
+  "1": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0001.pt"
+  },
+  "10": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0010.pt"
+  },
+  "11": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0011.pt"
+  },
+  "12": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0012.pt"
+  },
+  "13": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0013.pt"
+  },
+  "14": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0014.pt"
+  },
+  "15": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0015.pt"
+  },
+  "16": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0016.pt"
+  },
+  "17": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0017.pt"
+  },
+  "18": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0018.pt"
+  },
+  "19": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0019.pt"
+  },
+  "2": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0002.pt"
+  },
+  "20": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0020.pt"
+  },
+  "21": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0021.pt"
+  },
+  "22": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0022.pt"
+  },
+  "23": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0023.pt"
+  },
+  "24": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0024.pt"
+  },
+  "25": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0025.pt"
+  },
+  "26": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0026.pt"
+  },
+  "27": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0027.pt"
+  },
+  "28": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0028.pt"
+  },
+  "29": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0029.pt"
+  },
+  "3": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0003.pt"
+  },
+  "30": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0030.pt"
+  },
+  "31": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0031.pt"
+  },
+  "4": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0004.pt"
+  },
+  "5": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0005.pt"
+  },
+  "6": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0006.pt"
+  },
+  "7": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0007.pt"
+  },
+  "8": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0008.pt"
+  },
+  "9": {
+   "attempt": "1230c67f3b6b4603938ecc70866c384b",
+   "bytes": 436579209,
+   "file": "layer_0009.pt"
+  }
+ },
+ "needs_activations": true,
+ "run_identity": {
+  "calibration_tokens": "1b9552739c304151c768b715d2a6eba2807cc34cd408dd2b4da06819d9b7f651",
+  "config": "35236d398366c227658b1a081eaa83fc376da1ad24b5cf11c0c2f575f3274b38",
+  "dtype": "torch.bfloat16",
+  "model": "/share/models_tyx/Meta-llama-3-8b-hf",
+  "model_semantics": {
+   "class": "transformers.models.llama.modeling_llama.LlamaForCausalLM",
+   "config": "e2620a31a25c4f44abac4536ff5411f268bd9e90add684a3ab68490368b3f395"
+  },
+  "nsamples": 128,
+  "revision": "",
+  "seqlen": 2048,
+  "source": {
+   "files": {
+    "config.json": "af429b7435169767c1745e963c50f4a3d73e6a86f1bda2ba8de1e5c89724c35e",
+    "model.safetensors.index.json": "146776fce3f6db1103aa6f249e65ee5544c5923ce6f971b092eee79aa6e5d37b"
+   },
+   "shards": [
+    [
+     "model-00001-of-00004.safetensors",
+     4976698672,
+     "66560060abc1d3189c2a9b5901bacc07efeefa88938cf610911cb70559d6e449"
+    ],
+    [
+     "model-00002-of-00004.safetensors",
+     4999802720,
+     "b8c0007d0621f11ec3b060d3553092579e73eca95a8804fca325749eafdbf751"
+    ],
+    [
+     "model-00003-of-00004.safetensors",
+     4915916176,
+     "8f1292bbc3df3bd6e0e62603a072df9c535f53999d8c77835dcf6ec5ffbc12e7"
+    ],
+    [
+     "model-00004-of-00004.safetensors",
+     1168138808,
+     "a06a171a964c61fa52b4bab4d5321764b2a2c9c6536af6f9007c9564be933d64"
+    ]
+   ]
+  },
+  "version": 2,
+  "world_size": 4
+ },
+ "world_size": 4
+}

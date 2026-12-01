@@ -1,0 +1,367 @@
+{
+  "mode": "gla_state_surrogate",
+  "strategy": "parallel_greedy",
+  "settings": {
+    "mode": "gla_state_surrogate",
+    "radius": 2,
+    "rounds": 4,
+    "beta": 0.3,
+    "min_gain_eps": 0.2,
+    "order": "qk",
+    "tau": 0.0,
+    "verify": "none",
+    "bound_factor": 16.0,
+    "chunk": 128,
+    "weighting": "none",
+    "budget": null,
+    "state_lambda": 0.01,
+    "state_eta": null,
+    "budget_rtol": 0.03,
+    "budget_max_trials": 16,
+    "solver_dtype": "float32",
+    "greedy_backend": "triton",
+    "nsamples": 16,
+    "seqlen": 1024,
+    "seed": 0,
+    "dataset": "wikitext2",
+    "dataset_root": "<local-home>/dataset",
+    "calibration_file": null
+  },
+  "device": "cuda:0",
+  "source_checkpoint": "<workspace>/gla_w3/run/gptq_w3g128",
+  "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+  "layers_refined": 2,
+  "refinement_s": 22.5329711958766,
+  "refinement_breakdown_s": {
+    "construction": 0.23726177122443914,
+    "q": 7.090152491815388,
+    "k": 13.535603119060397,
+    "kernel_other": 1.6669023539870977,
+    "write_back": 0.003051459789276123
+  },
+  "refinement_definition": "construction (gla_readout_mse / gla_state_surrogate: teacher readout target, student values / gates, grids, and for gla_state_surrogate the teacher's key / value / gate streams; independent: grids, H and dXXT) + per-side solve (gla_readout_mse / gla_state_surrogate: statistics construction + greedy steps + residual refresh + verification, summed over every budget-search trial; independent: ReQuant's parallel greedy descent) + kernel setup / resync + write-back; excludes the shared stream capture / propagation and all measurements",
+  "kernel_timers_s": {
+    "setup": 0.7514405231922865,
+    "q_build": 1.2271107360720634,
+    "q_solve": 5.601053896360099,
+    "q_refresh": 0.26198785938322544,
+    "resync": 0.8294908255338669,
+    "k_build": 8.697436447255313,
+    "k_solve": 4.061884445138276,
+    "k_refresh": 0.7762822266668081
+  },
+  "shared_stream_s": {
+    "capture": 0.46964519191533327,
+    "propagation": 0.40198780689388514
+  },
+  "measurement_s": 1.845189674757421,
+  "end_to_end_s": 23.404604194685817,
+  "phase_s": {
+    "capture": 0.46964519191533327,
+    "propagation": 0.40198780689388514,
+    "construction": 0.23726177122443914,
+    "measure": 1.845189674757421,
+    "refine": 22.292657964862883,
+    "write_back": 0.003051459789276123
+  },
+  "peak_allocated_bytes": 2143858176,
+  "start_allocated_bytes": 0,
+  "peak_method": "cuda max_memory_allocated",
+  "calibration_tokens": 16384,
+  "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+  "data_parallel": {
+    "world_size": 1,
+    "backend": null,
+    "definition": "per rank: refinement_s / end_to_end_s as above, wall_s including measurements, peak allocated / reserved bytes of its device; top-level timings and peak are rank 0's",
+    "max_refinement_s": 22.5329711958766,
+    "max_end_to_end_s": 23.404604194685817,
+    "max_wall_s": 25.249793869443238,
+    "max_peak_allocated_bytes": 2143858176,
+    "max_peak_reserved_bytes": 2761949184,
+    "rank_code_mismatches": 0,
+    "ranks": [
+      {
+        "rank": 0,
+        "device": "cuda:0",
+        "calibration_windows": 16,
+        "calibration_tokens": 16384,
+        "refinement_s": 22.5329711958766,
+        "end_to_end_s": 23.404604194685817,
+        "wall_s": 25.249793869443238,
+        "peak_allocated_bytes": 2143858176,
+        "peak_reserved_bytes": 2761949184
+      }
+    ]
+  },
+  "budget_source": null,
+  "solver_dtype": "float32",
+  "runtime": {
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "torch": "2.9.1+cu128",
+    "transformers": "5.8.1",
+    "torch_threads": 4,
+    "float32_matmul_precision": "highest"
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "mode": "gla_state_surrogate",
+      "mapping_error": 2.2435223037368667e-07,
+      "calib_readout_mse_before": 21610250.19791519,
+      "calib_state_mse_before": 24852.843363782453,
+      "calib_state_relative_error_before": 3.4123673110669204e-05,
+      "state": {
+        "source": "state_lambda",
+        "lambda_per_kv_head": [
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "eta_per_kv_head": [
+          0.8318647379827628,
+          0.5647928808637528,
+          0.40510829937879833,
+          0.5230733531592556
+        ],
+        "query_unit_per_kv_head": [
+          0.012021185107869318,
+          0.01770560561016055,
+          0.024684757175634793,
+          0.019117777534646056
+        ],
+        "teacher_query_energy_per_head": [
+          196.95509680733085,
+          290.0886423168704,
+          404.43506156560034,
+          313.2256671276409
+        ]
+      },
+      "kernel": {
+        "objective": "gla_state_surrogate",
+        "strategy": "parallel_greedy",
+        "num_sweeps": 4,
+        "loss_before": 21642062.160779286,
+        "loss_after": 2897075.1770603335,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 21642062.160779286,
+            "model_after": 3471635.1675628307,
+            "deployed_after": 3471638.098279287,
+            "drift": -2.9307164563797414,
+            "readout_after": 3439826.625,
+            "state_after": 31811.47327928699
+          },
+          {
+            "side": "k",
+            "model_before": 3471638.098279287,
+            "model_after": 2897074.2734200237,
+            "deployed_after": 2897075.1770603335,
+            "drift": -0.9036403098143637,
+            "readout_after": 2809014.078125,
+            "state_after": 88061.09893533365
+          }
+        ],
+        "stats": {
+          "q": {
+            "steps": 264461,
+            "scored": 791599,
+            "accepted": 791087,
+            "retired": 512,
+            "budget_stops": 0,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 0,
+            "block_checks": 0,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 390391,
+            "model_gain": -18170426.99321629
+          },
+          "k": {
+            "steps": 248981,
+            "scored": 759663,
+            "accepted": 759151,
+            "retired": 512,
+            "budget_stops": 0,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 0,
+            "block_checks": 0,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 376964,
+            "model_gain": -574563.8248591365
+          }
+        },
+        "timers": {
+          "setup": 0.3794229533523321,
+          "q_build": 0.6125542055815458,
+          "q_solve": 3.4069580463692546,
+          "q_refresh": 0.1312039978802204,
+          "resync": 0.41220201924443245,
+          "k_build": 4.340335465036333,
+          "k_solve": 2.055509800091386,
+          "k_refresh": 0.3882858296856284
+        },
+        "seconds": 11.765868371352553,
+        "C": 16777216.0,
+        "tau": 0.0,
+        "state_lambda": [
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "readout_loss_before": 21610250.6875,
+        "readout_loss_after": 2809014.078125,
+        "state_loss_before": 31811.47327928699,
+        "state_loss_after": 88061.09893533365,
+        "state_mse_before": 24852.713499442958,
+        "state_mse_after": 68797.73354322939,
+        "greedy_backend": "triton"
+      },
+      "code_changes": {
+        "q": 390391,
+        "k": 376964
+      },
+      "calib_readout_mse_after": 2809013.6108233253,
+      "calib_state_mse_after": 68797.79473624546,
+      "calib_state_relative_error_after": 9.446136298978641e-05
+    },
+    {
+      "layer": 1,
+      "mode": "gla_state_surrogate",
+      "calib_readout_mse_before": 89203.23703471554,
+      "calib_state_mse_before": 75.84974687038218,
+      "calib_state_relative_error_before": 6.016421924756394e-05,
+      "state": {
+        "source": "state_lambda",
+        "lambda_per_kv_head": [
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "eta_per_kv_head": [
+          0.5926532104400464,
+          0.41157680817684344,
+          0.4211661629081878,
+          1.2015123934506708
+        ],
+        "query_unit_per_kv_head": [
+          0.016873273988636587,
+          0.024296801475031778,
+          0.023743597849716032,
+          0.008322843821261474
+        ],
+        "teacher_query_energy_per_head": [
+          276.4517210298218,
+          398.07879536692053,
+          389.01510716974735,
+          136.36147316754796
+        ]
+      },
+      "kernel": {
+        "objective": "gla_state_surrogate",
+        "strategy": "parallel_greedy",
+        "num_sweeps": 4,
+        "loss_before": 89300.31968595032,
+        "loss_after": 32930.37797670219,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 89300.31968595032,
+            "model_after": 38554.60114783231,
+            "deployed_after": 38554.61363126282,
+            "drift": -0.01248343050974654,
+            "readout_after": 38457.52587890625,
+            "state_after": 97.08775235657086
+          },
+          {
+            "side": "k",
+            "model_before": 38554.61363126282,
+            "model_after": 32930.37521797139,
+            "deployed_after": 32930.37797670219,
+            "drift": -0.0027587307995418087,
+            "readout_after": 32669.867553710938,
+            "state_after": 260.5104229912562
+          }
+        ],
+        "stats": {
+          "q": {
+            "steps": 263979,
+            "scored": 970397,
+            "accepted": 969885,
+            "retired": 512,
+            "budget_stops": 0,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 0,
+            "block_checks": 0,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 472892,
+            "model_gain": -50745.71853811766
+          },
+          "k": {
+            "steps": 237826,
+            "scored": 882729,
+            "accepted": 882217,
+            "retired": 512,
+            "budget_stops": 0,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 0,
+            "block_checks": 0,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 460660,
+            "model_gain": -5624.238413295175
+          }
+        },
+        "timers": {
+          "setup": 0.3720175698399544,
+          "q_build": 0.6145565304905176,
+          "q_solve": 2.1940958499908447,
+          "q_refresh": 0.13078386150300503,
+          "resync": 0.41728880628943443,
+          "k_build": 4.357100982218981,
+          "k_solve": 2.00637464504689,
+          "k_refresh": 0.3879963969811797
+        },
+        "seconds": 10.511676324531436,
+        "C": 16777216.0,
+        "tau": 0.0,
+        "state_lambda": [
+          0.01,
+          0.01,
+          0.01,
+          0.01
+        ],
+        "readout_loss_before": 89203.23193359375,
+        "readout_loss_after": 32669.867553710938,
+        "state_loss_before": 97.08775235657086,
+        "state_loss_after": 260.5104229912562,
+        "state_mse_before": 75.84980652857098,
+        "state_mse_after": 203.5237679619189,
+        "greedy_backend": "triton"
+      },
+      "code_changes": {
+        "q": 472892,
+        "k": 460660
+      },
+      "calib_readout_mse_after": 32669.867050627327,
+      "calib_state_mse_after": 203.5237386571295,
+      "calib_state_relative_error_after": 0.00016143556623302081
+    }
+  ],
+  "output_checkpoint": "<workspace>/outputs/gla_verify_ab_7a1d8ba/none",
+  "output_sha256": "57bc15ad420e3df55d233af7972a4a04b0387b470e9410a08f1a4d21c8a1c6c9"
+}

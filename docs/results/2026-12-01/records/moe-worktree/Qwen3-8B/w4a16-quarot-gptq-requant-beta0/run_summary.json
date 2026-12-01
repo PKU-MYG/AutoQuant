@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "/share/models/Qwen3-8B",
+  "quantized_model_dir": "outputs/Qwen3-8B/w4a16-quarot-gptq-requant-beta0",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": true,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": true,
+  "requant": true,
+  "n_samples": 512,
+  "seq_len": 2048,
+  "tokens_cache": "<local-home>/dataset/cache/tokens/Qwen3-8B-neuralmagic_s512_blk2048.pt",
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 154,
+  "elapsed_min": 56.43616640965144,
+  "disk_layerwise": true,
+  "wikitext2_ppl_subset": 10.067818641662598
+}

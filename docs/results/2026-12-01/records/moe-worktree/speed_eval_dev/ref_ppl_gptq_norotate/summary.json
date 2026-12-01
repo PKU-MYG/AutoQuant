@@ -1,0 +1,28 @@
+{
+  "fp_model": "/share/models/Qwen3.5-35B-A3B",
+  "quant_model": "outputs/qwen35-35b-gptq-rq-norotate",
+  "eval_mode": "ppl",
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 512,
+  "max_batches": 16,
+  "rotate": false,
+  "eval_fp": true,
+  "auto_config": true,
+  "checkpoint_config": {
+    "pretrained_model": "/share/models/Qwen3.5-35B-A3B",
+    "rotation_mode": "quarot",
+    "online_compensation": true,
+    "a_bits": 16,
+    "a_asym": false
+  },
+  "fp": {
+    "PPL-wikitext2": 9.47084903717041
+  },
+  "quant": {
+    "PPL-wikitext2": 10.476378440856934,
+    "KL-wikitext2": 0.06941177975386381,
+    "rotation_mode": "quarot"
+  }
+}

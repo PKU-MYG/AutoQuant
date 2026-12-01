@@ -1,0 +1,990 @@
+{
+  "mode": "requant_sweep",
+  "settings": {
+    "mode": "requant_sweep",
+    "radius": 2,
+    "rounds": 4,
+    "beta": 0.3,
+    "min_gain_eps": 0.2,
+    "act_order": true,
+    "block": 256,
+    "order": "qk",
+    "tau": 0.0,
+    "verify": "block",
+    "bound_factor": 16.0,
+    "chunk": 128,
+    "audit": 0,
+    "compare": false,
+    "weighting": "none",
+    "budget": null,
+    "budget_rtol": 0.03,
+    "budget_max_trials": 16,
+    "nsamples": 16,
+    "seqlen": 1024,
+    "seed": 0,
+    "dataset": "wikitext2",
+    "dataset_root": "<local-home>/dataset",
+    "calibration_file": null
+  },
+  "device": "cuda:0",
+  "source_checkpoint": "<workspace>/gla_w3/run/gptq_w3g128",
+  "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+  "layers_refined": 24,
+  "refinement_s": 80.43878258112818,
+  "refinement_breakdown_s": {
+    "construction": 0.1140334652736783,
+    "q": 40.1535908607766,
+    "k": 40.125487179495394,
+    "kernel_other": 0.0,
+    "write_back": 0.04567107558250427
+  },
+  "refinement_definition": "construction (gla_readout_mse: teacher readout target, student values / gates, grids; independent / requant_sweep: grids, H and dXXT) + per-side solve (gla_readout_mse: Gram construction + visits + residual refresh + verification, summed over every budget-search trial; independent: ReQuant sweeps; requant_sweep: its sweeps) + kernel setup / resync + write-back; excludes the shared stream capture / propagation and all measurements",
+  "kernel_timers_s": null,
+  "shared_stream_s": {
+    "capture": 0.5150923477485776,
+    "propagation": 4.414002324454486
+  },
+  "measurement_s": 6.341608730144799,
+  "end_to_end_s": 85.36787725333124,
+  "phase_s": {
+    "capture": 0.5150923477485776,
+    "propagation": 4.414002324454486,
+    "measure": 6.341608730144799,
+    "construction": 0.1140334652736783,
+    "q_refine": 40.1535908607766,
+    "k_refine": 40.125487179495394,
+    "write_back": 0.04567107558250427
+  },
+  "peak_allocated_bytes": 651407360,
+  "start_allocated_bytes": 0,
+  "peak_method": "cuda max_memory_allocated",
+  "calibration_tokens": 16384,
+  "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+  "budget_source": null,
+  "solver_dtype": "float32",
+  "runtime": {
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "torch": "2.9.1+cu128",
+    "transformers": "5.8.1",
+    "torch_threads": 4,
+    "float32_matmul_precision": "highest"
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "mode": "requant_sweep",
+      "mapping_error": 2.2435223037368667e-07,
+      "calib_readout_mse_before": 21610250.19791519,
+      "q_sweep": {
+        "code_changes": 11046,
+        "objective_before": 0.01644961941037717,
+        "objective_after": 0.015507953797153605,
+        "seconds": 1.6851573446765542,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            11046
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 11447,
+        "objective_before": 0.015435547454732265,
+        "objective_after": 0.014478921787447079,
+        "seconds": 1.6582297459244728,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            11447
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 11046,
+        "k": 11447
+      },
+      "calib_readout_mse_after": 19747809.170052253
+    },
+    {
+      "layer": 1,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 89084.4378619181,
+      "q_sweep": {
+        "code_changes": 14771,
+        "objective_before": 0.0032834855292309287,
+        "objective_after": 0.00286744119060515,
+        "seconds": 1.6779786311089993,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            14771
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 14638,
+        "objective_before": 0.0032026399863536326,
+        "objective_after": 0.002781994471826951,
+        "seconds": 1.6800958113744855,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            14638
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 14771,
+        "k": 14638
+      },
+      "calib_readout_mse_after": 82502.56477802363
+    },
+    {
+      "layer": 2,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 103.03427237675658,
+      "q_sweep": {
+        "code_changes": 16713,
+        "objective_before": 0.0020478827238940662,
+        "objective_after": 0.0017673552508683371,
+        "seconds": 1.6662610517814755,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16713
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16473,
+        "objective_before": 0.0019349247333851844,
+        "objective_after": 0.0016656104315870156,
+        "seconds": 1.6523783830925822,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16473
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16713,
+        "k": 16473
+      },
+      "calib_readout_mse_after": 80.1766660464114
+    },
+    {
+      "layer": 3,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 1309.7311667022648,
+      "q_sweep": {
+        "code_changes": 17575,
+        "objective_before": 0.0018764798236868868,
+        "objective_after": 0.0016153518661608745,
+        "seconds": 1.6827634796500206,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            17575
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 17245,
+        "objective_before": 0.0018229892009087201,
+        "objective_after": 0.0015722987660856383,
+        "seconds": 1.6741781765595078,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            17245
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 17575,
+        "k": 17245
+      },
+      "calib_readout_mse_after": 1175.660857273282
+    },
+    {
+      "layer": 4,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 8.060837045806093,
+      "q_sweep": {
+        "code_changes": 16400,
+        "objective_before": 0.0021246736650423616,
+        "objective_after": 0.0018379955985815778,
+        "seconds": 1.6663012690842152,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16400
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16388,
+        "objective_before": 0.002092768087336741,
+        "objective_after": 0.0018107024591995857,
+        "seconds": 1.6619761493057013,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16388
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16400,
+        "k": 16388
+      },
+      "calib_readout_mse_after": 6.277297522609322
+    },
+    {
+      "layer": 5,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 1.5899623139925567,
+      "q_sweep": {
+        "code_changes": 16239,
+        "objective_before": 0.002485182500029087,
+        "objective_after": 0.0021641498112510388,
+        "seconds": 1.672559424303472,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16239
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16044,
+        "objective_before": 0.002474952263619963,
+        "objective_after": 0.0021605308054705456,
+        "seconds": 1.6579421637579799,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16044
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16239,
+        "k": 16044
+      },
+      "calib_readout_mse_after": 1.302896273892547
+    },
+    {
+      "layer": 6,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 3.0926501728438174,
+      "q_sweep": {
+        "code_changes": 16585,
+        "objective_before": 0.0030123748165534316,
+        "objective_after": 0.0026319842215640366,
+        "seconds": 1.6711828261613846,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16585
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16241,
+        "objective_before": 0.0029645356555205557,
+        "objective_after": 0.002593580374094663,
+        "seconds": 1.6692546950653195,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16241
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16585,
+        "k": 16241
+      },
+      "calib_readout_mse_after": 2.3265622651080147
+    },
+    {
+      "layer": 7,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 0.7138276122549831,
+      "q_sweep": {
+        "code_changes": 16830,
+        "objective_before": 0.004207426199309346,
+        "objective_after": 0.0036816275281888653,
+        "seconds": 1.6744660446420312,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16830
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16784,
+        "objective_before": 0.004207306148753827,
+        "objective_after": 0.003692627696747914,
+        "seconds": 1.673491582274437,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16784
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16830,
+        "k": 16784
+      },
+      "calib_readout_mse_after": 0.5929769419161859
+    },
+    {
+      "layer": 8,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 1.4305439390007582,
+      "q_sweep": {
+        "code_changes": 17358,
+        "objective_before": 0.005874378814758535,
+        "objective_after": 0.005175706747318211,
+        "seconds": 1.6680104667320848,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            17358
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 17485,
+        "objective_before": 0.00596650835005275,
+        "objective_after": 0.005272440470922021,
+        "seconds": 1.666696290485561,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            17485
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 17358,
+        "k": 17485
+      },
+      "calib_readout_mse_after": 1.192326390238311
+    },
+    {
+      "layer": 9,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 0.2983489183494929,
+      "q_sweep": {
+        "code_changes": 17892,
+        "objective_before": 0.008546489603848349,
+        "objective_after": 0.007602312407481817,
+        "seconds": 1.6670134803280234,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            17892
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 17751,
+        "objective_before": 0.008552733768283138,
+        "objective_after": 0.007618059996855305,
+        "seconds": 1.6681125462055206,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            17751
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 17892,
+        "k": 17751
+      },
+      "calib_readout_mse_after": 0.2833870130219876
+    },
+    {
+      "layer": 10,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 0.42895846440549146,
+      "q_sweep": {
+        "code_changes": 16795,
+        "objective_before": 0.011053898345377209,
+        "objective_after": 0.009955220423819812,
+        "seconds": 1.6738649727776647,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16795
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16792,
+        "objective_before": 0.011136448615048377,
+        "objective_after": 0.010030713685182642,
+        "seconds": 1.6578228948637843,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16792
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16795,
+        "k": 16792
+      },
+      "calib_readout_mse_after": 0.41606876777274465
+    },
+    {
+      "layer": 11,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 3.5694349636264477,
+      "q_sweep": {
+        "code_changes": 16809,
+        "objective_before": 0.0116085712252396,
+        "objective_after": 0.010490527280257463,
+        "seconds": 1.6751915719360113,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16809
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 16771,
+        "objective_before": 0.01153543806166002,
+        "objective_after": 0.010428398734555021,
+        "seconds": 1.666430196724832,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            16771
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 16809,
+        "k": 16771
+      },
+      "calib_readout_mse_after": 3.493027371747014
+    },
+    {
+      "layer": 12,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 0.918002493466916,
+      "q_sweep": {
+        "code_changes": 19336,
+        "objective_before": 0.01518359524233333,
+        "objective_after": 0.013601766755352651,
+        "seconds": 1.6631908984854817,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            19336
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 19463,
+        "objective_before": 0.015450708938183481,
+        "objective_after": 0.013859520229100815,
+        "seconds": 1.6728676492348313,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            19463
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 19336,
+        "k": 19463
+      },
+      "calib_readout_mse_after": 0.8850880951557191
+    },
+    {
+      "layer": 13,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 0.8704294538813607,
+      "q_sweep": {
+        "code_changes": 20250,
+        "objective_before": 0.01850380310075706,
+        "objective_after": 0.016615973175924014,
+        "seconds": 1.6599256293848157,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            20250
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 20133,
+        "objective_before": 0.01841148325819509,
+        "objective_after": 0.01654466606029547,
+        "seconds": 1.6567599987611175,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            20133
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 20250,
+        "k": 20133
+      },
+      "calib_readout_mse_after": 0.8484213317457239
+    },
+    {
+      "layer": 14,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 3.827286526063898,
+      "q_sweep": {
+        "code_changes": 20428,
+        "objective_before": 0.01723889266631722,
+        "objective_after": 0.015553754871226325,
+        "seconds": 1.6566175194457173,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            20428
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 20427,
+        "objective_before": 0.01711952106424847,
+        "objective_after": 0.01546235601672178,
+        "seconds": 1.6748074507340789,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            20427
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 20428,
+        "k": 20427
+      },
+      "calib_readout_mse_after": 3.6509233843752495
+    },
+    {
+      "layer": 15,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 9.581919523549479,
+      "q_sweep": {
+        "code_changes": 22706,
+        "objective_before": 0.021215731662911106,
+        "objective_after": 0.019051488431360775,
+        "seconds": 1.6500647431239486,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            22706
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 22644,
+        "objective_before": 0.02098769991738207,
+        "objective_after": 0.018805458260267496,
+        "seconds": 1.662944401614368,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            22644
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 22706,
+        "k": 22644
+      },
+      "calib_readout_mse_after": 9.112883792735278
+    },
+    {
+      "layer": 16,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 13.041597239907427,
+      "q_sweep": {
+        "code_changes": 22937,
+        "objective_before": 0.027086594296700624,
+        "objective_after": 0.02428406526960967,
+        "seconds": 1.6925994521006942,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            22937
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 22630,
+        "objective_before": 0.02635306954899045,
+        "objective_after": 0.023666487843189806,
+        "seconds": 1.6663988148793578,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            22630
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 22937,
+        "k": 22630
+      },
+      "calib_readout_mse_after": 12.261282159122528
+    },
+    {
+      "layer": 17,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 4.816083601745164,
+      "q_sweep": {
+        "code_changes": 23165,
+        "objective_before": 0.03216520012517884,
+        "objective_after": 0.028799121987257537,
+        "seconds": 1.68053896445781,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23165
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 23064,
+        "objective_before": 0.0317566007439593,
+        "objective_after": 0.02833123290600424,
+        "seconds": 1.6741324961185455,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23064
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 23165,
+        "k": 23064
+      },
+      "calib_readout_mse_after": 4.669213702459408
+    },
+    {
+      "layer": 18,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 14.263116363407377,
+      "q_sweep": {
+        "code_changes": 22623,
+        "objective_before": 0.03176969183814414,
+        "objective_after": 0.028312774446558782,
+        "seconds": 1.6711019212380052,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            22623
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 21909,
+        "objective_before": 0.031108856892656286,
+        "objective_after": 0.027861309384652335,
+        "seconds": 1.6784350648522377,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            21909
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 22623,
+        "k": 21909
+      },
+      "calib_readout_mse_after": 13.773311781106955
+    },
+    {
+      "layer": 19,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 25.78661577548843,
+      "q_sweep": {
+        "code_changes": 24698,
+        "objective_before": 0.04509270116156227,
+        "objective_after": 0.039276766055559555,
+        "seconds": 1.6740979552268982,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            24698
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 24152,
+        "objective_before": 0.044756281144141506,
+        "objective_after": 0.03910792620948703,
+        "seconds": 1.6880606766790152,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            24152
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 24698,
+        "k": 24152
+      },
+      "calib_readout_mse_after": 24.647224644092066
+    },
+    {
+      "layer": 20,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 18.869142023468573,
+      "q_sweep": {
+        "code_changes": 23701,
+        "objective_before": 0.0444134016380639,
+        "objective_after": 0.0385199545759967,
+        "seconds": 1.6701393844559789,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23701
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 23002,
+        "objective_before": 0.044094907719754474,
+        "objective_after": 0.03839587014035053,
+        "seconds": 1.6821282897144556,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23002
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 23701,
+        "k": 23002
+      },
+      "calib_readout_mse_after": 18.117643499791328
+    },
+    {
+      "layer": 21,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 14.945269582455552,
+      "q_sweep": {
+        "code_changes": 23656,
+        "objective_before": 0.04291745374277388,
+        "objective_after": 0.037089770668635884,
+        "seconds": 1.6831041937693954,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23656
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 23200,
+        "objective_before": 0.04325576018578884,
+        "objective_after": 0.037448832413808655,
+        "seconds": 1.7051309663802385,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23200
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 23656,
+        "k": 23200
+      },
+      "calib_readout_mse_after": 14.641607233102443
+    },
+    {
+      "layer": 22,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 31.284233224426963,
+      "q_sweep": {
+        "code_changes": 23202,
+        "objective_before": 0.04747402172486004,
+        "objective_after": 0.04104201960295289,
+        "seconds": 1.6872368259355426,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            23202
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 22751,
+        "objective_before": 0.04757949164871042,
+        "objective_after": 0.041216600285734165,
+        "seconds": 1.6896458631381392,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            22751
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 23202,
+        "k": 22751
+      },
+      "calib_readout_mse_after": 29.693393927416167
+    },
+    {
+      "layer": 23,
+      "mode": "requant_sweep",
+      "calib_readout_mse_before": 31.350098137017245,
+      "q_sweep": {
+        "code_changes": 18559,
+        "objective_before": 0.04405546748850734,
+        "objective_after": 0.03883577692532771,
+        "seconds": 1.6700820047408342,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            18559
+          ]
+        ]
+      },
+      "k_sweep": {
+        "code_changes": 18660,
+        "objective_before": 0.04427445977986928,
+        "objective_after": 0.03904231606429449,
+        "seconds": 1.6747963605448604,
+        "tau": 0.0,
+        "budget": null,
+        "trials": [
+          [
+            0.0,
+            18660
+          ]
+        ]
+      },
+      "code_changes": {
+        "q": 18559,
+        "k": 18660
+      },
+      "calib_readout_mse_after": 31.050509034923667
+    }
+  ],
+  "output_checkpoint": "<workspace>/gla_w3/run/projection_tau0",
+  "output_sha256": "f5fb054f8a5d8ba8d961e0a419456dd8be26dd2249a81f45e8deee3f3c1872fe"
+}

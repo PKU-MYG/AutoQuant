@@ -1,0 +1,20 @@
+{
+  "format": "autoquant-w4a16-v1",
+  "bits": 4,
+  "sym": true,
+  "group_size": -1,
+  "packing": "uint8 [N, K/2]; low nibble = column 2j, high nibble = column 2j+1; code u = q + 8 (sym) or q (asym, with qzeros); w = (u - zero) * scales[n]",
+  "online_hadamard": [
+    "mlp.experts.down_proj",
+    "mlp.shared_expert.down_proj"
+  ],
+  "dropped_prefixes": [
+    "mtp."
+  ],
+  "num_dense_quantized": 310,
+  "num_fused_expert_tensors": 80,
+  "num_copied": 636,
+  "total_bytes": 19910944992,
+  "exact_match": true,
+  "source": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix"
+}

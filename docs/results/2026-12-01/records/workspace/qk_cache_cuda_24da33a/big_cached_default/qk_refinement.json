@@ -1,0 +1,3145 @@
+{
+  "mode": "alternating",
+  "objective": "attention_kl",
+  "objective_options": {
+    "objective": "attention_kl",
+    "topk": null,
+    "temperature": null,
+    "proj_weight": 0.0,
+    "guard": false,
+    "acceptance": "scalar",
+    "scoring": "cached",
+    "q_moment_order": 4,
+    "min_gain_eps": 0.0
+  },
+  "settings": {
+    "mode": "alternating",
+    "rounds": 1,
+    "radius": 2,
+    "beta": 0.3,
+    "min_gain_eps": 0.2,
+    "act_order": true,
+    "block": 64,
+    "objective": "attention_kl",
+    "topk": null,
+    "temperature": null,
+    "proj_weight": 0.0,
+    "guard": null,
+    "acceptance": "scalar",
+    "scoring": "cached",
+    "q_moment_order": null,
+    "qk_min_gain_eps": null,
+    "cache_mb": 2048.0,
+    "nsamples": 128,
+    "seqlen": 2048,
+    "seed": 0,
+    "dataset": "wikitext2",
+    "dataset_root": "<local-home>/dataset",
+    "tile": 32,
+    "max_displacement": null,
+    "proposal_budget": 2,
+    "exact_budget": 0,
+    "diagnostic_limit": 0,
+    "near_zero": 1e-10,
+    "accept_atol": 1e-12,
+    "calibration_file": null
+  },
+  "device": "cuda",
+  "source_checkpoint": "<workspace>/outputs/qk_cache_cuda_24da33a/gptq_w4g128",
+  "source_sha256": "b8dd2bb587665c15424ea3aa24434d86753e57dcb8d3eae078366413e67a852a",
+  "layers_refined": 1,
+  "refinement_wall_s": 3353.539068245329,
+  "phase_s": {
+    "capture": 2.519237330183387,
+    "statistics": 0.14939118828624487,
+    "measure": 123.57456954009831,
+    "teacher_forward": 0.9231110233813524,
+    "exact_module_verification": 123.02349050622433,
+    "refine": 3225.947752457112,
+    "student_forward": 0.9760857401415706
+  },
+  "peak_allocated_bytes": 19034705920,
+  "start_allocated_bytes": 0,
+  "peak_method": "cuda max_memory_allocated",
+  "calibration_tokens": 262144,
+  "calibration_sha256": "f8f62721b4fe1dd33689c8d5abf0fec80c8c623551dcb01ada07f62a8e1d8c2f",
+  "solver_dtype": "float32",
+  "runtime": {
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "torch": "2.9.1+cu128",
+    "transformers": "5.8.1",
+    "torch_threads": 4,
+    "float32_matmul_precision": "highest"
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "objective": "attention_kl",
+      "rounds": [
+        {
+          "round": 1,
+          "q_exact_dF": 0.0,
+          "q_interval_dF": [
+            -1.8877857402310533e-07,
+            -1.8869975544544102e-07
+          ],
+          "q_moves": 79,
+          "q_pred_dF": -1.885538464433511e-07,
+          "k_exact_dF": -4.140815508289835e-06,
+          "k_moves": 70,
+          "k_pred_dF": -4.166367387843731e-06
+        }
+      ],
+      "kernel_time": {
+        "prepare": 61.42916674632579,
+        "solve_and_verify": 3164.5157404355705,
+        "cache_build": 15.429106681607664,
+        "cache_score": 0.03768769931048155
+      },
+      "objective_before": 0.001249687759333465,
+      "objective_after": 0.0012453582552782085,
+      "initial_metrics": {
+        "attention_kl": 0.001249687759333465,
+        "attention_prob_mse": 9.705293771511642e-05,
+        "logit_mse": 39.30763002325877,
+        "rows": 3145728,
+        "pairs": 3222798336
+      },
+      "final_metrics": {
+        "attention_kl": 0.0012453582552782085,
+        "attention_prob_mse": 9.66794012064504e-05,
+        "logit_mse": 39.33659058907513,
+        "rows": 3145728,
+        "pairs": 3222798336
+      },
+      "counts": {
+        "rejected_blocks": 0,
+        "accepted_blocks": 0,
+        "scalar_enumerations": 0,
+        "exact_evaluations": 73,
+        "root_weight_coordinates": 256,
+        "budget_skipped_scalar_enumerations": 0,
+        "attempted_root_blocks": 4,
+        "budget_exhaustions": 0,
+        "no_op_blocks": 0,
+        "statistics_blocks": 4,
+        "accepted_scalar_commits": 149,
+        "rejected_scalar_proposals": 3,
+        "scalar_no_proposal": 104
+      },
+      "proxy_accuracy": {
+        "near_zero_absolute_mean_loss_delta": 1e-10,
+        "single": {
+          "count": 152,
+          "bracket_only": 79,
+          "nonfinite": 0,
+          "sign_compared": 72,
+          "sign_disagreements": 3,
+          "near_zero_excluded": 1,
+          "absolute_error": {
+            "p50": 2.9091092737544325e-09,
+            "p90": 1.6890903669352008e-08,
+            "p99": 2.68701213059671e-08,
+            "max": 3.322063530131743e-08
+          },
+          "relative_error": {
+            "p50": 0.08760512113425722,
+            "p90": 0.7219906499058072,
+            "p99": 2.3100759890466267,
+            "max": 2.72980007047183
+          }
+        },
+        "block": {
+          "count": 0,
+          "bracket_only": 0,
+          "nonfinite": 0,
+          "sign_compared": 0,
+          "sign_disagreements": 0,
+          "near_zero_excluded": 0,
+          "absolute_error": {},
+          "relative_error": {}
+        }
+      },
+      "proposal_diagnostics": [
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1472
+          ],
+          "predicted": -1.2441424235427997e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.2456954512316835e-09,
+            -1.2456952963912607e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1474
+          ],
+          "predicted": -3.5770795169620284e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.55213390683997e-09,
+            -3.5521324361238423e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1478
+          ],
+          "predicted": -3.1469160035321643e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.492251333965087e-10,
+            -3.492220969811593e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1479
+          ],
+          "predicted": -1.009987563634599e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.0009593445940594e-09,
+            -1.0009554120696916e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1480
+          ],
+          "predicted": -7.153118671851381e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.1120860069955545e-09,
+            -7.112075246329063e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1481
+          ],
+          "predicted": -4.227693112196386e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -4.209720346338498e-09,
+            -4.209687116899462e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1482
+          ],
+          "predicted": -1.7095614773929465e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.697454002413585e-09,
+            -1.6973981353426927e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1484
+          ],
+          "predicted": -8.582099935154963e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -8.464080136790753e-10,
+            -8.463352531340281e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1485
+          ],
+          "predicted": -1.2009120935423467e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.1947993811579792e-09,
+            -1.1947095089784652e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1489
+          ],
+          "predicted": -2.1094680814309524e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.1338977535761185e-09,
+            -2.1337885656558174e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1491
+          ],
+          "predicted": -3.3503473468419796e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.3459305614620854e-09,
+            -3.3457939222923863e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1493
+          ],
+          "predicted": -3.9898332474839443e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.9886981783072687e-10,
+            -3.9871529930788304e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1494
+          ],
+          "predicted": -7.371320020032701e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.654965364438172e-10,
+            -7.653361907625108e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1496
+          ],
+          "predicted": -1.2251900700015333e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.2241168796322856e-09,
+            -1.223942086930138e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1497
+          ],
+          "predicted": -7.226212046415357e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.296437435104753e-09,
+            -7.2962178953600755e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1498
+          ],
+          "predicted": -8.931100681558314e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -9.069436107610037e-10,
+            -9.066768496391922e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1500
+          ],
+          "predicted": -4.310714243688596e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -4.3027501827346e-09,
+            -4.302400324270435e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1502
+          ],
+          "predicted": -2.4415700109157925e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.4073944688770293e-09,
+            -2.406986836246372e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1503
+          ],
+          "predicted": -1.9373813946354035e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.9225471874639232e-09,
+            -1.922122907754577e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1504
+          ],
+          "predicted": -5.433703939087665e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -5.469106030319405e-10,
+            -5.46458893743404e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1506
+          ],
+          "predicted": -1.4458877323202835e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.4450951531363198e-09,
+            -1.4446416608504211e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1507
+          ],
+          "predicted": -3.337345479480734e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.313069049856824e-09,
+            -3.3125605251972984e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1511
+          ],
+          "predicted": -9.423314007474243e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -9.638063889772762e-10,
+            -9.63246740305556e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1516
+          ],
+          "predicted": -3.737040578757466e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.73430364683588e-09,
+            -3.7337419481093374e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1517
+          ],
+          "predicted": -7.508317127020024e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.23090372675039e-10,
+            -7.225049991113112e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1519
+          ],
+          "predicted": -7.813426202944935e-12,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.3742596043226659e-11,
+            -1.3116274967216831e-11
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1521
+          ],
+          "predicted": -3.0886837100381863e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.0629620887550414e-09,
+            -3.0622711622809685e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1523
+          ],
+          "predicted": -1.66705589053901e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.6626421287368842e-09,
+            -1.6618747496232222e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1527
+          ],
+          "predicted": -1.5051272344665466e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.317246838554259e-10,
+            -2.3090918387751208e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1529
+          ],
+          "predicted": -1.8988114312908963e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.038584231290561e-09,
+            -2.037713409622499e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1531
+          ],
+          "predicted": -1.7004126767016436e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.6909408680181705e-09,
+            -1.6899229594406146e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1051,
+          "columns": [
+            1535
+          ],
+          "predicted": -2.300862376271397e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.262003964101145e-09,
+            -2.2607906715947135e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            640
+          ],
+          "predicted": -7.227947678009417e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.276860020015633e-10,
+            -7.276859679370267e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            642
+          ],
+          "predicted": -6.904171772693213e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -6.8930448615818474e-09,
+            -6.893044137122702e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            643
+          ],
+          "predicted": -2.446837347745117e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.446725184994796e-09,
+            -2.4467221193314027e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            644
+          ],
+          "predicted": -6.87256938530154e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -6.877086964903635e-09,
+            -6.877063428727271e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            645
+          ],
+          "predicted": -1.9017130744065688e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.8850760450470044e-10,
+            -1.8846454307049658e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            646
+          ],
+          "predicted": -3.5509829183489134e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.5571103314965045e-09,
+            -3.5570464601313395e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            651
+          ],
+          "predicted": -2.489909456809517e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.485464717178223e-09,
+            -2.48537718968236e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            652
+          ],
+          "predicted": -2.5796788372063267e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.5881967719265087e-09,
+            -2.5880750355723436e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            654
+          ],
+          "predicted": -7.925920766686499e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.91736620067136e-09,
+            -7.91719993319475e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            655
+          ],
+          "predicted": -7.015757219716462e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -6.952048350827677e-10,
+            -6.950343975758231e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            656
+          ],
+          "predicted": -3.5621628430332265e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.571279429993047e-09,
+            -3.5710942216078614e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            657
+          ],
+          "predicted": -2.7738174842383405e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.7749808921016326e-09,
+            -2.7747413209908573e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            658
+          ],
+          "predicted": -2.7484537840160316e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.8780614691980385e-10,
+            -2.8750470450912834e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            659
+          ],
+          "predicted": -2.8739523692716447e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.8963516574520304e-09,
+            -2.895933662367723e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            660
+          ],
+          "predicted": -5.476159469105285e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -5.490709042550762e-09,
+            -5.490123214032574e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            662
+          ],
+          "predicted": -2.3190408366016723e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.3269103798261815e-09,
+            -2.326155541212954e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            663
+          ],
+          "predicted": -2.2651745138515043e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.2620737164397587e-09,
+            -2.26122211928402e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            664
+          ],
+          "predicted": -4.497715003853441e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -4.534478848154102e-09,
+            -4.533588547049267e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            666
+          ],
+          "predicted": -7.695196675193037e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.657891489957134e-09,
+            -7.657118473872665e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            667
+          ],
+          "predicted": -4.996285828741258e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -4.982648348532474e-09,
+            -4.981917014332252e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            669
+          ],
+          "predicted": -1.1761402263358124e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.1743184093544597e-09,
+            -1.1734519339119173e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            670
+          ],
+          "predicted": -5.631527008140961e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -5.6498277977305785e-09,
+            -5.648738569662764e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            671
+          ],
+          "predicted": -1.444037871572555e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.44785779615576e-09,
+            -1.4464854476453754e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            672
+          ],
+          "predicted": -2.5874882407207416e-11,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.3668780344550198e-11,
+            -2.2214477802039863e-11
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            673
+          ],
+          "predicted": -1.7409568198905382e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.7405898760781946e-09,
+            -1.7390623988070622e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            674
+          ],
+          "predicted": -6.754128880020235e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -6.73856280676424e-10,
+            -6.722232993371552e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            675
+          ],
+          "predicted": -3.5142109201437797e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.5316120471975594e-09,
+            -3.5297157849286083e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            677
+          ],
+          "predicted": -4.050700616656211e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -4.055009603765983e-09,
+            -4.052767487732786e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            678
+          ],
+          "predicted": -2.585147972201327e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.581615427547928e-09,
+            -2.5793394165200013e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            680
+          ],
+          "predicted": -4.069695255776056e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -4.074555836148754e-09,
+            -4.07241811744272e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            681
+          ],
+          "predicted": -2.248867408220084e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.2550514133557057e-09,
+            -2.252994373293779e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            682
+          ],
+          "predicted": -7.12769610937673e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.097863088451751e-10,
+            -7.077308752630093e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            683
+          ],
+          "predicted": -1.4369445764273512e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.4451249453714104e-09,
+            -1.4430550032608955e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            685
+          ],
+          "predicted": -3.3633551772822885e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.367674704935076e-09,
+            -3.3655251580086363e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            686
+          ],
+          "predicted": -1.0101639546522548e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.0151111144690374e-09,
+            -1.0128707961665887e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            689
+          ],
+          "predicted": -1.7508510296797569e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.8548730616524975e-10,
+            -1.8313022835018846e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            690
+          ],
+          "predicted": -1.1503662859980095e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.1482587552169092e-09,
+            -1.1457742548660862e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            692
+          ],
+          "predicted": -1.1526173596208143e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.1548322068956281e-09,
+            -1.1522798220311605e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            694
+          ],
+          "predicted": -5.819382285295214e-10,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -6.039621052432999e-10,
+            -6.011996616436198e-10
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            696
+          ],
+          "predicted": -2.302528395717673e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.302255575046824e-09,
+            -2.29926979989382e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            697
+          ],
+          "predicted": -1.2822955852544113e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.2841571961778788e-09,
+            -1.2812389918284464e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            698
+          ],
+          "predicted": -1.070871143905921e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.0714270218752046e-09,
+            -1.0686488098452915e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            699
+          ],
+          "predicted": -3.5591391810664933e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -3.5354497122021884e-09,
+            -3.532662360201662e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            700
+          ],
+          "predicted": -2.0611751132844307e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -2.0464417193452154e-09,
+            -2.0435603933021855e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            701
+          ],
+          "predicted": -7.04359227807754e-11,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -7.409549844480237e-11,
+            -7.107903873370047e-11
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            702
+          ],
+          "predicted": -1.2710518007819903e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.2785482217715115e-09,
+            -1.2755528065304864e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "q",
+          "row": 1148,
+          "columns": [
+            703
+          ],
+          "predicted": -1.5751098762658346e-09,
+          "exact": NaN,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "interval",
+          "tau": 1e-12,
+          "interval": [
+            -1.5847331406282384e-09,
+            -1.5817095476330204e-09
+          ]
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1280
+          ],
+          "predicted": -4.626845669920309e-07,
+          "exact": -4.650975254576553e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1281
+          ],
+          "predicted": -1.6994645754022976e-08,
+          "exact": -1.5555530619380683e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1282
+          ],
+          "predicted": -4.584424067039964e-07,
+          "exact": -4.480403557589566e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1283
+          ],
+          "predicted": -3.3178667195325426e-08,
+          "exact": -3.632617502761754e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1285
+          ],
+          "predicted": -1.5904555883665472e-07,
+          "exact": -1.555330036796202e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1286
+          ],
+          "predicted": -6.081217578914074e-08,
+          "exact": -6.766207060788393e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1287
+          ],
+          "predicted": -4.2119866264368856e-08,
+          "exact": -4.289508153053408e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1288
+          ],
+          "predicted": -1.315686953723658e-08,
+          "exact": -1.4650704631004078e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1289
+          ],
+          "predicted": -4.140200205363909e-09,
+          "exact": -6.868264576666751e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1290
+          ],
+          "predicted": -7.354980879327964e-08,
+          "exact": -6.537442857941001e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1291
+          ],
+          "predicted": -5.84275707841936e-08,
+          "exact": -7.57207973585231e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1292
+          ],
+          "predicted": -2.669571870638612e-08,
+          "exact": -8.505506803667405e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1293
+          ],
+          "predicted": -6.231040975533158e-08,
+          "exact": -6.054558691127296e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1296
+          ],
+          "predicted": -8.447839736670229e-08,
+          "exact": -9.022289590710563e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1297
+          ],
+          "predicted": -5.883831253700836e-08,
+          "exact": -4.896255420840003e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1298
+          ],
+          "predicted": -6.552799536864573e-07,
+          "exact": -6.478899686196357e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1300
+          ],
+          "predicted": -1.9370262807032844e-08,
+          "exact": -2.4110029161265268e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1302
+          ],
+          "predicted": -2.7576124994228478e-08,
+          "exact": -3.0600007465124646e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1304
+          ],
+          "predicted": -3.0608168241792654e-08,
+          "exact": -3.013869327450771e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1305
+          ],
+          "predicted": -1.7094587419379274e-07,
+          "exact": -1.820301234780759e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1306
+          ],
+          "predicted": -2.1051013188451326e-08,
+          "exact": 1.2169622112866102e-08,
+          "accepted": false,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1307
+          ],
+          "predicted": -1.9623704719855658e-08,
+          "exact": -1.2830863227792564e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1310
+          ],
+          "predicted": -8.054914185551487e-08,
+          "exact": -5.6148664881072906e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1311
+          ],
+          "predicted": -1.7719405157097394e-07,
+          "exact": -1.9777701466026614e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1313
+          ],
+          "predicted": -3.827355704417812e-08,
+          "exact": -3.321352199677578e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1318
+          ],
+          "predicted": -3.7092648437639484e-08,
+          "exact": -5.0800982094606037e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1319
+          ],
+          "predicted": -1.635401818071239e-07,
+          "exact": -1.4263039783446945e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1320
+          ],
+          "predicted": -2.1758055043015757e-08,
+          "exact": -4.169663126731388e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1321
+          ],
+          "predicted": -8.909890633664553e-09,
+          "exact": -5.055693592142629e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1322
+          ],
+          "predicted": -5.976429382576649e-09,
+          "exact": -2.8242865636351965e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1323
+          ],
+          "predicted": -4.5892387741016655e-09,
+          "exact": -6.953667241587582e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1324
+          ],
+          "predicted": -1.147101271511699e-09,
+          "exact": 1.1139781248693738e-08,
+          "accepted": false,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1325
+          ],
+          "predicted": -1.753686639577659e-07,
+          "exact": -1.6428712700629576e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1326
+          ],
+          "predicted": -2.1535096479828248e-09,
+          "exact": -8.204248285124639e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1327
+          ],
+          "predicted": -4.2500391440764135e-08,
+          "exact": -4.997109468790824e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1330
+          ],
+          "predicted": -2.84901682999664e-08,
+          "exact": -3.276745574219499e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1332
+          ],
+          "predicted": -1.0211150854521065e-08,
+          "exact": 1.0891783538961029e-08,
+          "accepted": false,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1333
+          ],
+          "predicted": -4.948627263275999e-08,
+          "exact": -4.232654836575477e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1334
+          ],
+          "predicted": -8.665294413772034e-09,
+          "exact": -5.499531940696696e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1335
+          ],
+          "predicted": -1.8306737912015642e-07,
+          "exact": -1.7994727209500197e-07,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1336
+          ],
+          "predicted": -1.7773259953415004e-08,
+          "exact": -2.304447391041341e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1337
+          ],
+          "predicted": -1.5382424228666627e-08,
+          "exact": -7.3471741863767825e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1339
+          ],
+          "predicted": -6.471827752610299e-08,
+          "exact": -6.180916825234855e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1340
+          ],
+          "predicted": -8.476308018327194e-09,
+          "exact": -2.029236305353032e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 45,
+          "columns": [
+            1341
+          ],
+          "predicted": -1.0297526195164112e-07,
+          "exact": -8.769364990219908e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            385
+          ],
+          "predicted": -8.608220294901546e-09,
+          "exact": -8.631814012261574e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            387
+          ],
+          "predicted": -2.613866227556574e-09,
+          "exact": -2.401204696730039e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            389
+          ],
+          "predicted": -3.878759135087874e-09,
+          "exact": -3.72259335148845e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            390
+          ],
+          "predicted": -2.3682113935934635e-09,
+          "exact": -2.3390785952685154e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            393
+          ],
+          "predicted": -2.0875044397650174e-09,
+          "exact": -1.8978742290111538e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            396
+          ],
+          "predicted": -9.9252828610396e-10,
+          "exact": -1.0758205258378722e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            399
+          ],
+          "predicted": -1.2009368224196044e-08,
+          "exact": -1.2190803889724777e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            402
+          ],
+          "predicted": -4.758493568448976e-10,
+          "exact": -6.077460707760104e-11,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            404
+          ],
+          "predicted": -1.3833451328709532e-08,
+          "exact": -1.445396093131702e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            405
+          ],
+          "predicted": -3.245560436395431e-09,
+          "exact": -2.603086479080754e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            406
+          ],
+          "predicted": -5.510203375731915e-09,
+          "exact": -5.656099291203131e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            408
+          ],
+          "predicted": -1.977988620221469e-08,
+          "exact": -1.9528335779191268e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            411
+          ],
+          "predicted": -8.816716101734488e-09,
+          "exact": -9.079450806335166e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            412
+          ],
+          "predicted": -6.188604895683524e-09,
+          "exact": -6.339983657656698e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            413
+          ],
+          "predicted": -1.0321233456391811e-08,
+          "exact": -1.0074411635920863e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            414
+          ],
+          "predicted": -4.343913895924664e-08,
+          "exact": -4.409211125613022e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            416
+          ],
+          "predicted": -1.317681956555268e-08,
+          "exact": -1.3466671678161985e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            418
+          ],
+          "predicted": -5.602982079003991e-08,
+          "exact": -5.584104471788193e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            420
+          ],
+          "predicted": -6.9340899204897385e-09,
+          "exact": -6.759149024853337e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            421
+          ],
+          "predicted": -1.3644147185178968e-09,
+          "exact": -1.0736487014155477e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            424
+          ],
+          "predicted": -2.3199393682588473e-08,
+          "exact": -2.3866735056058274e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            427
+          ],
+          "predicted": -1.616339939389772e-08,
+          "exact": -1.5538297926856e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            428
+          ],
+          "predicted": -1.7641320740161584e-08,
+          "exact": -1.799807599128284e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            430
+          ],
+          "predicted": -7.639420985054754e-09,
+          "exact": -7.649987811831418e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            434
+          ],
+          "predicted": -2.8486080858444645e-08,
+          "exact": -2.8659266849606648e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            436
+          ],
+          "predicted": -4.883380987016043e-08,
+          "exact": -4.871012955550016e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            438
+          ],
+          "predicted": -2.5704258923511297e-08,
+          "exact": -2.5555763675425923e-08,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            -2
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        },
+        {
+          "kind": "single",
+          "side": "k",
+          "row": 194,
+          "columns": [
+            447
+          ],
+          "predicted": -1.8057866768427458e-09,
+          "exact": -1.6981991129105274e-09,
+          "accepted": true,
+          "source": "scalar_commit",
+          "code_offsets": [
+            1
+          ],
+          "decided_by": "direct",
+          "tau": 1e-12
+        }
+      ],
+      "max_displacement": 2,
+      "acceptance_probability_dtype": "float64",
+      "code_changes": {
+        "q": {
+          "changed": 79,
+          "total": 2359296,
+          "max_displacement": 2
+        },
+        "k": {
+          "changed": 70,
+          "total": 393216,
+          "max_displacement": 2
+        }
+      },
+      "acceptance": "scalar",
+      "commit_granularity": "one code per commit",
+      "committed_updates": {
+        "updates": 149,
+        "codes": 149,
+        "max_codes_per_update": 1,
+        "exact_delta_sum": -4.140815508289835e-06,
+        "max_exact_delta": -6.077460707760104e-11,
+        "interval_updates": 79,
+        "interval_delta_lower_sum": -1.8877857402310533e-07,
+        "interval_delta_upper_sum": -1.8869975544544102e-07,
+        "max_certified_delta": -1.3116274967216831e-11,
+        "accounting_error": 5.061776762547979e-11,
+        "accounting_tolerance": 3.940928883215282e-11
+      },
+      "rolled_back_sweeps": 0,
+      "strict_descent_every_code": true,
+      "scoring": "cached",
+      "q_moment_order": 4,
+      "min_gain_eps": 0.0,
+      "cache": {
+        "builds": {
+          "q": 2,
+          "k": 0
+        },
+        "pair_cache_builds": {
+          "q": 0,
+          "k": 0
+        },
+        "fallbacks": {
+          "memory_q_pairs": 2,
+          "memory": 2
+        },
+        "interval_accepts": 79,
+        "interval_rejects": 0,
+        "cached_exact_evaluations": 0,
+        "incumbent_evaluations": 0,
+        "logsumexp_evaluations": 0,
+        "direct_evaluations": 0,
+        "max_pair_cache_mb": 0.0,
+        "interval_width": {
+          "count": 79,
+          "sum": 7.881857766441833e-11,
+          "max": 3.023592995218023e-12,
+          "mean": 9.977035147394724e-13
+        },
+        "build_seconds": {
+          "q": 15.429106681607664,
+          "k": 0.0
+        },
+        "score_seconds": {
+          "q": 0.03768769931048155,
+          "k": 0.0
+        }
+      },
+      "module_objective_before": 0.001249687759333465,
+      "module_objective_after": 0.0012453582552782085,
+      "module_verification_kept": true,
+      "calib_logit_mse_before": 39.30763002325877,
+      "calib_logit_mse_after": 39.33659058907513,
+      "calib_pairs": 3222798336
+    }
+  ],
+  "output_checkpoint": "<workspace>/outputs/qk_cache_cuda_24da33a/big_cached_default",
+  "output_sha256": "82ec712a5ffc85f1da1ff98187779fc3eff03f918d8b60c3df4931a2f9e19d1c"
+}

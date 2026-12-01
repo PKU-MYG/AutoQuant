@@ -1,0 +1,196 @@
+{
+  "problems": [],
+  "codes_compared": 25165824,
+  "codes_differ": 248243,
+  "codes_identical_fraction": 0.9901357094446818,
+  "max_relative_difference": {
+    "calib_readout_mse_before": 0.0025004973079984292,
+    "calib_readout_mse_after": 0.003997240726110888,
+    "calib_state_mse_before": 0.00413345270033941,
+    "calib_state_mse_after": 0.007937860486234792
+  },
+  "code_changes": {
+    "reference": {
+      "q": 863646,
+      "k": 837651
+    },
+    "candidate": {
+      "q": 863283,
+      "k": 837624
+    }
+  },
+  "runtime": {
+    "reference": {
+      "world_size": 1,
+      "backend": null,
+      "device": "cuda:0",
+      "hardware": "NVIDIA GeForce RTX 4090",
+      "refinement_s": 41.43548143003136,
+      "end_to_end_s": 42.43790672253817,
+      "wall_s": 44.28440256882459,
+      "peak_allocated_gib_per_gpu": 2.0591235160827637,
+      "peak_reserved_gib_per_gpu": 2.666015625,
+      "rank_code_mismatches": 0,
+      "ranks": [
+        {
+          "rank": 0,
+          "device": "cuda:0",
+          "calibration_windows": 16,
+          "calibration_tokens": 16384,
+          "refinement_s": 41.43548143003136,
+          "end_to_end_s": 42.43790672253817,
+          "wall_s": 44.28440256882459,
+          "peak_allocated_bytes": 2210967040,
+          "peak_reserved_bytes": 2862612480
+        }
+      ]
+    },
+    "candidate": {
+      "world_size": 1,
+      "backend": null,
+      "device": "cuda:0",
+      "hardware": "NVIDIA GeForce RTX 4090",
+      "refinement_s": 22.5329711958766,
+      "end_to_end_s": 23.404604194685817,
+      "wall_s": 25.249793869443238,
+      "peak_allocated_gib_per_gpu": 1.9966235160827637,
+      "peak_reserved_gib_per_gpu": 2.572265625,
+      "rank_code_mismatches": 0,
+      "ranks": [
+        {
+          "rank": 0,
+          "device": "cuda:0",
+          "calibration_windows": 16,
+          "calibration_tokens": 16384,
+          "refinement_s": 22.5329711958766,
+          "end_to_end_s": 23.404604194685817,
+          "wall_s": 25.249793869443238,
+          "peak_allocated_bytes": 2143858176,
+          "peak_reserved_bytes": 2761949184
+        }
+      ]
+    }
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "k_codes_differ": 58508,
+      "k_codes": 524288,
+      "q_codes_differ": 58333,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        21610250.19791519,
+        21610250.19791519
+      ],
+      "calib_readout_mse_after": [
+        2797785.3072179426,
+        2809013.6108233253
+      ],
+      "calib_state_mse_before": [
+        24852.843363782453,
+        24852.843363782453
+      ],
+      "calib_state_mse_after": [
+        68855.67448414225,
+        68797.79473624546
+      ],
+      "code_changes": [
+        {
+          "q": 390563,
+          "k": 377026
+        },
+        {
+          "q": 390391,
+          "k": 376964
+        }
+      ]
+    },
+    {
+      "layer": 1,
+      "k_codes_differ": 63423,
+      "k_codes": 524288,
+      "q_codes_differ": 67979,
+      "q_codes": 524288,
+      "calib_readout_mse_before": [
+        89426.84862897507,
+        89203.23703471554
+      ],
+      "calib_readout_mse_after": [
+        32585.295085117737,
+        32669.867050627327
+      ],
+      "calib_state_mse_before": [
+        75.53622552936073,
+        75.84974687038218
+      ],
+      "calib_state_mse_after": [
+        201.9081956140323,
+        203.5237386571295
+      ],
+      "code_changes": [
+        {
+          "q": 473083,
+          "k": 460625
+        },
+        {
+          "q": 472892,
+          "k": 460660
+        }
+      ]
+    }
+  ],
+  "eval": {
+    "block": {
+      "wikitext2_ppl": 17.290834426879883,
+      "heldout_postnorm_readout_relative_error": 0.03915494155367099,
+      "heldout_attention_output_relative_error": 0.04616492116439058,
+      "heldout_state_mse": 10024.769891755072,
+      "heldout_windows_sha256": "f6fe47b10e909b35a9fc6d2e2a9b46ce310176a16362789434d23f3203ae9d52"
+    },
+    "none": {
+      "wikitext2_ppl": 17.2891902923584,
+      "heldout_postnorm_readout_relative_error": 0.03926420982722415,
+      "heldout_attention_output_relative_error": 0.04620139504413053,
+      "heldout_state_mse": 10044.447795278367,
+      "heldout_windows_sha256": "f6fe47b10e909b35a9fc6d2e2a9b46ce310176a16362789434d23f3203ae9d52"
+    }
+  },
+  "refined_layer_codes_compared": 2097152,
+  "refined_layer_code_difference_fraction": 0.11837148666381836,
+  "verification": {
+    "block": {
+      "actual_calibration_losses": [
+        [
+          21642062.160779286,
+          3459514.277966787,
+          2885920.492712254
+        ],
+        [
+          89523.53306309159,
+          38539.37864414627,
+          32843.74069320954
+        ]
+      ],
+      "strictly_decreases_each_side": true,
+      "deployed_forwards": 512,
+      "block_rollbacks": 0
+    },
+    "none": {
+      "actual_calibration_losses": [
+        [
+          21642062.160779286,
+          3471638.098279287,
+          2897075.1770603335
+        ],
+        [
+          89300.31968595032,
+          38554.61363126282,
+          32930.37797670219
+        ]
+      ],
+      "strictly_decreases_each_side": true,
+      "deployed_forwards": 0,
+      "block_rollbacks": 0
+    }
+  }
+}

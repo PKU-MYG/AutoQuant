@@ -1,0 +1,21 @@
+{
+  "pretrained_model": "<local-home>/GPTQ_plus-main/modelzoo/Qwen3/Qwen3-0.6B",
+  "quantized_model_dir": "<moe-worktree>/outputs/_resume_test_gpu/run",
+  "algorithm": "gptaq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": true,
+  "act_order": true,
+  "w_clip": true,
+  "rotate": false,
+  "requant": true,
+  "n_samples": 2,
+  "seq_len": 64,
+  "tokens_cache": null,
+  "gptq_plus_root": null,
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 161,
+  "elapsed_min": 3.8797817468643188,
+  "disk_layerwise": true
+}

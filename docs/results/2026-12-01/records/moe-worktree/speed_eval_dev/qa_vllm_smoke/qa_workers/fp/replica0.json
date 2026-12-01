@@ -1,0 +1,130 @@
+{
+  "replica": 0,
+  "pid": 3397225,
+  "setup": {
+    "start": 3105468.464941878,
+    "engine_s": 206.50960254715756,
+    "tasks_s": 6.9720900962129235
+  },
+  "engine": {
+    "engine_in_worker": true,
+    "quantization": null,
+    "dtype": "bfloat16",
+    "max_model_len": 4096,
+    "enable_prefix_caching": true,
+    "max_num_seqs": 256,
+    "max_num_batched_tokens": 8192,
+    "tensor_parallel_size": 4,
+    "batch_size": "auto",
+    "data_parallel_size": 1,
+    "max_length": 4096,
+    "max_gen_toks": 256,
+    "add_bos_token": null,
+    "model_args": {
+      "model": "/share/models/Qwen3.5-35B-A3B",
+      "revision": null,
+      "dtype": "bfloat16",
+      "tokenizer": "/share/models/Qwen3.5-35B-A3B",
+      "tokenizer_mode": "auto",
+      "tokenizer_revision": null,
+      "trust_remote_code": true,
+      "tensor_parallel_size": 4,
+      "max_model_len": 4096,
+      "max_num_seqs": null,
+      "quantization": null,
+      "seed": 1234,
+      "enable_lora": false,
+      "max_lora_rank": 16,
+      "gpu_memory_utilization": 0.9,
+      "enforce_eager": false,
+      "limit_mm_per_prompt": {
+        "image": 0,
+        "video": 0
+      }
+    }
+  },
+  "versions": {
+    "lm_eval": "0.4.13",
+    "vllm": "0.31.0+cu129",
+    "torch": "2.13.0+cu129",
+    "transformers": "5.17.0"
+  },
+  "resolved": [
+    "piqa"
+  ],
+  "unmatched": [],
+  "task_config": {
+    "num_fewshot": null,
+    "num_fewshot_note": "None = each task's own default (see tasks.<name>.n_shot)",
+    "limit": 4,
+    "seeds": {
+      "random_seed": 0,
+      "numpy_random_seed": 1234,
+      "torch_random_seed": 1234,
+      "fewshot_random_seed": 1234
+    },
+    "apply_chat_template": false,
+    "fewshot_as_multiturn": false,
+    "log_samples": false,
+    "include_path": null,
+    "lm_eval_version": "0.4.13"
+  },
+  "tasks": [
+    {
+      "name": "piqa",
+      "status": "completed",
+      "reason": null,
+      "error": null,
+      "start": 3105681.965427277,
+      "end": 3105687.809968134,
+      "meter": {
+        "requests": {
+          "loglikelihood": 8,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 8,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 8,
+        "scored_tokens": 139,
+        "input_tokens": 245,
+        "generated_tokens": 0,
+        "engine_s": 0.13132474524900317,
+        "calls": [
+          [
+            "loglikelihood",
+            3105682.249446805,
+            3105682.38476583
+          ]
+        ]
+      },
+      "entry": {
+        "status": "completed",
+        "metric": "acc_norm,none",
+        "value": 0.75,
+        "percent": 75.0,
+        "stderr": 0.25,
+        "metrics": {
+          "acc,none": 0.75,
+          "acc_stderr,none": 0.25,
+          "acc_norm,none": 0.75,
+          "acc_norm_stderr,none": 0.25
+        },
+        "examples": {
+          "original": 1838,
+          "effective": 4
+        },
+        "n_shot": 0,
+        "version": 1.0,
+        "higher_is_better": {
+          "acc": true,
+          "acc_norm": true
+        }
+      }
+    }
+  ],
+  "finished": 3105687.810545224
+}

@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "/share/models/Qwen3.8-27B",
+  "quantized_model_dir": "outputs/qwen38-27b-gptq-rotate-clip-4gpu",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": false,
+  "clip_scale_search": true,
+  "rotate": true,
+  "requant": false,
+  "n_samples": 256,
+  "seq_len": 1024,
+  "tokens_cache": null,
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 496,
+  "elapsed_min": 157.03105723460516,
+  "disk_layerwise": true,
+  "wikitext2_ppl_subset": 6.7999114990234375
+}

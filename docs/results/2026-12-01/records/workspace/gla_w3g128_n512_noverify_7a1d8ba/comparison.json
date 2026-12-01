@@ -1,0 +1,151 @@
+{
+  "commit": "7a1d8ba",
+  "calibration": {
+    "dataset": "wikitext2",
+    "split": "train",
+    "seed": 0,
+    "shape": [
+      512,
+      2048
+    ],
+    "tokens_sha256": "85daf19b367bea1ab1bf76972bc77bd65117694b01d002bd5809107d247dc0d5",
+    "gla_calibration_sha256": "12389f92e2b37523603f77f903418d026b404664a99d0c07ef267c89023f565d"
+  },
+  "arms": {
+    "gptq": {
+      "quantization_complete": true,
+      "evaluation_complete": true,
+      "process_s": 802.0122146755457,
+      "total_quantization_s": 802.0122146755457,
+      "measured_pipeline_s": 794.1764643192291,
+      "metrics": {
+        "wikitext2_ppl": 17.193965911865234,
+        "heldout_postnorm_readout_relative_error": 0.0378868353117924,
+        "heldout_attention_output_relative_error": 0.044930140644765665,
+        "heldout_head_output_mse": 3194727.161476148,
+        "heldout_state_mse": 6171.259903732036
+      }
+    },
+    "requant_full": {
+      "quantization_complete": true,
+      "evaluation_complete": true,
+      "process_s": 1121.7725705970079,
+      "total_quantization_s": 1121.7725705970079,
+      "measured_pipeline_s": 1114.2828431129456,
+      "metrics": {
+        "wikitext2_ppl": 17.0230770111084,
+        "heldout_postnorm_readout_relative_error": 0.03213459178162326,
+        "heldout_attention_output_relative_error": 0.03862345747701555,
+        "heldout_head_output_mse": 3035765.65606326,
+        "heldout_state_mse": 5808.576716937302
+      }
+    },
+    "gla_on_requant": {
+      "quantization_complete": true,
+      "evaluation_complete": true,
+      "process_s": 3006.22308628913,
+      "start_checkpoint": "requant_full",
+      "total_quantization_s": 4127.995656886138,
+      "refinement_s": 2547.759063443169,
+      "refinement_and_stream_s": 2595.3927771644667,
+      "gpus": 4,
+      "peak_allocated_bytes_per_gpu": 22167482880,
+      "kernel_timers_s": {
+        "setup": 159.28213774319738,
+        "q_build": 254.53890789672732,
+        "q_solve": 31.464777190238237,
+        "q_refresh": 27.080383599735796,
+        "resync": 179.94396556913853,
+        "k_build": 1689.7684545861557,
+        "k_solve": 17.064883929677308,
+        "k_refresh": 151.84049912914634
+      },
+      "per_channel_verification_forwards": 0,
+      "metrics": {
+        "wikitext2_ppl": 17.071313858032227,
+        "heldout_postnorm_readout_relative_error": 0.0318986211598343,
+        "heldout_attention_output_relative_error": 0.03843821605026333,
+        "heldout_head_output_mse": 857105.5264411607,
+        "heldout_state_mse": 10544.947728357625
+      }
+    },
+    "requant_qk": {
+      "quantization_complete": true,
+      "evaluation_complete": true,
+      "process_s": 916.8500791378319,
+      "start_checkpoint": "gptq",
+      "total_quantization_s": 1718.8622938133776,
+      "refinement_s": 3.321047071367502,
+      "refinement_and_stream_s": 96.94322858657688,
+      "gpus": 2,
+      "peak_allocated_bytes_per_gpu": 21574691840,
+      "kernel_timers_s": null,
+      "metrics": {
+        "wikitext2_ppl": 17.16900634765625,
+        "heldout_postnorm_readout_relative_error": 0.03675492189045568,
+        "heldout_attention_output_relative_error": 0.04418304882861933,
+        "heldout_head_output_mse": 3083972.6624087743,
+        "heldout_state_mse": 6003.897188133514
+      }
+    },
+    "gla_none": {
+      "quantization_complete": true,
+      "evaluation_complete": true,
+      "process_s": 3025.5926360385492,
+      "start_checkpoint": "gptq",
+      "total_quantization_s": 3827.604850714095,
+      "refinement_s": 2552.0670288857073,
+      "refinement_and_stream_s": 2600.6486360831186,
+      "gpus": 4,
+      "peak_allocated_bytes_per_gpu": 22167482880,
+      "kernel_timers_s": {
+        "setup": 159.94499998167157,
+        "q_build": 254.94195812847465,
+        "q_solve": 32.444979501888156,
+        "q_refresh": 27.069099050946534,
+        "resync": 180.60655071306974,
+        "k_build": 1690.5961661711335,
+        "k_solve": 17.97903802804649,
+        "k_refresh": 151.69105572625995
+      },
+      "per_channel_verification_forwards": 0,
+      "metrics": {
+        "wikitext2_ppl": 17.168317794799805,
+        "heldout_postnorm_readout_relative_error": 0.03642526496237407,
+        "heldout_attention_output_relative_error": 0.0428695598164672,
+        "heldout_head_output_mse": 860393.9798787092,
+        "heldout_state_mse": 10576.401662839238
+      }
+    }
+  },
+  "gla_none_vs": {
+    "gptq": {
+      "ppl_delta": -0.025648117065429688,
+      "relative_ppl_delta": -0.0014916929111584664,
+      "quantization_delta_s": 3025.5926360385492
+    },
+    "requant_full": {
+      "ppl_delta": 0.14524078369140625,
+      "relative_ppl_delta": 0.008531993575346541,
+      "quantization_delta_s": 2705.832280117087
+    },
+    "requant_qk": {
+      "ppl_delta": -0.0006885528564453125,
+      "relative_ppl_delta": -4.010440921872611e-05,
+      "quantization_delta_s": 2108.7425569007173
+    }
+  },
+  "gla_on_requant_vs": {
+    "gptq": {
+      "ppl_delta": -0.12265205383300781,
+      "relative_ppl_delta": -0.007133435907789484,
+      "quantization_delta_s": 3325.9834422105923
+    },
+    "requant_full": {
+      "ppl_delta": 0.048236846923828125,
+      "relative_ppl_delta": 0.0028336150328375533,
+      "quantization_delta_s": 3006.22308628913
+    }
+  },
+  "timing": "Process wall time through checkpoint save. Offline refinements add their starting quantization run. Evaluation is separate."
+}

@@ -1,0 +1,28 @@
+{
+  "fp_model": "/share/models/Qwen3.5-35B-A3B",
+  "quant_model": null,
+  "eval_mode": "qa",
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": null,
+  "rotate": null,
+  "eval_fp": false,
+  "auto_config": true,
+  "fp": {
+    "qa": {
+      "arc_challenge": 61.77,
+      "arc_easy": 79.04,
+      "boolq": 88.04,
+      "ceval-valid": 83.14,
+      "hellaswag": 82.55,
+      "lambada_openai": 72.7,
+      "openbookqa": 43.4,
+      "piqa": 83.03,
+      "social_iqa": 51.69,
+      "winogrande": 74.11,
+      "acc_avg": 71.95
+    }
+  }
+}

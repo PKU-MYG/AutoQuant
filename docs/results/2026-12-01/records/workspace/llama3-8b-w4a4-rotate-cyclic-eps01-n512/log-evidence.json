@@ -1,0 +1,23 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a4-rotate-cyclic-eps01-n512.log",
+    "source_bytes": 14359608,
+    "source_sha256": "d23bb32fc8156a7cdeb475c31c253b77b1bdaa27aea815c40360bd051e7709ff",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 7.4248"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/4 handling 32/128 calibration samples.                                                                                                                                            driver.py:1236"
+        ]
+      }
+    }
+  }
+]

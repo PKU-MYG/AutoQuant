@@ -1,0 +1,27 @@
+{
+  "commit": "7e2af15c423538d2b1a5e638b184583ede7d2b51",
+  "world_size": 2,
+  "n_samples": 128,
+  "seq_len": 2048,
+  "seed": 0,
+  "rounds": 4,
+  "radius": 2,
+  "readout_metric": "postnorm",
+  "state_lambda": 1,
+  "greedy_backend": "triton",
+  "baseline_directory": "<workspace>/gla_perf_n128_s2048_dp4/run",
+  "status": "stopped at user request; full experiment incomplete",
+  "smoke": {
+    "n_samples": 16,
+    "seq_len": 1024,
+    "layers": 1,
+    "postnorm_relative_before": 0.05217689421537132,
+    "postnorm_relative_after": 5.704383109118084,
+    "reason": "block verification checks frozen teacher-linearized objective, not exact postnorm loss"
+  },
+  "gpus": [
+    1,
+    3
+  ],
+  "comparison_note": "references used DP4; candidate DP2; same global calibration; reduction order can change near-tie decisions"
+}

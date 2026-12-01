@@ -1,0 +1,2633 @@
+{
+  "mode": "gla_readout_mse",
+  "settings": {
+    "mode": "gla_readout_mse",
+    "radius": 2,
+    "rounds": 4,
+    "beta": 0.3,
+    "min_gain_eps": 0.2,
+    "act_order": true,
+    "block": 512,
+    "order": "qk",
+    "tau": 0.0,
+    "verify": "block",
+    "bound_factor": 16.0,
+    "chunk": 128,
+    "audit": 0,
+    "compare": true,
+    "weighting": "none",
+    "budget": null,
+    "budget_rtol": 0.03,
+    "budget_max_trials": 16,
+    "nsamples": 16,
+    "seqlen": 1024,
+    "seed": 0,
+    "dataset": "wikitext2",
+    "dataset_root": "<local-home>/dataset",
+    "calibration_file": null
+  },
+  "device": "cuda:0",
+  "source_checkpoint": "<workspace>/gla_w3/run/gptq_w3g128",
+  "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+  "layers_refined": 24,
+  "refinement_s": 991.6412555510178,
+  "refinement_breakdown_s": {
+    "construction": 1.1559284133836627,
+    "q": 485.3235504049808,
+    "k": 501.74940038099885,
+    "kernel_other": 3.381993582472205,
+    "write_back": 0.03038276918232441
+  },
+  "refinement_definition": "construction (gla_readout_mse: teacher readout target, student values / gates, grids; independent / requant_sweep: grids, H and dXXT) + per-side solve (gla_readout_mse: Gram construction + visits + residual refresh + verification, summed over every budget-search trial; independent: ReQuant sweeps; requant_sweep: its sweeps) + kernel setup / resync + write-back; excludes the shared stream capture / propagation and all measurements",
+  "kernel_timers_s": {
+    "setup": 0.8403660710901022,
+    "q_build": 25.445877706632018,
+    "q_visit": 239.35931899026036,
+    "compare": 173.8444831268862,
+    "q_verify": 219.47631893586367,
+    "q_refresh": 1.0420347722247243,
+    "resync": 1.67353177908808,
+    "k_build": 108.01271152961999,
+    "k_visit": 171.78789820335805,
+    "k_verify": 220.9394682329148,
+    "k_refresh": 1.0093224151059985
+  },
+  "shared_stream_s": {
+    "capture": 0.49025169759988785,
+    "propagation": 4.47317773103714
+  },
+  "measurement_s": 179.70908078644425,
+  "end_to_end_s": 996.6046849796548,
+  "phase_s": {
+    "capture": 0.49025169759988785,
+    "propagation": 4.47317773103714,
+    "construction": 1.1559284133836627,
+    "measure": 179.70908078644425,
+    "refine": 990.4549443684518,
+    "write_back": 0.03038276918232441
+  },
+  "peak_allocated_bytes": 2012526080,
+  "start_allocated_bytes": 0,
+  "peak_method": "cuda max_memory_allocated",
+  "calibration_tokens": 16384,
+  "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+  "budget_source": null,
+  "solver_dtype": "float32",
+  "runtime": {
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "torch": "2.9.1+cu128",
+    "transformers": "5.8.1",
+    "torch_threads": 4,
+    "float32_matmul_precision": "highest"
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "mode": "gla_readout_mse",
+      "mapping_error": 2.2435223037368667e-07,
+      "calib_readout_mse_before": 21610250.19791519,
+      "kernel": {
+        "loss_before": 21610250.6875,
+        "loss_after": 3981900.5,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 21610250.6875,
+            "model_after": 4425696.120589271,
+            "deployed_after": 4425697.90625,
+            "drift": -1.7856607288122177,
+            "block_tracked": 4425697.246282086,
+            "block_tracked_gap": -0.659967914223671
+          },
+          {
+            "side": "k",
+            "model_before": 4425697.90625,
+            "model_after": 3981897.254641881,
+            "deployed_after": 3981900.5,
+            "drift": -3.245358118787408,
+            "block_tracked": 3981900.1125374436,
+            "block_tracked_gap": -0.3874625563621521
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 398916,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1002,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 398916,
+            "model_gain": -17184554.56690982
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 405127,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 405127,
+            "model_gain": -443800.6516079509
+          }
+        },
+        "timers": {
+          "setup": 0.03650612849742174,
+          "q_build": 0.9975182712078094,
+          "q_visit": 13.378838853910565,
+          "compare": 11.337458628229797,
+          "q_verify": 9.218720577657223,
+          "q_refresh": 0.042637418024241924,
+          "resync": 0.06945275701582432,
+          "k_build": 4.672425307333469,
+          "k_visit": 13.401600491255522,
+          "k_verify": 9.153584788553417,
+          "k_refresh": 0.040093107149004936
+        },
+        "seconds": 62.38274849485606,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 300598,
+          "readout_only": 35655,
+          "reconstruction_only": 34384,
+          "both_differ": 230559,
+          "differ_fraction": 0.5733451843261719
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 367145,
+          "readout_only": 23767,
+          "reconstruction_only": 85261,
+          "both_differ": 258117,
+          "differ_fraction": 0.7002735137939453
+        }
+      },
+      "code_changes": {
+        "q": 398916,
+        "k": 405127
+      },
+      "calib_readout_mse_after": 3981900.3516539265
+    },
+    {
+      "layer": 1,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 89228.13929614572,
+      "kernel": {
+        "loss_before": 89228.14404296875,
+        "loss_after": 40693.41369628906,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 89228.14404296875,
+            "model_after": 44748.93406140908,
+            "deployed_after": 44748.93737792969,
+            "drift": -0.0033165206041303463,
+            "block_tracked": 44748.93777937908,
+            "block_tracked_gap": 0.00040144938975572586
+          },
+          {
+            "side": "k",
+            "model_before": 44748.93737792969,
+            "model_after": 40693.398409441346,
+            "deployed_after": 40693.41369628906,
+            "drift": -0.015286847716197371,
+            "block_tracked": 40693.41379705956,
+            "block_tracked_gap": 0.0001007704995572567
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 475020,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1023,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 475020,
+            "model_gain": -44479.20998155773
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 469130,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 469130,
+            "model_gain": -4055.5389684888396
+          }
+        },
+        "timers": {
+          "setup": 0.03490476310253143,
+          "q_build": 1.011432838626206,
+          "q_visit": 15.735167318955064,
+          "compare": 12.883736847899854,
+          "q_verify": 9.157337474636734,
+          "q_refresh": 0.04253658279776573,
+          "resync": 0.07034952659159899,
+          "k_build": 4.69688084628433,
+          "k_visit": 15.515780733898282,
+          "k_verify": 9.251778272911906,
+          "k_refresh": 0.04268705006688833
+        },
+        "seconds": 68.47853606753051,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 332527,
+          "readout_only": 45701,
+          "reconstruction_only": 22776,
+          "both_differ": 264050,
+          "differ_fraction": 0.6342449188232422
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 342918,
+          "readout_only": 33965,
+          "reconstruction_only": 30711,
+          "both_differ": 278242,
+          "differ_fraction": 0.6540641784667969
+        }
+      },
+      "code_changes": {
+        "q": 475020,
+        "k": 469130
+      },
+      "calib_readout_mse_after": 40693.412993246864
+    },
+    {
+      "layer": 2,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 97.66365372320641,
+      "kernel": {
+        "loss_before": 97.6636061668396,
+        "loss_after": 27.698863983154297,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 97.6636061668396,
+            "model_after": 39.171643947192,
+            "deployed_after": 39.171653747558594,
+            "drift": -9.800366591150578e-06,
+            "block_tracked": 39.171656590646194,
+            "block_tracked_gap": 2.84308760001295e-06
+          },
+          {
+            "side": "k",
+            "model_before": 39.171653747558594,
+            "model_after": 27.698835084435686,
+            "deployed_after": 27.698863983154297,
+            "drift": -2.889871861100346e-05,
+            "block_tracked": 27.698863498120488,
+            "block_tracked_gap": -4.850338086725969e-07
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 483299,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1023,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 483299,
+            "model_gain": -58.49196221964824
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 469374,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 469374,
+            "model_gain": -11.472818663123759
+          }
+        },
+        "timers": {
+          "setup": 0.03540884517133236,
+          "q_build": 1.1935992613434792,
+          "q_visit": 15.816573300398886,
+          "compare": 12.920359662733972,
+          "q_verify": 9.19855922088027,
+          "q_refresh": 0.0442745890468359,
+          "resync": 0.06980464421212673,
+          "k_build": 4.671954526565969,
+          "k_visit": 15.307097347453237,
+          "k_verify": 9.254499185830355,
+          "k_refresh": 0.04424761421978474
+        },
+        "seconds": 68.5923983072862,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 366414,
+          "readout_only": 47527,
+          "reconstruction_only": 25132,
+          "both_differ": 293755,
+          "differ_fraction": 0.6988792419433594
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 367923,
+          "readout_only": 54036,
+          "reconstruction_only": 34764,
+          "both_differ": 279123,
+          "differ_fraction": 0.7017574310302734
+        }
+      },
+      "code_changes": {
+        "q": 483299,
+        "k": 469374
+      },
+      "calib_readout_mse_after": 27.698864010701513
+    },
+    {
+      "layer": 3,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 1310.5944564645101,
+      "kernel": {
+        "loss_before": 1310.5943489074707,
+        "loss_after": 528.6169147491455,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 1310.5943489074707,
+            "model_after": 589.8610785296331,
+            "deployed_after": 589.8612670898438,
+            "drift": -0.00018856021063129447,
+            "block_tracked": 589.8613187438359,
+            "block_tracked_gap": 5.165399215911748e-05
+          },
+          {
+            "side": "k",
+            "model_before": 589.8612670898438,
+            "model_after": 528.6167105190302,
+            "deployed_after": 528.6169147491455,
+            "drift": -0.0002042301152869186,
+            "block_tracked": 528.6168937640095,
+            "block_tracked_gap": -2.0985135961382184e-05
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 448505,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1019,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 448505,
+            "model_gain": -720.7332703778239
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 454870,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 454870,
+            "model_gain": -61.24455657080112
+          }
+        },
+        "timers": {
+          "setup": 0.03543740324676037,
+          "q_build": 1.1854138243943453,
+          "q_visit": 15.352727511897683,
+          "compare": 12.641575033776462,
+          "q_verify": 9.384821010753512,
+          "q_refresh": 0.050839390605688095,
+          "resync": 0.07134538609534502,
+          "k_build": 4.727224456146359,
+          "k_visit": 15.16295023355633,
+          "k_verify": 9.286048423498869,
+          "k_refresh": 0.04922064207494259
+        },
+        "seconds": 67.98535824846476,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 333738,
+          "readout_only": 59778,
+          "reconstruction_only": 34736,
+          "both_differ": 239224,
+          "differ_fraction": 0.6365547180175781
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 368570,
+          "readout_only": 55675,
+          "reconstruction_only": 41597,
+          "both_differ": 271298,
+          "differ_fraction": 0.7029914855957031
+        }
+      },
+      "code_changes": {
+        "q": 448505,
+        "k": 454870
+      },
+      "calib_readout_mse_after": 528.6169215249536
+    },
+    {
+      "layer": 4,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 8.775207323504688,
+      "kernel": {
+        "loss_before": 8.775207817554474,
+        "loss_after": 1.383575476706028,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 8.775207817554474,
+            "model_after": 2.257189715427082,
+            "deployed_after": 2.257189705967903,
+            "drift": 9.459178773596477e-09,
+            "block_tracked": 2.2571896018302198,
+            "block_tracked_gap": -1.0413768336547946e-07
+          },
+          {
+            "side": "k",
+            "model_before": 2.257189705967903,
+            "model_after": 1.3835744705337036,
+            "deployed_after": 1.383575476706028,
+            "drift": -1.0061723243470766e-06,
+            "block_tracked": 1.3835755329224853,
+            "block_tracked_gap": 5.6216457267055375e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 441293,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1017,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 441293,
+            "model_gain": -6.518018102127192
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 394314,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 394314,
+            "model_gain": -0.873615235434232
+          }
+        },
+        "timers": {
+          "setup": 0.034867231734097004,
+          "q_build": 1.254077392630279,
+          "q_visit": 14.831978531554341,
+          "compare": 11.727091597393155,
+          "q_verify": 9.249485093168914,
+          "q_refresh": 0.048934295773506165,
+          "resync": 0.06944716069847345,
+          "k_build": 4.693631248548627,
+          "k_visit": 13.22290628310293,
+          "k_verify": 9.237523320131004,
+          "k_refresh": 0.04511640314012766
+        },
+        "seconds": 64.45137536339462,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 365703,
+          "readout_only": 56256,
+          "reconstruction_only": 48511,
+          "both_differ": 260936,
+          "differ_fraction": 0.6975231170654297
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 375128,
+          "readout_only": 72757,
+          "reconstruction_only": 76110,
+          "both_differ": 226261,
+          "differ_fraction": 0.7154998779296875
+        }
+      },
+      "code_changes": {
+        "q": 441293,
+        "k": 394314
+      },
+      "calib_readout_mse_after": 1.383575494819096
+    },
+    {
+      "layer": 5,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 1.738622221262525,
+      "kernel": {
+        "loss_before": 1.738622359931469,
+        "loss_after": 0.28678831085562706,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 1.738622359931469,
+            "model_after": 0.3948016708264469,
+            "deployed_after": 0.39480166137218475,
+            "drift": 9.454262150931925e-09,
+            "block_tracked": 0.3948016301018109,
+            "block_tracked_gap": -3.1270373845870836e-08
+          },
+          {
+            "side": "k",
+            "model_before": 0.39480166137218475,
+            "model_after": 0.2867882057572039,
+            "deployed_after": 0.28678831085562706,
+            "drift": -1.0509842318651152e-07,
+            "block_tracked": 0.28678830510870523,
+            "block_tracked_gap": -5.746921827309848e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 369933,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 369933,
+            "model_gain": -1.3438206891049531
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 271021,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 271021,
+            "model_gain": -0.10801345561497362
+          }
+        },
+        "timers": {
+          "setup": 0.035247464664280415,
+          "q_build": 1.046376345679164,
+          "q_visit": 12.347021951340139,
+          "compare": 9.114192137494683,
+          "q_verify": 9.171559371054173,
+          "q_refresh": 0.047879524528980255,
+          "resync": 0.07058039121329784,
+          "k_build": 4.620561051182449,
+          "k_visit": 9.259076601825655,
+          "k_verify": 9.209801859222353,
+          "k_refresh": 0.04613301157951355
+        },
+        "seconds": 55.00536514259875,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 371503,
+          "readout_only": 53956,
+          "reconstruction_only": 95586,
+          "both_differ": 221961,
+          "differ_fraction": 0.7085857391357422
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 339773,
+          "readout_only": 74942,
+          "reconstruction_only": 131347,
+          "both_differ": 133484,
+          "differ_fraction": 0.6480655670166016
+        }
+      },
+      "code_changes": {
+        "q": 369933,
+        "k": 271021
+      },
+      "calib_readout_mse_after": 0.2867882930807161
+    },
+    {
+      "layer": 6,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 2.4614598424408958,
+      "kernel": {
+        "loss_before": 2.4614600986242294,
+        "loss_after": 0.4960253834724426,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 2.4614600986242294,
+            "model_after": 0.700304317572117,
+            "deployed_after": 0.700304314494133,
+            "drift": 3.077983978805321e-09,
+            "block_tracked": 0.7003042674299174,
+            "block_tracked_gap": -4.706421563582808e-08
+          },
+          {
+            "side": "k",
+            "model_before": 0.700304314494133,
+            "model_after": 0.49602528932187684,
+            "deployed_after": 0.4960253834724426,
+            "drift": -9.41505657880981e-08,
+            "block_tracked": 0.4960253838270381,
+            "block_tracked_gap": 3.545954641026583e-10
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 383171,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1023,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 383171,
+            "model_gain": -1.7611557810521195
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 287506,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 287506,
+            "model_gain": -0.20427902517225052
+          }
+        },
+        "timers": {
+          "setup": 0.03477839846163988,
+          "q_build": 0.962219906039536,
+          "q_visit": 12.664448785595596,
+          "compare": 9.392673491500318,
+          "q_verify": 9.032216097228229,
+          "q_refresh": 0.04241667967289686,
+          "resync": 0.0691933361813426,
+          "k_build": 4.545087364502251,
+          "k_visit": 9.716101666912436,
+          "k_verify": 9.130412344820797,
+          "k_refresh": 0.040212346240878105
+        },
+        "seconds": 55.664697972126305,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 378564,
+          "readout_only": 57112,
+          "reconstruction_only": 92641,
+          "both_differ": 228811,
+          "differ_fraction": 0.7220535278320312
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 356863,
+          "readout_only": 73672,
+          "reconstruction_only": 135817,
+          "both_differ": 147374,
+          "differ_fraction": 0.6806621551513672
+        }
+      },
+      "code_changes": {
+        "q": 383171,
+        "k": 287506
+      },
+      "calib_readout_mse_after": 0.4960253330234877
+    },
+    {
+      "layer": 7,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 0.7469140665429593,
+      "kernel": {
+        "loss_before": 0.7469140738248825,
+        "loss_after": 0.3584543876349926,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 0.7469140738248825,
+            "model_after": 0.4097996128264591,
+            "deployed_after": 0.40979962050914764,
+            "drift": -7.682688540899818e-09,
+            "block_tracked": 0.4097996182171606,
+            "block_tracked_gap": -2.2919870446003188e-09
+          },
+          {
+            "side": "k",
+            "model_before": 0.40979962050914764,
+            "model_after": 0.3584541926394933,
+            "deployed_after": 0.3584543876349926,
+            "drift": -1.9499549930301896e-07,
+            "block_tracked": 0.35845439071203167,
+            "block_tracked_gap": 3.0770390679890625e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 312644,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 312644,
+            "model_gain": -0.3371144609984363
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 186605,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 186605,
+            "model_gain": -0.05134542786964877
+          }
+        },
+        "timers": {
+          "setup": 0.03473914600908756,
+          "q_build": 0.9315818352624774,
+          "q_visit": 10.54906830843538,
+          "compare": 7.121920458972454,
+          "q_verify": 9.123874485492706,
+          "q_refresh": 0.04111767001450062,
+          "resync": 0.06946363765746355,
+          "k_build": 4.4623787719756365,
+          "k_visit": 6.454312753863633,
+          "k_verify": 9.307280733250082,
+          "k_refresh": 0.045730410143733025
+        },
+        "seconds": 48.17665595933795,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 363996,
+          "readout_only": 61821,
+          "reconstruction_only": 125583,
+          "both_differ": 176592,
+          "differ_fraction": 0.6942672729492188
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 288558,
+          "readout_only": 69404,
+          "reconstruction_only": 144456,
+          "both_differ": 74698,
+          "differ_fraction": 0.5503807067871094
+        }
+      },
+      "code_changes": {
+        "q": 312644,
+        "k": 186605
+      },
+      "calib_readout_mse_after": 0.35845438755531733
+    },
+    {
+      "layer": 8,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 1.5396160583288325,
+      "kernel": {
+        "loss_before": 1.5396159514784813,
+        "loss_after": 0.5347375981509686,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 1.5396159514784813,
+            "model_after": 0.6710732059620377,
+            "deployed_after": 0.6710732206702232,
+            "drift": -1.4708185558376385e-08,
+            "block_tracked": 0.6710732096187564,
+            "block_tracked_gap": -1.1051466852762815e-08
+          },
+          {
+            "side": "k",
+            "model_before": 0.6710732206702232,
+            "model_after": 0.5347373127541936,
+            "deployed_after": 0.5347375981509686,
+            "drift": -2.8539677499050953e-07,
+            "block_tracked": 0.5347375995001702,
+            "block_tracked_gap": 1.3492016393001904e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 298121,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1012,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 298121,
+            "model_gain": -0.868542745516445
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 181030,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1008,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 181030,
+            "model_gain": -0.13633590791602246
+          }
+        },
+        "timers": {
+          "setup": 0.03498099837452173,
+          "q_build": 0.9242014940828085,
+          "q_visit": 10.047504688613117,
+          "compare": 6.809803293086588,
+          "q_verify": 9.133204894140363,
+          "q_refresh": 0.0417064493522048,
+          "resync": 0.06899615004658699,
+          "k_build": 4.408600569702685,
+          "k_visit": 6.185892199166119,
+          "k_verify": 9.1306017562747,
+          "k_refresh": 0.03840837627649307
+        },
+        "seconds": 46.85905174072832,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 349834,
+          "readout_only": 63500,
+          "reconstruction_only": 124702,
+          "both_differ": 161632,
+          "differ_fraction": 0.6672554016113281
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 274835,
+          "readout_only": 64465,
+          "reconstruction_only": 134513,
+          "both_differ": 75857,
+          "differ_fraction": 0.5242061614990234
+        }
+      },
+      "code_changes": {
+        "q": 298121,
+        "k": 181030
+      },
+      "calib_readout_mse_after": 0.5347375997180939
+    },
+    {
+      "layer": 9,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 0.321613907685095,
+      "kernel": {
+        "loss_before": 0.321613896638155,
+        "loss_after": 0.1844201385974884,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 0.321613896638155,
+            "model_after": 0.19520529989993995,
+            "deployed_after": 0.19520530570298433,
+            "drift": -5.803044378360767e-09,
+            "block_tracked": 0.19520530528674485,
+            "block_tracked_gap": -4.162394873219455e-10
+          },
+          {
+            "side": "k",
+            "model_before": 0.19520530570298433,
+            "model_after": 0.18442013533757456,
+            "deployed_after": 0.1844201385974884,
+            "drift": -3.2599138388711424e-09,
+            "block_tracked": 0.18442013772395116,
+            "block_tracked_gap": -8.735372425405785e-10
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 252858,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1020,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 252858,
+            "model_gain": -0.1264085967382116
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 117356,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1002,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 117356,
+            "model_gain": -0.010785170365407527
+          }
+        },
+        "timers": {
+          "setup": 0.03440325800329447,
+          "q_build": 1.0108220940455794,
+          "q_visit": 8.539436373859644,
+          "compare": 5.446997586637735,
+          "q_verify": 8.997516295872629,
+          "q_refresh": 0.03872424829751253,
+          "resync": 0.06992555689066648,
+          "k_build": 4.451011481694877,
+          "k_visit": 4.224511278793216,
+          "k_verify": 9.272584455087781,
+          "k_refresh": 0.04455209244042635
+        },
+        "seconds": 42.167156573385,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 334977,
+          "readout_only": 80369,
+          "reconstruction_only": 141650,
+          "both_differ": 112958,
+          "differ_fraction": 0.6389179229736328
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 226272,
+          "readout_only": 65790,
+          "reconstruction_only": 138787,
+          "both_differ": 21695,
+          "differ_fraction": 0.43157958984375
+        }
+      },
+      "code_changes": {
+        "q": 252858,
+        "k": 117356
+      },
+      "calib_readout_mse_after": 0.1844201364566503
+    },
+    {
+      "layer": 10,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 0.4504451957837892,
+      "kernel": {
+        "loss_before": 0.4504451844841242,
+        "loss_after": 0.2977302446961403,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 0.4504451844841242,
+            "model_after": 0.3099818355805099,
+            "deployed_after": 0.30998184345662594,
+            "drift": -7.876116037142111e-09,
+            "block_tracked": 0.30998183852280725,
+            "block_tracked_gap": -4.93381868693632e-09
+          },
+          {
+            "side": "k",
+            "model_before": 0.30998184345662594,
+            "model_after": 0.2977302385886591,
+            "deployed_after": 0.2977302446961403,
+            "drift": -6.107481187456187e-09,
+            "block_tracked": 0.29773024055842523,
+            "block_tracked_gap": -4.1377150594712475e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 228608,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1008,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 228608,
+            "model_gain": -0.14046334890362586
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 102994,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 982,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 102994,
+            "model_gain": -0.012251604867966474
+          }
+        },
+        "timers": {
+          "setup": 0.03472755569964647,
+          "q_build": 0.9172491952776909,
+          "q_visit": 7.824031387455761,
+          "compare": 4.8682418232783675,
+          "q_verify": 9.103747026994824,
+          "q_refresh": 0.0407478641718626,
+          "resync": 0.069422522559762,
+          "k_build": 4.3742044903337955,
+          "k_visit": 3.657857888378203,
+          "k_verify": 9.16500021610409,
+          "k_refresh": 0.0383693752810359
+        },
+        "seconds": 40.127860095351934,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 313869,
+          "readout_only": 79310,
+          "reconstruction_only": 142382,
+          "both_differ": 92177,
+          "differ_fraction": 0.5986576080322266
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 202668,
+          "readout_only": 62340,
+          "reconstruction_only": 126465,
+          "both_differ": 13863,
+          "differ_fraction": 0.38655853271484375
+        }
+      },
+      "code_changes": {
+        "q": 228608,
+        "k": 102994
+      },
+      "calib_readout_mse_after": 0.29773024881422216
+    },
+    {
+      "layer": 11,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 3.7431952795619248,
+      "kernel": {
+        "loss_before": 3.743195205926895,
+        "loss_after": 2.166414089500904,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 3.743195205926895,
+            "model_after": 2.3719430469497818,
+            "deployed_after": 2.371943086385727,
+            "drift": -3.943594517608062e-08,
+            "block_tracked": 2.3719430898310634,
+            "block_tracked_gap": 3.4453364605724346e-09
+          },
+          {
+            "side": "k",
+            "model_before": 2.371943086385727,
+            "model_after": 2.1664139785128467,
+            "deployed_after": 2.166414089500904,
+            "drift": -1.1098805741127649e-07,
+            "block_tracked": 2.1664140938716834,
+            "block_tracked_gap": 4.370779294049498e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 297562,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1019,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 297562,
+            "model_gain": -1.371252158977183
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 190719,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1004,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 190719,
+            "model_gain": -0.20552910787291784
+          }
+        },
+        "timers": {
+          "setup": 0.03457761649042368,
+          "q_build": 0.944712015800178,
+          "q_visit": 10.028580306097865,
+          "compare": 6.931490674614906,
+          "q_verify": 9.090990980155766,
+          "q_refresh": 0.040914010256528854,
+          "resync": 0.06927788816392422,
+          "k_build": 4.405667120590806,
+          "k_visit": 6.507972076535225,
+          "k_verify": 9.152477349154651,
+          "k_refresh": 0.03851201571524143
+        },
+        "seconds": 47.279023175127804,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 366902,
+          "readout_only": 63367,
+          "reconstruction_only": 141791,
+          "both_differ": 161744,
+          "differ_fraction": 0.6998100280761719
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 290871,
+          "readout_only": 80959,
+          "reconstruction_only": 146488,
+          "both_differ": 63424,
+          "differ_fraction": 0.5547924041748047
+        }
+      },
+      "code_changes": {
+        "q": 297562,
+        "k": 190719
+      },
+      "calib_readout_mse_after": 2.166414084087318
+    },
+    {
+      "layer": 12,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 0.9547717848690002,
+      "kernel": {
+        "loss_before": 0.9547717943787575,
+        "loss_after": 0.6311691422015429,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 0.9547717943787575,
+            "model_after": 0.6703918942833037,
+            "deployed_after": 0.6703918986022472,
+            "drift": -4.318943536141262e-09,
+            "block_tracked": 0.670391900442393,
+            "block_tracked_gap": 1.8401458135031135e-09
+          },
+          {
+            "side": "k",
+            "model_before": 0.6703918986022472,
+            "model_after": 0.6311691231043762,
+            "deployed_after": 0.6311691422015429,
+            "drift": -1.9097166625847706e-08,
+            "block_tracked": 0.6311691442231506,
+            "block_tracked_gap": 2.0216077700752066e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 214998,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1016,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 214998,
+            "model_gain": -0.28437990009546155
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 118837,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1007,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 118837,
+            "model_gain": -0.03922277549785002
+          }
+        },
+        "timers": {
+          "setup": 0.034836032427847385,
+          "q_build": 1.1565656997263432,
+          "q_visit": 7.340806565247476,
+          "compare": 5.013208129443228,
+          "q_verify": 9.087557348422706,
+          "q_refresh": 0.041040727868676186,
+          "resync": 0.06906180735677481,
+          "k_build": 4.3957059839740396,
+          "k_visit": 4.35806412063539,
+          "k_verify": 9.16076279245317,
+          "k_refresh": 0.03840474784374237
+        },
+        "seconds": 40.729507750831544,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 300034,
+          "readout_only": 86119,
+          "reconstruction_only": 136898,
+          "both_differ": 77017,
+          "differ_fraction": 0.5722694396972656
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 210788,
+          "readout_only": 73089,
+          "reconstruction_only": 121467,
+          "both_differ": 16232,
+          "differ_fraction": 0.40204620361328125
+        }
+      },
+      "code_changes": {
+        "q": 214998,
+        "k": 118837
+      },
+      "calib_readout_mse_after": 0.631169137817164
+    },
+    {
+      "layer": 13,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 0.901804874843811,
+      "kernel": {
+        "loss_before": 0.9018048644065857,
+        "loss_after": 0.6151830926537514,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 0.9018048644065857,
+            "model_after": 0.6583339000323795,
+            "deployed_after": 0.6583339050412178,
+            "drift": -5.0088383440893836e-09,
+            "block_tracked": 0.6583339057408892,
+            "block_tracked_gap": 6.996714319029707e-10
+          },
+          {
+            "side": "k",
+            "model_before": 0.6583339050412178,
+            "model_after": 0.6151830652221579,
+            "deployed_after": 0.6151830926537514,
+            "drift": -2.743159344120727e-08,
+            "block_tracked": 0.6151830913367462,
+            "block_tracked_gap": -1.3170051715860609e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 208357,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 208357,
+            "model_gain": -0.24347096437419558
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 113747,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 113747,
+            "model_gain": -0.04315083981905456
+          }
+        },
+        "timers": {
+          "setup": 0.03502835426479578,
+          "q_build": 0.9155336348339915,
+          "q_visit": 7.165451427921653,
+          "compare": 4.752407720312476,
+          "q_verify": 9.170870082452893,
+          "q_refresh": 0.04205739311873913,
+          "resync": 0.0697011798620224,
+          "k_build": 4.3839150397107005,
+          "k_visit": 3.9930914090946317,
+          "k_verify": 9.228649821132421,
+          "k_refresh": 0.039207122288644314
+        },
+        "seconds": 39.831383786164224,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 280960,
+          "readout_only": 98411,
+          "reconstruction_only": 121898,
+          "both_differ": 60651,
+          "differ_fraction": 0.535888671875
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 186374,
+          "readout_only": 76918,
+          "reconstruction_only": 99104,
+          "both_differ": 10352,
+          "differ_fraction": 0.3554801940917969
+        }
+      },
+      "code_changes": {
+        "q": 208357,
+        "k": 113747
+      },
+      "calib_readout_mse_after": 0.615183101381843
+    },
+    {
+      "layer": 14,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 3.9869711141445974,
+      "kernel": {
+        "loss_before": 3.9869711697101593,
+        "loss_after": 2.9619602113962173,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 3.9869711697101593,
+            "model_after": 3.2447983477262587,
+            "deployed_after": 3.2447983771562576,
+            "drift": -2.942999888233544e-08,
+            "block_tracked": 3.2447983992564247,
+            "block_tracked_gap": 2.2100167029748263e-08
+          },
+          {
+            "side": "k",
+            "model_before": 3.2447983771562576,
+            "model_after": 2.9619584845176044,
+            "deployed_after": 2.9619602113962173,
+            "drift": -1.726878612995364e-06,
+            "block_tracked": 2.9619601958806996,
+            "block_tracked_gap": -1.5515517759467912e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 186193,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 186193,
+            "model_gain": -0.7421728219839177
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 134581,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1018,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 134581,
+            "model_gain": -0.2828398926386009
+          }
+        },
+        "timers": {
+          "setup": 0.03503521904349327,
+          "q_build": 0.9145691506564617,
+          "q_visit": 6.411538389511406,
+          "compare": 4.782290389761329,
+          "q_verify": 9.17252997122705,
+          "q_refresh": 0.04102116543799639,
+          "resync": 0.06980978976935148,
+          "k_build": 4.439848004840314,
+          "k_visit": 4.76703180745244,
+          "k_verify": 9.34405873529613,
+          "k_refresh": 0.04828525800257921
+        },
+        "seconds": 40.06242566462606,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 259697,
+          "readout_only": 83810,
+          "reconstruction_only": 117053,
+          "both_differ": 58834,
+          "differ_fraction": 0.4953327178955078
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 198241,
+          "readout_only": 81093,
+          "reconstruction_only": 93722,
+          "both_differ": 23426,
+          "differ_fraction": 0.3781147003173828
+        }
+      },
+      "code_changes": {
+        "q": 186193,
+        "k": 134581
+      },
+      "calib_readout_mse_after": 2.9619602226400685
+    },
+    {
+      "layer": 15,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 11.29754547413497,
+      "kernel": {
+        "loss_before": 11.297545671463013,
+        "loss_after": 6.686650991439819,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 11.297545671463013,
+            "model_after": 7.9099399718153975,
+            "deployed_after": 7.909940004348755,
+            "drift": -3.2533357341435476e-08,
+            "block_tracked": 7.909940036018682,
+            "block_tracked_gap": 3.1669927125221875e-08
+          },
+          {
+            "side": "k",
+            "model_before": 7.909940004348755,
+            "model_after": 6.686646427228268,
+            "deployed_after": 6.686650991439819,
+            "drift": -4.564211550928121e-06,
+            "block_tracked": 6.686650898056946,
+            "block_tracked_gap": -9.33828729898778e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 207401,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1019,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 207401,
+            "model_gain": -3.387605699647986
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 143084,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1019,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 143084,
+            "model_gain": -1.2232935771206648
+          }
+        },
+        "timers": {
+          "setup": 0.03507182188332081,
+          "q_build": 0.9574662130326033,
+          "q_visit": 7.143993996083736,
+          "compare": 5.138876762241125,
+          "q_verify": 9.211808310821652,
+          "q_refresh": 0.042010375298559666,
+          "resync": 0.0702658025547862,
+          "k_build": 4.437955128028989,
+          "k_visit": 4.982471143826842,
+          "k_verify": 9.27900777477771,
+          "k_refresh": 0.04007519409060478
+        },
+        "seconds": 41.37400010135025,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 286742,
+          "readout_only": 91703,
+          "reconstruction_only": 125415,
+          "both_differ": 69624,
+          "differ_fraction": 0.5469169616699219
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 201823,
+          "readout_only": 89931,
+          "reconstruction_only": 88977,
+          "both_differ": 22915,
+          "differ_fraction": 0.3849468231201172
+        }
+      },
+      "code_changes": {
+        "q": 207401,
+        "k": 143084
+      },
+      "calib_readout_mse_after": 6.686650814999796
+    },
+    {
+      "layer": 16,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 15.38014265180296,
+      "kernel": {
+        "loss_before": 15.380142569541931,
+        "loss_after": 9.241512596607208,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 15.380142569541931,
+            "model_after": 10.69218220538432,
+            "deployed_after": 10.692182421684265,
+            "drift": -2.1629994506611183e-07,
+            "block_tracked": 10.692182342630758,
+            "block_tracked_gap": -7.905350685177837e-08
+          },
+          {
+            "side": "k",
+            "model_before": 10.692182421684265,
+            "model_after": 9.241503727533784,
+            "deployed_after": 9.241512596607208,
+            "drift": -8.869073424122575e-06,
+            "block_tracked": 9.241512700900927,
+            "block_tracked_gap": 1.0429371855025238e-07
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 205916,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 205916,
+            "model_gain": -4.687960364157514
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 112291,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 112291,
+            "model_gain": -1.4506786941506575
+          }
+        },
+        "timers": {
+          "setup": 0.03598922397941351,
+          "q_build": 1.434683259576559,
+          "q_visit": 7.1005118833854795,
+          "compare": 4.811823500320315,
+          "q_verify": 9.185295763425529,
+          "q_refresh": 0.04048800375312567,
+          "resync": 0.07011255901306868,
+          "k_build": 4.425874400883913,
+          "k_visit": 4.145837106741965,
+          "k_verify": 9.252222488634288,
+          "k_refresh": 0.03948239143937826
+        },
+        "seconds": 40.57727471366525,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 282528,
+          "readout_only": 101339,
+          "reconstruction_only": 123366,
+          "both_differ": 57823,
+          "differ_fraction": 0.53887939453125
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 173316,
+          "readout_only": 77239,
+          "reconstruction_only": 84801,
+          "both_differ": 11276,
+          "differ_fraction": 0.33057403564453125
+        }
+      },
+      "code_changes": {
+        "q": 205916,
+        "k": 112291
+      },
+      "calib_readout_mse_after": 9.241512698459992
+    },
+    {
+      "layer": 17,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 4.785068935052331,
+      "kernel": {
+        "loss_before": 4.785069018602371,
+        "loss_after": 3.3254211992025375,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 4.785069018602371,
+            "model_after": 3.6358737263107117,
+            "deployed_after": 3.6358736753463745,
+            "drift": 5.096433719486981e-08,
+            "block_tracked": 3.6358737526920493,
+            "block_tracked_gap": 7.734567475381482e-08
+          },
+          {
+            "side": "k",
+            "model_before": 3.6358736753463745,
+            "model_after": 3.325420618605478,
+            "deployed_after": 3.3254211992025375,
+            "drift": -5.805970593186771e-07,
+            "block_tracked": 3.3254212183436422,
+            "block_tracked_gap": 1.914110470124797e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 206076,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 206076,
+            "model_gain": -1.1491952922915958
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 121449,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 121449,
+            "model_gain": -0.31045305674085605
+          }
+        },
+        "timers": {
+          "setup": 0.03502121567726135,
+          "q_build": 0.8931831857189536,
+          "q_visit": 7.114447365514934,
+          "compare": 4.790091811679304,
+          "q_verify": 9.168219348415732,
+          "q_refresh": 0.04092163499444723,
+          "resync": 0.06987528130412102,
+          "k_build": 4.510368270799518,
+          "k_visit": 4.316639649681747,
+          "k_verify": 9.24841780308634,
+          "k_refresh": 0.0389728220179677
+        },
+        "seconds": 40.260200249031186,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 274505,
+          "readout_only": 106621,
+          "reconstruction_only": 116082,
+          "both_differ": 51802,
+          "differ_fraction": 0.5235767364501953
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 187585,
+          "readout_only": 83507,
+          "reconstruction_only": 92919,
+          "both_differ": 11159,
+          "differ_fraction": 0.3577899932861328
+        }
+      },
+      "code_changes": {
+        "q": 206076,
+        "k": 121449
+      },
+      "calib_readout_mse_after": 3.3254212213959145
+    },
+    {
+      "layer": 18,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 14.818590470737817,
+      "kernel": {
+        "loss_before": 14.818590223789215,
+        "loss_after": 10.318832039833069,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 14.818590223789215,
+            "model_after": 11.721218149815215,
+            "deployed_after": 11.721218466758728,
+            "drift": -3.1694351321220893e-07,
+            "block_tracked": 11.721218253353243,
+            "block_tracked_gap": -2.1340548528314685e-07
+          },
+          {
+            "side": "k",
+            "model_before": 11.721218466758728,
+            "model_after": 10.31882560889168,
+            "deployed_after": 10.318832039833069,
+            "drift": -6.430941388302358e-06,
+            "block_tracked": 10.318832140602254,
+            "block_tracked_gap": 1.0076918499635212e-07
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 197378,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 197378,
+            "model_gain": -3.097372073973733
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 112293,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 112293,
+            "model_gain": -1.4023928578669096
+          }
+        },
+        "timers": {
+          "setup": 0.03497457131743431,
+          "q_build": 1.4644883256405592,
+          "q_visit": 6.848673229105771,
+          "compare": 4.8493532575666904,
+          "q_verify": 9.159268777817488,
+          "q_refresh": 0.04520988930016756,
+          "resync": 0.06937064044177532,
+          "k_build": 4.480563986115158,
+          "k_visit": 3.994713789783418,
+          "k_verify": 9.15630443021655,
+          "k_refresh": 0.04420712497085333
+        },
+        "seconds": 40.18394362088293,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 293392,
+          "readout_only": 91417,
+          "reconstruction_only": 142784,
+          "both_differ": 59191,
+          "differ_fraction": 0.559600830078125
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 180582,
+          "readout_only": 76894,
+          "reconstruction_only": 94047,
+          "both_differ": 9641,
+          "differ_fraction": 0.3444328308105469
+        }
+      },
+      "code_changes": {
+        "q": 197378,
+        "k": 112293
+      },
+      "calib_readout_mse_after": 10.318832092229771
+    },
+    {
+      "layer": 19,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 25.16332235994267,
+      "kernel": {
+        "loss_before": 25.16332244873047,
+        "loss_after": 16.06566733121872,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 25.16332244873047,
+            "model_after": 17.89259213743384,
+            "deployed_after": 17.892592072486877,
+            "drift": 6.494696336289962e-08,
+            "block_tracked": 17.89259229644415,
+            "block_tracked_gap": 2.2395727228285978e-07
+          },
+          {
+            "side": "k",
+            "model_before": 17.892592072486877,
+            "model_after": 16.06566291092568,
+            "deployed_after": 16.06566733121872,
+            "drift": -4.420293038265299e-06,
+            "block_tracked": 16.065667275862097,
+            "block_tracked_gap": -5.535662239708472e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 222598,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 222598,
+            "model_gain": -7.270730311297334
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 135526,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 135526,
+            "model_gain": -1.8269291615613832
+          }
+        },
+        "timers": {
+          "setup": 0.034195263870060444,
+          "q_build": 1.0010832212865353,
+          "q_visit": 7.655054884962738,
+          "compare": 5.298587918281555,
+          "q_verify": 9.115485297515988,
+          "q_refresh": 0.04916202276945114,
+          "resync": 0.06835976336151361,
+          "k_build": 4.424745941534638,
+          "k_visit": 4.67072310578078,
+          "k_verify": 9.071472804062068,
+          "k_refresh": 0.041032666340470314
+        },
+        "seconds": 41.46588717587292,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 306278,
+          "readout_only": 92669,
+          "reconstruction_only": 135916,
+          "both_differ": 77693,
+          "differ_fraction": 0.5841789245605469
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 219437,
+          "readout_only": 84359,
+          "reconstruction_only": 116740,
+          "both_differ": 18338,
+          "differ_fraction": 0.41854286193847656
+        }
+      },
+      "code_changes": {
+        "q": 222598,
+        "k": 135526
+      },
+      "calib_readout_mse_after": 16.06566734893738
+    },
+    {
+      "layer": 20,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 18.056137441521074,
+      "kernel": {
+        "loss_before": 18.05613750219345,
+        "loss_after": 12.70516437292099,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 18.05613750219345,
+            "model_after": 13.700891399687066,
+            "deployed_after": 13.700891494750977,
+            "drift": -9.506391052127583e-08,
+            "block_tracked": 13.700891517685193,
+            "block_tracked_gap": 2.2934216303838184e-08
+          },
+          {
+            "side": "k",
+            "model_before": 13.700891494750977,
+            "model_after": 12.70516083215617,
+            "deployed_after": 12.70516437292099,
+            "drift": -3.540764819121023e-06,
+            "block_tracked": 12.705164364910914,
+            "block_tracked_gap": -8.010076157916046e-09
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 248082,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 248082,
+            "model_gain": -4.35524610250667
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 120825,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 120825,
+            "model_gain": -0.9957306625949768
+          }
+        },
+        "timers": {
+          "setup": 0.03500279039144516,
+          "q_build": 0.9249235112220049,
+          "q_visit": 8.550876185297966,
+          "compare": 5.567860223352909,
+          "q_verify": 9.027173282578588,
+          "q_refresh": 0.041958779096603394,
+          "resync": 0.06942763086408377,
+          "k_build": 4.408370358869433,
+          "k_visit": 4.326404458843172,
+          "k_verify": 9.073703153058887,
+          "k_refresh": 0.03971102461218834
+        },
+        "seconds": 42.10124604962766,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 320296,
+          "readout_only": 97072,
+          "reconstruction_only": 132045,
+          "both_differ": 91179,
+          "differ_fraction": 0.6109161376953125
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 210154,
+          "readout_only": 75397,
+          "reconstruction_only": 119463,
+          "both_differ": 15294,
+          "differ_fraction": 0.4008369445800781
+        }
+      },
+      "code_changes": {
+        "q": 248082,
+        "k": 120825
+      },
+      "calib_readout_mse_after": 12.705164219844578
+    },
+    {
+      "layer": 21,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 14.022659381588845,
+      "kernel": {
+        "loss_before": 14.022659301757812,
+        "loss_after": 10.558111131191254,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 14.022659301757812,
+            "model_after": 11.00872686414262,
+            "deployed_after": 11.008726954460144,
+            "drift": -9.031752412624883e-08,
+            "block_tracked": 11.008726909253028,
+            "block_tracked_gap": -4.520711627264973e-08
+          },
+          {
+            "side": "k",
+            "model_before": 11.008726954460144,
+            "model_after": 10.558110709703747,
+            "deployed_after": 10.558111131191254,
+            "drift": -4.214875062302781e-07,
+            "block_tracked": 10.55811114804149,
+            "block_tracked_gap": 1.6850236761456472e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 248200,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1022,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 248200,
+            "model_gain": -3.0139324376158
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 120526,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1021,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 120526,
+            "model_gain": -0.4506162447565313
+          }
+        },
+        "timers": {
+          "setup": 0.03466769587248564,
+          "q_build": 0.9710195725783706,
+          "q_visit": 8.557888681069016,
+          "compare": 5.523941858671606,
+          "q_verify": 9.048229208216071,
+          "q_refresh": 0.043308272026479244,
+          "resync": 0.06883983686566353,
+          "k_build": 4.402423579245806,
+          "k_visit": 4.181686795316637,
+          "k_verify": 9.085193429142237,
+          "k_refresh": 0.03974643908441067
+        },
+        "seconds": 41.992582951672375,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 317332,
+          "readout_only": 97859,
+          "reconstruction_only": 130128,
+          "both_differ": 89345,
+          "differ_fraction": 0.6052627563476562
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 213517,
+          "readout_only": 74714,
+          "reconstruction_only": 123828,
+          "both_differ": 14975,
+          "differ_fraction": 0.40725135803222656
+        }
+      },
+      "code_changes": {
+        "q": 248200,
+        "k": 120526
+      },
+      "calib_readout_mse_after": 10.558111125923741
+    },
+    {
+      "layer": 22,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 28.241663642954673,
+      "kernel": {
+        "loss_before": 28.241664171218872,
+        "loss_after": 19.516904830932617,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 28.241664171218872,
+            "model_after": 20.643731567945906,
+            "deployed_after": 20.643731355667114,
+            "drift": 2.1227879187790677e-07,
+            "block_tracked": 20.643731665508085,
+            "block_tracked_gap": 3.098409706581151e-07
+          },
+          {
+            "side": "k",
+            "model_before": 20.643731355667114,
+            "model_after": 19.516902649615812,
+            "deployed_after": 19.516904830932617,
+            "drift": -2.181316805405231e-06,
+            "block_tracked": 19.516904861400803,
+            "block_tracked_gap": 3.046818619623082e-08
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 260486,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1024,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 260486,
+            "model_gain": -7.597932603272668
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 132154,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1018,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 132154,
+            "model_gain": -1.1268287060513202
+          }
+        },
+        "timers": {
+          "setup": 0.03447593282908201,
+          "q_build": 1.3489870205521584,
+          "q_visit": 8.97649937774986,
+          "compare": 6.031860479153693,
+          "q_verify": 9.174164513126016,
+          "q_refresh": 0.0466848174110055,
+          "resync": 0.07071103993803263,
+          "k_build": 4.514692110940814,
+          "k_visit": 4.761595810763538,
+          "k_verify": 9.242926189675927,
+          "k_refresh": 0.04310075845569372
+        },
+        "seconds": 44.284973175264895,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 331981,
+          "readout_only": 91178,
+          "reconstruction_only": 134823,
+          "both_differ": 105980,
+          "differ_fraction": 0.6332035064697266
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 228555,
+          "readout_only": 76902,
+          "reconstruction_only": 130792,
+          "both_differ": 20861,
+          "differ_fraction": 0.43593406677246094
+        }
+      },
+      "code_changes": {
+        "q": 260486,
+        "k": 132154
+      },
+      "calib_readout_mse_after": 19.516904870397717
+    },
+    {
+      "layer": 23,
+      "mode": "gla_readout_mse",
+      "calib_readout_mse_before": 29.42313191919837,
+      "kernel": {
+        "loss_before": 29.423131704330444,
+        "loss_after": 20.42926299571991,
+        "sides": [
+          {
+            "side": "q",
+            "model_before": 29.423131704330444,
+            "model_after": 21.1300201691468,
+            "deployed_after": 21.13002049922943,
+            "drift": -3.300826314500682e-07,
+            "block_tracked": 21.130020361734523,
+            "block_tracked_gap": -1.3749490790360142e-07
+          },
+          {
+            "side": "k",
+            "model_before": 21.13002049922943,
+            "model_after": 20.42926291358399,
+            "deployed_after": 20.42926299571991,
+            "drift": -8.213591939920661e-08,
+            "block_tracked": 20.42926331399792,
+            "block_tracked_gap": 3.182780119459494e-07
+          }
+        ],
+        "stats": {
+          "q": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 270078,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1011,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 270078,
+            "model_gain": -8.293111535183243
+          },
+          "k": {
+            "visits": 524288,
+            "scored": 524288,
+            "accepted": 129897,
+            "uncertain": 0,
+            "verified": 0,
+            "verify_flips": 0,
+            "deployed_forwards": 256,
+            "block_checks": 1008,
+            "block_rollbacks": 0,
+            "rolled_back_moves": 0,
+            "code_changes": 129897,
+            "model_gain": -0.7007575856449406
+          }
+        },
+        "timers": {
+          "setup": 0.03548914007842541,
+          "q_build": 1.0841704374179244,
+          "q_visit": 9.378199686296284,
+          "compare": 6.0886398404836655,
+          "q_verify": 9.093684503808618,
+          "q_refresh": 0.04544296860694885,
+          "resync": 0.07073749043047428,
+          "k_build": 4.458621489815414,
+          "k_visit": 4.673579450696707,
+          "k_verify": 9.24515610653907,
+          "k_refresh": 0.04381442163139582
+        },
+        "seconds": 44.25604498852044,
+        "audit": {
+          "rows": 0,
+          "max_error": 0.0,
+          "max_error_over_eps": 0.0,
+          "exceed": 0
+        },
+        "C": 16777216.0,
+        "tau": 0.0
+      },
+      "comparison": {
+        "reference": "ReQuant projection objective e^T H e + 2 beta e^T W* dXXT, strict descent, scored from the readout solver's state at every visit",
+        "beta": 0.3,
+        "q": {
+          "visits": 524288,
+          "differ": 361552,
+          "readout_only": 65831,
+          "reconstruction_only": 157897,
+          "both_differ": 137824,
+          "differ_fraction": 0.689605712890625
+        },
+        "k": {
+          "visits": 524288,
+          "differ": 278016,
+          "readout_only": 60470,
+          "reconstruction_only": 183636,
+          "both_differ": 33910,
+          "differ_fraction": 0.5302734375
+        }
+      },
+      "code_changes": {
+        "q": 270078,
+        "k": 129897
+      },
+      "calib_readout_mse_after": 20.429263245252027
+    }
+  ],
+  "output_checkpoint": "<workspace>/gla_w3/run/gla_readout_mse",
+  "output_sha256": "277c1df43c7bf5734a8c70a91e0fb6770c25e5a96c214f325e0387ac3844e311"
+}

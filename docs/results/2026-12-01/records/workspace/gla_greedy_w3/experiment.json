@@ -1,0 +1,25 @@
+{
+  "commit": "a86208a2922f40685b6b756c407d9097648f845c",
+  "repo": "<workspace>-gla-greedy",
+  "start": "<workspace>/gla_w3/run/gptq_w3g128",
+  "fp": "<workspace>/gla_w3/gla-340M-15B",
+  "world_size": 2,
+  "rounds": 4,
+  "state_lambda": 0.01,
+  "calibration": {
+    "n_samples": 16,
+    "seq_len": 1024,
+    "seed": 0,
+    "dataset": "wikitext2"
+  },
+  "evaluation": {
+    "seq_len": 2048,
+    "heldout_windows": 8,
+    "ppl": "full test split"
+  },
+  "execution": "two sequential DP2 refinements; eval after both",
+  "gpus": [
+    1,
+    2
+  ]
+}

@@ -1,0 +1,293 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/big_cached_default.log",
+    "source_bytes": 4430,
+    "source_sha256": "253a5901c6bc9864cbb55bb837869de701cd1b383cbd6dddee51f9733f970b7c",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 3353.539068245329,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/big_direct.log",
+    "source_bytes": 4335,
+    "source_sha256": "22018be6466af80a9ffa238b60677456d270514360698386b8b641c2b3d4de34",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 3886.325135510415,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/budget2_cached.log",
+    "source_bytes": 4428,
+    "source_sha256": "4f06953bc05dda4c52e8ab50ed21e7eb5d62dffd40cf4ea7fbea0d016c78f6fc",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 29.019796702079475,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/budget2_direct.log",
+    "source_bytes": 4427,
+    "source_sha256": "8fcf9a44781a80af111870e032b09b194ecce604fdabf6ec22fceb76c3d51be3",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 168.3702492211014,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/budget32_cached.log",
+    "source_bytes": 4441,
+    "source_sha256": "b11fdcf1b931628b6d9de64a8db51390aee03abd39d146ba3fd476ad99e51a3f",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 314.10081698652357,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/budget32_direct.log",
+    "source_bytes": 4442,
+    "source_sha256": "2d65e1457752f548d4743d429ded5c756c4b6e4d293bb13af2035d4df63a9c59",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 2134.2640505926684,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/budget8_cached.log",
+    "source_bytes": 4423,
+    "source_sha256": "83996f0d32fa98b1b4924b1ce4e57c92f47518725f4bf2e7a5b1234c50fd3d55",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 89.10242502577603,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/budget8_direct.log",
+    "source_bytes": 4432,
+    "source_sha256": "3bd1c8e944c9ddf9bf557d9fa70ba67731f420bc763a92c8426e1ef73e5f2aff",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 567.7867093561217,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/cached.log",
+    "source_bytes": 8090,
+    "source_sha256": "d20839856b738c089d2bf2aa7d1bb39bbb12a5d473d7c0236c212344b9cde62e",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 231.69809454865754,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/cached_fallback.log",
+    "source_bytes": 4949,
+    "source_sha256": "1c0f5aba508b4242f033737cff8102b40b9b0f24f9c6feaba88d432479e2a3be",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 290.06608151458204,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/cached_repeat.log",
+    "source_bytes": 8339,
+    "source_sha256": "45b8f8f848a02a4eb4a020738954c7a07c63855cf752dea5758a6bfa488e52d5",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 407.27727198787034,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/cached_repeat_attempt1.log",
+    "source_bytes": 6342,
+    "source_sha256": "d2aa53d9ec0b2c6eb9c638aaa366e691e239e38ece7583aa2d4c6833a8866369",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 12.00 MiB. GPU 0 has a total capacity of 23.64 GiB of which 3.12 MiB is free. Process 3144128 has 21.47 GiB memory in use. Process 3152662 has 2.15 GiB memory in use. Of the allocated memory 1.63 GiB is allocated by PyTorch, and 76.95 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/direct.log",
+    "source_bytes": 8119,
+    "source_sha256": "360e28daa272fdb8ccbecde616b476535d7a8fe369c0cbd2cbcd84a724b31e06",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 2476.255060129799,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/exhaustive_cached.log",
+    "source_bytes": 4301,
+    "source_sha256": "afed30196e062ae5b7e6dc4661386b0f76d139718f585a1f261120dbba018464",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "\"refinement_wall_s\": 13592.133720540442,"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/mg_w2_cached.log",
+    "source_bytes": 19657,
+    "source_sha256": "4c3bf1dabac4f78d5b454773c31c58b5f37013295bec22255a39b86210938563",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-11-18 11:48:07 - INFO - auto_quant - DP rank 0/2 handling 4/8 calibration samples."
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/mg_w2_direct.log",
+    "source_bytes": 18730,
+    "source_sha256": "ab22efdeeecff58e51882839937af64c424700f7ef81517b127371f50bcc38f6",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-11-18 12:26:49 - INFO - auto_quant - DP rank 0/2 handling 4/8 calibration samples."
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/mg_w2_uneven.log",
+    "source_bytes": 12177,
+    "source_sha256": "161dca014d9840155de298ba90b6a55e063aa1dacfb5d2548568a6e115f2fcbf",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-11-18 10:01:20 - INFO - auto_quant - DP rank 0/2 handling 5/9 calibration samples."
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/mg_w2_uneven_attempt1.log",
+    "source_bytes": 17111,
+    "source_sha256": "116f37cb7fa14650a097b916ccfacfb97c52e1a542fe66dde2c081f5850dfd55",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "[rank0]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 308.00 MiB. GPU 0 has a total capacity of 23.64 GiB of which 51.12 MiB is free. Process 3084120 has 2.60 GiB memory in use. Process 3110328 has 20.97 GiB memory in use. Of the allocated memory 1.77 GiB is allocated by PyTorch, and 207.88 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-11-18 09:38:36 - INFO - auto_quant - DP rank 0/2 handling 5/9 calibration samples."
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "outputs/qk_cache_cuda_24da33a/logs/mg_w2_uneven_fits.log",
+    "source_bytes": 19703,
+    "source_sha256": "8f7156db3afcc1f5f4a83f76769ff5a264f1511d4366b1da4421290fa109a0ca",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-11-18 10:29:12 - INFO - auto_quant - DP rank 0/2 handling 5/9 calibration samples."
+        ]
+      }
+    }
+  }
+]

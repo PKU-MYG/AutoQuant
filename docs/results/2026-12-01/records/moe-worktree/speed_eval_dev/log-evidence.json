@@ -1,0 +1,97 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/speed_eval_dev/qa_vllm_acc/qa_workers/fp/replica0.log",
+    "source_bytes": 371230,
+    "source_sha256": "4f2736fa11582b6096526473a9a84533d45cd5a708dfb8a38d987280bcd4be6a",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 10,
+        "lines": [
+          "(Worker_TP0 pid=3415901) ERROR 10-21 10:18:51 [multiproc_executor.py:1058] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 486.00 MiB. GPU 0 has a total capacity of 23.64 GiB of which 153.12 MiB is free. Process 2758519 has 384.00 MiB memory in use. Process 2760149 has 23.10 GiB memory in use. Of the allocated memory 19.61 GiB is allocated by PyTorch, with 32.00 MiB allocated in private pools (e.g., CUDA Graphs), and 591.27 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_",
+          "(EngineCore pid=3415605) ERROR 10-21 10:18:51 [core.py:1435] RuntimeError: Worker failed with error 'CUDA out of memory. Tried to allocate 486.00 MiB. GPU 0 has a total capacity of 23.64 GiB of which 153.12 MiB is free. Process 2758519 has 384.00 MiB memory in use. Process 2760149 has 23.10 GiB memory in use. Of the allocated memory 19.61 GiB is allocated by PyTorch, with 32.00 MiB allocated in private pools (e.g., CUDA Graphs), and 591.27 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORC",
+          "(Worker_TP3 pid=3415904) ERROR 10-21 10:18:52 [multiproc_executor.py:1058] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 486.00 MiB. GPU 3 has a total capacity of 23.64 GiB of which 54.69 MiB is free. Process 2760152 has 23.57 GiB memory in use. Of the allocated memory 20.08 GiB is allocated by PyTorch, with 32.00 MiB allocated in private pools (e.g., CUDA Graphs), and 591.24 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avo",
+          "(Worker_TP2 pid=3415903) ERROR 10-21 10:18:52 [multiproc_executor.py:1058] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 486.00 MiB. GPU 2 has a total capacity of 23.64 GiB of which 54.69 MiB is free. Process 2760151 has 23.57 GiB memory in use. Of the allocated memory 20.08 GiB is allocated by PyTorch, with 32.00 MiB allocated in private pools (e.g., CUDA Graphs), and 591.24 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avo",
+          "(Worker_TP1 pid=3415902) ERROR 10-21 10:18:52 [multiproc_executor.py:1058] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 486.00 MiB. GPU 1 has a total capacity of 23.64 GiB of which 54.69 MiB is free. Process 2760150 has 23.57 GiB memory in use. Of the allocated memory 20.08 GiB is allocated by PyTorch, with 32.00 MiB allocated in private pools (e.g., CUDA Graphs), and 591.24 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avo",
+          "RuntimeError: Worker failed with error 'CUDA out of memory. Tried to allocate 486.00 MiB. GPU 0 has a total capacity of 23.64 GiB of which 153.12 MiB is free. Process 2758519 has 384.00 MiB memory in use. Process 2760149 has 23.10 GiB memory in use. Of the allocated memory 19.61 GiB is allocated by PyTorch, with 32.00 MiB allocated in private pools (e.g., CUDA Graphs), and 591.27 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmenta"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/speed_eval_dev/ref_ppl_gptq_norotate.log",
+    "source_bytes": 22024,
+    "source_sha256": "0125a379a130f8df302c731815dcadf46ff570ec052b8cdd724e193905e8084f",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "2026-10-08 07:40:27 - INFO - auto_quant.eval - wikitext2: PPL=10.4764  KL=6.9412e-02"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/speed_eval_dev/run_bf16.log",
+    "source_bytes": 16746,
+    "source_sha256": "cc25d6dbce430d5ba60284083a0c9e20ae2c39d507ae9f22c9b6f5bcc41d99e8",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 258.00 MiB. GPU 0 has a total capacity of 23.64 GiB of which 36.69 MiB is free. Process 2433667 has 23.59 GiB memory in use. Of the allocated memory 23.12 GiB is allocated by PyTorch, and 14.92 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/speed_eval_dev/vllm/bf16_tp4.log",
+    "source_bytes": 35944,
+    "source_sha256": "96224e4d8b3d3cbd577d41c1a7f4d1f50f3aefb4e32d6d7def7f9274179122a4",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "[vllm] wikitext-2 PPL 9.4898 (16 x 512)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/speed_eval_dev/vllm/int4_gptq_tp4.log",
+    "source_bytes": 35447,
+    "source_sha256": "d95261da7aa228bcbbe9eaa0a3ae69b98abc9764b6f433c7d0d43448d28bcbc9",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "[vllm] wikitext-2 PPL 10.4660 (16 x 512)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/speed_eval_dev/vllm/int4_tp1.log",
+    "source_bytes": 19703,
+    "source_sha256": "b0573d69ba2da6d6739a099e99ef29093e4b137959272882b0e2b37d662cfbf3",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "[vllm] wikitext-2 PPL 10.4654 (16 x 512)"
+        ]
+      }
+    }
+  }
+]

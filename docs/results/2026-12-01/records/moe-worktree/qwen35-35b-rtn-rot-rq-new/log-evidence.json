@@ -1,0 +1,29 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/qwen35-35b-rtn-rot-rq-new/run.log",
+    "source_bytes": 26900,
+    "source_sha256": "bf622b5b89f840851a42766268888ccd1fa0b319458756506715663fc8cbfd70",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "[rank0]:     ppl = eval_wikitext2_ppl("
+        ]
+      },
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "[rank0]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.89 GiB. GPU 3 has a total capacity of 23.64 GiB of which 1.60 GiB is free. Process 2224843 has 3.60 GiB memory in use. Process 2224840 has 18.42 GiB memory in use. Of the allocated memory 17.91 GiB is allocated by PyTorch, and 56.49 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/sta"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-10-08 01:35:14 - INFO - auto_quant - DP rank 0/4 handling 64/256 calibration samples."
+        ]
+      }
+    }
+  }
+]

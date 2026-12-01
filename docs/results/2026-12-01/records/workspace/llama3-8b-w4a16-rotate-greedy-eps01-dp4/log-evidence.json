@@ -1,0 +1,23 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a16-rotate-greedy-eps01-dp4.log",
+    "source_bytes": 6548125,
+    "source_sha256": "f29f20fd909a6916bfc03d81239d15ea482556bbd0259c3095aa81783c12bb35",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 6.4432"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/4 handling 32/128 calibration samples.                                                                                                                                            driver.py:1236"
+        ]
+      }
+    }
+  }
+]

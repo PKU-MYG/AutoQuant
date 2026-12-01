@@ -1,0 +1,219 @@
+{
+  "w4a16_model": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix-w4a16",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "gated_deltanet_kernels": "fla",
+  "config": {
+    "w4a16_model": null,
+    "export_device": "cuda",
+    "modes": [
+      "w4a16_graph",
+      "w4a16_hf"
+    ],
+    "batch_sizes": [
+      1,
+      4
+    ],
+    "prompt_lens": [
+      128,
+      1024
+    ],
+    "gen_tokens": 64,
+    "runs": 5,
+    "warmup": 2,
+    "check_windows": 4,
+    "check_decode_tokens": 64,
+    "tolerances": {
+      "ppl_rel": 0.01,
+      "kl_mean": 0.01,
+      "top1_min": 0.95,
+      "decode_kl_mean": 0.005,
+      "decode_top1_min": 0.97
+    }
+  },
+  "load_s": 4.003622573101893,
+  "weights_gb": 17.78395366668701,
+  "active_decode_gb": 2.275976192,
+  "platform": {
+    "mode": "w4a16_graph",
+    "batch_size": 1,
+    "prompt_len": 128,
+    "ttft_ms": 99.78497014380991,
+    "tps": 200.76146630365926,
+    "latency_ms": 318.78627496771514,
+    "memory_gb": 18.097697734832764
+  },
+  "results": [
+    {
+      "ttft_ms": 99.78497014380991,
+      "latency_ms": 318.78627496771514,
+      "tps": 200.76146630365926,
+      "decode_tok_s": 287.66951891294485,
+      "decode_ms_per_step": 3.4762111876810353,
+      "prefill_tok_s": 1282.758313356477,
+      "capture_s": 14.205299261957407,
+      "memory_gb": 18.097697734832764,
+      "bandwidth_gb_s": 654.7289762099562,
+      "mode": "w4a16_graph",
+      "batch_size": 1,
+      "prompt_len": 128,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 101.39158121310174,
+      "latency_ms": 3833.605587342754,
+      "tps": 16.694466486407983,
+      "decode_tok_s": 16.880060976281396,
+      "decode_ms_per_step": 59.241492160788134,
+      "memory_gb": 18.085285186767578,
+      "bandwidth_gb_s": 38.418616901524736,
+      "mode": "w4a16_hf",
+      "batch_size": 1,
+      "prompt_len": 128,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 116.75937441177666,
+      "latency_ms": 338.2949113845826,
+      "tps": 189.18404577254523,
+      "decode_tok_s": 284.37875413069025,
+      "decode_ms_per_step": 3.5164370948064425,
+      "prefill_tok_s": 8770.173745438608,
+      "capture_s": 0.21960587799549103,
+      "memory_gb": 18.18898916244507,
+      "bandwidth_gb_s": 647.2392739120726,
+      "mode": "w4a16_graph",
+      "batch_size": 1,
+      "prompt_len": 1024,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 115.89999152347445,
+      "latency_ms": 3884.470459120348,
+      "tps": 16.47586219885761,
+      "decode_tok_s": 16.71721427042164,
+      "decode_ms_per_step": 59.818578850744025,
+      "memory_gb": 17.99212408065796,
+      "bandwidth_gb_s": 38.0479816760423,
+      "mode": "w4a16_hf",
+      "batch_size": 1,
+      "prompt_len": 1024,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 100.42940736748278,
+      "latency_ms": 487.7972255926579,
+      "tps": 524.8082329475495,
+      "decode_tok_s": 650.544490646132,
+      "decode_ms_per_step": 6.148695527383732,
+      "prefill_tok_s": 5098.108347155062,
+      "capture_s": 5.692115935031325,
+      "memory_gb": 18.267813682556152,
+      "mode": "w4a16_graph",
+      "batch_size": 4,
+      "prompt_len": 128,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 106.12974441610277,
+      "latency_ms": 3925.4808001685888,
+      "tps": 65.2149413108849,
+      "decode_tok_s": 65.97979508075126,
+      "decode_ms_per_step": 60.624619932579144,
+      "memory_gb": 18.03565549850464,
+      "mode": "w4a16_hf",
+      "batch_size": 4,
+      "prompt_len": 128,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 376.96054838597775,
+      "latency_ms": 778.9902255404742,
+      "tps": 328.63056763309663,
+      "decode_tok_s": 626.8193974723879,
+      "decode_ms_per_step": 6.381423446896767,
+      "prefill_tok_s": 10865.858556121422,
+      "capture_s": 0.2216953698080033,
+      "memory_gb": 18.58469009399414,
+      "mode": "w4a16_graph",
+      "batch_size": 4,
+      "prompt_len": 1024,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 372.16838225722313,
+      "latency_ms": 4196.254923706874,
+      "tps": 61.00677977253478,
+      "decode_tok_s": 65.89809024156413,
+      "decode_ms_per_step": 60.699786372216685,
+      "memory_gb": 18.55022382736206,
+      "mode": "w4a16_hf",
+      "batch_size": 4,
+      "prompt_len": 1024,
+      "gen_tokens": 64
+    }
+  ],
+  "speedup_vs_bf16": [],
+  "checks": {
+    "export_exact": {
+      "exact_match": true,
+      "source": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix",
+      "source_matches": true,
+      "passed": true
+    },
+    "int4_vs_fake_quant": {
+      "windows": 4,
+      "seq_len": 2048,
+      "ppl_int4": 7.603066645803726,
+      "ppl_fake_quant": 7.572849324638266,
+      "ppl_rel_diff": 0.003990218195303097,
+      "tokens": 8188,
+      "top1_agreement": 0.9725207620908647,
+      "kl_mean": 0.0065499367633708,
+      "kl_max": 7.155643463134766,
+      "max_abs_logit_diff": 16.51171875,
+      "passed": true
+    },
+    "fused_vs_reference": {
+      "cases": [
+        {
+          "tokens": 64,
+          "top1_agreement": 0.984375,
+          "kl_mean": 0.0013797603452978535,
+          "kl_max": 0.02983311377465725,
+          "max_abs_logit_diff": 3.884765625,
+          "batch_size": 1,
+          "prompt_len": 128
+        },
+        {
+          "tokens": 64,
+          "top1_agreement": 1.0,
+          "kl_mean": 0.0008269669981953998,
+          "kl_max": 0.005868418607860804,
+          "max_abs_logit_diff": 1.8125,
+          "batch_size": 1,
+          "prompt_len": 1024
+        },
+        {
+          "tokens": 256,
+          "top1_agreement": 0.98046875,
+          "kl_mean": 0.0024291416309552005,
+          "kl_max": 0.11257857084274292,
+          "max_abs_logit_diff": 15.12890625,
+          "batch_size": 4,
+          "prompt_len": 128
+        },
+        {
+          "tokens": 256,
+          "top1_agreement": 0.9765625,
+          "kl_mean": 0.0030696204557898454,
+          "kl_max": 0.032309092581272125,
+          "max_abs_logit_diff": 8.375,
+          "batch_size": 4,
+          "prompt_len": 1024
+        }
+      ],
+      "passed": true
+    }
+  },
+  "passed": true
+}

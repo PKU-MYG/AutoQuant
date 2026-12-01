@@ -1,0 +1,20 @@
+{
+  "commit": "b77ab252fa9dc4c833cbda4628441338ea7fd7d9",
+  "model_revision": "6e04029dc090a2c55df712f18814db80aa39894f",
+  "start": "<workspace>/gla_w3/run/gptq_w3g128",
+  "repo": "<workspace>-gla-state",
+  "python": "<workspace>/gla_w3/venv/bin/python",
+  "PYTHONPATH": "<workspace>-gla-state",
+  "tests": {
+    "passed": 134,
+    "failed": 1,
+    "failed_test": "test_requant_sweep_matches_a_direct_coordinate_descent[0.3]"
+  },
+  "gpu_assignment": {
+    "4": "requant_independent",
+    "5": "state_surrogate_lambda0.01",
+    "6": "GPTQ evaluation",
+    "7": "old readout evaluation"
+  },
+  "session": 1230
+}

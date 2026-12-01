@@ -1,0 +1,57 @@
+run_name: gptq_rot_requant_dp_verify
+pretrained_model: <local-home>/models/Qwen3-0.6B
+dataset_root: <local-home>/dataset
+output_dir: outputs/Qwen3-0.6B/gptq_rot_requant_dp_verify
+backend: standalone
+device_map: 0,cpu
+device: null
+disk_layerwise: false
+seed: 0
+eval_ppl: true
+eval_seqlen: 2048
+eval_max_batches: 16
+quant:
+  bits: 4
+  group_size: -1
+  sym: true
+  algorithm: gptq
+  quant_lm_head: false
+  ignore_layers: []
+  layer_config: {}
+  mse: true
+  block_size: 128
+  damp_percent: 0.01
+  act_order: true
+  static_groups: false
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+    beta: 0.25
+    lambda_anchor: 0.0
+    min_gain_eps: 0.2
+    early_stop_consecutive_cols: 0
+  rotation:
+    enabled: true
+    mode: hadamard
+    fuse_layer_norms: true
+    rotate_embeddings: true
+    rotate_attention: true
+    rotate_mlp: true
+    rotate_head: true
+    optimized_rotation_path: null
+    online_compensation: true
+    tie_gating: false
+    spinquant_r1: true
+    spinquant_r2: true
+    spinquant_r3: false
+    spinquant_r4: false
+    spinquant_online_r1: false
+    spinquant_rotation_size: null
+calibration:
+  nsamples: 512
+  seqlen: 2048
+  batch_size: 1
+  dataset: neuralmagic
+  collect_moe_routing: true
+  fill_uncalibrated_experts: true

@@ -1,0 +1,182 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/e2e_multi.log",
+    "source_bytes": 1330,
+    "source_sha256": "a2065d4ae7241194c3763295353946fa3bc63a2f96200b732c6e859bd2dc666b",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 28.3328"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/e2e_single.log",
+    "source_bytes": 1374,
+    "source_sha256": "2ca83a8e8e4cc55ea8f2fcc0e98ece739a0be59fdae7280b11d1b79a7185d0c4",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 28.3328"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/main_gptaq.log",
+    "source_bytes": 1867,
+    "source_sha256": "2aa10bbf52e077a61750a66c8c783bb6efaada85dd9507a8497eda7a85580ec8",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 23.8876"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/main_gptaq_rq.log",
+    "source_bytes": 1884,
+    "source_sha256": "d22ba3ddef2ba30cc2be2d5f3da5800162eb18a02cd39a3bb95511d220801fcd",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 24.0556"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/main_gptq.log",
+    "source_bytes": 1878,
+    "source_sha256": "0146ac1d933daa4128676f014a2cc11afa2833823eb6bbb976834d3e36851585",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 28.7816"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/main_gptq_rq.log",
+    "source_bytes": 1790,
+    "source_sha256": "e040688c776af9964715a7dd3afa1648f271a6934e217688a21719f0f925614e",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 24.7719"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/moe_gptaq.log",
+    "source_bytes": 1862,
+    "source_sha256": "c7e42e154da5c286479dc1cd5e418cbf800be9dbaef715518a87945eb7bb161d",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 24.3901"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/moe_gptaq_rq.log",
+    "source_bytes": 1865,
+    "source_sha256": "f8723d46af2a7f1641289bddb429bfd6513f424aad14c1df7ccc9c019938a9f7",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 23.9940"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/moe_gptq.log",
+    "source_bytes": 1945,
+    "source_sha256": "0c9e0b28da678c20d2198f6d6aff12c0e8dc5088b3be3aee936ec782e7082ae0",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 27.8743"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/moe_gptq_rq.log",
+    "source_bytes": 1858,
+    "source_sha256": "6190a8059029db2f58921909b15d24912adc4fcdfa1e105c27d74d762a74a799",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 24.6384"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/seed_main_gptq.log",
+    "source_bytes": 1832,
+    "source_sha256": "0f9bb0c415fe66e8738b5220aa7ea4b5e140759ead9dda388ff79235ba4a09c3",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 27.7025"
+        ]
+      }
+    }
+  },
+  {
+    "source": "moe-worktree",
+    "path": "outputs/smoke/seed_moe_gptq.log",
+    "source_bytes": 1829,
+    "source_sha256": "efad45fcd19d642b2be1e2281969371dac36e025178e23e7efd3f77155c97951",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 27.7025"
+        ]
+      }
+    }
+  }
+]

@@ -1,0 +1,24 @@
+{
+  "fp_model": null,
+  "quant_model": "<moe-worktree>/outputs/Qwen3-8B/w4a16-quarot-gptq",
+  "eval_mode": "ppl",
+  "eval_datasets": [
+    "wikitext2"
+  ],
+  "eval_seq_len": 2048,
+  "max_batches": null,
+  "rotate": true,
+  "eval_fp": false,
+  "auto_config": true,
+  "checkpoint_config": {
+    "pretrained_model": "/share/models/Qwen3-8B",
+    "rotation_mode": "quarot",
+    "online_compensation": true,
+    "a_bits": 16,
+    "a_asym": false
+  },
+  "quant": {
+    "PPL-wikitext2": 10.104548454284668,
+    "rotation_mode": "quarot"
+  }
+}

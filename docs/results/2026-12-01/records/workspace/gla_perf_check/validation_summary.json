@@ -1,0 +1,68 @@
+{
+  "old_numpy": {
+    "output_sha256": "feef7389f6169ab9f09624327a8e1bc260d731c8475e2eba53336d57d6c2cbaa",
+    "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+    "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+    "refinement_s": 204.24262006673962,
+    "end_to_end_s": 205.15591678302735,
+    "peak_allocated_bytes": 2210966528,
+    "solve_s": 163.2636939138174,
+    "backend": [
+      "numpy",
+      "numpy"
+    ],
+    "notes": [
+      null,
+      null
+    ],
+    "rank_mismatch": 0
+  },
+  "triton": {
+    "output_sha256": "feef7389f6169ab9f09624327a8e1bc260d731c8475e2eba53336d57d6c2cbaa",
+    "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+    "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+    "refinement_s": 41.34098001383245,
+    "end_to_end_s": 42.19107286725193,
+    "peak_allocated_bytes": 2210967040,
+    "solve_s": 9.878798677586019,
+    "backend": [
+      "triton",
+      "triton"
+    ],
+    "notes": [
+      null,
+      null
+    ],
+    "rank_mismatch": 0
+  },
+  "triton_dp2": {
+    "output_sha256": "88d7ed9e3dede8913f75be037af7bc7a4067f04b9b21f1b8cc92ce5ba3155e2d",
+    "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+    "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+    "refinement_s": 27.395914344117045,
+    "end_to_end_s": 28.323042429983616,
+    "peak_allocated_bytes": 1757818368,
+    "solve_s": 9.607036996632814,
+    "backend": [
+      "triton",
+      "triton"
+    ],
+    "notes": [
+      null,
+      null
+    ],
+    "rank_mismatch": 0
+  },
+  "tests": {
+    "passed": 237,
+    "failed": 1,
+    "failure": "test_channel_statistics_reach_the_solver_in_float64_on_the_device",
+    "diagnosis": "spy retains mutable G reference; in-memory clone snapshot variant passed; production source unchanged"
+  },
+  "torch_fallback": {
+    "status": "stopped after first-layer benchmark; second layer incomplete",
+    "layer0_cumulative_end_to_end_s": 239.3,
+    "layer0_solve_s": 222.8
+  },
+  "scope": "GLA 340M, first 2 layers, n=16 seq=1024 seed=0 rounds=4 lambda=0.01; separate GPUs with concurrent validation jobs; timings are measured diagnostic runs, not isolated benchmark"
+}

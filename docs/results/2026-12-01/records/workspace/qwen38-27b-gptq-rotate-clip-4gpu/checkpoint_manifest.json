@@ -1,0 +1,475 @@
+{
+ "format": "autoquant-disk-layerwise-manifest-v1",
+ "generations": [
+  {
+   "activations": [
+    {
+     "bytes": 671092073,
+     "file": "layer_0062_acts_rank0.bin",
+     "rank": 0
+    },
+    {
+     "bytes": 671092112,
+     "file": "layer_0062_acts_rank1.bin",
+     "rank": 1
+    },
+    {
+     "bytes": 671092148,
+     "file": "layer_0062_acts_rank2.bin",
+     "rank": 2
+    },
+    {
+     "bytes": 671092148,
+     "file": "layer_0062_acts_rank3.bin",
+     "rank": 3
+    }
+   ],
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "boundary": 62,
+   "final": false
+  },
+  {
+   "activations": null,
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "boundary": 63,
+   "final": true
+  }
+ ],
+ "layers": {
+  "0": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0000.pt"
+  },
+  "1": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0001.pt"
+  },
+  "10": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0010.pt"
+  },
+  "11": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0011.pt"
+  },
+  "12": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0012.pt"
+  },
+  "13": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0013.pt"
+  },
+  "14": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0014.pt"
+  },
+  "15": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0015.pt"
+  },
+  "16": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0016.pt"
+  },
+  "17": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0017.pt"
+  },
+  "18": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0018.pt"
+  },
+  "19": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0019.pt"
+  },
+  "2": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0002.pt"
+  },
+  "20": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0020.pt"
+  },
+  "21": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0021.pt"
+  },
+  "22": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0022.pt"
+  },
+  "23": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0023.pt"
+  },
+  "24": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0024.pt"
+  },
+  "25": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0025.pt"
+  },
+  "26": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0026.pt"
+  },
+  "27": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0027.pt"
+  },
+  "28": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0028.pt"
+  },
+  "29": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0029.pt"
+  },
+  "3": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0003.pt"
+  },
+  "30": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0030.pt"
+  },
+  "31": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0031.pt"
+  },
+  "32": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0032.pt"
+  },
+  "33": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0033.pt"
+  },
+  "34": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0034.pt"
+  },
+  "35": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0035.pt"
+  },
+  "36": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0036.pt"
+  },
+  "37": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0037.pt"
+  },
+  "38": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0038.pt"
+  },
+  "39": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0039.pt"
+  },
+  "4": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0004.pt"
+  },
+  "40": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0040.pt"
+  },
+  "41": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0041.pt"
+  },
+  "42": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0042.pt"
+  },
+  "43": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0043.pt"
+  },
+  "44": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0044.pt"
+  },
+  "45": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0045.pt"
+  },
+  "46": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0046.pt"
+  },
+  "47": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0047.pt"
+  },
+  "48": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0048.pt"
+  },
+  "49": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0049.pt"
+  },
+  "5": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0005.pt"
+  },
+  "50": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0050.pt"
+  },
+  "51": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0051.pt"
+  },
+  "52": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0052.pt"
+  },
+  "53": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0053.pt"
+  },
+  "54": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0054.pt"
+  },
+  "55": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0055.pt"
+  },
+  "56": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0056.pt"
+  },
+  "57": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0057.pt"
+  },
+  "58": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0058.pt"
+  },
+  "59": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0059.pt"
+  },
+  "6": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0006.pt"
+  },
+  "60": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0060.pt"
+  },
+  "61": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0061.pt"
+  },
+  "62": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0062.pt"
+  },
+  "63": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0063.pt"
+  },
+  "7": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 744997379,
+   "file": "layer_0007.pt"
+  },
+  "8": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0008.pt"
+  },
+  "9": {
+   "attempt": "5de0cc85b5de48498041513c287de35b",
+   "bytes": 767052465,
+   "file": "layer_0009.pt"
+  }
+ },
+ "needs_activations": true,
+ "run_identity": {
+  "calibration_tokens": "9a819e675ec7feb6a27880a255adccc763a48d61ab64a281b2d98674e0c4b2af",
+  "config": "fa4523778e70a997769e5280c99dfa1dc7d3fefd0c2a4d8bd440192cbed7708a",
+  "dtype": "torch.bfloat16",
+  "model": "/share/models/Qwen3.8-27B",
+  "model_semantics": {
+   "class": "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForCausalLM",
+   "config": "cdfa8f0f17f1c2da1e1b9352e444d10b10926f6cb2fb49b9bbd3cacf0043b80e"
+  },
+  "nsamples": 256,
+  "revision": "",
+  "seqlen": 1024,
+  "source": {
+   "files": {
+    "config.json": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+    "model.safetensors.index.json": "77042094076611b69791a610065f28b7013b8c621795fa86ddccc8bac7d1b9df"
+   },
+   "shards": [
+    [
+     "model-00001-of-00018.safetensors",
+     3966730552,
+     "016bb3761e17b8b7fa7c4a83933f639090964eeee0341b811f9d0b542663d470"
+    ],
+    [
+     "model-00002-of-00018.safetensors",
+     3043080328,
+     "c799239437a34efb5a29b7ccd3657d99073d4631e8aee4592972aa526c471c45"
+    ],
+    [
+     "model-00003-of-00018.safetensors",
+     2542796952,
+     "efbdd6afa66bca7edc4d24b23ee155430c85d92971cc6757d519ee6724533670"
+    ],
+    [
+     "model-00004-of-00018.safetensors",
+     3988973152,
+     "14d22afb2f1b11fc03548066443bfd711310c43fb75eadd68edba8d704d89155"
+    ],
+    [
+     "model-00005-of-00018.safetensors",
+     2099339864,
+     "5aca9bda6713555e6f9f04b55c17ddec4a0f4fb1ecacf17b1ed5700848d1f35d"
+    ],
+    [
+     "model-00006-of-00018.safetensors",
+     3979553696,
+     "2fa9dab92d1db0d258e64f9b97ec287ae98f7c13a496a8db80a2427eae6749ee"
+    ],
+    [
+     "model-00007-of-00018.safetensors",
+     2108759344,
+     "51a18ef9943f5e1d979b26b98d421e7b947d378b203f4a165d5eca54996968bc"
+    ],
+    [
+     "model-00008-of-00018.safetensors",
+     3979553696,
+     "b7b7cd8d92515bee809cc5e727b71585e2729047a234a423f23a13937f10ccc3"
+    ],
+    [
+     "model-00009-of-00018.safetensors",
+     2108759344,
+     "bd893b5fc80411735f4de141e8ad58286209518758f7f4d7b307eebc8f2813ec"
+    ],
+    [
+     "model-00010-of-00018.safetensors",
+     3979553696,
+     "2661404a36e1917d7754226495ff892994aacdf36e0e7513249c64f09b9f56c6"
+    ],
+    [
+     "model-00011-of-00018.safetensors",
+     2108759344,
+     "4e3172f9003b18836b5790cab01e50db4b6e85254c4577cbf0e9f5b8b5d337b4"
+    ],
+    [
+     "model-00012-of-00018.safetensors",
+     3979553696,
+     "a890fc2a5d32c716a6b66060c7b123f1b4ca7b0f0942a19ee762b9386bc0ac0e"
+    ],
+    [
+     "model-00013-of-00018.safetensors",
+     2108759344,
+     "a2b4fcd3fc2b28c4a8f5f76a72177617a45e6eec6f315adb5ea02cd2a6ad7ead"
+    ],
+    [
+     "model-00014-of-00018.safetensors",
+     3979553696,
+     "6a20ee080fd9227db41817701ba6958ed312116360c0773f8f14c9552c40f0a9"
+    ],
+    [
+     "model-00015-of-00018.safetensors",
+     2108759344,
+     "2ccfe75a0e91cd00dc37b3e8e0dd2c57c4186fd1c1330c6ac144692ed1621942"
+    ],
+    [
+     "model-00016-of-00018.safetensors",
+     3979564040,
+     "03da993ddd94f213b1929ec2a6eedb26be84df31f2d0ff912d7715d93366de8c"
+    ],
+    [
+     "model-00017-of-00018.safetensors",
+     2108759344,
+     "f6562ce0183e22304d13b73eee6694b120317d2e5f0a8a93eb1819d120086582"
+    ],
+    [
+     "model-00018-of-00018.safetensors",
+     3392197344,
+     "1711afba1ac128184b072d8278af9c71bf5e42b0b1fe7128df8732d1b1a2fb34"
+    ]
+   ]
+  },
+  "version": 2,
+  "world_size": 4
+ },
+ "world_size": 4
+}

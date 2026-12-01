@@ -1,0 +1,17 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a16-rotate-parallel_greedy.log",
+    "source_bytes": 3758,
+    "source_sha256": "021aaa4ef18ebe6f569d12c294539f504405f36a6c2169773cf09bcaa2c4ead1",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 3.50 GiB. GPU 0 has a total capacity of 23.64 GiB of which 910.69 MiB is free. Process 2921068 has 22.74 GiB memory in use. Of the allocated memory 15.26 GiB is allocated by PyTorch, and 6.99 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+        ]
+      }
+    }
+  }
+]

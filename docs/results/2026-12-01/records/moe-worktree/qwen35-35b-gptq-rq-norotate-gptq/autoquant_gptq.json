@@ -1,0 +1,22 @@
+{
+  "format": "autoquant-gptq-v1",
+  "quantization_config": {
+    "quant_method": "gptq",
+    "checkpoint_format": "gptq",
+    "bits": 4,
+    "group_size": -1,
+    "sym": true,
+    "desc_act": false,
+    "lm_head": false
+  },
+  "scale_dtype": "bfloat16",
+  "dropped_prefixes": [
+    "mtp."
+  ],
+  "num_dense_quantized": 310,
+  "num_fused_expert_tensors": 80,
+  "num_copied": 636,
+  "total_bytes": 19862757792,
+  "exact_match": true,
+  "source": "<moe-worktree>/outputs/qwen35-35b-gptq-rq-norotate"
+}

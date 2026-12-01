@@ -1,0 +1,23 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/qwen35-35b-rtn-rot-rq-sweep2-noep/run.log",
+    "source_bytes": 191552,
+    "source_sha256": "53d0265350fdad469f9604b5d8ac89b06b787cd39288f2a37916e18b82b5a77f",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "[rank0]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 MiB. GPU 0 has a total"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/8 handling 32/256 calibration samples.               driver.py:1276"
+        ]
+      }
+    }
+  }
+]

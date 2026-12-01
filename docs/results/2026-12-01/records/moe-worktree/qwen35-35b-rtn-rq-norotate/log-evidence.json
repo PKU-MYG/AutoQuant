@@ -1,0 +1,17 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/qwen35-35b-rtn-rq-norotate/eval_int4.log",
+    "source_bytes": 61266,
+    "source_sha256": "2ac328546e0101231859972a439722a00d6ad210cfc2ae367f86dfc4c52f079a",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 6.7167"
+        ]
+      }
+    }
+  }
+]

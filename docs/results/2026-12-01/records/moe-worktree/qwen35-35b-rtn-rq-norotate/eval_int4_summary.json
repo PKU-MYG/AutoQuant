@@ -1,0 +1,27 @@
+{
+  "model_dir": "outputs/qwen35-35b-rtn-rq-norotate",
+  "int4_dir": "outputs/qwen35-35b-rtn-rq-norotate/int4",
+  "int4_entries": 31030,
+  "wikitext2_ppl": 6.716721534729004,
+  "lm_eval": {
+    "arc_easy": {
+      "alias": "arc_easy",
+      "acc,none": 0.78,
+      "acc_stderr,none": 0.05917804336345135,
+      "acc_norm,none": 0.78,
+      "acc_norm_stderr,none": 0.05917804336345133
+    },
+    "hellaswag": {
+      "alias": "hellaswag",
+      "acc,none": 0.54,
+      "acc_stderr,none": 0.07119963311072637,
+      "acc_norm,none": 0.8,
+      "acc_norm_stderr,none": 0.05714285714285715
+    },
+    "winogrande": {
+      "alias": "winogrande",
+      "acc,none": 0.82,
+      "acc_stderr,none": 0.05488392203513869
+    }
+  }
+}

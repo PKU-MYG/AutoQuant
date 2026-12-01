@@ -1,0 +1,103 @@
+{
+  "label": "int4_tp1_b1_32",
+  "model": "<moe-worktree>/outputs/qwen35-35b-gptq-rq-norotate-gptq",
+  "quantization": "auto_gptq",
+  "tensor_parallel_size": 1,
+  "gpus": [
+    "NVIDIA GeForce RTX 4090"
+  ],
+  "vllm_config": {
+    "gpu_memory_utilization": 0.92,
+    "max_model_len": 4096,
+    "max_num_seqs": 32,
+    "enforce_eager": false,
+    "prefix_caching": false
+  },
+  "load_s": 63.913251392077655,
+  "weights_gib_per_gpu": [
+    17.791522055864334
+  ],
+  "results": [
+    {
+      "batch_size": 1,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "ttft_ms": 75.93373376876116,
+      "latency_ms": 387.4901857227087,
+      "tps": 165.1654734961441,
+      "decode_tok_s": 202.2105451673082,
+      "decode_ms_per_step": 4.9453405072055165
+    },
+    {
+      "batch_size": 1,
+      "prompt_len": 1024,
+      "gen_tokens": 64,
+      "ttft_ms": 76.22181661427021,
+      "latency_ms": 384.454492572695,
+      "tps": 166.4696374640452,
+      "decode_tok_s": 204.3910490803953,
+      "decode_ms_per_step": 4.892582158070236
+    },
+    {
+      "batch_size": 4,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "ttft_ms": 149.03655741363764,
+      "latency_ms": 574.8004590161145,
+      "tps": 445.3719477506943,
+      "decode_tok_s": 591.8773269681396,
+      "decode_ms_per_step": 6.758157168293282
+    },
+    {
+      "batch_size": 4,
+      "prompt_len": 1024,
+      "gen_tokens": 64,
+      "ttft_ms": 241.00558375939727,
+      "latency_ms": 675.4805695265532,
+      "tps": 378.98943589070427,
+      "decode_tok_s": 580.010376328206,
+      "decode_ms_per_step": 6.89642834551041
+    },
+    {
+      "batch_size": 16,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "ttft_ms": 198.9963266067207,
+      "latency_ms": 955.527361202985,
+      "tps": 1071.659527060334,
+      "decode_tok_s": 1332.397421789757,
+      "decode_ms_per_step": 12.008429120575626
+    },
+    {
+      "batch_size": 16,
+      "prompt_len": 1024,
+      "gen_tokens": 64,
+      "ttft_ms": 851.2540426105261,
+      "latency_ms": 1663.085648138076,
+      "tps": 615.7229491736816,
+      "decode_tok_s": 1241.6368039095676,
+      "decode_ms_per_step": 12.886215960754761
+    },
+    {
+      "batch_size": 32,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "ttft_ms": 356.18146266788244,
+      "latency_ms": 1877.9121067374945,
+      "tps": 1090.5728722085935,
+      "decode_tok_s": 1324.8073881252387,
+      "decode_ms_per_step": 24.15445466777162
+    },
+    {
+      "batch_size": 32,
+      "prompt_len": 1024,
+      "gen_tokens": 64,
+      "ttft_ms": 1669.3859771825373,
+      "latency_ms": 3516.617973521352,
+      "tps": 582.377732076835,
+      "decode_tok_s": 1091.362646378842,
+      "decode_ms_per_step": 29.3211427990288
+    }
+  ],
+  "wikitext2": null
+}

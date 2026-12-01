@@ -1,0 +1,402 @@
+{
+  "replica": 0,
+  "pid": 3415188,
+  "setup": {
+    "start": 3114954.873513666,
+    "engine_s": 208.43765967478976,
+    "tasks_s": 6.882246043998748
+  },
+  "engine": {
+    "engine_in_worker": true,
+    "quantization": null,
+    "dtype": "bfloat16",
+    "max_model_len": 4096,
+    "enable_prefix_caching": true,
+    "max_num_seqs": 256,
+    "max_num_batched_tokens": 8192,
+    "tensor_parallel_size": 4,
+    "batch_size": 4,
+    "data_parallel_size": 1,
+    "max_length": 4096,
+    "max_gen_toks": 256,
+    "add_bos_token": null,
+    "model_args": {
+      "model": "/share/models/Qwen3.5-35B-A3B",
+      "revision": null,
+      "dtype": "bfloat16",
+      "tokenizer": "/share/models/Qwen3.5-35B-A3B",
+      "tokenizer_mode": "auto",
+      "tokenizer_revision": null,
+      "trust_remote_code": true,
+      "tensor_parallel_size": 4,
+      "max_model_len": 4096,
+      "max_num_seqs": null,
+      "quantization": null,
+      "seed": 1234,
+      "enable_lora": false,
+      "max_lora_rank": 16,
+      "gpu_memory_utilization": 0.9,
+      "enforce_eager": false,
+      "limit_mm_per_prompt": {
+        "image": 0,
+        "video": 0
+      }
+    }
+  },
+  "versions": {
+    "lm_eval": "0.4.13",
+    "vllm": "0.31.0+cu129",
+    "torch": "2.13.0+cu129",
+    "transformers": "5.17.0"
+  },
+  "resolved": [
+    "arc_challenge",
+    "arc_easy",
+    "boolq",
+    "ceval-valid",
+    "hellaswag",
+    "lambada_openai",
+    "openbookqa",
+    "piqa",
+    "social_iqa",
+    "winogrande"
+  ],
+  "unmatched": [],
+  "task_config": {
+    "num_fewshot": null,
+    "num_fewshot_note": "None = each task's own default (see tasks.<name>.n_shot)",
+    "limit": null,
+    "seeds": {
+      "random_seed": 0,
+      "numpy_random_seed": 1234,
+      "torch_random_seed": 1234,
+      "fewshot_random_seed": 1234
+    },
+    "apply_chat_template": false,
+    "fewshot_as_multiturn": false,
+    "log_samples": false,
+    "include_path": null,
+    "lm_eval_version": "0.4.13"
+  },
+  "tasks": [
+    {
+      "name": "arc_challenge",
+      "status": "completed",
+      "reason": null,
+      "error": null,
+      "start": 3115170.230534359,
+      "end": 3115279.874964561,
+      "meter": {
+        "requests": {
+          "loglikelihood": 4687,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 4687,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 4687,
+        "scored_tokens": 28423,
+        "input_tokens": 175614,
+        "generated_tokens": 0,
+        "engine_s": 100.26678197644651,
+        "calls": [
+          [
+            "loglikelihood",
+            3115171.789327681,
+            3115273.504878476
+          ]
+        ]
+      },
+      "entry": {
+        "status": "completed",
+        "metric": "acc_norm,none",
+        "value": 0.6160409556313993,
+        "percent": 61.6,
+        "stderr": 0.014212444980651792,
+        "metrics": {
+          "acc,none": 0.5947098976109215,
+          "acc_stderr,none": 0.01434686906022932,
+          "acc_norm,none": 0.6160409556313993,
+          "acc_norm_stderr,none": 0.014212444980651792
+        },
+        "examples": {
+          "original": 1172,
+          "effective": 1172
+        },
+        "n_shot": 0,
+        "version": 1.0,
+        "higher_is_better": {
+          "acc": true,
+          "acc_norm": true
+        }
+      }
+    },
+    {
+      "name": "arc_easy",
+      "status": "completed",
+      "reason": null,
+      "error": null,
+      "start": 3115279.875950978,
+      "end": 3115482.136282155,
+      "meter": {
+        "requests": {
+          "loglikelihood": 9501,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 9501,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 9501,
+        "scored_tokens": 42690,
+        "input_tokens": 304854,
+        "generated_tokens": 0,
+        "engine_s": 189.86192679032683,
+        "calls": [
+          [
+            "loglikelihood",
+            3115282.980553559,
+            3115474.719575572
+          ]
+        ]
+      },
+      "entry": {
+        "status": "completed",
+        "metric": "acc_norm,none",
+        "value": 0.7912457912457912,
+        "percent": 79.12,
+        "stderr": 0.00833952892981405,
+        "metrics": {
+          "acc,none": 0.8379629629629629,
+          "acc_stderr,none": 0.007561148218715682,
+          "acc_norm,none": 0.7912457912457912,
+          "acc_norm_stderr,none": 0.00833952892981405
+        },
+        "examples": {
+          "original": 2376,
+          "effective": 2376
+        },
+        "n_shot": 0,
+        "version": 1.0,
+        "higher_is_better": {
+          "acc": true,
+          "acc_norm": true
+        }
+      }
+    },
+    {
+      "name": "boolq",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115482.136822858,
+      "end": 3115487.504905177,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 6540,
+        "scored_tokens": 6540,
+        "input_tokens": 972386,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "ceval-valid",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115487.504939522,
+      "end": 3115491.954197626,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 5384,
+        "scored_tokens": 5384,
+        "input_tokens": 479640,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "hellaswag",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115491.954220429,
+      "end": 3115511.595338926,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 40168,
+        "scored_tokens": 1181655,
+        "input_tokens": 3162503,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "lambada_openai",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115511.595363242,
+      "end": 3115521.871926637,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 5153,
+        "scored_tokens": 6435,
+        "input_tokens": 399206,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "openbookqa",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115521.871956734,
+      "end": 3115522.729579995,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 2000,
+        "scored_tokens": 6799,
+        "input_tokens": 30191,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "piqa",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115522.729705492,
+      "end": 3115525.188308458,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 3676,
+        "scored_tokens": 83437,
+        "input_tokens": 132483,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "social_iqa",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115525.188326432,
+      "end": 3115529.737040387,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 5862,
+        "scored_tokens": 22814,
+        "input_tokens": 189467,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    },
+    {
+      "name": "winogrande",
+      "status": "failed",
+      "reason": "error",
+      "error": "EngineDeadError: EngineCore encountered an issue. See stack trace (above) for the root cause.",
+      "start": 3115529.737059453,
+      "end": 3115530.664871334,
+      "meter": {
+        "requests": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "executed": {
+          "loglikelihood": 0,
+          "loglikelihood_rolling": 0,
+          "generate_until": 0
+        },
+        "scored_sequences": 2534,
+        "scored_tokens": 14200,
+        "input_tokens": 55645,
+        "generated_tokens": 0,
+        "engine_s": 0.0,
+        "calls": []
+      }
+    }
+  ],
+  "finished": 3115530.664887023
+}

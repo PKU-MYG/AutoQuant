@@ -1,0 +1,18 @@
+[
+  {
+    "source": "workspace",
+    "path": "gla_state_w3/tests.log",
+    "source_bytes": 3411,
+    "source_sha256": "6682bf4c99308a969dc2d41a1322c233d5a98853cd41bc68056c10192750629a",
+    "kind": "log-evidence",
+    "evidence": {
+      "tests": {
+        "matches": 2,
+        "lines": [
+          "FAILED tests/test_gla_readout.py::test_requant_sweep_matches_a_direct_coordinate_descent[0.3]",
+          "1 failed, 134 passed, 3 warnings in 29.11s"
+        ]
+      }
+    }
+  }
+]

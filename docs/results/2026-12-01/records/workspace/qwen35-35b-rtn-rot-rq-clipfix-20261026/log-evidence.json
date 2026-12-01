@@ -1,0 +1,17 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/qwen35-35b-rtn-rot-rq-clipfix-20261026/run.log",
+    "source_bytes": 254796,
+    "source_sha256": "7e60c1af5f140197c074a3142e3fb647739449a7a7bc7c52690c6c54eecb9b7b",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/8 handling 32/256 calibration samples.                                                                  driver.py:1534"
+        ]
+      }
+    }
+  }
+]

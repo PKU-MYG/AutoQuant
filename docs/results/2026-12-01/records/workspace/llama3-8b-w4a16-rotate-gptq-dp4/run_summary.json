@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "/share/models_tyx/Meta-llama-3-8b-hf",
+  "quantized_model_dir": "outputs/llama3-8b-w4a16-rotate-gptq-dp4",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": true,
+  "clip_scale_search": true,
+  "rotate": true,
+  "requant": false,
+  "n_samples": 128,
+  "seq_len": 2048,
+  "tokens_cache": "<local-home>/dataset/cache/tokens/Meta-llama-3-8b-hf-wikitext2_s128_blk2048.pt",
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 224,
+  "elapsed_min": 19.36899133125941,
+  "disk_layerwise": true,
+  "wikitext2_ppl_subset": 6.540276050567627
+}

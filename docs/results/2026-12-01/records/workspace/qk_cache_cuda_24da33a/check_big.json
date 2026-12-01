@@ -1,0 +1,49 @@
+{
+  "start": "<workspace>/outputs/qk_cache_cuda_24da33a/gptq_w4g128",
+  "refined": {
+    "<workspace>/outputs/qk_cache_cuda_24da33a/big_direct": {
+      "missing": [],
+      "extra": [],
+      "non_qk_tensors": 282,
+      "non_qk_changed": [],
+      "qk_tensors": 56,
+      "qk_codes_changed": {
+        "q": 78,
+        "k": 70
+      },
+      "qk_elements": {
+        "q": 66060288,
+        "k": 11010048
+      },
+      "dtype_or_shape_changes": [],
+      "off_grid": [],
+      "quantizers_identical": true
+    },
+    "<workspace>/outputs/qk_cache_cuda_24da33a/big_cached_default": {
+      "missing": [],
+      "extra": [],
+      "non_qk_tensors": 282,
+      "non_qk_changed": [],
+      "qk_tensors": 56,
+      "qk_codes_changed": {
+        "q": 79,
+        "k": 70
+      },
+      "qk_elements": {
+        "q": 66060288,
+        "k": 11010048
+      },
+      "dtype_or_shape_changes": [],
+      "off_grid": [],
+      "quantizers_identical": true
+    }
+  },
+  "pairs": {
+    "<workspace>/outputs/qk_cache_cuda_24da33a/big_direct vs <workspace>/outputs/qk_cache_cuda_24da33a/big_cached_default": {
+      "differing_codes": 1,
+      "limit": 1.49
+    }
+  },
+  "problems": [],
+  "passed": true
+}

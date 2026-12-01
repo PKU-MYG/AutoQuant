@@ -1,0 +1,7 @@
+{
+  "algorithm": "gptq",
+  "bits": 4,
+  "format": "auto_quant",
+  "group_size": -1,
+  "sym": true
+}

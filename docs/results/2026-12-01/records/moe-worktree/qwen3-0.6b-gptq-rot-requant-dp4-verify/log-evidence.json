@@ -1,0 +1,23 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/qwen3-0.6b-gptq-rot-requant-dp4-verify.log",
+    "source_bytes": 5948,
+    "source_sha256": "d0369ca0278d77ba45f6fccfe2c4239436c7480a33c261c5fe3ade14d7e3ff83",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (subset): 21.8832"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "2026-07-05 05:45:55 - INFO - auto_quant - DP rank 0/4 handling 32/128 calibration samples."
+        ]
+      }
+    }
+  }
+]

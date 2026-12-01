@@ -1,0 +1,17 @@
+[
+  {
+    "source": "workspace",
+    "path": "gla_greedy_w3/tests.log",
+    "source_bytes": 1207,
+    "source_sha256": "f7c55f5dce84c068bfb52e308a3d38e8ff2268c6191aa013089a429264c122cb",
+    "kind": "log-evidence",
+    "evidence": {
+      "tests": {
+        "matches": 1,
+        "lines": [
+          "144 passed, 3 warnings in 143.91s (0:02:23)"
+        ]
+      }
+    }
+  }
+]

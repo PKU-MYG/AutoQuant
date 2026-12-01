@@ -1,0 +1,23 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a16-rotate-gptq-dp4.log",
+    "source_bytes": 3381968,
+    "source_sha256": "f599a43816dcfc14355f10bc88a763c4a31d8e09444c75efb7d97c6fc335e785",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 6.5403"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/4 handling 32/128 calibration samples.                                                                                                                                            driver.py:1236"
+        ]
+      }
+    }
+  }
+]

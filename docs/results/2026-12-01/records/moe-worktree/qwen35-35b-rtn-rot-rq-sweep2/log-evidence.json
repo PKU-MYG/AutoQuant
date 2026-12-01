@@ -1,0 +1,17 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/qwen35-35b-rtn-rot-rq-sweep2/run.log",
+    "source_bytes": 6318689,
+    "source_sha256": "f338a212717bdd9ae64b78f60386503def50678471d028190f9910a0c6abf6bf",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 6.7866"
+        ]
+      }
+    }
+  }
+]

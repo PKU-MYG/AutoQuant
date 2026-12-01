@@ -1,0 +1,120 @@
+{
+  "w4a16_model": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix-w4a16",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "gated_deltanet_kernels": "torch",
+  "config": {
+    "w4a16_model": null,
+    "export_device": "cuda",
+    "modes": [
+      "w4a16_graph"
+    ],
+    "batch_sizes": [
+      1,
+      4
+    ],
+    "prompt_lens": [
+      128
+    ],
+    "gen_tokens": 64,
+    "runs": 5,
+    "warmup": 2,
+    "check_windows": 4,
+    "check_decode_tokens": 64,
+    "tolerances": {
+      "ppl_rel": 0.01,
+      "kl_mean": 0.01,
+      "top1_min": 0.95,
+      "decode_kl_mean": 0.005,
+      "decode_top1_min": 0.97
+    }
+  },
+  "load_s": 47.393627875018865,
+  "weights_gb": 17.78395366668701,
+  "active_decode_gb": 2.275976192,
+  "platform": {
+    "mode": "w4a16_graph",
+    "batch_size": 1,
+    "prompt_len": 128,
+    "ttft_ms": 226.3148991856724,
+    "tps": 143.6078459005772,
+    "latency_ms": 445.65810174681246,
+    "memory_gb": 18.097697734832764
+  },
+  "results": [
+    {
+      "ttft_ms": 226.3148991856724,
+      "latency_ms": 445.65810174681246,
+      "tps": 143.6078459005772,
+      "decode_tok_s": 287.22111861405546,
+      "decode_ms_per_step": 3.4816381358911124,
+      "prefill_tok_s": 565.5836202590742,
+      "capture_s": 12.130111126927659,
+      "memory_gb": 18.097697734832764,
+      "bandwidth_gb_s": 653.7084278051982,
+      "mode": "w4a16_graph",
+      "batch_size": 1,
+      "prompt_len": 128,
+      "gen_tokens": 64
+    },
+    {
+      "ttft_ms": 225.45346664264798,
+      "latency_ms": 609.3445512466133,
+      "tps": 420.12355649405316,
+      "decode_tok_s": 656.4361875191021,
+      "decode_ms_per_step": 6.09350927942802,
+      "prefill_tok_s": 2270.9786086879685,
+      "capture_s": 5.794681062921882,
+      "memory_gb": 18.251883506774902,
+      "mode": "w4a16_graph",
+      "batch_size": 4,
+      "prompt_len": 128,
+      "gen_tokens": 64
+    }
+  ],
+  "speedup_vs_bf16": [],
+  "checks": {
+    "export_exact": {
+      "exact_match": true,
+      "source": "<moe-worktree>/outputs/qwen35-35b-rtn-rot-rq-sweep2-clipfix",
+      "source_matches": true,
+      "passed": true
+    },
+    "int4_vs_fake_quant": {
+      "windows": 4,
+      "seq_len": 2048,
+      "ppl_int4": 7.581889057792868,
+      "ppl_fake_quant": 7.559728615853468,
+      "ppl_rel_diff": 0.0029313806176756163,
+      "tokens": 8188,
+      "top1_agreement": 0.9717879824132878,
+      "kl_mean": 0.006156423779292752,
+      "kl_max": 4.124968528747559,
+      "max_abs_logit_diff": 16.578125,
+      "passed": true
+    },
+    "fused_vs_reference": {
+      "cases": [
+        {
+          "tokens": 64,
+          "top1_agreement": 1.0,
+          "kl_mean": 0.0010198736908941797,
+          "kl_max": 0.00987166352570057,
+          "max_abs_logit_diff": 6.8203125,
+          "batch_size": 1,
+          "prompt_len": 128
+        },
+        {
+          "tokens": 256,
+          "top1_agreement": 0.98828125,
+          "kl_mean": 0.002825372782467639,
+          "kl_max": 0.1249166876077652,
+          "max_abs_logit_diff": 6.2109375,
+          "batch_size": 4,
+          "prompt_len": 128
+        }
+      ],
+      "passed": true
+    }
+  },
+  "passed": true
+}

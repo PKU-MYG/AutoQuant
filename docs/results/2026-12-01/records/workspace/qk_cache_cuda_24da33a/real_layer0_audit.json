@@ -1,0 +1,267 @@
+{
+  "scope": "refine_attention kernel only (synthetic layer); no model, I/O, propagation or evaluation",
+  "environment": {
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "python": "3.10.20",
+    "torch": "2.9.1+cu128",
+    "cpu": "x86_64",
+    "device": "cuda",
+    "threads": 4,
+    "git_head": "24da33a3b468642ad68adc5e925e9589903a71a3",
+    "git_dirty_files": [],
+    "file_sha256": {
+      "auto_quant/kernels/qk_attention.py": "e4456c45571e8a20e05e99867402d47a35df0f0fb35a427039a49ba1fb03ff43",
+      "auto_quant/kernels/qk_kl_cache.py": "83fc2394eb72b7491bc729e64fc064299f5e29410b36eca5e26cfc5283f2c2cd",
+      "auto_quant/kernels/qk_refine.py": "1dd8fc7c3b032f18de4e3ace5c2d5c93c3c207c94bcb3adafef9e99f9eca77e5",
+      "scripts/benchmark_qk_scoring.py": "656c8892a55819d5e0373d450e1018fc5994e77eb50e7e8305cd67e2246f2727"
+    },
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "cuda": "12.8"
+  },
+  "baseline": {
+    "rev": "0c83915",
+    "sha": "0c839153ee6beafa752b1efff391a068805f5e4b",
+    "qk_attention_sha256": "6aa49bc5a0e7f057ca25150004e4fb842b0476acc59db6e57b21da605cb3eee4"
+  },
+  "configuration": {
+    "baseline_rev": "0c83915",
+    "device": "cuda",
+    "threads": 4,
+    "dtypes": [
+      "float32"
+    ],
+    "blocks": [
+      4,
+      16,
+      64
+    ],
+    "repeats": 7,
+    "warmup": 1,
+    "samples": 4,
+    "tokens": 256,
+    "width": 1536,
+    "head_dim": 128,
+    "q_heads": 12,
+    "kv_heads": 2,
+    "bits": 4,
+    "group": 128,
+    "weight_gain": 2.0,
+    "bias_std": 1.0,
+    "input_noise": 0.1,
+    "rope_theta": 1000000.0,
+    "storage_dtype": "auto",
+    "problem": "<workspace>/outputs/qk_cache_cuda_24da33a/real_layer0_problem.pt",
+    "rounds": 1,
+    "radius": 2,
+    "tile": 32,
+    "max_displacement": null,
+    "proposal_budget": 2,
+    "exact_budget": 0,
+    "accept_atol": 1e-12,
+    "seed": 0,
+    "with_fallback": false,
+    "memory": false,
+    "audit": true,
+    "audit_blocks": [
+      64
+    ],
+    "audit_storage": [
+      "auto"
+    ],
+    "skip_timing": true,
+    "output": "<workspace>/outputs/qk_cache_cuda_24da33a/real_layer0_audit.json"
+  },
+  "arms": [
+    "baseline",
+    "direct",
+    "cached"
+  ],
+  "pair_cache_mb": {
+    "q": 18.0,
+    "k": 108.0
+  },
+  "cases": [],
+  "memory": null,
+  "audit": [
+    {
+      "dtype": "float32",
+      "block": 64,
+      "storage_dtype": "auto",
+      "per_proposal": {
+        "proposals": 188,
+        "oracle_accepts": 187,
+        "cached_disagrees_with_oracle": 0,
+        "direct_disagrees_with_oracle": 6,
+        "cached_disagrees_with_direct": 6,
+        "decided_by": {
+          "interval": 100,
+          "cached_exact": 88,
+          "direct": 0
+        },
+        "abs_error_direct_vs_oracle": {
+          "n": 188,
+          "median": 2.1160235529620947e-10,
+          "p99": 2.5129576201145587e-08,
+          "max": 3.547021039835693e-08
+        },
+        "abs_error_cached_exact_vs_oracle": {
+          "n": 88,
+          "median": 2.2482519166378717e-11,
+          "p99": 2.4292654381366162e-09,
+          "max": 2.4292654381366162e-09
+        },
+        "interval_holds_oracle": 42,
+        "interval_decisions": 100,
+        "interval_width": {
+          "n": 100,
+          "median": 2.0144192088222364e-12,
+          "p99": 6.647130046174057e-12,
+          "max": 6.647130046174057e-12
+        },
+        "error_band": 3.547021039835693e-08,
+        "proposals_within_error_band_of_threshold": 157,
+        "near_threshold_examples": [
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -1.3427259094384846e-08,
+            "direct": -1.3310585436683759e-08,
+            "cached_exact": null,
+            "lower": -1.3429717131567092e-08,
+            "upper": -1.3429716188095378e-08,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -6.409545874694413e-09,
+            "direct": -6.782737432653595e-09,
+            "cached_exact": null,
+            "lower": -6.409098188736211e-09,
+            "upper": -6.409090540999104e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -6.158101384536764e-09,
+            "direct": -5.820587189594641e-09,
+            "cached_exact": null,
+            "lower": -6.155213055342725e-09,
+            "upper": -6.155185459099202e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -1.2569014609364515e-09,
+            "direct": -1.3950626572222866e-09,
+            "cached_exact": null,
+            "lower": -1.2576674755637359e-09,
+            "upper": -1.2576153279973599e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -1.3929169748249837e-09,
+            "direct": -1.2755116706039693e-09,
+            "cached_exact": null,
+            "lower": -1.3942728206310324e-09,
+            "upper": -1.3942007284484209e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -2.4398437210002213e-08,
+            "direct": -2.4560314798152764e-08,
+            "cached_exact": null,
+            "lower": -2.4398151324844917e-08,
+            "upper": -2.4398049104454628e-08,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -6.7845092660079805e-09,
+            "direct": -6.58620914783872e-09,
+            "cached_exact": null,
+            "lower": -6.786164029793619e-09,
+            "upper": -6.786006565989436e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -6.93535267535158e-09,
+            "direct": -7.132809523728258e-09,
+            "cached_exact": null,
+            "lower": -6.9389076300024625e-09,
+            "upper": -6.938697852237829e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -6.532130395967935e-09,
+            "direct": -6.246152783592701e-09,
+            "cached_exact": null,
+            "lower": -6.533811831250273e-09,
+            "upper": -6.533551220783769e-09,
+            "decided_by": "interval",
+            "cached_accept": true
+          },
+          {
+            "side": "q",
+            "tau": 1e-12,
+            "oracle": -1.4416792727076921e-08,
+            "direct": -1.4344341158396669e-08,
+            "cached_exact": null,
+            "lower": -1.4413853395872793e-08,
+            "upper": -1.4413461881082379e-08,
+            "decided_by": "interval",
+            "cached_accept": true
+          }
+        ]
+      },
+      "trajectories": {
+        "objective_start_fp64": 0.0009157568178798972,
+        "codes_differing": 17,
+        "direct": {
+          "objective_fp64": 0.0009097644862434665,
+          "objective_run_dtype": 0.0009097780827844302,
+          "accepted": 184,
+          "proposals": 190
+        },
+        "cached": {
+          "objective_fp64": 0.0009096823027965334,
+          "objective_run_dtype": 0.0009096836052577151,
+          "accepted": 187,
+          "proposals": 188
+        }
+      }
+    }
+  ],
+  "problem": {
+    "file": "<workspace>/outputs/qk_cache_cuda_24da33a/real_layer0_problem.pt",
+    "sha256": "f0105cecdf0bb9ea78f3f75a840b149b0eecd418faa96e549ea82d6732c89486",
+    "layer": 0,
+    "min_int": 0,
+    "max_int": 15,
+    "shape": [
+      8,
+      512,
+      1536
+    ],
+    "storage_dtype": "torch.bfloat16"
+  }
+}

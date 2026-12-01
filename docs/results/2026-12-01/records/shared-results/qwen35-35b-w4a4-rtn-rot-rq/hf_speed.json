@@ -1,0 +1,28 @@
+{
+  "model": "<shared-results>/qwen35-35b-w4a4-rtn-rot-rq",
+  "runtime": "hf_generate_fake_quant",
+  "results": [
+    {
+      "ttft_ms": 14013.445050362498,
+      "latency_ms": 102421.47439843975,
+      "tps": 0.6248689581544917,
+      "decode_tok_s": 0.7126049575424696,
+      "decode_ms_per_step": 1403.3020531440836,
+      "batch_size": 1,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "memory_gb": 64.77517509460449
+    },
+    {
+      "ttft_ms": 19150.487811677158,
+      "latency_ms": 220501.6928203404,
+      "tps": 1.1609888192948377,
+      "decode_tok_s": 1.2515445337869102,
+      "decode_ms_per_step": 3196.0508731533846,
+      "batch_size": 4,
+      "prompt_len": 128,
+      "gen_tokens": 64,
+      "memory_gb": 65.09149122238159
+    }
+  ]
+}

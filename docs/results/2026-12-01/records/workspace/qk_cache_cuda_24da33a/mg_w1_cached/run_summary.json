@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "<workspace>/outputs/qk_cache_cuda_24da33a/models/Qwen2.5-1.5B",
+  "quantized_model_dir": "<workspace>/outputs/qk_cache_cuda_24da33a/mg_w1_cached",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": 128,
+  "w_asym": true,
+  "act_order": true,
+  "clip_scale_search": false,
+  "rotate": false,
+  "requant": true,
+  "requant_qk_mode": "alternating",
+  "n_samples": 8,
+  "seq_len": 512,
+  "tokens_cache": "<local-home>/dataset/cache/tokens/Qwen2.5-1.5B-wikitext2_s9_blk512.pt",
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 196,
+  "elapsed_min": 39.14162151018778,
+  "disk_layerwise": true
+}

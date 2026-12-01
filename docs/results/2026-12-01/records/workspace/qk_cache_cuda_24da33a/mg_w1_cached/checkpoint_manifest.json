@@ -1,0 +1,194 @@
+{
+ "format": "autoquant-disk-layerwise-manifest-v1",
+ "generations": [
+  {
+   "activations": [
+    {
+     "bytes": 25167076,
+     "file": "layer_0026_acts_rank0.bin",
+     "rank": 0
+    }
+   ],
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "boundary": 26,
+   "final": false
+  },
+  {
+   "activations": null,
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "boundary": 27,
+   "final": true
+  }
+ ],
+ "layers": {
+  "0": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0000.pt"
+  },
+  "1": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0001.pt"
+  },
+  "10": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0010.pt"
+  },
+  "11": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0011.pt"
+  },
+  "12": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0012.pt"
+  },
+  "13": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0013.pt"
+  },
+  "14": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0014.pt"
+  },
+  "15": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0015.pt"
+  },
+  "16": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0016.pt"
+  },
+  "17": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0017.pt"
+  },
+  "18": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0018.pt"
+  },
+  "19": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0019.pt"
+  },
+  "2": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0002.pt"
+  },
+  "20": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0020.pt"
+  },
+  "21": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0021.pt"
+  },
+  "22": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0022.pt"
+  },
+  "23": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0023.pt"
+  },
+  "24": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0024.pt"
+  },
+  "25": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0025.pt"
+  },
+  "26": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0026.pt"
+  },
+  "27": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0027.pt"
+  },
+  "3": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0003.pt"
+  },
+  "4": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0004.pt"
+  },
+  "5": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0005.pt"
+  },
+  "6": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0006.pt"
+  },
+  "7": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0007.pt"
+  },
+  "8": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0008.pt"
+  },
+  "9": {
+   "attempt": "3e9171a0e98e422fa9a57a5467df8bab",
+   "bytes": 96532224,
+   "file": "layer_0009.pt"
+  }
+ },
+ "needs_activations": true,
+ "run_identity": {
+  "calibration_tokens": "a47d9d21911d8f61e8b8b7f3414c270164c491b9aef9aaf0debff1034b3770e3",
+  "config": "253b7e278b968ef73efa7aabc525070a30095aa581de60170586bd3100db4258",
+  "dtype": "torch.bfloat16",
+  "model": "<workspace>/outputs/qk_cache_cuda_24da33a/models/Qwen2.5-1.5B",
+  "model_semantics": {
+   "class": "transformers.models.qwen2.modeling_qwen2.Qwen2ForCausalLM",
+   "config": "4dd2c992dd9201cac2b50d2215a57a1ec63bc56f6dd4ed755b212a17478f460d"
+  },
+  "nsamples": 8,
+  "revision": "",
+  "seqlen": 512,
+  "source": {
+   "files": {
+    "config.json": "0e8c8aa86468aba09c9d32157ff4bc2301c7e6c50e4398960425b2ea71e66f77"
+   },
+   "shards": [
+    [
+     "model.safetensors",
+     3087467144,
+     "39b643908ce4099ccffb79024fd3772c846cee3cf7f46f2350f4f4ecfcda6a01"
+    ]
+   ]
+  },
+  "version": 2,
+  "world_size": 1
+ },
+ "world_size": 1
+}

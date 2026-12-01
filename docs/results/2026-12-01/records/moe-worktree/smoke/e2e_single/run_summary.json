@@ -1,0 +1,21 @@
+{
+  "pretrained_model": "<local-home>/GPTQ_plus-main/modelzoo/Qwen3/Qwen3-0.6B",
+  "quantized_model_dir": "<moe-worktree>/outputs/smoke/e2e_single",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": false,
+  "w_clip": true,
+  "rotate": false,
+  "requant": false,
+  "n_samples": 32,
+  "seq_len": 2048,
+  "tokens_cache": "<local-home>/GPTQ_plus-main/cache/tokens/Qwen3-0.6B-wikitext2_s512_blk2048.pt",
+  "gptq_plus_root": "<local-home>/GPTQ_plus-main",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 196,
+  "elapsed_min": 1.9686307072639466,
+  "wikitext2_ppl_subset": 28.332805633544922
+}

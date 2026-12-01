@@ -1,0 +1,90 @@
+run_name: llama3-8b-w4a16-rotate-greedy-eps01-qkkl-p4-e16-r4
+pretrained_model: /share/models_tyx/Meta-llama-3-8b-hf
+dataset_root: <local-home>/dataset
+output_dir: outputs/llama3-8b-w4a16-rotate-greedy-eps01-qkkl-p4-e16-r4
+backend: standalone
+device_map: 0,cpu
+device: cuda:0
+acts_device: auto
+hessian_device: auto
+expert_parallel_solve: 'false'
+solve_intra_parallel: 1
+disk_layerwise: true
+seed: 0
+eval_ppl: true
+eval_seqlen: 2048
+eval_max_batches: 0
+quant:
+  bits: 4
+  group_size: -1
+  sym: true
+  algorithm: gptq
+  quant_lm_head: false
+  ignore_layers: []
+  layer_config: {}
+  clip_scale_search: true
+  clip_scale_search_chunk: 16
+  block_size: 128
+  damp_percent: 0.01
+  act_order: true
+  static_groups: false
+  a_bits: 16
+  a_asym: true
+  a_clip_ratio: 0.9
+  a_groupsize: -1
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+    beta: 0.25
+    lambda_anchor: 0.0
+    min_gain_eps: 0.1
+    early_stop_consecutive_cols: 0
+    strategy: parallel_greedy
+    qk:
+      mode: alternating
+      rounds: 4
+      radius: 2
+      block: 64
+      objective: attention_kl
+      topk: null
+      temperature: null
+      proj_weight: 0.0
+      guard: null
+      acceptance: scalar
+      tile: 32
+      max_displacement: null
+      proposal_budget: 4
+      exact_budget: 16
+      diagnostic_limit: 0
+      near_zero: 1.0e-10
+      accept_atol: 1.0e-12
+  rotation:
+    enabled: true
+    seed: 0
+    mode: quarot
+    fuse_layer_norms: true
+    rotate_embeddings: true
+    rotate_attention: true
+    rotate_mlp: true
+    rotate_head: true
+    optimized_rotation_path: null
+    online_compensation: true
+    tie_gating: false
+    spinquant_r1: true
+    spinquant_r2: true
+    spinquant_r3: false
+    spinquant_r4: false
+    spinquant_online_r1: false
+    spinquant_rotation_size: null
+    spinquant_trainable: false
+    spinquant_train_iters: 200
+    spinquant_train_lr: 0.0001
+calibration:
+  nsamples: 128
+  seqlen: 2048
+  batch_size: 1
+  seed: 0
+  dataset: wikitext2
+  collect_moe_routing: true
+  fill_uncalibrated_experts: true

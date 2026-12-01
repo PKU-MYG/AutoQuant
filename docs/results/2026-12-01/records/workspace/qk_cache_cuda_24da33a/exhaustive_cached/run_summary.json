@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "<workspace>/outputs/qk_cache_cuda_24da33a/models/Qwen2.5-1.5B",
+  "quantized_model_dir": "<workspace>/outputs/qk_cache_cuda_24da33a/gptq_w4g128",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": 128,
+  "w_asym": true,
+  "act_order": true,
+  "clip_scale_search": false,
+  "rotate": false,
+  "requant": false,
+  "requant_qk_mode": null,
+  "n_samples": 32,
+  "seq_len": 1024,
+  "tokens_cache": null,
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 196,
+  "elapsed_min": 2.8073041319847105,
+  "disk_layerwise": true
+}

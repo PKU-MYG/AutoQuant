@@ -1,0 +1,113 @@
+{
+  "timestamp": "2026-11-19T01:40:48+00:00",
+  "commit": "24da33a",
+  "note": "The multi-GPU quantization runs shared the GPUs with other jobs. Time for mg_w2_uneven is the resumed portion only.",
+  "arms": {
+    "mg_w1_cached": {
+      "exit_codes": [
+        0,
+        0
+      ],
+      "eval": {
+        "wikitext2_ppl": 10.012246131896973,
+        "heldout_logit_mse": 13.193951663688749,
+        "mean_kl": 0.033800550375718254,
+        "mean_attn_out_err": 0.05918122912386893
+      },
+      "quantization_process_s": 2360.6227057212964,
+      "qk_stage_s": 328.6,
+      "completed_layers": 28,
+      "scoring_routes": [
+        "attention_kl, scalar acceptance, cached scoring (cache builds q2/k2, fallbacks none)"
+      ]
+    },
+    "mg_w2_cached": {
+      "exit_codes": [
+        0,
+        0
+      ],
+      "eval": {
+        "wikitext2_ppl": 10.028849601745605,
+        "heldout_logit_mse": 13.255145520136946,
+        "mean_kl": 0.033967191919985144,
+        "mean_attn_out_err": 0.05911957707175615
+      },
+      "quantization_process_s": 2321.509186035022,
+      "qk_stage_s": 208.13,
+      "completed_layers": 28,
+      "scoring_routes": [
+        "attention_kl, scalar acceptance, cached scoring (cache builds q2/k2, fallbacks none)"
+      ]
+    },
+    "mg_w2_direct": {
+      "exit_codes": [
+        0,
+        0
+      ],
+      "eval": {
+        "wikitext2_ppl": 10.005826950073242,
+        "heldout_logit_mse": 13.801717504843742,
+        "mean_kl": 0.033362875640200386,
+        "mean_attn_out_err": 0.058544791578164244
+      },
+      "quantization_process_s": 3295.2541832393035,
+      "qk_stage_s": 1220.6,
+      "completed_layers": 28,
+      "scoring_routes": [
+        "attention_kl, scalar acceptance, direct scoring"
+      ]
+    },
+    "mg_w2_uneven": {
+      "exit_codes": [
+        0,
+        0
+      ],
+      "eval": {
+        "wikitext2_ppl": 9.997249603271484,
+        "heldout_logit_mse": 12.912748243790986,
+        "mean_kl": 0.032244077233691874,
+        "mean_attn_out_err": 0.05597470306409159
+      },
+      "quantization_process_s": 1671.0510936640203,
+      "qk_stage_s": null,
+      "completed_layers": 28,
+      "scoring_routes": [
+        "attention_kl, scalar acceptance, cached scoring (cache builds q2/k0, fallbacks memory=2)"
+      ]
+    },
+    "mg_w2_uneven_fits": {
+      "exit_codes": [
+        0,
+        0
+      ],
+      "eval": {
+        "wikitext2_ppl": 9.983724594116211,
+        "heldout_logit_mse": 12.931782837511909,
+        "mean_kl": 0.03292386483320233,
+        "mean_attn_out_err": 0.05759385747528957
+      },
+      "quantization_process_s": 2375.3029588405043,
+      "qk_stage_s": 245.17,
+      "completed_layers": 28,
+      "scoring_routes": [
+        "attention_kl, scalar acceptance, cached scoring (cache builds q2/k2, fallbacks none)"
+      ]
+    }
+  },
+  "checks": {
+    "same_gpu_count": {
+      "reference": "mg_w2_direct",
+      "candidate": "mg_w2_cached",
+      "relative_ppl_change": 0.0023009244300587024,
+      "relative_tolerance": 0.001,
+      "passed": false
+    },
+    "gpu_count_1_vs_2": {
+      "reference": "mg_w1_cached",
+      "candidate": "mg_w2_cached",
+      "relative_ppl_change": 0.001658316188985561,
+      "relative_tolerance": 0.005,
+      "passed": true
+    }
+  }
+}

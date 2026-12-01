@@ -1,0 +1,464 @@
+{
+  "mode": "independent",
+  "settings": {
+    "mode": "independent",
+    "radius": 2,
+    "rounds": 4,
+    "beta": 0.3,
+    "min_gain_eps": 0.2,
+    "act_order": true,
+    "block": 256,
+    "order": "qk",
+    "tau": 0.0,
+    "verify": "block",
+    "bound_factor": 16.0,
+    "chunk": 128,
+    "audit": 0,
+    "compare": false,
+    "weighting": "none",
+    "budget": null,
+    "state_lambda": null,
+    "state_eta": null,
+    "budget_rtol": 0.03,
+    "budget_max_trials": 16,
+    "nsamples": 16,
+    "seqlen": 1024,
+    "seed": 0,
+    "dataset": "wikitext2",
+    "dataset_root": "<local-home>/dataset",
+    "calibration_file": null
+  },
+  "device": "cuda:0",
+  "source_checkpoint": "<workspace>/gla_w3/run/gptq_w3g128",
+  "source_sha256": "2dd8709d53abfc1f07f0f7341705ce6a47949688b48e48ab5f9e2a26c14e8752",
+  "layers_refined": 24,
+  "refinement_s": 60.766239032149315,
+  "refinement_breakdown_s": {
+    "construction": 0.1089984467253089,
+    "q": 29.978663369081914,
+    "k": 30.614187085069716,
+    "kernel_other": 0.0,
+    "write_back": 0.06439013127237558
+  },
+  "refinement_definition": "construction (gla_readout_mse / gla_state_surrogate: teacher readout target, student values / gates, grids, and for gla_state_surrogate the teacher's key / value / gate streams; independent / requant_sweep: grids, H and dXXT) + per-side solve (gla_readout_mse: Gram construction + visits + residual refresh + verification, summed over every budget-search trial; independent: ReQuant sweeps; requant_sweep: its sweeps) + kernel setup / resync + write-back; excludes the shared stream capture / propagation and all measurements",
+  "kernel_timers_s": null,
+  "shared_stream_s": {
+    "capture": 0.5181464813649654,
+    "propagation": 4.239380219019949
+  },
+  "measurement_s": 21.867255156859756,
+  "end_to_end_s": 65.52376573253423,
+  "phase_s": {
+    "capture": 0.5181464813649654,
+    "propagation": 4.239380219019949,
+    "measure": 21.867255156859756,
+    "construction": 0.1089984467253089,
+    "q_refine": 29.978663369081914,
+    "k_refine": 30.614187085069716,
+    "write_back": 0.06439013127237558
+  },
+  "peak_allocated_bytes": 1820568576,
+  "start_allocated_bytes": 0,
+  "peak_method": "cuda max_memory_allocated",
+  "calibration_tokens": 16384,
+  "calibration_sha256": "66bb09c70fd83bec9a52b6909bf8410716b3a9c67aab5af543408fee20158884",
+  "budget_source": null,
+  "solver_dtype": "float32",
+  "runtime": {
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "torch": "2.9.1+cu128",
+    "transformers": "5.8.1",
+    "torch_threads": 4,
+    "float32_matmul_precision": "highest"
+  },
+  "per_layer": [
+    {
+      "layer": 0,
+      "mode": "independent",
+      "mapping_error": 2.2435223037368667e-07,
+      "calib_readout_mse_before": 21610250.19791519,
+      "calib_state_mse_before": 24852.843363782453,
+      "calib_state_relative_error_before": 3.4123673110669204e-05,
+      "q_moves": 21380,
+      "k_moves": 21646,
+      "code_changes": {
+        "q": 19199,
+        "k": 19386
+      },
+      "calib_readout_mse_after": 18606063.631330393,
+      "calib_state_mse_after": 23587.6812706172,
+      "calib_state_relative_error_after": 3.238656894647949e-05
+    },
+    {
+      "layer": 1,
+      "mode": "independent",
+      "calib_readout_mse_before": 89021.24146165531,
+      "calib_state_mse_before": 66.4212323032848,
+      "calib_state_relative_error_before": 5.268549662818496e-05,
+      "q_moves": 27240,
+      "k_moves": 26815,
+      "code_changes": {
+        "q": 23722,
+        "k": 23460
+      },
+      "calib_readout_mse_after": 79972.16808129004,
+      "calib_state_mse_after": 60.04410401014653,
+      "calib_state_relative_error_after": 4.7627141648386986e-05
+    },
+    {
+      "layer": 2,
+      "mode": "independent",
+      "calib_readout_mse_before": 102.88624520544795,
+      "calib_state_mse_before": 2.644486486290832,
+      "calib_state_relative_error_before": 0.0007491166648078849,
+      "q_moves": 30060,
+      "k_moves": 29491,
+      "code_changes": {
+        "q": 26224,
+        "k": 25671
+      },
+      "calib_readout_mse_after": 78.9873636677946,
+      "calib_state_mse_after": 2.208168367783891,
+      "calib_state_relative_error_after": 0.0006255186901441472
+    },
+    {
+      "layer": 3,
+      "mode": "independent",
+      "calib_readout_mse_before": 1309.5509524010272,
+      "calib_state_mse_before": 4.353430611089603,
+      "calib_state_relative_error_before": 6.686726844039187e-05,
+      "q_moves": 31160,
+      "k_moves": 30557,
+      "code_changes": {
+        "q": 27190,
+        "k": 26582
+      },
+      "calib_readout_mse_after": 1131.6000871142078,
+      "calib_state_mse_after": 3.8612655512761878,
+      "calib_state_relative_error_after": 5.930777430542315e-05
+    },
+    {
+      "layer": 4,
+      "mode": "independent",
+      "calib_readout_mse_before": 8.072831509414664,
+      "calib_state_mse_before": 0.7717249257797022,
+      "calib_state_relative_error_before": 0.0018190830864937887,
+      "q_moves": 29439,
+      "k_moves": 29605,
+      "code_changes": {
+        "q": 25589,
+        "k": 25834
+      },
+      "calib_readout_mse_after": 6.144511710276339,
+      "calib_state_mse_after": 0.6400536896532614,
+      "calib_state_relative_error_after": 0.0015087122398176344
+    },
+    {
+      "layer": 5,
+      "mode": "independent",
+      "calib_readout_mse_before": 1.5966352965533468,
+      "calib_state_mse_before": 0.15461877060259566,
+      "calib_state_relative_error_before": 0.0032204164262976446,
+      "q_moves": 29025,
+      "k_moves": 29559,
+      "code_changes": {
+        "q": 25263,
+        "k": 25667
+      },
+      "calib_readout_mse_after": 1.2622943100579174,
+      "calib_state_mse_after": 0.13687652066434328,
+      "calib_state_relative_error_after": 0.002850878931477678
+    },
+    {
+      "layer": 6,
+      "mode": "independent",
+      "calib_readout_mse_before": 3.0931417147462748,
+      "calib_state_mse_before": 0.2510289009371327,
+      "calib_state_relative_error_before": 0.003511213297787804,
+      "q_moves": 29817,
+      "k_moves": 29327,
+      "code_changes": {
+        "q": 25758,
+        "k": 25332
+      },
+      "calib_readout_mse_after": 2.3064204544236953,
+      "calib_state_mse_after": 0.20035634242411707,
+      "calib_state_relative_error_after": 0.002802441675796798
+    },
+    {
+      "layer": 7,
+      "mode": "independent",
+      "calib_readout_mse_before": 0.7090799872791569,
+      "calib_state_mse_before": 0.3820488925824452,
+      "calib_state_relative_error_before": 0.016077777483815305,
+      "q_moves": 30196,
+      "k_moves": 30298,
+      "code_changes": {
+        "q": 26046,
+        "k": 26193
+      },
+      "calib_readout_mse_after": 0.5778991970046574,
+      "calib_state_mse_after": 0.3332101366104722,
+      "calib_state_relative_error_after": 0.014022494334593015
+    },
+    {
+      "layer": 8,
+      "mode": "independent",
+      "calib_readout_mse_before": 1.4504758329394076,
+      "calib_state_mse_before": 0.4251182340045535,
+      "calib_state_relative_error_before": 0.013597846684398394,
+      "q_moves": 31146,
+      "k_moves": 31989,
+      "code_changes": {
+        "q": 26952,
+        "k": 27637
+      },
+      "calib_readout_mse_after": 1.1328159564914844,
+      "calib_state_mse_after": 0.34911379921007324,
+      "calib_state_relative_error_after": 0.011166766177843063
+    },
+    {
+      "layer": 9,
+      "mode": "independent",
+      "calib_readout_mse_before": 0.2960545323919884,
+      "calib_state_mse_before": 0.04978102390425947,
+      "calib_state_relative_error_before": 0.014275415567185685,
+      "q_moves": 32616,
+      "k_moves": 32469,
+      "code_changes": {
+        "q": 28157,
+        "k": 27813
+      },
+      "calib_readout_mse_after": 0.27765139073747896,
+      "calib_state_mse_after": 0.0472633662268387,
+      "calib_state_relative_error_after": 0.013553441473799837
+    },
+    {
+      "layer": 10,
+      "mode": "independent",
+      "calib_readout_mse_before": 0.4278526645762938,
+      "calib_state_mse_before": 0.07211483652095355,
+      "calib_state_relative_error_before": 0.015568726231087088,
+      "q_moves": 30440,
+      "k_moves": 30684,
+      "code_changes": {
+        "q": 26508,
+        "k": 26621
+      },
+      "calib_readout_mse_after": 0.4088302534257968,
+      "calib_state_mse_after": 0.06923751173772073,
+      "calib_state_relative_error_after": 0.014947546401953622
+    },
+    {
+      "layer": 11,
+      "mode": "independent",
+      "calib_readout_mse_before": 3.5663198637209357,
+      "calib_state_mse_before": 0.3803913385140663,
+      "calib_state_relative_error_before": 0.021939927839987446,
+      "q_moves": 30862,
+      "k_moves": 30661,
+      "code_changes": {
+        "q": 26726,
+        "k": 26680
+      },
+      "calib_readout_mse_after": 3.502094282373699,
+      "calib_state_mse_after": 0.3737914338176804,
+      "calib_state_relative_error_after": 0.021559263460627115
+    },
+    {
+      "layer": 12,
+      "mode": "independent",
+      "calib_readout_mse_before": 0.915472745116001,
+      "calib_state_mse_before": 0.27882568601866026,
+      "calib_state_relative_error_before": 0.025782650794276593,
+      "q_moves": 35090,
+      "k_moves": 35329,
+      "code_changes": {
+        "q": 29977,
+        "k": 30272
+      },
+      "calib_readout_mse_after": 0.8710180020864096,
+      "calib_state_mse_after": 0.26126609598442363,
+      "calib_state_relative_error_after": 0.024158938200189824
+    },
+    {
+      "layer": 13,
+      "mode": "independent",
+      "calib_readout_mse_before": 0.8669803061927679,
+      "calib_state_mse_before": 0.22076202862362015,
+      "calib_state_relative_error_before": 0.02457419551589896,
+      "q_moves": 36625,
+      "k_moves": 36616,
+      "code_changes": {
+        "q": 31079,
+        "k": 31143
+      },
+      "calib_readout_mse_after": 0.837670437364137,
+      "calib_state_mse_after": 0.20904218478439734,
+      "calib_state_relative_error_after": 0.023269597366858165
+    },
+    {
+      "layer": 14,
+      "mode": "independent",
+      "calib_readout_mse_before": 3.803204786047576,
+      "calib_state_mse_before": 3.9056480618392597,
+      "calib_state_relative_error_before": 0.05909586937630775,
+      "q_moves": 37397,
+      "k_moves": 36791,
+      "code_changes": {
+        "q": 31657,
+        "k": 31233
+      },
+      "calib_readout_mse_after": 3.5605635919756056,
+      "calib_state_mse_after": 3.5611389914557643,
+      "calib_state_relative_error_after": 0.053883145981883755
+    },
+    {
+      "layer": 15,
+      "mode": "independent",
+      "calib_readout_mse_before": 9.508078986942287,
+      "calib_state_mse_before": 6.002596004740044,
+      "calib_state_relative_error_before": 0.05172131082541889,
+      "q_moves": 40074,
+      "k_moves": 40253,
+      "code_changes": {
+        "q": 33478,
+        "k": 33887
+      },
+      "calib_readout_mse_after": 8.91535764343898,
+      "calib_state_mse_after": 5.436657939773165,
+      "calib_state_relative_error_after": 0.04684491092394731
+    },
+    {
+      "layer": 16,
+      "mode": "independent",
+      "calib_readout_mse_before": 12.98360884519672,
+      "calib_state_mse_before": 9.620806854300579,
+      "calib_state_relative_error_before": 0.08690366362278672,
+      "q_moves": 40577,
+      "k_moves": 40355,
+      "code_changes": {
+        "q": 34035,
+        "k": 33793
+      },
+      "calib_readout_mse_after": 11.788415620088124,
+      "calib_state_mse_after": 8.464400587264208,
+      "calib_state_relative_error_after": 0.0764579761909796
+    },
+    {
+      "layer": 17,
+      "mode": "independent",
+      "calib_readout_mse_before": 4.793392293374225,
+      "calib_state_mse_before": 1.612640787292174,
+      "calib_state_relative_error_before": 0.05425412773411424,
+      "q_moves": 40818,
+      "k_moves": 40888,
+      "code_changes": {
+        "q": 34100,
+        "k": 34158
+      },
+      "calib_readout_mse_after": 4.602538041041996,
+      "calib_state_mse_after": 1.4973563938875405,
+      "calib_state_relative_error_after": 0.05037561104595134
+    },
+    {
+      "layer": 18,
+      "mode": "independent",
+      "calib_readout_mse_before": 14.181720466614054,
+      "calib_state_mse_before": 7.896511167444563,
+      "calib_state_relative_error_before": 0.0891662827459651,
+      "q_moves": 40137,
+      "k_moves": 39062,
+      "code_changes": {
+        "q": 33827,
+        "k": 32950
+      },
+      "calib_readout_mse_after": 13.464997132541741,
+      "calib_state_mse_after": 7.224230232917568,
+      "calib_state_relative_error_after": 0.0815749819016259
+    },
+    {
+      "layer": 19,
+      "mode": "independent",
+      "calib_readout_mse_before": 25.827699892489953,
+      "calib_state_mse_before": 6.816240121170277,
+      "calib_state_relative_error_before": 0.06687085584811266,
+      "q_moves": 42657,
+      "k_moves": 42123,
+      "code_changes": {
+        "q": 35681,
+        "k": 35079
+      },
+      "calib_readout_mse_after": 24.276013438371983,
+      "calib_state_mse_after": 5.91960003391274,
+      "calib_state_relative_error_after": 0.058074350889841975
+    },
+    {
+      "layer": 20,
+      "mode": "independent",
+      "calib_readout_mse_before": 18.794153693397178,
+      "calib_state_mse_before": 4.010249272145371,
+      "calib_state_relative_error_before": 0.05727118547263058,
+      "q_moves": 41332,
+      "k_moves": 40772,
+      "code_changes": {
+        "q": 34428,
+        "k": 34017
+      },
+      "calib_readout_mse_after": 17.93505943276186,
+      "calib_state_mse_after": 3.5076667894505533,
+      "calib_state_relative_error_after": 0.05009370282045827
+    },
+    {
+      "layer": 21,
+      "mode": "independent",
+      "calib_readout_mse_before": 14.892474024298751,
+      "calib_state_mse_before": 1.5585077410757218,
+      "calib_state_relative_error_before": 0.03915742640777079,
+      "q_moves": 40403,
+      "k_moves": 40394,
+      "code_changes": {
+        "q": 34067,
+        "k": 33788
+      },
+      "calib_readout_mse_after": 14.49394099731875,
+      "calib_state_mse_after": 1.4094377748726372,
+      "calib_state_relative_error_after": 0.03541205121497439
+    },
+    {
+      "layer": 22,
+      "mode": "independent",
+      "calib_readout_mse_before": 31.09691071860334,
+      "calib_state_mse_before": 4.114855148500002,
+      "calib_state_relative_error_before": 0.037294062181206004,
+      "q_moves": 40095,
+      "k_moves": 39584,
+      "code_changes": {
+        "q": 33722,
+        "k": 33259
+      },
+      "calib_readout_mse_after": 29.168505592200017,
+      "calib_state_mse_after": 3.4874270341755604,
+      "calib_state_relative_error_after": 0.03160750888457723
+    },
+    {
+      "layer": 23,
+      "mode": "independent",
+      "calib_readout_mse_before": 31.253898914957304,
+      "calib_state_mse_before": 4.17454937727433,
+      "calib_state_relative_error_before": 0.09686729383501189,
+      "q_moves": 32453,
+      "k_moves": 32147,
+      "code_changes": {
+        "q": 28127,
+        "k": 27753
+      },
+      "calib_readout_mse_after": 30.800052548494353,
+      "calib_state_mse_after": 4.0583041834240365,
+      "calib_state_relative_error_after": 0.09416991111607602
+    }
+  ],
+  "output_checkpoint": "<workspace>/gla_state_w3/run/requant_independent",
+  "output_sha256": "7adee923000bb27bea77416ffe0536da71baa07f2889052d35211207b2048ed3"
+}

@@ -1,0 +1,21 @@
+{
+  "pretrained_model": "<local-home>/GPTQ_plus-main/modelzoo/Qwen3/Qwen3-0.6B",
+  "quantized_model_dir": "seed_moe_gptq",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": false,
+  "w_clip": true,
+  "rotate": true,
+  "requant": false,
+  "n_samples": 128,
+  "seq_len": 2048,
+  "tokens_cache": "<local-home>/GPTQ_plus-main/cache/tokens/Qwen3-0.6B-wikitext2_s128_blk2048.pt",
+  "gptq_plus_root": "<local-home>/GPTQ_plus-main",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 196,
+  "elapsed_min": 2.42217610279719,
+  "wikitext2_ppl_subset": 27.70252799987793
+}

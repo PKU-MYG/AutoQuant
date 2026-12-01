@@ -1,0 +1,22 @@
+{
+  "pretrained_model": "<local-home>/models/Qwen3-0.6B",
+  "quantized_model_dir": "outputs/Qwen3-0.6B/gptq_rot_requant_dp_verify",
+  "algorithm": "gptq",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": true,
+  "w_clip": true,
+  "rotate": true,
+  "requant": true,
+  "n_samples": 512,
+  "seq_len": 2048,
+  "tokens_cache": null,
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 196,
+  "elapsed_min": 22.942950892448426,
+  "disk_layerwise": false,
+  "wikitext2_ppl_subset": 22.659177780151367
+}

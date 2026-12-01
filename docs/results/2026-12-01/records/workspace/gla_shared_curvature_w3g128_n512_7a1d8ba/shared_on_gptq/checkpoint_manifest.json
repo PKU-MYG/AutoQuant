@@ -1,0 +1,174 @@
+{
+ "format": "autoquant-disk-layerwise-manifest-v1",
+ "generations": [
+  {
+   "activations": [
+    {
+     "bytes": 2147487161,
+     "file": "layer_0022_acts_rank0.bin",
+     "rank": 0
+    }
+   ],
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "boundary": 22,
+   "final": false
+  },
+  {
+   "activations": null,
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "boundary": 23,
+   "final": true
+  }
+ ],
+ "layers": {
+  "0": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0000.pt"
+  },
+  "1": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0001.pt"
+  },
+  "10": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0010.pt"
+  },
+  "11": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0011.pt"
+  },
+  "12": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0012.pt"
+  },
+  "13": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0013.pt"
+  },
+  "14": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0014.pt"
+  },
+  "15": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0015.pt"
+  },
+  "16": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0016.pt"
+  },
+  "17": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0017.pt"
+  },
+  "18": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0018.pt"
+  },
+  "19": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0019.pt"
+  },
+  "2": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0002.pt"
+  },
+  "20": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0020.pt"
+  },
+  "21": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0021.pt"
+  },
+  "22": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0022.pt"
+  },
+  "23": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0023.pt"
+  },
+  "3": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0003.pt"
+  },
+  "4": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0004.pt"
+  },
+  "5": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0005.pt"
+  },
+  "6": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0006.pt"
+  },
+  "7": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0007.pt"
+  },
+  "8": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0008.pt"
+  },
+  "9": {
+   "attempt": "7c28017f28494d3699b7f650b26fc470",
+   "bytes": 26568607,
+   "file": "layer_0009.pt"
+  }
+ },
+ "needs_activations": true,
+ "run_identity": {
+  "calibration_tokens": "85daf19b367bea1ab1bf76972bc77bd65117694b01d002bd5809107d247dc0d5",
+  "config": "8dc6990826ed97b5e509171c96ade11f51f4a284947f09bcfaf392d5712d0fdc",
+  "dtype": "torch.bfloat16",
+  "model": "<workspace>/gla_w3/gla-340M-15B",
+  "model_semantics": {
+   "class": "auto_quant.modeling.gla.GLAForCausalLM",
+   "config": "fbe93d502eef2fe430041959ac4f2380c5e79e2ab2a5d143324251e7ad438717"
+  },
+  "nsamples": 512,
+  "revision": "",
+  "seqlen": 2048,
+  "source": {
+   "files": {
+    "config.json": "8314df0a47a88a06e935b9d8df728c9a67525d00c079857dfba4e22520e2544e"
+   },
+   "shards": [
+    [
+     "model.safetensors",
+     683452592,
+     "624a2c7e46f0eb652d08738e934ff2159070c828039721f43c5ead6ccb8a1162"
+    ]
+   ]
+  },
+  "version": 2,
+  "world_size": 1
+ },
+ "world_size": 1
+}

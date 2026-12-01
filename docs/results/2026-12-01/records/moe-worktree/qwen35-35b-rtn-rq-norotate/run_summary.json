@@ -1,0 +1,32 @@
+{
+  "pretrained_model": "/share/models/Qwen3.5-35B-A3B",
+  "quantized_model_dir": "outputs/qwen35-35b-rtn-rq-norotate",
+  "algorithm": "rtn",
+  "bits": 4,
+  "group_size": -1,
+  "w_asym": false,
+  "act_order": false,
+  "clip_scale_search": true,
+  "rotate": false,
+  "requant": true,
+  "n_samples": 256,
+  "seq_len": 1024,
+  "tokens_cache": "<local-home>/dataset/cache/tokens/Qwen3.5-35B-A3B-neuralmagic_s256_blk1024.pt",
+  "dataset_root": "<local-home>/dataset",
+  "backend": "standalone",
+  "device": "cuda:0",
+  "quantized_layers": 31030,
+  "elapsed_min": 52.873920460542045,
+  "disk_layerwise": true,
+  "wikitext2_ppl_subset": 7.021668910980225,
+  "fp_baseline": {
+    "model": "/share/models/Qwen3.5-35B-A3B",
+    "PPL-wikitext2": 6.451890468597412,
+    "printed": 6.4519,
+    "dataset": "wikitext2",
+    "eval_seq_len": 2048,
+    "max_batches": 16,
+    "layerwise": true,
+    "source": "outputs/Qwen3.5-35B-A3B/fp_eval/summary.json"
+  }
+}

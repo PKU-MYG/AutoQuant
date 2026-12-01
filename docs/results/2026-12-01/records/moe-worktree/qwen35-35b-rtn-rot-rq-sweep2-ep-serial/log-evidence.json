@@ -1,0 +1,23 @@
+[
+  {
+    "source": "moe-worktree",
+    "path": "outputs/qwen35-35b-rtn-rot-rq-sweep2-ep-serial/run.log",
+    "source_bytes": 16170185,
+    "source_sha256": "1326303e3cdd16a332739eee166fd9544b3c18858e48e0518b42f2a079176a4a",
+    "kind": "log-evidence",
+    "evidence": {
+      "quality": {
+        "matches": 1,
+        "lines": [
+          "wikitext-2 PPL (seqlen=2048, subset): 6.7866"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/8 handling 32/256 calibration samples.               driver.py:1276"
+        ]
+      }
+    }
+  }
+]

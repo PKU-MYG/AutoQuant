@@ -1,0 +1,320 @@
+{
+  "checkpoint": "<workspace>/outputs/qk_cache_cuda_24da33a/mg_w2_direct",
+  "sha256": "ea6809cf0a1c80e9c13ec79aec30d04535df60c68e03795b3800696ab2e3be2a",
+  "seq_len": 2048,
+  "max_batches": 0,
+  "dtype": "float32",
+  "device": "cuda",
+  "split": "test",
+  "runtime": {
+    "hardware": "NVIDIA GeForce RTX 4090",
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "torch": "2.9.1+cu128",
+    "transformers": "5.8.1",
+    "torch_threads": 4,
+    "float32_matmul_precision": "highest"
+  },
+  "wikitext2_ppl": 10.005826950073242,
+  "ppl_eval_s": 35.07791906874627,
+  "per_layer_logit_mse": [
+    66.76642941676587,
+    0.8400888165330809,
+    0.0832983897559593,
+    0.1098395532645581,
+    0.13672353525931516,
+    0.12510158705813113,
+    0.196742057336602,
+    0.19488382625698197,
+    0.29056741624796334,
+    0.2111174486588914,
+    0.2438308911149316,
+    0.27346657137840574,
+    0.2628536231379649,
+    0.20903927749733472,
+    0.6338068670917012,
+    312.24248032795083,
+    0.4871806502575757,
+    0.2791683557494392,
+    0.27206713925972825,
+    0.3573871339663384,
+    0.37497684568810224,
+    0.3205347110969996,
+    0.2653540138322545,
+    0.3173376964747448,
+    0.2461631698374273,
+    0.24381975401757727,
+    0.2243433056491246,
+    0.2394877544870089
+  ],
+  "per_layer_kl": [
+    0.0022147472298791435,
+    0.004815123105052387,
+    0.010331416153636636,
+    0.016884596384450116,
+    0.016909150977448297,
+    0.0172190062200917,
+    0.017579259847706537,
+    0.01957676899695794,
+    0.031092464954882635,
+    0.030078982356392087,
+    0.036090109004268796,
+    0.041054650460872776,
+    0.03904932379281848,
+    0.03130997286206846,
+    0.040604345134234034,
+    0.03715330187932483,
+    0.0838754244676037,
+    0.04702706352104982,
+    0.0354389517866405,
+    0.0342143168734828,
+    0.058625172059485454,
+    0.053388745709228136,
+    0.03469232316825047,
+    0.03757923901245579,
+    0.030388638480616417,
+    0.03527101785980178,
+    0.035101876446918465,
+    0.05659452917999273
+  ],
+  "per_layer_attn_out_err": [
+    0.00751086971116964,
+    0.007093088485983384,
+    0.02665915528548616,
+    0.039483842108765176,
+    0.04671054971503695,
+    0.06767999228551114,
+    0.052003974769806255,
+    0.05809803848001953,
+    0.06307327711453681,
+    0.06993418591955838,
+    0.08831791973467842,
+    0.06975109147873175,
+    0.0742635709513234,
+    0.052475199614333314,
+    0.10395665890058506,
+    0.11396454765616566,
+    0.09315048076551401,
+    0.07727345741706668,
+    0.07869819987044885,
+    0.08458985446418908,
+    0.07612565684399582,
+    0.03914773757047163,
+    0.0773755498901469,
+    0.05092086445322902,
+    0.04833761090564594,
+    0.025658017586237442,
+    0.022588079758382878,
+    0.02441269245157983
+  ],
+  "per_layer_prob_mse": [
+    0.00016818479893667597,
+    0.00021055388801700218,
+    0.000906361304145491,
+    0.0014084870901934293,
+    0.00157161611331589,
+    0.0016500002632565747,
+    0.0019881448024423307,
+    0.0016562009584271842,
+    0.003267433557786881,
+    0.002740869910016631,
+    0.002544569783472761,
+    0.0024964389226725483,
+    0.003069951959818547,
+    0.00254739320386502,
+    0.00402833082631669,
+    0.0020681822623789493,
+    0.004609841974807213,
+    0.002992845271986625,
+    0.0024306763581752283,
+    0.0031382808161705533,
+    0.003858295623556571,
+    0.0033221733198130336,
+    0.0034405909227153576,
+    0.0033513916274015925,
+    0.0028552604426165806,
+    0.0022947364131872473,
+    0.0015913447563470908,
+    0.001093317559107875
+  ],
+  "per_layer_sums": [
+    {
+      "output_error_squared_sum": 9264.404296875,
+      "teacher_output_squared_sum": 1233466.25,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 4092.667724609375,
+      "teacher_output_squared_sum": 576993.75,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 10942.251953125,
+      "teacher_output_squared_sum": 410450.0625,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 23736.0078125,
+      "teacher_output_squared_sum": 601157.5,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 33407.49609375,
+      "teacher_output_squared_sum": 715202.375,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 53208.859375,
+      "teacher_output_squared_sum": 786183.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 35857.8359375,
+      "teacher_output_squared_sum": 689521.0625,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 52164.96875,
+      "teacher_output_squared_sum": 897878.3125,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 57712.29296875,
+      "teacher_output_squared_sum": 915003.875,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 59202.05078125,
+      "teacher_output_squared_sum": 846539.5,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 93949.578125,
+      "teacher_output_squared_sum": 1063765.75,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 106757.515625,
+      "teacher_output_squared_sum": 1530549.75,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 59874.3125,
+      "teacher_output_squared_sum": 806240.6875,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 78740.0078125,
+      "teacher_output_squared_sum": 1500518.5,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 74732.84375,
+      "teacher_output_squared_sum": 718884.625,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 116398.2890625,
+      "teacher_output_squared_sum": 1021355.25,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 91874.75,
+      "teacher_output_squared_sum": 986304.625,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 99278.6875,
+      "teacher_output_squared_sum": 1284770.875,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 123376.78125,
+      "teacher_output_squared_sum": 1567720.5,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 148688.9375,
+      "teacher_output_squared_sum": 1757763.25,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 206671.71875,
+      "teacher_output_squared_sum": 2714876.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 182735.21875,
+      "teacher_output_squared_sum": 4667836.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 181926.03125,
+      "teacher_output_squared_sum": 2351208.25,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 251843.953125,
+      "teacher_output_squared_sum": 4945791.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 281239.53125,
+      "teacher_output_squared_sum": 5818234.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 557319.75,
+      "teacher_output_squared_sum": 21721076.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 377732.6875,
+      "teacher_output_squared_sum": 16722656.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    },
+    {
+      "output_error_squared_sum": 930547.875,
+      "teacher_output_squared_sum": 38117380.0,
+      "valid_query_head_rows": 98304,
+      "visible_pairs": 100712448
+    }
+  ],
+  "heldout_attention_kl": 0.033362875640200386,
+  "heldout_attention_prob_mse": 0.0024036240975338417,
+  "heldout_attention_output_relative_squared_error": 0.036789792879981326,
+  "heldout_logit_mse": 13.801717504843742,
+  "output_metric": "sum_layer,window,token,channel ||student_attn_after_WO - teacher_attn_after_WO||^2 / sum_layer,window,token,channel ||teacher_attn_after_WO||^2; own inputs, V and WO",
+  "mean_kl": 0.033362875640200386,
+  "mean_attn_out_err": 0.058544791578164244,
+  "max_kl": 0.0838754244676037,
+  "heldout_sha256": "2589b06aca3b42fd6f3109f84ba70ad8474f88c78fd934a9925feb87381840f4",
+  "heldout_tokens": 8192,
+  "logit_eval_s": 68.34625925682485
+}

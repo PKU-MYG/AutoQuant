@@ -1,0 +1,19 @@
+{
+  "commit": "7a1d8ba3823c25d65e780670a7342a58d39208b9",
+  "gpus": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "world_size": 4,
+  "n_samples": 128,
+  "seq_len": 2048,
+  "seed": 0,
+  "rounds": 4,
+  "radius": 2,
+  "state_lambda": 0.01,
+  "state_backend": "triton",
+  "start": "<workspace>/gla_w3/run/gptq_w3g128",
+  "evaluation": "full WikiText2 test PPL, seq_len=2048, first 8 windows for heldout errors"
+}

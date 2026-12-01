@@ -1,0 +1,18 @@
+[
+  {
+    "source": "workspace",
+    "path": "gla_perf_check/tests.log",
+    "source_bytes": 3897,
+    "source_sha256": "d6f0fad6224ce81911c6a1e5c2ce5135d1f9c1493e5832fc080e6ce4cac24530",
+    "kind": "log-evidence",
+    "evidence": {
+      "tests": {
+        "matches": 2,
+        "lines": [
+          "FAILED tests/test_gla_readout.py::test_channel_statistics_reach_the_solver_in_float64_on_the_device",
+          "1 failed, 237 passed, 3 warnings in 162.58s (0:02:42)"
+        ]
+      }
+    }
+  }
+]

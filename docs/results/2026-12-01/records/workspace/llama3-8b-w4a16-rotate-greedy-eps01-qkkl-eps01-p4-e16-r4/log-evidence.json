@@ -1,0 +1,23 @@
+[
+  {
+    "source": "workspace",
+    "path": "outputs/llama3-8b-w4a16-rotate-greedy-eps01-qkkl-eps01-p4-e16-r4.log",
+    "source_bytes": 4125176,
+    "source_sha256": "536c5b8853ebad0d2eb2eea8c9d98f40eef5b6af2c644366c7521e5f8246cee3",
+    "kind": "log-evidence",
+    "evidence": {
+      "failure": {
+        "matches": 1,
+        "lines": [
+          "[rank0]: torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 3.50 GiB. GPU 0 has a total capacity of 23.64 GiB of which 3.24 GiB is free. Process 3687787 has 20.38 GiB memory in use. Of the allocated memory 18.74 GiB is allocated by PyTorch, and 1.02 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)"
+        ]
+      },
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "INFO     DP rank 0/4 handling 32/128 calibration samples.                                                                                                                                            driver.py:1258"
+        ]
+      }
+    }
+  }
+]

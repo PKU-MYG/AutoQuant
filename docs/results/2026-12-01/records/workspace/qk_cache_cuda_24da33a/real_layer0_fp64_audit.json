@@ -1,0 +1,154 @@
+{
+  "scope": "refine_attention kernel only (synthetic layer); no model, I/O, propagation or evaluation",
+  "environment": {
+    "platform": "Linux-5.15.0-139-generic-x86_64-with-glibc2.35",
+    "python": "3.10.20",
+    "torch": "2.9.1+cu128",
+    "cpu": "x86_64",
+    "device": "cpu",
+    "threads": 6,
+    "git_head": "24da33a3b468642ad68adc5e925e9589903a71a3",
+    "git_dirty_files": [],
+    "file_sha256": {
+      "auto_quant/kernels/qk_attention.py": "e4456c45571e8a20e05e99867402d47a35df0f0fb35a427039a49ba1fb03ff43",
+      "auto_quant/kernels/qk_kl_cache.py": "83fc2394eb72b7491bc729e64fc064299f5e29410b36eca5e26cfc5283f2c2cd",
+      "auto_quant/kernels/qk_refine.py": "1dd8fc7c3b032f18de4e3ace5c2d5c93c3c207c94bcb3adafef9e99f9eca77e5",
+      "scripts/benchmark_qk_scoring.py": "656c8892a55819d5e0373d450e1018fc5994e77eb50e7e8305cd67e2246f2727"
+    }
+  },
+  "baseline": {
+    "rev": "0c83915",
+    "sha": "0c839153ee6beafa752b1efff391a068805f5e4b",
+    "qk_attention_sha256": "6aa49bc5a0e7f057ca25150004e4fb842b0476acc59db6e57b21da605cb3eee4"
+  },
+  "configuration": {
+    "baseline_rev": "0c83915",
+    "device": "cpu",
+    "threads": 6,
+    "dtypes": [
+      "float64"
+    ],
+    "blocks": [
+      4,
+      16,
+      64
+    ],
+    "repeats": 7,
+    "warmup": 1,
+    "samples": 4,
+    "tokens": 256,
+    "width": 1536,
+    "head_dim": 128,
+    "q_heads": 12,
+    "kv_heads": 2,
+    "bits": 4,
+    "group": 128,
+    "weight_gain": 2.0,
+    "bias_std": 1.0,
+    "input_noise": 0.1,
+    "rope_theta": 1000000.0,
+    "storage_dtype": "auto",
+    "problem": "<workspace>/outputs/qk_cache_cuda_24da33a/real_layer0_problem.pt",
+    "rounds": 1,
+    "radius": 2,
+    "tile": 32,
+    "max_displacement": null,
+    "proposal_budget": 2,
+    "exact_budget": 0,
+    "accept_atol": 1e-12,
+    "seed": 0,
+    "with_fallback": false,
+    "memory": false,
+    "audit": true,
+    "audit_blocks": [
+      64
+    ],
+    "audit_storage": [
+      "auto"
+    ],
+    "skip_timing": true,
+    "output": "<workspace>/outputs/qk_cache_cuda_24da33a/real_layer0_fp64_audit.json"
+  },
+  "arms": [
+    "baseline",
+    "direct",
+    "cached"
+  ],
+  "pair_cache_mb": {
+    "q": 18.0,
+    "k": 108.0
+  },
+  "cases": [],
+  "memory": null,
+  "audit": [
+    {
+      "dtype": "float64",
+      "block": 64,
+      "storage_dtype": "auto",
+      "per_proposal": {
+        "proposals": 188,
+        "oracle_accepts": 187,
+        "cached_disagrees_with_oracle": 0,
+        "direct_disagrees_with_oracle": 0,
+        "cached_disagrees_with_direct": 0,
+        "decided_by": {
+          "interval": 100,
+          "cached_exact": 88,
+          "direct": 0
+        },
+        "abs_error_direct_vs_oracle": {
+          "n": 188,
+          "median": 1.0837720385669769e-20,
+          "p99": 3.2862231375506683e-20,
+          "max": 4.417351266186306e-20
+        },
+        "abs_error_cached_exact_vs_oracle": {
+          "n": 88,
+          "median": 1.9730044319512825e-18,
+          "p99": 5.228054937245645e-17,
+          "max": 5.228054937245645e-17
+        },
+        "interval_holds_oracle": 100,
+        "interval_decisions": 100,
+        "interval_width": {
+          "n": 100,
+          "median": 2.0144211089068717e-12,
+          "p99": 6.647137188782073e-12,
+          "max": 6.647137188782073e-12
+        },
+        "error_band": 5.228054937245645e-17,
+        "proposals_within_error_band_of_threshold": 0,
+        "near_threshold_examples": []
+      },
+      "trajectories": {
+        "objective_start_fp64": 0.0009157568178798985,
+        "codes_differing": 0,
+        "direct": {
+          "objective_fp64": 0.0009096823027965366,
+          "objective_run_dtype": 0.0009096823027965368,
+          "accepted": 187,
+          "proposals": 188
+        },
+        "cached": {
+          "objective_fp64": 0.0009096823027965366,
+          "objective_run_dtype": 0.0009096823027965368,
+          "accepted": 187,
+          "proposals": 188
+        }
+      }
+    }
+  ],
+  "problem": {
+    "file": "<workspace>/outputs/qk_cache_cuda_24da33a/real_layer0_problem.pt",
+    "sha256": "f0105cecdf0bb9ea78f3f75a840b149b0eecd418faa96e549ea82d6732c89486",
+    "layer": 0,
+    "min_int": 0,
+    "max_int": 15,
+    "shape": [
+      8,
+      512,
+      1536
+    ],
+    "storage_dtype": "torch.bfloat16"
+  }
+}

@@ -1,0 +1,47 @@
+[
+  {
+    "source": "workspace",
+    "path": "gla_dp_w3/run/logs/compare_requant_independent.log",
+    "source_bytes": 1415,
+    "source_sha256": "336fe6d55e39723cb4b3365f9b118b658e7f6b000792af06fea5ec72c80a0152",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "mode independent | start 2dd8709d53ab | calibration 66bb09c70fd8 (16384 tokens)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "gla_dp_w3/run/logs/compare_state_surrogate_lambda0.01.log",
+    "source_bytes": 1423,
+    "source_sha256": "9f05791cd4edbf6442e80c1113a2f395b88f062522e60244b8ca4fc0cba03b87",
+    "kind": "log-evidence",
+    "evidence": {
+      "scope": {
+        "matches": 1,
+        "lines": [
+          "mode gla_state_surrogate | start 2dd8709d53ab | calibration 66bb09c70fd8 (16384 tokens)"
+        ]
+      }
+    }
+  },
+  {
+    "source": "workspace",
+    "path": "gla_dp_w3/tests.log",
+    "source_bytes": 1286,
+    "source_sha256": "307fe4d052603f2dcfe1910ecf7a23c993254bbeadf8c1e707bcd53bfa166514",
+    "kind": "log-evidence",
+    "evidence": {
+      "tests": {
+        "matches": 1,
+        "lines": [
+          "145 passed, 3 warnings in 83.93s (0:01:23)"
+        ]
+      }
+    }
+  }
+]
