@@ -438,7 +438,7 @@ The efficient algorithm differs from full joint least squares. Even when \(D\) i
 For routed experts, **\(dXXT\) is often disabled entirely** because the FP and quantized paths contain different token subsets.\
 This is an extreme application of the reasoning behind \(\alpha<1\): downweight or remove an unreliable cross term while retaining the main curvature \(H\).
 
-Phase-2 ReQuant has a separate coefficient \(\beta\), with a default of approximately \(0.3\), to scale the \(dXXT\) cross term. It is distinct from phase-1 \(\alpha\).
+Phase-2 ReQuant has a separate coefficient \(\beta\) (default \(0.25\) on every configuration path) to scale the \(dXXT\) cross term. It is distinct from, and set independently of, phase-1 \(\alpha\): with `quant.requant.mismatch: paired` (default) Phase-2 scores moves against \(W[U+\beta(X-U)]\) after RTN, GPTQ and GPTAQ alike. Phase-2 descends that interpolated objective; only \(\beta=1\) makes it the full reference-output loss, so \(\alpha=\beta\) gives no monotonicity guarantee for the latter. Its relative acceptance margin (`min_gain_eps`) is measured against the code-dependent part \(S=eHe^\top+2\beta\,e(wC)^\top\) of the row loss by default (`requant.threshold: surrogate`), or against the complete row loss \(S+\beta^2\tfrac{2}{n}\|w(X-U)\|^2\) with `requant.threshold: exact`; the second term cannot be recovered from \(H\) and \(dXXT\) and is accumulated per output row. Both rules descend the same objective (see the README).
 
 ---
 

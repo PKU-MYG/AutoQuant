@@ -22,11 +22,58 @@ PTQ in AutoQuant is a **two-stage** pipeline when ReQuant is enabled:
 | Stage | What happens | Scale | Weights |
 | --- | --- | --- | --- |
 | **Phase-1** (RTN / GPTQ / GPTAQ) | Per-channel quant params + initial fake-quant | Clip-based scale search when `--clip-scale-search` / `quant.clip_scale_search` (default on; [QuaRot](https://arxiv.org/abs/2404.00456)-style) | RTN: round-to-nearest; GPTQ-family: greedy column-wise |
-| **Phase-2** (**ReQuant**, optional) | Coordinate descent on the **fixed** int grid | **Fixed** from phase-1 | Search integer codes `W_int` with Hessian (+ optional `dXXT`) |
+| **Phase-2** (**ReQuant**, optional) | Coordinate descent on the **fixed** int grid | **Fixed** from phase-1 | Search integer codes `W_int` with Hessian `H` and, with `mismatch: paired`, the paired-input statistic `dXXT` |
 
 ReQuant reuses phase-1 scales/zero-points and only refines **integer weight codes** — it does not re-search scale. See the ReQuant repository for the full objective and acceptance rule.
 
 Two descent orders share that objective (`quant.requant.strategy`): `cyclic` (default) sweeps the columns `num_sweeps` times; `parallel_greedy` evaluates every coordinate's best integer step in closed form, applies the best move of every output channel at once (channels are independent), updates the gradient incrementally, and stops when no channel has an acceptable move (`num_sweeps * in_features` steps at most). `scripts/bench_requant_strategies.py` compares them.
+
+**Phase-2 objective and activation mismatch** (`quant.requant.mismatch`, `--requant-mismatch`). Later layers of a quantized model read inputs `U` that differ from the full-precision inputs `X` (upstream weight error and, below 16 activation bits, activation quantization). With `n` calibration tokens ReQuant keeps
+
+```
+H = (2/n) U Uᵀ        C = dXXT = (2/n) (X − U) Uᵀ
+G = (W − Q) H + β_eff · W C
+L_β(Q) = (2/n) ‖ W [U + β_eff (X − U)] − Q U ‖²
+```
+
+and scores every integer move against `L_β`. `β_eff = 0` is the shared-input objective (target `W U`), `β_eff = 1` the full reference output (target `W X`).
+
+| `mismatch` | Dense linears, shared expert | Routed MoE experts |
+| --- | --- | --- |
+| `paired` (default) | `β_eff = requant.beta` | `β_eff = 0` (H-only) |
+| `none` | `β_eff = 0` (H-only) | `β_eff = 0` (H-only) |
+
+- **One policy for every initialiser.** RTN, GPTQ and GPTAQ + ReQuant collect `C` and use it in Phase-2 the same way. GPTAQ's Phase-1 strength `alpha` and Phase-2 `beta` are independent and never forced to match: Phase-2 receives the original weight, the undamped `H` and the raw `C`, so its score depends on the current codes only, not on how Phase-1 reached them.
+- **`beta` defaults to 0.25** on the CLI, in YAML and in Python (`auto_quant.config.DEFAULT_REQUANT_BETA`). Full correction (`beta: 1`) fits the calibration set's mismatch and can overfit it; `beta: 0` is honoured and collects no statistic. YAML / Python configs that omitted `beta` used 0.3 before; set `beta: 0.3` to keep that value.
+- **What is guaranteed.** For fixed statistics `H`, `C` and the original weight `W`, each accepted move lowers the objective that is scored, `L_β` (plus `lambda_anchor · ‖Q − Q_start‖²` when an anchor is set), up to floating-point rounding. Only `β_eff = 1` without an anchor makes that the full reference-output loss. For other `beta` a move can lower `L_β` and raise the full reference-output loss, and `alpha = beta` does not change that (unit grid, `w = 1`, `X = 2`, `U = 1`, code 2, `beta = 0.25`: moving to code 1 takes `L_β` from 1.125 to 0.125 and the full reference loss from 0 to 2). Nothing here is a held-out guarantee.
+- **Acceptance margin** (`quant.requant.min_gain_eps`, default 0.2; `quant.requant.threshold`, `--requant-threshold surrogate|exact`). A move on row `i` is accepted when it lowers the row's objective by more than `min_gain_eps × L_i / d` (`d` input channels). Two definitions of `L_i`, with `e = w − q`:
+  - `surrogate` (default, the historical rule): `L_i = max(S_i, 1e-12)`, `S_i = e H eᵀ + 2β e (wC)ᵀ`, the part of the row loss that depends on the codes. `S_i` can be zero or negative on a paired linear; the margin then vanishes and every strict decrease is accepted.
+  - `exact`: `L_i = S_i + K_i` with `K_i = β² (2/n) Σ_t [w (X_t − U_t)]²`, so `L_i` is the complete nonnegative row loss `(2/n) ‖w[U + β(X − U)] − qU‖²`. `K_i` is not a function of `H` and `C` (inputs `X = [3.4, 0]` and `X = [3.4, 4]` against `U = [1, 0]` give the same `H` and `C` and row losses 0.36 and 1.36 at `w = q = 1`, `β = 0.25`), so it is accumulated per output row in the statistics pass that already holds `X` and `U`: one `[out]` vector per paired linear, merged across ranks like `H`, no extra forward and no extra `d × d` matrix.
+
+  Both rules descend the same `L_β`; they differ only in which decreases count as worth taking. `exact` accepts a subset of what `surrogate` accepts at the same state (unit grid, `w = q = 1`, `U = [1, 0]`, `X = [3.04, 0]`, `β = 0.25`, `min_gain_eps = 0.2`: the step to code 2 lowers the row loss from 0.2601 to 0.2401; `surrogate` accepts it, `exact` requires more than 0.05202 and keeps code 1). With an anchor, both rules add `lambda_anchor · ‖q − q_start‖²` to `L_i`, as the scored objective does. With `min_gain_eps: 0`, on H-only linears (routed experts, `mismatch: none`, `beta: 0`) and for the joint Q/K solver the two are the same rule and no row statistic is collected. `surrogate` stays the default: existing runs, presets and resume fingerprints are unchanged, and neither rule has been shown to give better perplexity. A run records the rule in effect in `run_summary.json` (`requant.threshold`, `requant.requested_threshold`, `requant.min_gain_eps`).
+- **Weights stored in `bfloat16` / `float16`.** Phase-2 solves in `float32`, but a refined linear is written in the model's weight dtype. When that dtype is coarser than the solve, a code's stored value is `stored((z − zero) · scale)`, not an exact multiple of the scale, and the difference between two codes is not `k · scale`. Phase-2 then keeps `Q` as stored, decodes every candidate the way it will be written, and scores and applies its actual displacement `δ = stored(q_new) − stored(q_old)` (`ΔL = δ² H_jj − 2 δ G_ij`, `G_i ← G_i − δ H_j`). The tracked loss is the loss of the weights that end up in the checkpoint, and accepted moves lower it. Earlier versions scored the ideal step and could accept a move that raised the stored row loss (a full-rank `bfloat16` case went from 0.5703125 to 0.71484375, +2.74% row loss). `float32` (and `float64`) weights use the uniform-step arithmetic unchanged, bit for bit. Checkpoints of a refining `bfloat16` / `float16` run written before this change are refused on resume, see [Resume from checkpoint](#resume-from-checkpoint).
+- **`num_sweeps: 0`.** `--requant` with zero sweeps runs no Phase-2. With RTN it is plain RTN (no block forward at all). With GPTQ / GPTAQ at `a_bits < 16` it still calibrates Phase-1 on the activation-quantized stream (`calib_act_quant: auto`), which plain GPTQ / GPTAQ (no `--requant`) does not. To measure what Phase-2 adds at low activation bits, compare `num_sweeps: 0` with `num_sweeps: N` under `--requant` (Phase-1 calibration held fixed), not `--requant` against its absence.
+- **Input channels without evidence.** Phase-2 scores against the statistics as collected and the original weight; Phase-1's stabilization (unit diagonal, zeroed weight column and damping for a channel whose quantized-stream input is zero on every token) stays in Phase-1's working buffers. Such a channel `j` has `H[j, ·] = 0` and `C[·, j] = 0`, so no move on it changes `L_β` and its Phase-1 codes are kept (RTN: the rounded weight; GPTQ / GPTAQ: the code Phase-1 wrote). Its reference input can still be nonzero (`C[j, ·] ≠ 0`, e.g. an activation that 4-bit quantization rounds to zero), and `W[:, j] · C[j, ·]` then belongs to the target of every other column. Earlier versions cleared `W[:, j]` before Phase-2, which dropped that term and could accept moves that raise `L_β`; RTN + ReQuant also zeroed the column's weights.
+- **Unobserved routed experts are not refined.** An expert that received no calibration token on any rank (global token count 0 after the cross-rank merge) keeps its Phase-1 weights, scales, zero points and group indices exactly; the block log reports it as `skipped (no calibration token on any rank)`, apart from the H-only solves. A rank without local tokens still takes part when another rank has some, and an empty input batch adds nothing to the statistics. Earlier versions of RTN + ReQuant set such an expert's weights to zero. (GPTQ / GPTAQ already left it at RTN of the original weight; that is unchanged.)
+- **Asymmetric grids with `group_size > 0` differ between drivers, on purpose.** RTN fits each column group's own min / max, so a group of one sign gets a range that excludes zero and a zero point outside `[0, 2^bits − 1]`; GPTQ / GPTAQ fit a range that contains zero. Phase-2 keeps whichever grid Phase-1 fitted and only moves codes inside `[0, 2^bits − 1]`. The int4 exporter stores zero points that are integers in 0–255 as `uint8` and any other (a negative one, for instance) as `float32`, and refuses to pack a linear whose codes, scale and zero point do not reproduce its weight, so both conventions export. Neither is changed: doing so would alter the results of existing runs.
+- **No regularizer by default.** `lambda_anchor` is 0 in every preset and in the paper experiments. A nonzero value is an optional GPTQ / GPTAQ + ReQuant setting (`quant.requant.lambda_anchor`, `--requant-lambda-anchor`); RTN + ReQuant has no anchor and refuses a nonzero value before touching the model.
+- **Routed experts are H-only** in both phases, in both modes: the reference and quantized streams route different token subsets to an expert, so its inputs cannot be paired (they are never paired by position). The run log counts `paired` / `h_only` / `routed_h_only` Phase-2 jobs per block; an eligible linear that loses its statistic raises instead of falling back.
+- **Calibration at low activation bits** (`quant.requant.calib_act_quant`, `--requant-calib-act-quant auto|on|off`). With ReQuant and `a_bits < 16` the quantized calibration stream is activation-quantized (default), so `U` is the input the weight sees when deployed; the reference stream never is. `off` calibrates on unquantized activations. At `a_bits: 16` the switch is an exact no-op. Evaluation always uses `a_bits`.
+- **Cost.** RTN + ReQuant with `paired` runs one extra block forward per block (reference stream; 3 forwards instead of 2) and keeps a second activation bank. Reference inputs are streamed, one batch alive at a time; under `expert_parallel_solve` they are cached per block instead (`AUTOQUANT_RTN_REFERENCE=cache` forces that, with identical results). `none` or `beta: 0` runs no reference forward and keeps no reference bank. GPTQ + ReQuant already paid this; GPTAQ + ReQuant collects `C` for Phase-1 anyway, unless `alpha` is 0: with `alpha = 0`, `β_eff = 0` and no joint Q/K refinement nothing reads the reference stream, and it is neither captured nor banked (`alpha ≠ 0` keeps Phase-1's correction whatever `beta` is).
+- **Paired means aligned.** A reference-input cache that is shorter or longer than the quantized statistics forwards, or whose token count differs for a batch, is rejected before the affected solve (no fallback to H-only, no silent truncation). Activation-quant settings are validated before any wrapper is installed, and a failure while a block is being opened removes the wrappers it installed.
+
+Reproducing runs made before `requant.mismatch` existed (other settings are refused with an explanation; resuming their checkpoints additionally needs the acknowledgement described under [Resume from checkpoint](#resume-from-checkpoint), because they predate the statistics fix above):
+
+| Earlier run | Settings that reproduce it |
+| --- | --- |
+| RTN + ReQuant, any `a_bits` | `mismatch: none`, `calib_act_quant: false` (it was H-only and calibrated without activation quant) |
+| GPTAQ + ReQuant | `mismatch: none` (its Phase-2 was H-only) |
+| GPTQ + ReQuant | `mismatch: paired` with the `beta` it used (0.3 if a YAML / Python config omitted it, 0.25 from CLI flags alone) |
+| ReQuant disabled | unchanged |
+
+`scripts/ablate_rtn_w4a4_mismatch.py` separates the two RTN W4A4 factors (calibration activation-quant on / off × mismatch correction on / off, all evaluated at A4) on the CPU toy fixture, under a fixed-prefix local protocol and end to end, with A16 controls, a `beta` sweep, and the same four arms under the three acceptance margins (`surrogate`, `exact`, `min_gain_eps: 0`); `--weight-dtype bfloat16` runs it on low-precision weights. Its numbers are reconstruction errors of a random toy model, not perplexity.
+
+`scripts/study_requant_target_and_margin.py` runs matched Phase-2 arms on sampled query-projection rows of a local Qwen3 checkpoint behind a frozen W4 RTN prefix: target (`beta` 0 / 0.25 / 1) × search rule (`cyclic` / `parallel_greedy`) × margin (zero / `surrogate` / `exact`), from one GPTQ and one RTN start per block and calibration draw. `beta: 0` is a shared-input, CDQuant-style objective solved by AutoQuant's kernels, not a reproduction of published CDQuant. It reports local reconstruction errors only.
 
 **Q/K refinement of a saved checkpoint** (`scripts/refine_qk_checkpoint.py`, `auto_quant/kernels/qk_refine.py`): refines only the `q_proj` / `k_proj` codes of a checkpoint quantized with `--disk-layerwise` (its `quantizers.pt` holds the fixed grid). `--mode independent` runs the original ReQuant Phase-2 on each projection. `--mode alternating` scores every integer move by its effect on the joint attention scores `q̂·k̂` against the teacher's (causal mask, GQA, bias and RoPE). Each round sweeps Q with K fixed, then K with the updated Q. The objective (`--objective`) is one of:
 - `attention_kl` (default): full teacher-to-student attention KL over every visible key, with student-based block curvature and exact full-key acceptance.
@@ -174,7 +221,7 @@ python scripts/run_quantization.py \
   --config configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml
 ```
 
-CLI flags override YAML values. The resolved config is written to `{output_dir}/config.yaml`.
+Precedence is explicit CLI flag > YAML value > default: a flag that is not given leaves the YAML value alone, including `0`, `false`, `null` and nested values. The resolved config is written to `{output_dir}/config.yaml`; the same object configures the run, and `run_summary.json` records the quantization config that executed (`quant_config`). Every `quant.*` field of a preset is either honoured or refused by name before the model is touched: `quant.quant_lm_head: true` and a non-empty `quant.layer_config` are not implemented by the block-wise drivers and raise a configuration error instead of being dropped.
 
 ### Qwen3.5-35B-A3B (8× GPU, disk-layerwise)
 
@@ -210,6 +257,9 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
 - Restarts after the newest **committed generation** in `checkpoint_manifest.json`: a boundary after block N is committed only after rank 0 wrote `layers/layer_0000..N.pt` and every rank published `activations/layer_{N}_acts_rank{R}.bin`; a crash before the commit leaves the previous boundary in force
 - Every rank validates the candidate boundary before anything changes: layer files (rank 0: size and the attempt that wrote them), its own activation file (size, attempt, CRC32 checksums, tensors, shapes, sample ids) and the run identity. The newest boundary valid on **all** ranks wins; an incomplete or corrupt newest boundary falls back to an older committed one, an incompatible run (different calibration tokens, model, source weights, model configuration, execution dtype, quantization / rotation settings, `seq_len` or world size) stops every rank with the reason
 - **Must match** the original run: same `torchrun` world size, `n_samples`, `seq_len`, and calibration data
+- The quantization settings must compute the same thing, not be spelled the same way: configurations whose effective Phase-2 objective and remaining settings agree resume each other (`mismatch: none` with any `beta` and `mismatch: paired` with `beta: 0` are both H-only). Anything that changes the computation is refused, with the two objectives named
+- **ReQuant checkpoints written before the Phase-2 statistics fix** (identity without `phase2_statistics`) are refused when refinement is enabled: their committed layers may contain a refined layer with a zero input channel or an erased unobserved expert, and would be mixed with corrected layers. Restart from block 0 (remove `layers/`, `activations/` and `checkpoint_manifest.json`), or, if you know no committed layer was affected, set `AUTOQUANT_RESUME_PRE_PHASE2_FIX=1` to continue (a warning is logged; committed layers are kept as they are). Runs without `--requant` resume as before
+- **Refining `bfloat16` / `float16` checkpoints written before Phase-2 scored stored weights** (identity without `phase2_stored_weights`) are refused: their committed layers were refined against ideal-step scores and would be mixed with layers refined against stored weights. Restart from block 0, or set `AUTOQUANT_RESUME_PRE_STORED_WEIGHT_FIX=1` to continue with the committed layers as they are (a warning is logged). `float32` runs and runs without refinement are not affected
 - The source checkpoint is identified by content, once per run: each safetensors shard's size, header and a strided data sample (about 1 MiB read per shard), plus `config.json` and the shard index. Replacing the weights at the same path (even keeping the modification time) stops the resume before anything is adopted or pruned; a byte-identical copy at another path (e.g. node-local disks) resumes. Checkpoints from the previous release (run identity v1, no source fingerprint) still resume, with a warning naming the fields that could not be checked
 - Activation files are pruned only after a commit or an agreed resume: the newest `AUTOQUANT_ACT_KEEP` committed generations are kept (minimum 2 under data parallelism), together with nothing else of this rank (older or uncommitted boundaries, stale temporary files); other ranks' and unrelated files are untouched
 - Activation banks are written and restored through a host staging buffer of `AUTOQUANT_ACT_STAGE_BYTES` (no full host copy of a GPU bank, no full materialization on restore); committed files are flushed to stable storage unless `AUTOQUANT_CKPT_FSYNC=0`
@@ -334,6 +384,20 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--config` | — | YAML preset under `configs/` |
 | `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
 | `--requant` | off | Enable ReQuant phase-2 |
+| `--requant-mismatch` | `paired` | Phase-2 reference for RTN, GPTQ and GPTAQ alike. `paired`: dense linears and the shared expert target `W[U + beta (X − U)]`, routed experts stay H-only. `none`: H-only everywhere (YAML: `quant.requant.mismatch`) |
+| `--requant-beta` | `0.25` | Weight of the paired-input correction (0: shared-input target, 1: full reference output). Same default in YAML / Python (`quant.requant.beta`; 0.3 before when omitted there). Independent of `--alpha` |
+| `--requant-calib-act-quant` | `auto` | `auto` / `on`: with `--a-bits < 16` the quantized calibration stream of a `--requant` run is activation-quantized; `off`: it is not (YAML: `quant.requant.calib_act_quant: null/true/false`). Evaluation is unaffected |
+| `--a-bits` | `16` | Activation bits at evaluation (16 = off); also the calibration activation bits of a `--requant` run, see above |
+| `--a-asym` / `--no-a-asym` | on | Asymmetric / symmetric activation quantization (YAML: `quant.a_asym`) |
+| `--a-groupsize` | `-1` | Activation features per quantization group: `-1` one range per token, `N > 0` one range per token and group of `N` consecutive features (the last group may be shorter). Used identically at calibration and evaluation (YAML: `quant.a_groupsize`) |
+| `--damp-percent` / `--block-size` | `0.01` / `128` | GPTQ / GPTAQ Hessian damping and lazy-update block (YAML: `quant.damp_percent`, `quant.block_size`) |
+| `--static-groups` / `--no-static-groups` | off | GPTQ / GPTAQ: fix group quantizer parameters before error feedback (YAML: `quant.static_groups`) |
+| `--ignore-layers` | none | Linear names (substring match) left in full precision (YAML: `quant.ignore_layers`) |
+| `--alpha` | `0.25` | GPTAQ phase-1 correction strength (not used by phase 2). Saved to and read from YAML as `quant.alpha`; 0 is honoured |
+| `--requant-min-gain-eps` | `0.2` | Relative acceptance margin of Phase-2 (YAML: `quant.requant.min_gain_eps`); 0 accepts every strict decrease |
+| `--requant-threshold` | `surrogate` | Loss the margin is relative to: `surrogate` (code-dependent part of the row loss, historical) or `exact` (complete row loss `L_β`; collects one value per output row of each paired linear). YAML: `quant.requant.threshold` |
+| `--requant-lambda-anchor` | `0.0` | Optional GPTQ / GPTAQ + ReQuant anchor on the Phase-1 codes (YAML: `quant.requant.lambda_anchor`). 0 in every preset; refused with RTN + ReQuant |
+| `--requant-early-stop-consecutive-cols` | `0` | Cyclic ReQuant: stop refining a linear after this many consecutive columns without an accepted move (0: off; YAML: `quant.requant.early_stop_consecutive_cols`) |
 | `--requant-strategy` | `cyclic` | `cyclic` (column sweeps) or `parallel_greedy` (every output channel applies its best move per step until none improves; YAML: `quant.requant.strategy`) |
 | `--requant-qk-mode` | `independent` | `independent`: q/k get ordinary ReQuant like every linear. `alternating`: joint Q/K refinement replaces it for q/k (GPTQ/GPTAQ + `--requant`; YAML: `quant.requant.qk.mode`) |
 | `--requant-qk-rounds` / `--requant-qk-radius` / `--requant-qk-block` | `4` / `2` / `64` | Joint solver only (`alternating`): max Q-then-K rounds, integer search radius, columns per statistics block |
@@ -363,6 +427,8 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `AUTOQUANT_ACT_EVERY` | `1` | Commit a resume boundary after every N-th block (and the last); resume falls back to the latest committed one |
 | `AUTOQUANT_ACT_STAGE_BYTES` | `64 MiB` | Host staging buffer for writing / restoring activation banks (at least one calibration window) |
 | `AUTOQUANT_CKPT_FSYNC` | `1` | Flush committed layer / activation files and the manifest to stable storage (`0`: faster, a power loss may lose the newest boundary) |
+| `AUTOQUANT_RESUME_PRE_STORED_WEIGHT_FIX` | unset | `1`: resume a refining `bfloat16` / `float16` checkpoint written before Phase-2 scored stored weights (committed layers are kept as they are) |
+| `AUTOQUANT_RTN_REFERENCE` | `auto` | RTN + ReQuant, `mismatch: paired`: `stream` reference inputs one batch at a time (default without expert-parallel solve) or `cache` them per block (always under expert-parallel solve); results are identical |
 | `AUTOQUANT_REQUANT_CHUNK_BYTES` | unset | Cap on one shape-batched ReQuant chunk's estimated peak device bytes: stacked inputs, distinct Hessians and solve workspaces (does not change results) |
 | `AUTOQUANT_GPTQ_SHARE_HESSIAN` | `1` | Plain GPTQ: one Hessian per sequential group (q/k/v, gate/up; members must read one input, checked at run time). `0`: one Hessian per linear (same result, more work) |
 | `AUTOQUANT_STATS_EARLY_STOP` | `1` | GPTQ family: statistics-only block forwards stop once their hooked linears have fired (not for routed-expert stages; same result). `0`: always run the whole block |
@@ -397,13 +463,16 @@ solve_intra_parallel: 0     # 1=serial, N>1=width; 0=auto — ReQuant / per-chan
 eval_ppl: true
 
 quant:
-  algorithm: requant      # YAML alias → RTN + use_requant
+  algorithm: requant      # YAML alias → RTN + ReQuant, also without use_requant (use_requant: false is an error)
   bits: 4
   group_size: -1          # per-output-channel (not g128)
   use_requant: true
   requant:
     num_sweeps: 2
     num_candidates: 2
+    # mismatch: paired            # default; none = H-only (RTN + ReQuant before this option)
+    # beta: 0.25                  # default; weight of the paired-input correction (0..1)
+    # calib_act_quant: null       # null/true: activation-quantize calibration when a_bits < 16
     # strategy: parallel_greedy   # optional; default cyclic
     # qk:                         # optional, GPTQ/GPTAQ only; default mode: independent
     #   mode: alternating         # joint Q/K Phase-2 for q_proj / k_proj
@@ -439,7 +508,7 @@ calibration:
 
 - Fused Qwen3.5 expert tensors are unfused in memory for per-expert quant, then re-fused on export.
 - Gate/up linears that share activations are grouped for Hessian collection.
-- **Routed experts:** ReQuant uses **H-only** (no `dXXT`) because FP and quant passes see different token subsets; shared expert can use `dXXT`.
+- **Routed experts:** ReQuant uses **H-only** (no `dXXT`) because FP and quant passes see different token subsets; with `requant.mismatch: paired` the shared expert and every dense linear use `dXXT`.
 
 ---
 
@@ -474,6 +543,15 @@ tests/
 ```bash
 # hybrid decoder ReQuant
 PYTHONPATH=$PWD python tests/test_hybrid_requant.py
+
+# ReQuant Phase-2 objective: one mismatch policy for RTN / GPTQ / GPTAQ, alpha vs beta,
+# calibration activation-quant, configuration paths, resume identity, two ranks (CPU)
+PYTHONPATH=$PWD python -m pytest tests/test_requant_mismatch_policy.py -q
+# Phase-2 statistics: zero input channels, unobserved routed experts (1 and 2 ranks), paired-cache
+# alignment, activation-quant validation, configuration round trips, resume across the fix (CPU)
+PYTHONPATH=$PWD:$PWD/tests python -m pytest tests/test_requant_phase2_correctness.py -q
+# RTN W4A4: calibration activation-quant x mismatch correction (toy fixture, CPU)
+PYTHONPATH=$PWD python scripts/ablate_rtn_w4a4_mismatch.py --seeds 10 --out /tmp/rtn_w4a4_ablation.json
 
 # QuaRot / Qwen3.5 rotation
 PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
