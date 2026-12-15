@@ -275,6 +275,11 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     legacy = dataclasses.asdict(config)
     del legacy["requant"]["strategy"]
     del legacy["requant"]["qk"]  # added later, also omitted at its default
+    # Added later still, and omitted while the run computes what it did before
+    # (GPTQ + ReQuant always used the paired statistic).
+    del legacy["requant"]["mismatch"]
+    del legacy["requant"]["calib_act_quant"]
+    del legacy["requant"]["threshold"]  # the margin rule: omitted at ``surrogate``, the historical one
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
     greedy = GPTQConfig(use_requant=True, requant=ReQuantHParams(strategy="parallel_greedy"))

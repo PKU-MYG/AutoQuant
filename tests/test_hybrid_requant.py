@@ -104,7 +104,7 @@ class FullAttn(nn.Module):
         v = self.v_proj(x).view(*shape).transpose(1, 2)
         att = (q @ k.transpose(-1, -2)) / (self.head_dim ** 0.5)
         if attention_mask is not None:
-            att = att + attention_mask  # 4-D additive (causal) mask
+            att = att + attention_mask.to(att.dtype)  # 4-D additive (causal) mask
         att = torch.softmax(att, dim=-1)
         o = (att @ v).transpose(1, 2).reshape(B, T, self.n_heads * self.head_dim)
         return self.o_proj(o * torch.sigmoid(gate))
@@ -358,16 +358,50 @@ def test_filtered_fp_cache_preserves_requant_weights():
         rotation=RotationConfig(enabled=False),
     )
 
-    run_rtn(filtered_model, cfg, batches, device="cpu", seqlen=T)
+    import auto_quant.calibration.driver as driver
+    import auto_quant.kernels.requant as requant_kernel
+
+    paired_jobs = []
+    real_execute = requant_kernel._execute_requant_jobs
+
+    def execute(jobs, **kwargs):
+        paired_jobs.extend(job.name for job in jobs if job.dXXT is not None)
+        return real_execute(jobs, **kwargs)
+
+    with patch.object(driver, "_fp_cache_names", wraps=driver._fp_cache_names) as filtered_names, \
+            patch.object(requant_kernel, "_execute_requant_jobs", execute):
+        run_rtn(filtered_model, cfg, batches, device="cpu", seqlen=T)
+    # The capture this test is about must have run (RTN + ReQuant pairs the
+    # reference inputs by default), and its statistic must have reached Phase-2.
+    assert filtered_names.call_count >= 1
+    cached = [name for call in filtered_names.call_args_list for name in driver._fp_cache_names(*call.args)]
+    assert cached and not any(".experts." in name for name in cached)
+    assert paired_jobs and not any(".experts." in name for name in paired_jobs)
+
     with patch(
         "auto_quant.calibration.driver._fp_cache_names",
         side_effect=lambda groups: [name for group in groups for name in group],
-    ):
+    ) as legacy_names:
         run_rtn(legacy_model, cfg, batches, device="cpu", seqlen=T)
+    assert legacy_names.call_count >= 1
 
     for name, filtered_param in filtered_model.named_parameters():
         legacy_param = dict(legacy_model.named_parameters())[name]
         assert torch.equal(filtered_param, legacy_param), name
+
+    # H-only refinement needs no capture at all.
+    h_only_model = _build(T=T, n_layers=1, seed=11)
+    h_only = RTNConfig(
+        bits=4,
+        sym=True,
+        group_size=-1,
+        use_requant=True,
+        requant=ReQuantHParams(num_sweeps=1, num_candidates=1, mismatch="none"),
+        rotation=RotationConfig(enabled=False),
+    )
+    with patch.object(driver, "_fp_cache_names", wraps=driver._fp_cache_names) as unused:
+        run_rtn(h_only_model, h_only, batches, device="cpu", seqlen=T)
+    assert unused.call_count == 0
 
 
 def test_rtn_rotate_requant_runs_on_hybrid():

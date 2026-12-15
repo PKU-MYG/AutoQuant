@@ -328,7 +328,9 @@ def test_run_identity_records_source_semantics_and_dtype(source, tmp_path):
     reference, src = source
     ctx, _ = _run(reference, src, tmp_path / "out")
     identity = _manifest(tmp_path / "out")["run_identity"]
-    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 2
+    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 5
+    assert identity["phase2_stored_weights"] is None  # v5: float32 weights are stored exactly
+    assert identity["requant_objective"]["mismatch"] == "paired"  # v3: the effective Phase-2 objective
     assert identity["source"] == ctx.source_identity()
     assert identity["source"]["shards"][0][:2] == ["model.safetensors", (src / "model.safetensors").stat().st_size]
     assert identity["dtype"] == "torch.float32"
