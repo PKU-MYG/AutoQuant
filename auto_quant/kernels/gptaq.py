@@ -66,7 +66,13 @@ class GPTAQ:
         dead = torch.diag(H) == 0
         H[dead, dead] = 1
         W[:, dead] = 0
-        self.dXXT[:, dead] = 0
+        # ``dXXT`` may be shared with the sibling linears of a sequential group
+        # (and with their Phase-2 jobs): never write into it. Its columns on
+        # ``dead`` are already zero unless float32 underflow hid a channel;
+        # only then is a private copy cleared.
+        if bool(dead.any()) and bool(self.dXXT[:, dead].any()):
+            self.dXXT = self.dXXT.clone()
+            self.dXXT[:, dead] = 0
 
         if static_groups:
             groups = []

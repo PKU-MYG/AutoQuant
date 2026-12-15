@@ -65,7 +65,13 @@ from auto_quant.kernels.qk_refine import (
     resolve_qk_objective,
     rotate_half_rope,
 )
-from auto_quant.kernels.requant import ReQuantConfig, _recover_w_int, requant_from_config
+from auto_quant.config import DEFAULT_REQUANT_BETA
+from auto_quant.kernels.requant import (
+    ReQuantConfig,
+    _phase2_statistics,
+    _recover_w_int,
+    requant_from_config,
+)
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.block_replay import run_block
 
@@ -77,8 +83,9 @@ class QKRefineSettings:
     """Q sweeps and K sweeps (``independent``: ReQuant ``num_sweeps`` per projection)."""
     radius: int = 2
     """Integer search radius (ReQuant ``num_candidates``)."""
-    beta: float = 0.3
-    """``independent`` only: ReQuant activation-mismatch weight."""
+    beta: float = DEFAULT_REQUANT_BETA
+    """``independent`` only: ReQuant activation-mismatch weight (the run default, 0.25; it was
+    0.3 here before: pass ``beta=0.3`` to reproduce a refinement made with the old default)."""
     min_gain_eps: float = 0.2
     """``independent`` only: ReQuant relative acceptance threshold."""
     act_order: bool = True
@@ -372,20 +379,28 @@ def _side_from_checkpoint(linear, quantizer, W_saved, n_heads, head_dim, norm, d
 
 
 def _independent_requant(side: QKSide, W_fp, H, dXXT, bounds, s: QKRefineSettings) -> int:
-    """Original ReQuant Phase-2 on one projection, as the pipeline's deferred job runs it."""
+    """Original ReQuant Phase-2 on one projection, as the pipeline's deferred job runs it.
+
+    The solve gets what ordinary Phase-2 gets: the statistics as collected
+    and the original weight (:func:`~auto_quant.kernels.requant._phase2_statistics`).
+    An input channel that is zero on every token has ``H[j, :] = 0`` and
+    ``dXXT[:, j] = 0``, so no move on it is ever scored and its code is kept,
+    while its teacher column and its reference row ``dXXT[j, :]`` stay in the
+    target of the other columns. ``H`` / ``dXXT`` are shared by the q and k
+    solves and are not modified. With ``side.storage_dtype`` set the moves
+    are scored on the stored weights, like the joint solvers.
+    """
     W_orig = W_fp.float().clone()
-    H = H.clone()
-    dead = torch.diag(H) == 0
-    H[dead, dead] = 1
-    W_orig[:, dead] = 0
-    dX = None if dXXT is None else dXXT.clone()
-    if dX is not None:
-        dX[:, dead] = 0
+    H, dX = _phase2_statistics(H, dXXT)
     Q = side.dequant(torch.float32)
     W_int, scale, zero = side.W_int.clone(), side.scale, side.zero
     invperm = None
     if s.act_order:
-        perm = torch.argsort(torch.diag(H), descending=True)
+        # The pipeline's order: Phase-1 sorts by its stabilized diagonal
+        # (unobserved channels count as 1).
+        order = torch.diag(H).clone()
+        order[order == 0] = 1
+        perm = torch.argsort(order, descending=True)
         W_orig, Q, W_int, scale, zero = (t[:, perm].contiguous() for t in (W_orig, Q, W_int, scale, zero))
         H = H[perm][:, perm]
         if dX is not None:
@@ -393,7 +408,9 @@ def _independent_requant(side: QKSide, W_fp, H, dXXT, bounds, s: QKRefineSetting
         invperm = torch.argsort(perm)
     cfg = ReQuantConfig(num_sweeps=s.rounds, num_candidates=s.radius, beta=s.beta,
                         min_gain_eps=s.min_gain_eps, quiet=True)
-    _, W_int, n = requant_from_config(W_orig, Q, W_int, scale, zero, H, dX, bounds[0], bounds[1], cfg)
+    _, W_int, n = requant_from_config(
+        W_orig, Q, W_int, scale, zero, H, dX, bounds[0], bounds[1], cfg, weight_dtype=side.storage_dtype
+    )
     if invperm is not None:
         W_int = W_int[:, invperm]
     side.W_int.copy_(W_int)

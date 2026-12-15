@@ -71,7 +71,9 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--rounds", type=int, default=4, help="Q and K sweeps (independent: ReQuant sweeps)")
     parser.add_argument("--radius", type=int, default=2, help="integer search radius (ReQuant candidates)")
-    parser.add_argument("--beta", type=float, default=0.3, help="independent: ReQuant beta")
+    parser.add_argument("--beta", type=float, default=QKRefineSettings.beta,
+                        help="independent: ReQuant beta (the run default, 0.25; 0.3 before: pass "
+                             "--beta 0.3 to reproduce an earlier refinement)")
     parser.add_argument("--min-gain-eps", type=float, default=0.2, help="independent: ReQuant min gain eps")
     parser.add_argument("--no-act-order", action="store_true", help="independent: natural column order")
     parser.add_argument("--block", type=int, default=64,

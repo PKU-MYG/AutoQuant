@@ -472,6 +472,9 @@ class DiskLayerwiseContext:
         #: Identity of the run (set by the driver before :meth:`plan_resume`;
         #: stored in the manifest and every activation file, checked on resume).
         self.run_identity = None
+        #: Optional ``(saved, current, changed) -> str`` appended to the error
+        #: raised when a manifest belongs to a different run (set by the driver).
+        self.identity_hint = None
         #: Token of this attempt (rank 0's, shared in :meth:`plan_resume`).
         self.attempt = uuid.uuid4().hex
         self.needs_activations = True
@@ -801,10 +804,12 @@ class DiskLayerwiseContext:
         if manifest.world_size != self.world_size:
             changed = sorted(set(changed) | {"world_size"})
         if changed:
+            hint = getattr(self, "identity_hint", None)
+            explanation = hint(manifest.run_identity, self.run_identity, changed) if hint else ""
             raise RuntimeError(
                 f"disk-layerwise resume: {self.manifest_path} was produced by a different run "
-                f"(changed: {changed}). Resume requires the same world size, calibration set "
-                "and settings; remove the checkpoints to restart."
+                f"(changed: {changed}).{explanation} Resume requires the same world size, "
+                "calibration set and settings; remove the checkpoints to restart."
             )
         if manifest.run_identity is None and self.run_identity is not None:
             logger.warning(

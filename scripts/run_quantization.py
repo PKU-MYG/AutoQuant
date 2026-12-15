@@ -62,6 +62,12 @@ from auto_quant.calibration.data import (
     get_calibration_batches,
     resolve_tokens_cache_path,
 )
+from auto_quant.config import (
+    DEFAULT_REQUANT_BETA,
+    parse_calib_act_quant,
+    resolve_requant_policy,
+    resolve_requant_selector,
+)
 
 
 def get_args() -> argparse.Namespace:
@@ -283,15 +289,120 @@ def get_args() -> argparse.Namespace:
         "--a-bits",
         type=int,
         default=16,
-        help="Activation bits. ReQuant always collects dXXT; <16 enables real ActQuant.",
+        help="Activation bits (16 = off). Evaluation runs at this bit-width. With --requant "
+        "and <16 the quantized calibration stream is activation-quantized as well "
+        "(see --requant-calib-act-quant).",
     )
-    parser.add_argument("--a-asym", action="store_true", default=True)
+    parser.add_argument(
+        "--a-asym",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Asymmetric activation quantization (default); --no-a-asym selects symmetric ranges.",
+    )
     parser.add_argument("--a-clip-ratio", type=float, default=0.9)
-    parser.add_argument("--alpha", type=float, default=0.25, help="GPTAQ phase-1 correction strength.")
+    parser.add_argument(
+        "--a-groupsize",
+        type=int,
+        default=None,
+        help="Activation quantization range: -1 (default) one range per token; N > 0 one range "
+        "per token and group of N consecutive features (YAML: quant.a_groupsize).",
+    )
+    parser.add_argument(
+        "--damp-percent",
+        type=float,
+        default=None,
+        help="GPTQ / GPTAQ Hessian damping as a fraction of mean(diag(H)) (YAML: "
+        "quant.damp_percent; default 0.01).",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        help="GPTQ / GPTAQ error-feedback column block size (YAML: quant.block_size; default 128).",
+    )
+    parser.add_argument(
+        "--static-groups",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="Fit every group's weight grid before the GPTQ / GPTAQ loop (YAML: "
+        "quant.static_groups; default off).",
+    )
+    parser.add_argument(
+        "--ignore-layers",
+        nargs="*",
+        default=None,
+        metavar="SUBSTRING",
+        help="Module-name substrings kept in full precision (YAML: quant.ignore_layers). Given "
+        "without a value it clears a preset's list.",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.25,
+        help="GPTAQ phase-1 correction strength. Independent of --requant-beta.",
+    )
     parser.add_argument("--requant-sweeps", type=int, default=4)
     parser.add_argument("--requant-candidates", type=int, default=2)
-    parser.add_argument("--requant-beta", type=float, default=0.25)
-    parser.add_argument("--requant-min-gain-eps", type=float, default=0.2)
+    parser.add_argument(
+        "--requant-mismatch",
+        choices=("paired", "none"),
+        default="paired",
+        help="Reference of ReQuant's phase-2 objective, the same for RTN, GPTQ and GPTAQ. "
+        "'paired' (default): dense linears and the shared expert score moves against "
+        "W[U + beta (X - U)], with X the full-precision inputs and U the quantized-stream "
+        "inputs; routed MoE experts stay H-only (their token sets differ between the "
+        "streams). 'none': H-only everywhere (target W U); --requant-beta is unused.",
+    )
+    parser.add_argument(
+        "--requant-beta",
+        type=float,
+        default=DEFAULT_REQUANT_BETA,
+        help="Weight of the paired-input correction in phase 2 (default %(default)s on every "
+        "configuration path; YAML / Python configs that omitted it used 0.3 before). "
+        "0 = shared-input objective, 1 = full reference output; values below 1 damp a "
+        "correction that can overfit a finite calibration set.",
+    )
+    parser.add_argument(
+        "--requant-calib-act-quant",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Activation fake-quant on the quantized calibration stream of a --requant run "
+        "with --a-bits < 16. auto/on: calibrate on the deployed (quantized) activations; "
+        "off: calibrate on unquantized activations. The full-precision reference stream is "
+        "never activation-quantized; evaluation always uses --a-bits.",
+    )
+    parser.add_argument(
+        "--requant-min-gain-eps",
+        type=float,
+        default=0.2,
+        help="Relative acceptance margin of phase 2: a move must gain more than this fraction "
+        "of loss / in_features (see --requant-threshold). 0 accepts every strict decrease.",
+    )
+    parser.add_argument(
+        "--requant-threshold",
+        choices=("surrogate", "exact"),
+        default="surrogate",
+        help="Loss --requant-min-gain-eps is relative to. 'surrogate' (default, the historical "
+        "rule): the tracked part of the objective, which leaves out the move-independent "
+        "mismatch energy of paired linears and can be far below the loss. 'exact': the "
+        "complete objective L_beta (one extra value per output row is collected). The "
+        "objective itself is the same; the modes agree at --requant-min-gain-eps 0 and on "
+        "H-only linears.",
+    )
+    parser.add_argument(
+        "--requant-lambda-anchor",
+        type=float,
+        default=0.0,
+        help="Optional anchor lambda*|Q - Q_start|^2 of GPTQ / GPTAQ + ReQuant (default 0: the "
+        "unregularized objective, used by every preset). Not supported with --algorithm rtn.",
+    )
+    parser.add_argument(
+        "--requant-early-stop-consecutive-cols",
+        type=int,
+        default=0,
+        help="Cyclic ReQuant: stop a linear after this many consecutive columns without an "
+        "accepted move (0 = off; ignored by --requant-strategy parallel_greedy).",
+    )
     parser.add_argument(
         "--requant-strategy",
         choices=("cyclic", "parallel_greedy"),
@@ -436,17 +547,30 @@ def get_args() -> argparse.Namespace:
     pre_parser.add_argument("--config", type=str, default=None)
     pre, _ = pre_parser.parse_known_args()
     if pre.config:
-        _apply_config_defaults(parser, pre.config)
+        # The loaded preset is the base of the resolved configuration: schema
+        # fields without a CLI option keep their YAML value (see
+        # ``_experiment_from_args``).
+        parser.set_defaults(preset_experiment=_apply_config_defaults(parser, pre.config))
     return parser.parse_args()
 
 
-def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) -> None:
+def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
     from auto_quant.config import ExperimentConfig
+
+    import yaml
 
     e = ExperimentConfig.load(config_path)
     # The CLI expresses "RTN+ReQuant" as algorithm=rtn + --requant, whereas the
     # schema has a dedicated ``requant`` algorithm; normalize to the CLI convention.
-    algorithm = "rtn" if str(e.quant.algorithm) == "requant" else str(e.quant.algorithm)
+    # ``algorithm: requant`` alone turns refinement on; next to an explicit
+    # ``use_requant: false`` it is a contradiction and raises.
+    with open(config_path) as fh:
+        raw_quant = (yaml.safe_load(fh) or {}).get("quant") or {}
+    algorithm, use_requant = resolve_requant_selector(
+        e.quant.algorithm, raw_quant.get("use_requant") if "use_requant" in raw_quant else None
+    )
+    if str(e.quant.algorithm) != "requant":
+        use_requant = e.quant.use_requant
     defaults = {
         "pretrained_model": e.pretrained_model or None,
         "quantized_model_dir": e.output_dir or None,
@@ -473,7 +597,8 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "a_bits": getattr(e.quant, "a_bits", 16),
         "a_asym": getattr(e.quant, "a_asym", True),
         "a_clip_ratio": getattr(e.quant, "a_clip_ratio", 0.9),
-        "requant": e.quant.use_requant,
+        "alpha": e.quant.alpha,
+        "requant": use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
         "online_compensation": e.quant.rotation.online_compensation,
@@ -490,7 +615,14 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
         "requant_sweeps": e.quant.requant.num_sweeps,
         "requant_candidates": e.quant.requant.num_candidates,
         "requant_beta": e.quant.requant.beta,
+        "requant_mismatch": _mismatch_choice(e.quant.requant.mismatch),
+        "requant_calib_act_quant": _CALIB_ACT_QUANT_CHOICE[
+            parse_calib_act_quant(e.quant.requant.calib_act_quant)
+        ],
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
+        "requant_threshold": str(getattr(e.quant.requant, "threshold", "surrogate")),
+        "requant_lambda_anchor": e.quant.requant.lambda_anchor,
+        "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
         "requant_qk_mode": str(e.quant.requant.qk.mode),
         "requant_qk_rounds": e.quant.requant.qk.rounds,
@@ -529,6 +661,20 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str) ->
     for action in parser._actions:
         if action.dest in defaults and getattr(action, "required", False):
             action.required = False
+    return e
+
+
+_CALIB_ACT_QUANT_CHOICE = {None: "auto", True: "on", False: "off"}
+
+
+def _mismatch_choice(value) -> str:
+    """``quant.requant.mismatch`` of a preset as the ``--requant-mismatch`` choice."""
+    return str(getattr(value, "value", value)).strip().lower()
+
+
+def _calib_act_quant_value(args: argparse.Namespace):
+    """``--requant-calib-act-quant`` as ``quant.requant.calib_act_quant`` (``None`` = auto)."""
+    return parse_calib_act_quant(getattr(args, "requant_calib_act_quant", "auto"))
 
 
 def _resolve_solve_intra_parallel_arg(args: argparse.Namespace) -> int:
@@ -539,9 +685,31 @@ def _resolve_solve_intra_parallel_arg(args: argparse.Namespace) -> int:
     return int(getattr(args, "solve_intra_parallel", 1))
 
 
+#: ``quant`` fields whose CLI option defaults to "not given": the preset's
+#: value (or the schema default) stays unless the option is on the command line.
+_QUANT_PASSTHROUGH_OPTIONS = {
+    "a_groupsize": "a_groupsize",
+    "damp_percent": "damp_percent",
+    "block_size": "block_size",
+    "static_groups": "static_groups",
+    "ignore_layers": "ignore_layers",
+}
+
+
 def _experiment_from_args(args: argparse.Namespace):
-    """Reconstruct the resolved ExperimentConfig from parsed args (for saving)."""
+    """The resolved ExperimentConfig of this invocation: what is saved and what runs.
+
+    Precedence: an explicit CLI option, then the ``--config`` preset, then the
+    schema defaults. The options are merged onto the loaded preset, so a
+    schema field without a CLI option (``quant.layer_config``,
+    ``quant.quant_lm_head``, ...) keeps its YAML value, including zero / false
+    / null / nested values. :func:`_build_standalone_quant_config` derives the
+    driver's config from this object; nothing is rebuilt from the namespace
+    alone.
+    """
     from auto_quant.config import ExperimentConfig
+
+    preset = getattr(args, "preset_experiment", None)
 
     quant = {
         "algorithm": args.algorithm,
@@ -553,12 +721,18 @@ def _experiment_from_args(args: argparse.Namespace):
         "a_bits": getattr(args, "a_bits", 16),
         "a_asym": getattr(args, "a_asym", True),
         "a_clip_ratio": getattr(args, "a_clip_ratio", 0.9),
+        "alpha": float(getattr(args, "alpha", 0.25)),
         "use_requant": args.requant,
         "requant": {
             "num_sweeps": args.requant_sweeps,
             "num_candidates": args.requant_candidates,
             "beta": args.requant_beta,
+            "mismatch": getattr(args, "requant_mismatch", "paired"),
+            "calib_act_quant": _calib_act_quant_value(args),
             "min_gain_eps": args.requant_min_gain_eps,
+            "threshold": getattr(args, "requant_threshold", "surrogate"),
+            "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
+            "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),
             "qk": _qk_hparams_dict(args),
         },
@@ -581,9 +755,17 @@ def _experiment_from_args(args: argparse.Namespace):
     }
     if getattr(args, "clip_scale_search_chunk", None) is not None:
         quant["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
+    for dest, name in _QUANT_PASSTHROUGH_OPTIONS.items():
+        value = getattr(args, dest, None)
+        if value is not None:
+            quant[name] = tuple(value) if name == "ignore_layers" else value
 
-    return ExperimentConfig.new(
-        run_name=Path(args.quantized_model_dir).name,
+    base = preset if preset is not None else ExperimentConfig()
+    run_name = Path(args.quantized_model_dir).name
+    if preset is not None and preset.run_name != ExperimentConfig().run_name:
+        run_name = preset.run_name  # named by the preset; there is no CLI option for it
+    return base.update_with(
+        run_name=run_name,
         pretrained_model=args.pretrained_model,
         output_dir=str(args.quantized_model_dir),
         backend=args.backend,
@@ -650,55 +832,34 @@ def _qk_hparams_dict(args: argparse.Namespace) -> dict:
 
 
 def _build_standalone_quant_config(args: argparse.Namespace):
-    from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig, RotationConfig
-    from auto_quant.config import QKRefineHParams, ReQuantHParams
+    """The driver's quant config, taken from the resolved ExperimentConfig.
 
-    rotation = RotationConfig(
-        enabled=args.rotate,
-        seed=args.seed,
-        mode=getattr(args, "rotation_mode", "quarot"),
-        online_compensation=getattr(args, "online_compensation", False),
-        optimized_rotation_path=getattr(args, "optimized_rotation_path", None),
-        tie_gating=not getattr(args, "no_tie_gating", False),
-        spinquant_r1=getattr(args, "spinquant_r1", True),
-        spinquant_r2=getattr(args, "spinquant_r2", True),
-        spinquant_r3=getattr(args, "spinquant_r3", False),
-        spinquant_r4=getattr(args, "spinquant_r4", False),
-        spinquant_online_r1=getattr(args, "spinquant_online_r1", False),
-        spinquant_trainable=getattr(args, "spinquant_train", False),
-        spinquant_train_iters=getattr(args, "spinquant_train_iters", 200),
-        spinquant_train_lr=getattr(args, "spinquant_train_lr", 1e-4),
-    )
-    requant = ReQuantHParams(
-        num_sweeps=args.requant_sweeps,
-        num_candidates=args.requant_candidates,
-        beta=args.requant_beta,
-        min_gain_eps=args.requant_min_gain_eps,
-        strategy=getattr(args, "requant_strategy", "cyclic"),
-        qk=QKRefineHParams(**_qk_hparams_dict(args)),
-    )
-    common = dict(
-        bits=args.bits,
-        sym=not args.w_asym,
-        group_size=args.group_size,
-        act_order=args.act_order,
-        clip_scale_search=args.clip_scale_search,
-        a_bits=getattr(args, "a_bits", 16),
-        a_asym=getattr(args, "a_asym", True),
-        a_clip_ratio=getattr(args, "a_clip_ratio", 0.9),
-        use_requant=args.requant,
-        requant=requant,
-        rotation=rotation,
-    )
-    if getattr(args, "clip_scale_search_chunk", None) is not None:
-        common["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
+    Every ``quant`` field of :func:`_experiment_from_args` reaches the driver
+    (the saved ``config.yaml`` and the executed configuration cannot differ).
+    Two fields keep the class value, as before: ``algorithm``, and ``alpha``
+    outside GPTAQ (only GPTAQ reads it), so run fingerprints are unchanged.
+    """
+    import copy
+    import dataclasses
+
+    from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig
+    from auto_quant.config import check_quant_config_supported
+
+    quant = _experiment_from_args(args).quant
+    values = {f.name: copy.deepcopy(getattr(quant, f.name)) for f in dataclasses.fields(quant)}
+    values.pop("algorithm")
+    if args.algorithm != "gptaq":
+        values.pop("alpha")
     if args.algorithm == "rtn":
-        config = RTNConfig(**common)
+        config = RTNConfig(**values)
     elif args.algorithm == "gptaq":
-        config = GPTAQConfig(**common, alpha=args.alpha)
+        config = GPTAQConfig(**values)
     else:
-        config = GPTQConfig(**common)
+        config = GPTQConfig(**values)
+    # Fields and combinations a run would not honour fail here, before any model loading.
+    check_quant_config_supported(config)
     _validate_joint_qk(config)
+    resolve_requant_policy(config).check_supported(config)
     return config
 
 
@@ -940,6 +1101,11 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         "quantized_layers": len(quantizers),
         "elapsed_min": elapsed_min,
         "disk_layerwise": disk_layerwise,
+        # Effective phase-2 objective and calibration policy of this run.
+        "requant_objective": resolve_requant_policy(quant_config).summary(),
+        # The configuration the driver executed (every quant field, as resolved
+        # from the CLI, the --config preset and the defaults).
+        "quant_config": quant_config.asdict(),
     }
 
     # In DP every rank kept its replica on CPU, so after quant all GPUs are free:
@@ -1007,7 +1173,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         if int(getattr(args, "a_bits", 16)) < 16:
             from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
 
-            n_aq = wrap_actquant_for_inference(model, args)
+            n_aq = wrap_actquant_for_inference(model, quant_config)
             print(
                 f"[Info] restored ActQuant on {n_aq} linears for PPL eval "
                 f"(a_bits={args.a_bits})"
@@ -1051,7 +1217,9 @@ def main() -> None:
         args.device_map = f"{local_rank},cpu"
 
     # Unsupported joint Q/K combinations fail here, before the model is loaded.
-    _build_standalone_quant_config(args)
+    requant_policy = resolve_requant_policy(_build_standalone_quant_config(args))
+    if dp.is_main() and args.requant:
+        print(f"[Info] {requant_policy.describe()}")
 
     out_dir = Path(args.quantized_model_dir)
     if dp.is_main():
@@ -1088,6 +1256,7 @@ def main() -> None:
             f"[Info] algorithm={args.algorithm} W{args.bits} rotate={int(args.rotate)} "
             f"requant={int(args.requant)}"
             + (f" requant_strategy={args.requant_strategy}" if args.requant else "")
+            + (f" requant_mismatch={args.requant_mismatch}" if args.requant else "")
             + (f" requant_qk_mode={args.requant_qk_mode}" if args.requant else "")
             + f" n_samples={args.n_samples} seq_len={args.seq_len}"
         )

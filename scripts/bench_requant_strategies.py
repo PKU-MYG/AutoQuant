@@ -37,6 +37,7 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from auto_quant.config import DEFAULT_REQUANT_BETA  # noqa: E402
 from auto_quant.kernels.hessian import accumulate_hessian_  # noqa: E402
 from auto_quant.kernels.quant_primitives import WeightQuantizer  # noqa: E402
 from auto_quant.kernels.requant import (  # noqa: E402
@@ -205,7 +206,8 @@ def main():
     parser.add_argument("--sym", action="store_true")
     parser.add_argument("--bits", type=int, default=4)
     parser.add_argument("--candidates", type=int, default=2)
-    parser.add_argument("--beta", type=float, default=0.3)
+    parser.add_argument("--beta", type=float, default=DEFAULT_REQUANT_BETA,
+                        help="the run default (0.25); this benchmark used 0.3 before")
     parser.add_argument("--min-gain-eps", type=float, default=0.2)
     parser.add_argument("--conv-sweeps", type=int, default=100, help="sweep cap of the cyclic-conv reference")
     parser.add_argument("--skip-conv-on", nargs="*", default=["cpu"], help="devices without cyclic-conv runs")

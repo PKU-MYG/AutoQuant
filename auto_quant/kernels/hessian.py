@@ -105,6 +105,7 @@ def accumulate_hessian_(
     *,
     dXXT: torch.Tensor | None = None,
     fp_inp: torch.Tensor | None = None,
+    row_energy=None,
 ) -> int:
     """Fold one batch of layer inputs into running ``H`` (and ``dXXT``) in place.
 
@@ -112,7 +113,21 @@ def accumulate_hessian_(
     ReQuant: counting tokens (``batch * seq``) makes batched and window-at-a-
     time collection agree, including uneven final batches. ``dXXT`` (when
     given) is rescaled with ``H``; with ``fp_inp`` (the matching FP inputs,
-    ``[cols, tokens]``) it also accumulates ``(X_fp - X_q) X_q^T``.
+    ``[cols, tokens]``, the same tokens in the same order as ``inp``) it also
+    accumulates ``(X_fp - X_q) X_q^T``. A different shape raises, before
+    anything is modified.
+
+    ``row_energy`` is a sequence of ``(acc, weight)`` pairs, one per linear
+    reading this input: ``acc`` (``[out]``) is that linear's running
+    ``(2/n) sum_t [weight (x_fp,t - x_q,t)]^2``, the per-output-row energy of
+    the input mismatch seen through the original ``weight`` (``[out, cols]``).
+    It is the part of the paired objective that ``H`` and ``dXXT`` do not
+    hold (``requant.threshold=exact``), costs one ``out x tokens`` product per
+    batch and no ``cols x cols`` matrix, and is averaged over tokens exactly
+    like ``H``. It needs ``fp_inp``.
+
+    An empty batch (a routed expert that was called without a token) carries
+    no evidence: the statistics and the count are returned unchanged.
 
     Inputs are moved to the accumulator's device and float32 before the
     products, so block computation on CUDA may accumulate into CPU storage
@@ -122,10 +137,23 @@ def accumulate_hessian_(
         inp = inp.unsqueeze(0)
     tmp = inp.shape[0] * inp.shape[1]
     inp = inp.reshape(-1, inp.shape[-1]).t()
+    if dXXT is not None and fp_inp is not None and tuple(fp_inp.shape) != tuple(inp.shape):
+        # Paired statistics need the same tokens on both sides; a count
+        # mismatch (e.g. routed experts) must never be paired by position.
+        raise ValueError(
+            "paired inputs must cover the same tokens: full-precision inputs are "
+            f"{tuple(fp_inp.shape)}, quantized-stream inputs {tuple(inp.shape)} ([features, tokens])."
+        )
+    if row_energy and fp_inp is None:
+        raise ValueError("row_energy needs the paired full-precision inputs (fp_inp).")
+    if tmp == 0:
+        return n_acc
     factor = n_acc / (n_acc + tmp)
     H.mul_(factor)
     if dXXT is not None:
         dXXT.mul_(factor)
+    for acc, _weight in row_energy or ():
+        acc.mul_(factor)
     n_acc += tmp
     hdev = H.device
     inp = math.sqrt(2 / n_acc) * inp.float().to(hdev)
@@ -136,8 +164,40 @@ def accumulate_hessian_(
                 f"H ({hdev}) and dXXT ({dXXT.device}) must share a storage device."
             )
         fp_row = fp_inp.to(device=hdev, dtype=torch.float32)
-        dXXT.add_((fp_row * math.sqrt(2 / n_acc) - inp).matmul(inp.t()))
+        delta = fp_row * math.sqrt(2 / n_acc) - inp
+        dXXT.add_(delta.matmul(inp.t()))
+        for acc, weight in row_energy or ():
+            _accumulate_row_energy_(acc, weight, delta)
+    elif row_energy:
+        delta = fp_inp.to(device=hdev, dtype=torch.float32) * math.sqrt(2 / n_acc) - inp
+        for acc, weight in row_energy:
+            _accumulate_row_energy_(acc, weight, delta)
     return n_acc
+
+
+#: Elements of one ``out x tokens`` product of the row-energy accumulation
+#: (128 MiB of float32); longer batches are folded in token chunks.
+_ROW_ENERGY_CHUNK_ELEMENTS = 1 << 25
+
+
+def _accumulate_row_energy_(acc: torch.Tensor, weight: torch.Tensor, delta: torch.Tensor) -> None:
+    """``acc += sum_t (weight @ delta[:, t])^2`` per output row, in token chunks.
+
+    ``delta`` is ``[cols, tokens]``, already scaled by ``sqrt(2/n)``. The
+    products run in float32 on ``delta``'s device; the squares are summed in
+    float64 so that long streams do not lose small rows.
+    """
+    weight = weight.detach().to(device=delta.device, dtype=torch.float32)
+    step = max(1, _ROW_ENERGY_CHUNK_ELEMENTS // max(1, weight.shape[0]))
+    total = torch.zeros(weight.shape[0], dtype=torch.float64, device="cpu")
+    wide = delta.device.type != "mps"  # MPS has no float64
+    if wide:
+        total = total.to(delta.device)
+    for start in range(0, delta.shape[1], step):
+        out = weight.matmul(delta[:, start : start + step])
+        part = out.double().square_().sum(dim=1) if wide else out.square_().sum(dim=1).cpu().double()
+        total.add_(part)
+    acc.add_(total.to(device=acc.device, dtype=acc.dtype))
 
 
 def cholesky_inverse_hessian(H: torch.Tensor, *, dev: torch.device) -> torch.Tensor:

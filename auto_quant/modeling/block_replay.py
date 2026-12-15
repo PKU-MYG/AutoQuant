@@ -17,6 +17,7 @@ model passes to its decoder blocks and replay one block at a time:
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Iterable, Optional, Sequence
 
@@ -77,12 +78,46 @@ def block_hidden_states(output, expected_shape: Sequence[int]) -> torch.Tensor:
     return hidden
 
 
+_IMMUTABLE_CONTEXT = (type(None), bool, int, float, complex, str, bytes)
+
+
+def isolate_mutable_context(value):
+    """A replay's private view of captured forward context.
+
+    Tensors and plain scalars are shared (a block does not write into its
+    arguments' tensors); containers are rebuilt; any other object, such as a
+    ``past_key_values`` cache a block appends to, is deep-copied. Every replay
+    of a block therefore starts from the state that was captured, whichever
+    stream (reference or quantized) or batch ran before it. An object that
+    cannot be copied is passed as it is.
+    """
+    if torch.is_tensor(value) or isinstance(value, _IMMUTABLE_CONTEXT):
+        return value
+    if isinstance(value, tuple):
+        items = [isolate_mutable_context(item) for item in value]
+        # Named tuples keep their type.
+        return type(value)(*items) if hasattr(value, "_fields") else tuple(items)
+    if isinstance(value, list):
+        return [isolate_mutable_context(item) for item in value]
+    if isinstance(value, dict):
+        return {key: isolate_mutable_context(item) for key, item in value.items()}
+    try:
+        return copy.deepcopy(value)
+    except Exception:  # noqa: BLE001 - an uncopyable context object is replayed by reference
+        return value
+
+
 def run_block(layer, hidden, extra_args, kwargs, dev) -> torch.Tensor:
-    """Forward ``hidden`` (``[batch, seq, hidden]`` or ``[seq, hidden]``) through one block."""
+    """Forward ``hidden`` (``[batch, seq, hidden]`` or ``[seq, hidden]``) through one block.
+
+    The block gets exactly the captured positional and keyword arguments
+    (nothing is added or dropped), with mutable context isolated per call
+    (:func:`isolate_mutable_context`).
+    """
     # Re-home the captured forward context onto this block's device (needed when
     # blocks are spread across GPUs; a no-op copy-free move on the single-GPU path).
-    extra_args = to_device(extra_args, dev)
-    kwargs = to_device(kwargs, dev)
+    extra_args = to_device(isolate_mutable_context(extra_args), dev)
+    kwargs = to_device(isolate_mutable_context(kwargs), dev)
     if hidden.dim() == 2:
         hidden = hidden.unsqueeze(0)
     output = layer(hidden.to(dev), *extra_args, **kwargs)

@@ -1,13 +1,23 @@
 """Per-token activation fake-quant, aligned with ReQuant ``ActQuantWrapper``.
 
-Wrap innermost ``nn.Linear`` so a layer can:
+The range is dynamic: one ``(scale, zero)`` per token (``a_groupsize = -1``),
+or one per token and group of ``a_groupsize`` consecutive features
+(:meth:`ActQuantizer.find_params`). Calibration and evaluation use the same
+quantizer, so both see the same grouping.
 
-* disable AQ → Linear sees ``X`` (cached as ``X_fp``)
-* enable AQ → Linear sees ``fakequant(X)`` (``X_q``)
+Wrap innermost ``nn.Linear`` so a block can run two ways during calibration:
 
-``dXXT = (X_fp - X_q) X_qᵀ``. At ``a_bits < 16`` this is the same-residual
-act-quant term. At ``a_bits >= 16`` AQ is identity and ``dXXT`` is the
-two-stream residual (``fp_inps`` vs ``inps``), matching the ReQuant repo.
+* AQ disabled, on the full-precision stream → the Linear sees ``X`` (``X_fp``);
+* AQ enabled, on the quantized stream → the Linear sees ``U = fakequant(u)``
+  (``X_q``), the input it will see when deployed.
+
+``dXXT = (X_fp - X_q) X_qᵀ`` pairs the two. ``X_fp`` always comes from the
+full-precision stream (original weights, no activation quant), so at any
+``a_bits`` the statistic holds the whole mismatch: upstream weight error and,
+below 16 bits, activation-quantization error. At ``a_bits >= 16`` AQ is
+identity. Whether a ReQuant run quantizes the calibration stream is
+``quant.requant.calib_act_quant``; whether Phase-2 uses ``dXXT`` is
+``quant.requant.mismatch`` (see :func:`auto_quant.config.resolve_requant_policy`).
 """
 
 from __future__ import annotations
@@ -27,7 +37,16 @@ logger = logging.getLogger("auto_quant")
 
 
 class ActQuantizer(nn.Module):
-    """Per-token activation quantizer (symmetric or asymmetric)."""
+    """Dynamic activation quantizer (symmetric or asymmetric).
+
+    ``groupsize = -1``: one range per token, over all its features.
+    ``groupsize = g > 0``: the features of a token are split into consecutive
+    groups ``[0, g), [g, 2g), ...`` and each group gets its own range; when the
+    width is not a multiple of ``g`` the last group holds the remaining
+    ``width % g`` features. ``g >= width`` is one group, i.e. per token. A
+    range always contains 0, as in the per-token case; an all-zero group
+    quantizes to zero.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -63,8 +82,7 @@ class ActQuantizer(nn.Module):
         self.groupsize = int(groupsize)
         self.sym = bool(sym)
         self.clip_ratio = float(clip_ratio)
-        if not (0.0 < self.clip_ratio <= 1.0):
-            raise ValueError(f"clip_ratio must be in (0, 1]; got {self.clip_ratio}")
+        check_act_quant_settings(a_clip_ratio=self.clip_ratio, a_groupsize=self.groupsize)
 
     def find_params(self, x) -> None:
         if self.bits >= 16:
@@ -72,7 +90,12 @@ class ActQuantizer(nn.Module):
         dev = x.device
         self.maxq = self.maxq.to(dev)
         init_shape = x.shape
-        flat = x.reshape(-1, x.shape[-1])
+        width = x.shape[-1]
+        flat = x.reshape(-1, width)
+        group = int(self.groupsize)
+        if 0 < group < width:
+            self._find_group_params(flat, group, init_shape)
+            return
         tmp = torch.zeros(flat.shape[0], device=dev)
         xmin = torch.minimum(flat.min(1)[0], tmp) * self.clip_ratio
         xmax = torch.maximum(flat.max(1)[0], tmp) * self.clip_ratio
@@ -92,6 +115,42 @@ class ActQuantizer(nn.Module):
         zero = torch.round(-xmin / scale)
         self.scale = scale.unsqueeze(1).repeat(1, flat.shape[-1]).reshape(init_shape)
         self.zero = zero.unsqueeze(1).repeat(1, flat.shape[-1]).reshape(init_shape)
+
+    def _find_group_params(self, flat: torch.Tensor, group: int, init_shape) -> None:
+        """Ranges per token and feature group; the per-token rule applied to each group.
+
+        The width is padded with zeros to a multiple of ``group``: a range
+        always includes 0, so the padding never changes the min / max of the
+        (shorter) last group.
+        """
+        rows, width = flat.shape
+        pad = (-width) % group
+        if pad:
+            flat = torch.cat([flat, flat.new_zeros(rows, pad)], dim=1)
+        grouped = flat.reshape(rows, -1, group)
+        zeros = torch.zeros((), device=flat.device, dtype=flat.dtype)
+        xmin = torch.minimum(grouped.amin(-1), zeros) * self.clip_ratio
+        xmax = torch.maximum(grouped.amax(-1), zeros) * self.clip_ratio
+
+        def per_feature(value: torch.Tensor) -> torch.Tensor:
+            return value.repeat_interleave(group, dim=1)[:, :width].reshape(init_shape)
+
+        if self.sym:
+            xmax = torch.maximum(torch.abs(xmin), xmax)
+            scale = xmax / self.maxq
+            scale[xmax == 0] = 1
+            self.scale = per_feature(scale)
+            self.zero = torch.zeros_like(self.scale)
+            return
+        empty = (xmin == 0) & (xmax == 0)
+        xmin = xmin.clone()
+        xmax = xmax.clone()
+        xmin[empty] = -1
+        xmax[empty] = 1
+        scale = (xmax - xmin) / self.maxq
+        zero = torch.round(-xmin / scale)
+        self.scale = per_feature(scale)
+        self.zero = per_feature(zero)
 
 
 class ActQuantWrapper(nn.Module):
@@ -131,6 +190,22 @@ def unwrap_weight_module(mod: nn.Module) -> nn.Module:
     while hasattr(cur, "module") and isinstance(cur.module, nn.Module):
         cur = cur.module
     return cur
+
+
+def check_act_quant_settings(*, a_clip_ratio: float, a_bits: int | None = None, a_groupsize: int | None = None) -> None:
+    """Raise ``ValueError`` for activation-quant settings no quantizer accepts.
+
+    Called before a block is wrapped, so a bad setting fails while the model
+    is still untouched (``ActQuantizer.configure`` applies the same check).
+    """
+    if not (0.0 < float(a_clip_ratio) <= 1.0):
+        raise ValueError(f"clip_ratio must be in (0, 1]; got {float(a_clip_ratio)}")
+    if a_bits is not None and int(a_bits) < 1:
+        raise ValueError(f"a_bits must be at least 1; got {a_bits}")
+    if a_groupsize is not None and (int(a_groupsize) == 0 or int(a_groupsize) < -1):
+        raise ValueError(
+            f"a_groupsize must be -1 (one range per token) or a positive feature-group size; got {a_groupsize}"
+        )
 
 
 def wrap_block_actquant(block: nn.Module) -> int:
