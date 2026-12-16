@@ -390,6 +390,17 @@ def get_args() -> argparse.Namespace:
         "H-only linears.",
     )
     parser.add_argument(
+        "--requant-rtn-calibration-schedule",
+        choices=("single_pass", "dependency_aware"),
+        default="single_pass",
+        help="When RTN + ReQuant collects a block's quantized-stream statistics. 'single_pass' "
+        "(default, the historical schedule): once, on the RTN block, before any projection is "
+        "refined. 'dependency_aware': stage by stage in forward dependency order, each stage "
+        "after the stages that feed it were refined and written back (one set of block "
+        "forwards per stage). The objective and the solver are the same. GPTQ / GPTAQ always "
+        "calibrate in dependency order and reject 'dependency_aware'.",
+    )
+    parser.add_argument(
         "--requant-lambda-anchor",
         type=float,
         default=0.0,
@@ -621,6 +632,9 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         ],
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
         "requant_threshold": str(getattr(e.quant.requant, "threshold", "surrogate")),
+        "requant_rtn_calibration_schedule": str(
+            getattr(e.quant.requant, "rtn_calibration_schedule", "single_pass")
+        ),
         "requant_lambda_anchor": e.quant.requant.lambda_anchor,
         "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
@@ -731,6 +745,9 @@ def _experiment_from_args(args: argparse.Namespace):
             "calib_act_quant": _calib_act_quant_value(args),
             "min_gain_eps": args.requant_min_gain_eps,
             "threshold": getattr(args, "requant_threshold", "surrogate"),
+            "rtn_calibration_schedule": getattr(
+                args, "requant_rtn_calibration_schedule", "single_pass"
+            ),
             "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
             "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),

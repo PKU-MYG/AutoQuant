@@ -22,6 +22,7 @@ __all__ = [
     "ReQuantStrategy",
     "ReQuantMismatch",
     "ReQuantThreshold",
+    "RTNCalibrationSchedule",
     "ReQuantPolicy",
     "DEFAULT_REQUANT_BETA",
     "resolve_requant_policy",
@@ -369,6 +370,28 @@ class QKRefineHParams(BaseConfig):
     accept_atol: float = 1e-12
 
 
+class RTNCalibrationSchedule(StrEnum):
+    """When RTN + ReQuant collects the quantized-stream statistics of a block.
+
+    Only the timing of the student statistics differs; the objective, the
+    solver and the reference stream are the same.
+    """
+
+    single_pass = "single_pass"
+    """Default, the historical schedule: one set of forwards through the RTN
+    block collects every projection's statistics, then all are refined.
+    A projection that reads the output of another one of the block is refined
+    on the inputs its *unrefined* predecessors produce."""
+
+    dependency_aware = "dependency_aware"
+    """The block is refined stage by stage in forward dependency order (input
+    projections, then the output projection of each branch; parallel experts
+    share a stage). Each stage replays the calibration batches through the
+    block as refined so far, so every projection is refined on the inputs its
+    finalized predecessors produce. Costs one set of block forwards per stage
+    (four for an attention + MLP block) instead of one."""
+
+
 @dataclass
 class ReQuantHParams(BaseConfig):
     """Phase-2 ReQuant coordinate-descent hyperparameters."""
@@ -424,6 +447,13 @@ class ReQuantHParams(BaseConfig):
     """``cyclic`` or ``parallel_greedy``. Greedy runs at most ``num_sweeps * in_features``
     steps and stops once no output channel has an acceptable move."""
 
+    rtn_calibration_schedule: RTNCalibrationSchedule = RTNCalibrationSchedule.single_pass
+    """RTN + ReQuant only (:class:`RTNCalibrationSchedule`): ``single_pass``
+    (default, the historical behaviour) or ``dependency_aware`` (statistics of
+    each dependency stage are collected after the stages that feed it were
+    refined). GPTQ / GPTAQ always calibrate in dependency order and reject
+    ``dependency_aware``."""
+
     qk: QKRefineHParams = field(default_factory=QKRefineHParams)
     """Phase-2 solver of ``q_proj`` / ``k_proj``. The fields above configure ordinary
     ReQuant: every linear, or every linear except ``q_proj`` / ``k_proj`` when
@@ -464,6 +494,24 @@ class ReQuantPolicy:
     """Requested ``requant.threshold``: ``surrogate`` or ``exact``."""
 
     min_gain_eps: float = 0.2
+
+    requested_rtn_calibration_schedule: str = RTNCalibrationSchedule.single_pass.value
+    """Requested ``requant.rtn_calibration_schedule``."""
+
+    @property
+    def rtn_calibration_schedule(self) -> str:
+        """Schedule RTN + ReQuant runs: ``dependency_aware`` only when it refines.
+
+        Plain RTN (and ``num_sweeps = 0``) runs no block forward, so there is
+        nothing to schedule and the effective value is ``single_pass``.
+        """
+        if self.algorithm == "rtn" and self.enabled:
+            return self.requested_rtn_calibration_schedule
+        return RTNCalibrationSchedule.single_pass.value
+
+    @property
+    def dependency_aware_rtn(self) -> bool:
+        return self.rtn_calibration_schedule == RTNCalibrationSchedule.dependency_aware.value
 
     @property
     def exact_threshold(self) -> bool:
@@ -511,6 +559,20 @@ class ReQuantPolicy:
                 "refinement has no anchor term, so the value would be ignored. Set "
                 "requant.lambda_anchor to 0, or use GPTQ / GPTAQ + ReQuant."
             )
+        self.check_calibration_schedule()
+
+    def check_calibration_schedule(self) -> None:
+        """Raise when ``requant.rtn_calibration_schedule`` is set for a run that cannot use it."""
+        if (
+            self.algorithm != "rtn"
+            and self.requested_rtn_calibration_schedule != RTNCalibrationSchedule.single_pass.value
+        ):
+            raise AutoQuantConfigurationError(
+                f"requant.rtn_calibration_schedule={self.requested_rtn_calibration_schedule} applies "
+                f"to RTN + ReQuant only; {self.algorithm.upper()} always solves its groups in "
+                "dependency order, so the value would be ignored. Remove it (or set it to "
+                "single_pass)."
+            )
 
     def fallbacks(self) -> list[str]:
         """Why some (or all) linears are not refined against the paired target."""
@@ -544,6 +606,13 @@ class ReQuantPolicy:
             "min_gain_eps": self.min_gain_eps,
             "threshold": "exact" if self.exact_threshold else "surrogate",
             "requested_threshold": self.threshold,
+            # When the quantized-stream statistics of a projection are collected
+            # relative to the projections that feed it.
+            "calibration_order": (
+                self.rtn_calibration_schedule if self.algorithm == "rtn" else "dependency"
+            ),
+            "rtn_calibration_schedule": self.rtn_calibration_schedule if self.algorithm == "rtn" else None,
+            "requested_rtn_calibration_schedule": self.requested_rtn_calibration_schedule,
             "fallbacks": self.fallbacks(),
         }
 
@@ -567,6 +636,8 @@ class ReQuantPolicy:
         )
         if self.exact_threshold:
             parts.append("threshold=exact (margin relative to the complete L_beta)")
+        if self.dependency_aware_rtn:
+            parts.append("rtn_calibration_schedule=dependency_aware")
         if not self.enabled:
             parts.append("num_sweeps=0 (no refinement)")
         return f"{self.algorithm}+ReQuant: " + ", ".join(parts)
@@ -684,6 +755,15 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         raise AutoQuantConfigurationError(
             f"requant.threshold must be the string 'surrogate' or 'exact'; got {raw_threshold!r}"
         )
+    raw_schedule = getattr(rq, "rtn_calibration_schedule", RTNCalibrationSchedule.single_pass)
+    schedule = str(raw_schedule.value if isinstance(raw_schedule, Enum) else raw_schedule).strip().lower()
+    if raw_schedule is None or schedule not in (
+        RTNCalibrationSchedule.single_pass.value, RTNCalibrationSchedule.dependency_aware.value
+    ):
+        raise AutoQuantConfigurationError(
+            "requant.rtn_calibration_schedule must be the string 'single_pass' or "
+            f"'dependency_aware'; got {raw_schedule!r}"
+        )
     a_bits = int(getattr(config, "a_bits", 16))
     requested_calib = parse_calib_act_quant(getattr(rq, "calib_act_quant", None))
     # RTN runs block forwards only when it refines; the GPTQ family always does.
@@ -700,6 +780,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
         threshold=threshold,
         min_gain_eps=float(getattr(rq, "min_gain_eps", 0.2)),
+        requested_rtn_calibration_schedule=schedule,
     )
 
 
