@@ -9,6 +9,11 @@ That is the reference used here: whole-model forwards of the finished model
 hooks, and the closed forms in float64 (``_dependency_models.closed_form``).
 The statistics the drivers solved with are recorded right after the merge,
 before damping.
+
+Every case runs plain (no ReQuant), with ReQuant ``mismatch="none"`` (Phase 2
+on shared inputs, H-only) and with ``mismatch="paired"`` (Phase 2 against the
+paired reference output; the statistic is used at full strength, there is no
+coefficient).
 """
 from __future__ import annotations
 
@@ -41,14 +46,16 @@ STEPS = 6
 EXACT, STALE = 2e-4, 2e-2
 
 
-def _requant(beta):
+def _requant(mismatch):
     return ReQuantHParams(
-        num_sweeps=4, num_candidates=2, beta=beta, strategy="parallel_greedy",
-        threshold="exact", mismatch="paired", min_gain_eps=0.2, lambda_anchor=0.0,
+        num_sweeps=4, num_candidates=2, strategy="parallel_greedy",
+        threshold="exact", mismatch=mismatch, min_gain_eps=0.2, lambda_anchor=0.0,
     )
 
 
-def _config(algorithm, beta=None, **overrides):
+def _config(algorithm, mismatch=None, **overrides):
+    """``mismatch``: ``None`` (no ReQuant), ``"none"`` (H-only Phase 2) or ``"paired"``."""
+    assert mismatch in (None, "none", "paired"), mismatch
     cls = GPTAQConfig if algorithm == "gptaq" else GPTQConfig
     fields = dict(
         bits=4, sym=True, group_size=-1, act_order=False, clip_scale_search=False,
@@ -56,8 +63,8 @@ def _config(algorithm, beta=None, **overrides):
     )
     if algorithm == "gptaq":
         fields["alpha"] = 0.25
-    if beta is not None:
-        fields.update(use_requant=True, requant=_requant(beta))
+    if mismatch is not None:
+        fields.update(use_requant=True, requant=_requant(mismatch))
     fields.update(overrides)
     return cls(**fields)
 
@@ -118,17 +125,19 @@ def _errors(record, model, original, batches):
     return errors
 
 
-CASES = [("gptq", None), ("gptq", 0.0), ("gptq", 0.25), ("gptq", 1.0),
-         ("gptaq", None), ("gptaq", 0.0), ("gptaq", 0.25), ("gptaq", 1.0)]
+CASES = [("gptq", None), ("gptq", "none"), ("gptq", "paired"),
+         ("gptaq", None), ("gptaq", "none"), ("gptaq", "paired")]
+#: Plain, and Phase 2 against the paired reference output.
+PAIRED_CASES = [("gptq", None), ("gptq", "paired"), ("gptaq", "paired")]
 
 
-@pytest.mark.parametrize("algorithm,beta", CASES)
-def test_statistics_are_collected_on_finalized_predecessors(algorithm, beta):
+@pytest.mark.parametrize("algorithm,mismatch", CASES)
+def test_statistics_are_collected_on_finalized_predecessors(algorithm, mismatch):
     original = build_model()
     batches = calibration_batches(steps=STEPS)
     model = clone(original)
     with recorded_statistics() as record:
-        driver.run_gptq_family(model, _config(algorithm, beta), batches, device="cpu", seqlen=STEPS)
+        driver.run_gptq_family(model, _config(algorithm, mismatch), batches, device="cpu", seqlen=STEPS)
 
     errors = _errors(record, model, original, batches)
     # Every quantized projection was recorded, including the ones a stale order gets wrong.
@@ -139,7 +148,8 @@ def test_statistics_are_collected_on_finalized_predecessors(algorithm, beta):
     worst = max(errors.items(), key=lambda item: max(item[1].values()))
     assert max(worst[1].values()) < EXACT, f"stale statistics: {worst}"
     paired = [key for key, error in errors.items() if "dXXT" in error]
-    assert bool(paired) == (algorithm == "gptaq" or bool(beta)), paired
+    # The paired statistic exists for GPTAQ's Phase 1 and for a paired Phase 2 only.
+    assert bool(paired) == (algorithm == "gptaq" or mismatch == "paired"), paired
     assert not any(".experts." in name for _layer, name in paired)
 
 
@@ -158,8 +168,8 @@ def _registration_order(self, block):
     return [groups[key] for key in order]
 
 
-@pytest.mark.parametrize("algorithm,beta", [("gptq", None), ("gptq", 1.0), ("gptaq", 0.25)])
-def test_registration_order_is_measurably_stale(algorithm, beta, monkeypatch):
+@pytest.mark.parametrize("algorithm,mismatch", PAIRED_CASES)
+def test_registration_order_is_measurably_stale(algorithm, mismatch, monkeypatch):
     """Negative control: solving in registration order collects stale inputs for every output projection."""
     monkeypatch.setenv("AUTOQUANT_FORWARD_ORDER_CHECK", "0")
     original = build_model()
@@ -167,7 +177,7 @@ def test_registration_order_is_measurably_stale(algorithm, beta, monkeypatch):
     model = clone(original)
     with patch.object(ModelAnalyzer, "get_sequential_groups", _registration_order), \
             recorded_statistics() as record:
-        driver.run_gptq_family(model, _config(algorithm, beta), batches, device="cpu", seqlen=STEPS)
+        driver.run_gptq_family(model, _config(algorithm, mismatch), batches, device="cpu", seqlen=STEPS)
 
     errors = _errors(record, model, original, batches)
     stale = {key for key, error in errors.items() if error["H"] > STALE}
@@ -191,9 +201,9 @@ VARIANTS = {
 }
 
 
-@pytest.mark.parametrize("algorithm,beta", [("gptq", None), ("gptq", 0.25), ("gptaq", 0.25)])
+@pytest.mark.parametrize("algorithm,mismatch", PAIRED_CASES)
 @pytest.mark.parametrize("variant", sorted(VARIANTS))
-def test_order_holds_across_architectures_and_grids(variant, algorithm, beta):
+def test_order_holds_across_architectures_and_grids(variant, algorithm, mismatch):
     """Activation ordering, dense MLPs, skipped projections, symmetric G128 at W4 / W3 on wide projections."""
     model_kwargs, batch_kwargs, overrides = VARIANTS[variant]
     batch_kwargs = {"steps": STEPS, **batch_kwargs}
@@ -202,7 +212,7 @@ def test_order_holds_across_architectures_and_grids(variant, algorithm, beta):
     model = clone(original)
     with recorded_statistics() as record:
         quantizers = driver.run_gptq_family(
-            model, _config(algorithm, beta, **overrides), batches, device="cpu", seqlen=batch_kwargs["steps"]
+            model, _config(algorithm, mismatch, **overrides), batches, device="cpu", seqlen=batch_kwargs["steps"]
         )
     errors = _errors(record, model, original, batches)
     worst = max(errors.items(), key=lambda item: max(item[1].values()))
@@ -235,8 +245,8 @@ def _calibration_stream_inputs(model, batches, a_bits):
     }
 
 
-@pytest.mark.parametrize("algorithm,beta", [("gptq", None), ("gptq", 1.0), ("gptaq", 0.25)])
-def test_wrapped_projections_are_collected_at_the_innermost_linear(algorithm, beta):
+@pytest.mark.parametrize("algorithm,mismatch", PAIRED_CASES)
+def test_wrapped_projections_are_collected_at_the_innermost_linear(algorithm, mismatch):
     """W4A8: statistics hooks sit behind the activation wrappers; the order is the same.
 
     With ReQuant (or GPTAQ) the calibration stream is activation-quantized;
@@ -247,12 +257,12 @@ def test_wrapped_projections_are_collected_at_the_innermost_linear(algorithm, be
 
     original, batches = build_model(), calibration_batches(steps=STEPS)
     model = clone(original)
-    config = _config(algorithm, beta, a_bits=8)
+    config = _config(algorithm, mismatch, a_bits=8)
     with recorded_statistics() as record:
         driver.run_gptq_family(model, config, batches, device="cpu", seqlen=STEPS)
     streams = {True: _calibration_stream_inputs(model, batches, 8), False: linear_inputs(model, batches)}
     quantized = bool(resolve_requant_policy(config).calib_act_quant)
-    assert quantized == (algorithm == "gptaq" or beta is not None)
+    assert quantized == (algorithm == "gptaq" or mismatch is not None)
 
     def worst(inputs):
         return max(
@@ -313,12 +323,14 @@ def test_qwen35_registers_the_linear_attention_output_projection_first():
     assert driver._calibration_order_identity(analyzer, _config("gptq")) == "dependency"
 
 
-@pytest.mark.parametrize("algorithm,beta", [("gptq", None), ("gptq", 0.0), ("gptq", 1.0), ("gptaq", None), ("gptaq", 0.25)])
-def test_qwen35_statistics_are_collected_on_finalized_predecessors(algorithm, beta):
+@pytest.mark.parametrize(
+    "algorithm,mismatch", [("gptq", None), ("gptq", "none"), ("gptq", "paired"), ("gptaq", None), ("gptaq", "paired")]
+)
+def test_qwen35_statistics_are_collected_on_finalized_predecessors(algorithm, mismatch):
     original, batches = _tiny_qwen35_moe()
     model = clone(original)
     with recorded_statistics() as record:
-        driver.run_gptq_family(model, _config(algorithm, beta), batches, device="cpu", seqlen=12)
+        driver.run_gptq_family(model, _config(algorithm, mismatch), batches, device="cpu", seqlen=12)
     errors = _errors(record, model, original, batches)
     assert (0, "linear_attn.out_proj") in errors and (1, "self_attn.o_proj") in errors
     worst = max(errors.items(), key=lambda item: max(item[1].values()))
