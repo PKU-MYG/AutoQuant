@@ -36,9 +36,10 @@ quant:
   requant:
     num_sweeps: 2
     num_candidates: 2
-    # Phase-2 reference (default paired): one extra reference forward
-    # per block. Before this option RTN + ReQuant was H-only: `mismatch: none`
-    # reproduces those runs.
+    # Phase-2 reference (default paired): projections inside a branch are refined against
+    # their paired reference output, residual-stream writers against the reference residual
+    # sum; the block is replayed once per dependency stage. `mismatch: none` refines every
+    # linear on shared inputs (H-only).
     mismatch: paired
   rotation:
     enabled: true

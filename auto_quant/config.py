@@ -581,12 +581,15 @@ class ReQuantPolicy:
         """One line for logs and resume messages."""
         if not self.use_requant:
             return "ReQuant off"
-        target = (
-            "paired (branch-internal: W X; residual writers: reference residual sum; "
-            "routed experts H-only)"
-            if self.paired
-            else "none (H-only, target W U)"
-        )
+        if not self.paired:
+            target = "none (H-only, target W U)"
+        elif self.staged_rtn:
+            target = (
+                "paired (branch-internal: W X; residual writers: reference residual sum; "
+                "routed experts H-only)"
+            )
+        else:
+            target = "paired (W X; routed experts H-only)"
         parts = [f"mismatch={target}"]
         if self.alpha is not None:
             parts.append(f"alpha={self.alpha:g} (Phase 1 only)")

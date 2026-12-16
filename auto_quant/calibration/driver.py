@@ -1096,7 +1096,7 @@ def _describe_objective(objective: dict | None) -> str:
     if not objective:
         return "ReQuant off"
     text = "%s+ReQuant: mismatch=%s" % (objective.get("algorithm"), objective.get("mismatch"))
-    if objective.get("targets"):
+    if "residual_writer:residual_sum" in (objective.get("targets") or ""):
         text += ", residual-sum targets"
     if objective.get("min_gain_eps") is not None:
         text += ", min_gain_eps=%g" % objective["min_gain_eps"]
@@ -1168,9 +1168,18 @@ def _pre_stored_weight_resume_problem(saved: dict, current: dict) -> str | None:
 #: Why a run whose calibration order is recorded does not resume checkpoints
 #: that carry no run identity at all (``DiskLayerwiseContext.requires_identity``).
 _UNIDENTIFIED_ORDER_RESUME = (
-    "this run solves each block's projections in forward dependency order, which in this model "
-    "differs from the module registration order earlier releases used, and nothing tells which "
-    "order wrote these checkpoints. Start from an empty checkpoint directory."
+    "this run collects each block's statistics in forward dependency order (stage by stage for "
+    "RTN + ReQuant); earlier releases used the module registration order or one block-wide "
+    "pass, and nothing tells which wrote these checkpoints. Start from an empty checkpoint "
+    "directory."
+)
+
+#: The same for any other run that refines with ReQuant: its objective changed with the
+#: removal of ``requant.beta`` and an unidentified directory cannot be told apart.
+_UNIDENTIFIED_OBJECTIVE_RESUME = (
+    "this run refines with ReQuant, whose objective changed when the compensation coefficient "
+    "requant.beta was removed, and nothing tells which objective wrote these checkpoints. "
+    "Start from an empty checkpoint directory."
 )
 
 
@@ -1761,6 +1770,8 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
     calibration_order = _calibration_order_identity(session.analyzer, session.config)
     if calibration_order is not None:
         disk_ctx.requires_identity = _UNIDENTIFIED_ORDER_RESUME
+    elif resolve_requant_policy(session.config).enabled:
+        disk_ctx.requires_identity = _UNIDENTIFIED_OBJECTIVE_RESUME
     disk_ctx.run_identity = _reconcile_resume_identity(
         disk_ctx,
         _checkpoint_run_identity(
