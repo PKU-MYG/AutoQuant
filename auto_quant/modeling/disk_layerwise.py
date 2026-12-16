@@ -475,6 +475,9 @@ class DiskLayerwiseContext:
         #: Optional ``(saved, current, changed) -> str`` appended to the error
         #: raised when a manifest belongs to a different run (set by the driver).
         self.identity_hint = None
+        #: Why checkpoints that record no run identity are not resumed by this
+        #: run (set by the driver; ``None``: they are resumed with a warning).
+        self.requires_identity = None
         #: Token of this attempt (rank 0's, shared in :meth:`plan_resume`).
         self.attempt = uuid.uuid4().hex
         self.needs_activations = True
@@ -932,6 +935,12 @@ class DiskLayerwiseContext:
         if isinstance(outcome, str):
             raise RuntimeError(f"disk-layerwise resume: unusable manifest {self.manifest_path}: {outcome}")
         manifest = Manifest.from_json(outcome["manifest"]) if outcome["manifest"] else None
+        unidentified = manifest.run_identity is None if manifest is not None else bool(outcome["legacy"])
+        if unidentified and self.requires_identity:
+            raise RuntimeError(
+                f"disk-layerwise resume: the checkpoints under {self.save_dir.parent} record no "
+                f"run identity: {self.requires_identity}"
+            )
         if manifest is not None:
             self._check_manifest(manifest)
             candidates = [g.boundary for g in reversed(manifest.generations)]
