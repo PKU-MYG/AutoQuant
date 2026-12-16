@@ -63,11 +63,26 @@ from auto_quant.calibration.data import (
     resolve_tokens_cache_path,
 )
 from auto_quant.config import (
-    DEFAULT_REQUANT_BETA,
+    REMOVED_REQUANT_OPTIONS,
     parse_calib_act_quant,
     resolve_requant_policy,
     resolve_requant_selector,
 )
+
+
+#: Command-line spellings of the removed ``quant.requant`` options.
+_REMOVED_CLI_OPTIONS = {
+    "--requant-beta": "beta",
+    "--requant-rtn-calibration-schedule": "rtn_calibration_schedule",
+}
+
+
+def _reject_removed_options(parser: argparse.ArgumentParser, argv) -> None:
+    """Exit with what replaced an option that no longer exists (never ignore it)."""
+    for token in argv:
+        option = token.split("=", 1)[0]
+        if option in _REMOVED_CLI_OPTIONS:
+            parser.error(f"{option}: {REMOVED_REQUANT_OPTIONS[_REMOVED_CLI_OPTIONS[option]]}.")
 
 
 def get_args() -> argparse.Namespace:
@@ -339,7 +354,7 @@ def get_args() -> argparse.Namespace:
         "--alpha",
         type=float,
         default=0.25,
-        help="GPTAQ phase-1 correction strength. Independent of --requant-beta.",
+        help="GPTAQ phase-1 correction strength (phase 1 only).",
     )
     parser.add_argument("--requant-sweeps", type=int, default=4)
     parser.add_argument("--requant-candidates", type=int, default=2)
@@ -348,19 +363,13 @@ def get_args() -> argparse.Namespace:
         choices=("paired", "none"),
         default="paired",
         help="Reference of ReQuant's phase-2 objective, the same for RTN, GPTQ and GPTAQ. "
-        "'paired' (default): dense linears and the shared expert score moves against "
-        "W[U + beta (X - U)], with X the full-precision inputs and U the quantized-stream "
-        "inputs; routed MoE experts stay H-only (their token sets differ between the "
-        "streams). 'none': H-only everywhere (target W U); --requant-beta is unused.",
-    )
-    parser.add_argument(
-        "--requant-beta",
-        type=float,
-        default=DEFAULT_REQUANT_BETA,
-        help="Weight of the paired-input correction in phase 2 (default %(default)s on every "
-        "configuration path; YAML / Python configs that omitted it used 0.3 before). "
-        "0 = shared-input objective, 1 = full reference output; values below 1 damp a "
-        "correction that can overfit a finite calibration set.",
+        "'paired' (default): dense linears and the shared expert are scored against the "
+        "full-precision reference stream on fresh quantized-stream inputs: a projection "
+        "inside a branch against its paired output W X, a projection that writes the "
+        "residual stream (attention output, MLP down, shared-expert down) against the "
+        "reference residual sum minus what the quantized stream already carries. Routed MoE "
+        "experts stay H-only (their token sets differ between the streams). 'none': H-only "
+        "everywhere (target W U).",
     )
     parser.add_argument(
         "--requant-calib-act-quant",
@@ -380,25 +389,13 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-threshold",
-        choices=("surrogate", "exact"),
-        default="surrogate",
-        help="Loss --requant-min-gain-eps is relative to. 'surrogate' (default, the historical "
-        "rule): the tracked part of the objective, which leaves out the move-independent "
-        "mismatch energy of paired linears and can be far below the loss. 'exact': the "
-        "complete objective L_beta (one extra value per output row is collected). The "
-        "objective itself is the same; the modes agree at --requant-min-gain-eps 0 and on "
-        "H-only linears.",
-    )
-    parser.add_argument(
-        "--requant-rtn-calibration-schedule",
-        choices=("single_pass", "dependency_aware"),
-        default="single_pass",
-        help="When RTN + ReQuant collects a block's quantized-stream statistics. 'single_pass' "
-        "(default, the historical schedule): once, on the RTN block, before any projection is "
-        "refined. 'dependency_aware': stage by stage in forward dependency order, each stage "
-        "after the stages that feed it were refined and written back (one set of block "
-        "forwards per stage). The objective and the solver are the same. GPTQ / GPTAQ always "
-        "calibrate in dependency order and reject 'dependency_aware'.",
+        choices=("exact", "surrogate"),
+        default="exact",
+        help="Loss --requant-min-gain-eps is relative to. 'exact' (default): the complete row "
+        "loss (2/n)|T - q D|^2 (one extra value per output row is collected). 'surrogate' "
+        "(the historical rule): the tracked part of the objective, which leaves out the "
+        "move-independent part of that loss and can be far below it. The objective itself is "
+        "the same; the modes agree at --requant-min-gain-eps 0 and on H-only linears.",
     )
     parser.add_argument(
         "--requant-lambda-anchor",
@@ -425,7 +422,7 @@ def get_args() -> argparse.Namespace:
     qk = parser.add_argument_group(
         "joint Q/K refinement",
         "Phase-2 solver of q_proj / k_proj (needs --requant and --algorithm gptq|gptaq). "
-        "The --requant-sweeps/--requant-candidates/--requant-beta/--requant-min-gain-eps/"
+        "The --requant-sweeps/--requant-candidates/--requant-min-gain-eps/"
         "--requant-strategy options configure ordinary ReQuant; with "
         "--requant-qk-mode alternating they apply to every linear except q_proj / k_proj, "
         "and only the --requant-qk-* options below apply to the joint solver.",
@@ -557,6 +554,7 @@ def get_args() -> argparse.Namespace:
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", type=str, default=None)
     pre, _ = pre_parser.parse_known_args()
+    _reject_removed_options(parser, sys.argv[1:])
     if pre.config:
         # The loaded preset is the base of the resolved configuration: schema
         # fields without a CLI option keep their YAML value (see
@@ -625,16 +623,12 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "spinquant_train_lr": e.quant.rotation.spinquant_train_lr,
         "requant_sweeps": e.quant.requant.num_sweeps,
         "requant_candidates": e.quant.requant.num_candidates,
-        "requant_beta": e.quant.requant.beta,
         "requant_mismatch": _mismatch_choice(e.quant.requant.mismatch),
         "requant_calib_act_quant": _CALIB_ACT_QUANT_CHOICE[
             parse_calib_act_quant(e.quant.requant.calib_act_quant)
         ],
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
-        "requant_threshold": str(getattr(e.quant.requant, "threshold", "surrogate")),
-        "requant_rtn_calibration_schedule": str(
-            getattr(e.quant.requant, "rtn_calibration_schedule", "single_pass")
-        ),
+        "requant_threshold": str(getattr(e.quant.requant, "threshold", "exact")),
         "requant_lambda_anchor": e.quant.requant.lambda_anchor,
         "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
@@ -740,14 +734,10 @@ def _experiment_from_args(args: argparse.Namespace):
         "requant": {
             "num_sweeps": args.requant_sweeps,
             "num_candidates": args.requant_candidates,
-            "beta": args.requant_beta,
             "mismatch": getattr(args, "requant_mismatch", "paired"),
             "calib_act_quant": _calib_act_quant_value(args),
             "min_gain_eps": args.requant_min_gain_eps,
-            "threshold": getattr(args, "requant_threshold", "surrogate"),
-            "rtn_calibration_schedule": getattr(
-                args, "requant_rtn_calibration_schedule", "single_pass"
-            ),
+            "threshold": getattr(args, "requant_threshold", "exact"),
             "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
             "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),

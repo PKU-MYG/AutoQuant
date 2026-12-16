@@ -22,9 +22,8 @@ __all__ = [
     "ReQuantStrategy",
     "ReQuantMismatch",
     "ReQuantThreshold",
-    "RTNCalibrationSchedule",
     "ReQuantPolicy",
-    "DEFAULT_REQUANT_BETA",
+    "REMOVED_REQUANT_OPTIONS",
     "resolve_requant_policy",
     "check_quant_config_supported",
     "parse_calib_act_quant",
@@ -82,37 +81,63 @@ class ReQuantMismatch(StrEnum):
     """Reference of ordinary ReQuant's Phase-2 objective (the same for every initialiser)."""
 
     paired = "paired"
-    """Eligible linears score moves against ``W[U + beta (X - U)]``: the paired
-    full-precision inputs ``X`` enter through ``dXXT = (X - U) U^T``. Routed MoE
-    experts stay H-only (their token sets differ between the two streams)."""
+    """Eligible linears are scored against the reference stream on fresh
+    quantized-stream inputs ``U``: a projection inside a branch against its
+    paired output ``W X`` (``X`` its full-precision input, through
+    ``dXXT = (X - U) U^T``), a projection whose output is added to the residual
+    stream against the reference residual sum minus what the quantized stream
+    already carries (:mod:`auto_quant.calibration.residual_targets`). Routed
+    MoE experts stay H-only (their token sets differ between the two streams)."""
 
     none = "none"
-    """H-only: every linear scores moves against ``W U`` (shared inputs); ``beta`` is unused."""
+    """H-only: every linear scores moves against ``W U`` (shared inputs)."""
 
 
 class ReQuantThreshold(StrEnum):
     """Loss the relative acceptance margin of ordinary ReQuant is a fraction of.
 
     A move is accepted when its gain beats ``min_gain_eps * loss / in_features``.
-    Per output row the scored objective is ``L_beta = S + K`` with
-    ``S = e H e^T + 2 beta e (w dXXT)^T`` (``e = w - q``) and the move-independent
-    ``K = beta^2 (2/n) |w (X - U)|^2``.
+    Per output row the scored objective is ``L = S + K`` with
+    ``S = e H e^T + 2 e c^T`` (``e = w - q``, ``c`` the cross statistic of the
+    row's target) and the move-independent ``K = (2/n) |T - w D|^2``.
     """
 
     surrogate = "surrogate"
-    """``loss = max(S, 1e-12)``: the historical rule and the default. ``S`` omits
-    ``K``, so on a paired linear the margin is smaller than the stated fraction
-    of the loss, down to "any decrease" where ``S <= 0``."""
+    """``loss = max(S, 1e-12)``: the historical rule. ``S`` omits ``K``, so on a
+    linear with a reference target the margin is smaller than the stated
+    fraction of the loss, down to "any decrease" where ``S <= 0``."""
 
     exact = "exact"
-    """``loss = max(S + K, 1e-12)``, the complete nonnegative ``L_beta``. Collects
-    one extra value per output row with the statistics (no extra ``in x in``
-    matrix). Equal to ``surrogate`` when ``min_gain_eps = 0`` and on H-only
-    linears (``K = 0``)."""
+    """Default. ``loss = max(S + K, 1e-12)``, the complete nonnegative row loss
+    ``(2/n) |T - q D|^2``. Collects one extra value per output row with the
+    statistics (no extra ``in x in`` matrix). Equal to ``surrogate`` when
+    ``min_gain_eps = 0`` and on H-only linears (``K = 0``)."""
 
 
-DEFAULT_REQUANT_BETA = 0.25
-"""Default ``beta`` of ordinary ReQuant on every configuration path (CLI, YAML, Python)."""
+#: Options of ``quant.requant`` that no longer exist, with what replaced them.
+REMOVED_REQUANT_OPTIONS = {
+    "beta": (
+        "requant.beta was removed. Phase-2 has no compensation coefficient any more: with "
+        "requant.mismatch=paired a projection inside a branch is refined against its paired "
+        "reference output and a projection that writes the residual stream against the "
+        "reference residual sum; requant.mismatch=none is the shared-input (H-only) objective "
+        "that beta=0 selected. Remove the option"
+    ),
+    "rtn_calibration_schedule": (
+        "requant.rtn_calibration_schedule was removed. RTN + ReQuant always collects a "
+        "projection's statistics after everything that feeds it was refined and written back "
+        "(what dependency_aware selected); the block-wide single_pass collection no longer "
+        "exists. Remove the option"
+    ),
+}
+
+
+def removed_requant_option_error(name: str, spelled: str | None = None) -> "AutoQuantConfigurationError":
+    """The error for the removed ``quant.requant`` option ``name`` (as ``spelled`` by the user)."""
+    text = REMOVED_REQUANT_OPTIONS[name]
+    if spelled:
+        text = f"{spelled}: {text}"
+    return AutoQuantConfigurationError(text + ".")
 
 
 class QKRefineMode(StrEnum):
@@ -323,7 +348,7 @@ class QKRefineHParams(BaseConfig):
     (:func:`~auto_quant.kernels.qk_refine.resolve_qk_objective`). With
     ``guard`` a sweep is kept only if the block's attention-output error does
     not rise. None of
-    ReQuant's ``num_sweeps``, ``num_candidates``, ``beta``, ``min_gain_eps``,
+    ReQuant's ``num_sweeps``, ``num_candidates``, ``min_gain_eps``,
     ``lambda_anchor`` or ``strategy`` applies to the joint solver, and the
     fields below apply to nothing else.
     """
@@ -370,28 +395,6 @@ class QKRefineHParams(BaseConfig):
     accept_atol: float = 1e-12
 
 
-class RTNCalibrationSchedule(StrEnum):
-    """When RTN + ReQuant collects the quantized-stream statistics of a block.
-
-    Only the timing of the student statistics differs; the objective, the
-    solver and the reference stream are the same.
-    """
-
-    single_pass = "single_pass"
-    """Default, the historical schedule: one set of forwards through the RTN
-    block collects every projection's statistics, then all are refined.
-    A projection that reads the output of another one of the block is refined
-    on the inputs its *unrefined* predecessors produce."""
-
-    dependency_aware = "dependency_aware"
-    """The block is refined stage by stage in forward dependency order (input
-    projections, then the output projection of each branch; parallel experts
-    share a stage). Each stage replays the calibration batches through the
-    block as refined so far, so every projection is refined on the inputs its
-    finalized predecessors produce. Costs one set of block forwards per stage
-    (four for an attention + MLP block) instead of one."""
-
-
 @dataclass
 class ReQuantHParams(BaseConfig):
     """Phase-2 ReQuant coordinate-descent hyperparameters."""
@@ -401,15 +404,6 @@ class ReQuantHParams(BaseConfig):
 
     num_candidates: int = 2
     """``±k`` integer step candidates evaluated per move."""
-
-    beta: float = DEFAULT_REQUANT_BETA
-    """Weight of the paired-input cross term: Phase-2 scores moves against the
-    target ``W[U + beta (X - U)]`` (``U`` quantized-stream inputs, ``X``
-    full-precision inputs). ``0`` is the shared-input objective, ``1`` the
-    full reference output; values below 1 damp the correction, which can
-    overfit a finite calibration set. Only used with ``mismatch=paired``.
-    Independent of GPTAQ's Phase-1 ``alpha``. The default is 0.25 on every
-    configuration path (Python / YAML configs that omitted it used 0.3 before)."""
 
     mismatch: ReQuantMismatch = ReQuantMismatch.paired
     """``paired`` (default) or ``none`` (H-only); see :class:`ReQuantMismatch`.
@@ -433,12 +427,12 @@ class ReQuantHParams(BaseConfig):
     ``min_gain_eps * loss / in_features``, with ``loss`` chosen by ``threshold``.
     ``0`` accepts every strict decrease of the objective."""
 
-    threshold: ReQuantThreshold = ReQuantThreshold.surrogate
-    """What ``min_gain_eps`` is relative to (:class:`ReQuantThreshold`): ``surrogate``
-    (default; the historical rule, which leaves the move-independent part of
-    the paired objective out of the loss) or ``exact`` (the complete
-    ``L_beta``). The objective and its minimisers are the same; only which
-    improving moves count as too small differs."""
+    threshold: ReQuantThreshold = ReQuantThreshold.exact
+    """What ``min_gain_eps`` is relative to (:class:`ReQuantThreshold`): ``exact``
+    (default; the complete row loss ``(2/n) |T - q D|^2``) or ``surrogate`` (the
+    historical rule, which leaves the move-independent part of that loss out).
+    The objective and its minimisers are the same; only which improving moves
+    count as too small differs."""
 
     early_stop_consecutive_cols: int = 0
     """Stop after this many consecutive no-improvement columns (0 disables; cyclic only)."""
@@ -447,17 +441,17 @@ class ReQuantHParams(BaseConfig):
     """``cyclic`` or ``parallel_greedy``. Greedy runs at most ``num_sweeps * in_features``
     steps and stops once no output channel has an acceptable move."""
 
-    rtn_calibration_schedule: RTNCalibrationSchedule = RTNCalibrationSchedule.single_pass
-    """RTN + ReQuant only (:class:`RTNCalibrationSchedule`): ``single_pass``
-    (default, the historical behaviour) or ``dependency_aware`` (statistics of
-    each dependency stage are collected after the stages that feed it were
-    refined). GPTQ / GPTAQ always calibrate in dependency order and reject
-    ``dependency_aware``."""
-
     qk: QKRefineHParams = field(default_factory=QKRefineHParams)
     """Phase-2 solver of ``q_proj`` / ``k_proj``. The fields above configure ordinary
     ReQuant: every linear, or every linear except ``q_proj`` / ``k_proj`` when
     ``qk.mode=alternating``."""
+
+    def _merge(self, overrides: dict[str, Any]):
+        """As :meth:`BaseConfig._merge`; a removed option is refused with what replaced it."""
+        for key in overrides:
+            if key in REMOVED_REQUANT_OPTIONS:
+                raise removed_requant_option_error(key, f"quant.requant.{key}")
+        return super()._merge(overrides)
 
 
 @dataclass(frozen=True)
@@ -478,74 +472,52 @@ class ReQuantPolicy:
     mismatch: str
     """Requested ``requant.mismatch``: ``paired`` or ``none``."""
 
-    beta: float
     paired: bool
-    """Eligible linears (dense, shared expert) receive the paired-input statistic.
-    False for ``mismatch=none`` and for ``beta == 0``, where it would be unused."""
+    """Eligible linears (dense, shared expert) are refined against the reference
+    stream. False for ``mismatch=none`` and when nothing is refined."""
 
     alpha: Optional[float]
-    """GPTAQ Phase-1 strength (``None`` for other algorithms). Independent of ``beta``."""
+    """GPTAQ Phase-1 strength (``None`` for other algorithms). Phase 1 only."""
 
     a_bits: int
     calib_act_quant: bool
     """The quantized calibration stream is activation fake-quantized."""
 
-    threshold: str = ReQuantThreshold.surrogate.value
-    """Requested ``requant.threshold``: ``surrogate`` or ``exact``."""
+    threshold: str = ReQuantThreshold.exact.value
+    """Requested ``requant.threshold``: ``exact`` or ``surrogate``."""
 
     min_gain_eps: float = 0.2
 
-    requested_rtn_calibration_schedule: str = RTNCalibrationSchedule.single_pass.value
-    """Requested ``requant.rtn_calibration_schedule``."""
-
     @property
-    def rtn_calibration_schedule(self) -> str:
-        """Schedule RTN + ReQuant runs: ``dependency_aware`` only when it refines.
-
-        Plain RTN (and ``num_sweeps = 0``) runs no block forward, so there is
-        nothing to schedule and the effective value is ``single_pass``.
-        """
-        if self.algorithm == "rtn" and self.enabled:
-            return self.requested_rtn_calibration_schedule
-        return RTNCalibrationSchedule.single_pass.value
-
-    @property
-    def dependency_aware_rtn(self) -> bool:
-        return self.rtn_calibration_schedule == RTNCalibrationSchedule.dependency_aware.value
+    def staged_rtn(self) -> bool:
+        """RTN + ReQuant refines: its blocks are replayed once per dependency stage."""
+        return self.algorithm == "rtn" and self.enabled
 
     @property
     def exact_threshold(self) -> bool:
-        """Paired linears measure their margin against the complete ``L_beta``.
+        """Paired linears measure their margin against the complete row loss.
 
         False whenever ``exact`` would compute what ``surrogate`` does: no
-        refinement, no paired linear (``K = 0``), or a zero margin. Only then
-        is the per-row mismatch energy collected.
+        refinement or no paired linear (``K = 0``). With a zero margin the
+        two rules accept the same moves; the row constant is still collected,
+        so the complete row loss a solve starts from and ends at is reported
+        for every margin.
         """
-        return (
-            self.enabled
-            and self.paired
-            and self.threshold == ReQuantThreshold.exact.value
-            and self.min_gain_eps != 0.0
-        )
-
-    @property
-    def beta_eff(self) -> float:
-        """``beta`` on eligible paired linears, 0 on H-only ones."""
-        return self.beta if self.paired else 0.0
+        return self.enabled and self.paired and self.threshold == ReQuantThreshold.exact.value
 
     @property
     def legacy_equivalent(self) -> bool:
         """The run computes what its path did before ``requant.mismatch`` existed.
 
-        Then: GPTQ + ReQuant used the paired statistic, GPTAQ + ReQuant and
-        RTN + ReQuant were H-only, and only the GPTQ / GPTAQ drivers
-        activation-quantized the calibration stream. Checkpoint fingerprints
-        of such runs are unchanged, so interrupted runs can still resume.
+        Only runs whose Phase-2 never reads the reference stream and whose
+        collection order is the historical one: no refinement at all, or
+        GPTQ / GPTAQ + ReQuant with ``mismatch=none``. The paired objective
+        (residual-sum targets, no coefficient) and RTN + ReQuant's staged
+        collection have no earlier equivalent.
         """
         rtn = self.algorithm == "rtn"
         legacy_calib = self.use_requant and self.a_bits < 16 and not rtn
-        legacy_paired = self.enabled and self.algorithm == "gptq" and self.beta != 0.0
-        return self.calib_act_quant == legacy_calib and self.paired == legacy_paired
+        return self.calib_act_quant == legacy_calib and not self.paired and not self.staged_rtn
 
     def check_supported(self, config: Any) -> None:
         """Raise for a combination the run would not honour (instead of ignoring it)."""
@@ -559,31 +531,12 @@ class ReQuantPolicy:
                 "refinement has no anchor term, so the value would be ignored. Set "
                 "requant.lambda_anchor to 0, or use GPTQ / GPTAQ + ReQuant."
             )
-        self.check_calibration_schedule()
-
-    def check_calibration_schedule(self) -> None:
-        """Raise when ``requant.rtn_calibration_schedule`` is set for a run that cannot use it."""
-        if (
-            self.algorithm != "rtn"
-            and self.requested_rtn_calibration_schedule != RTNCalibrationSchedule.single_pass.value
-        ):
-            raise AutoQuantConfigurationError(
-                f"requant.rtn_calibration_schedule={self.requested_rtn_calibration_schedule} applies "
-                f"to RTN + ReQuant only; {self.algorithm.upper()} always solves its groups in "
-                "dependency order, so the value would be ignored. Remove it (or set it to "
-                "single_pass)."
-            )
 
     def fallbacks(self) -> list[str]:
         """Why some (or all) linears are not refined against the paired target."""
         if not self.enabled:
             return []
         reasons = []
-        if self.mismatch == ReQuantMismatch.paired.value and not self.paired:
-            reasons.append(
-                "beta=0: the paired-input correction has zero weight, so the statistic is "
-                "not collected and every linear is H-only"
-            )
         if self.paired:
             reasons.append(
                 "routed MoE experts are H-only: the reference and quantized streams route "
@@ -598,8 +551,20 @@ class ReQuantPolicy:
             "algorithm": self.algorithm,
             "mismatch": "paired" if self.paired else "none",
             "requested_mismatch": self.mismatch,
-            "beta": self.beta,
-            "beta_eff": self.beta_eff,
+            # What a refined linear is scored against, by where it sits.
+            "targets": (
+                {
+                    "branch_internal": "paired reference output W X",
+                    "residual_writer": (
+                        "reference residual sum minus the quantized stream's own"
+                        if self.staged_rtn
+                        else "paired reference output W X"
+                    ),
+                    "routed_expert": "shared inputs (H-only)",
+                }
+                if self.paired
+                else {"all": "shared inputs (H-only)"} if self.enabled else None
+            ),
             "alpha": self.alpha,
             "a_bits": self.a_bits,
             "calib_act_quant": self.calib_act_quant,
@@ -608,11 +573,7 @@ class ReQuantPolicy:
             "requested_threshold": self.threshold,
             # When the quantized-stream statistics of a projection are collected
             # relative to the projections that feed it.
-            "calibration_order": (
-                self.rtn_calibration_schedule if self.algorithm == "rtn" else "dependency"
-            ),
-            "rtn_calibration_schedule": self.rtn_calibration_schedule if self.algorithm == "rtn" else None,
-            "requested_rtn_calibration_schedule": self.requested_rtn_calibration_schedule,
+            "calibration_order": "dependency" if self.algorithm != "rtn" or self.enabled else None,
             "fallbacks": self.fallbacks(),
         }
 
@@ -621,13 +582,12 @@ class ReQuantPolicy:
         if not self.use_requant:
             return "ReQuant off"
         target = (
-            f"paired (target W[U + {self.beta:g}(X - U)]; routed experts H-only)"
+            "paired (branch-internal: W X; residual writers: reference residual sum; "
+            "routed experts H-only)"
             if self.paired
-            else "none (H-only, target W U" + (
-                "; beta=0 requested" if self.mismatch == "paired" and self.enabled else ""
-            ) + ")"
+            else "none (H-only, target W U)"
         )
-        parts = [f"mismatch={target}", f"beta={self.beta:g}"]
+        parts = [f"mismatch={target}"]
         if self.alpha is not None:
             parts.append(f"alpha={self.alpha:g} (Phase 1 only)")
         parts.append(
@@ -635,9 +595,11 @@ class ReQuantPolicy:
             + ("on" if self.calib_act_quant else "identity" if self.a_bits >= 16 else "off")
         )
         if self.exact_threshold:
-            parts.append("threshold=exact (margin relative to the complete L_beta)")
-        if self.dependency_aware_rtn:
-            parts.append("rtn_calibration_schedule=dependency_aware")
+            parts.append("threshold=exact (margin relative to the complete row loss)")
+        elif self.enabled and self.paired:
+            parts.append("threshold=surrogate")
+        if self.enabled:
+            parts.append(f"min_gain_eps={self.min_gain_eps:g}")
         if not self.enabled:
             parts.append("num_sweeps=0 (no refinement)")
         return f"{self.algorithm}+ReQuant: " + ", ".join(parts)
@@ -746,23 +708,18 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         raise AutoQuantConfigurationError(
             f"requant.mismatch must be the string 'paired' or 'none'; got {raw!r}"
         )
-    beta = float(getattr(rq, "beta", DEFAULT_REQUANT_BETA))
-    raw_threshold = getattr(rq, "threshold", ReQuantThreshold.surrogate)
+    for removed in REMOVED_REQUANT_OPTIONS:
+        # A namespace-like config (or an attribute set after construction)
+        # still carrying a removed option: refused, never silently ignored.
+        if rq is not None and getattr(rq, removed, None) is not None:
+            raise removed_requant_option_error(removed, f"requant.{removed}={getattr(rq, removed)!r}")
+    raw_threshold = getattr(rq, "threshold", ReQuantThreshold.exact)
     threshold = str(raw_threshold.value if isinstance(raw_threshold, Enum) else raw_threshold).strip().lower()
     if raw_threshold is None or threshold not in (
         ReQuantThreshold.surrogate.value, ReQuantThreshold.exact.value
     ):
         raise AutoQuantConfigurationError(
             f"requant.threshold must be the string 'surrogate' or 'exact'; got {raw_threshold!r}"
-        )
-    raw_schedule = getattr(rq, "rtn_calibration_schedule", RTNCalibrationSchedule.single_pass)
-    schedule = str(raw_schedule.value if isinstance(raw_schedule, Enum) else raw_schedule).strip().lower()
-    if raw_schedule is None or schedule not in (
-        RTNCalibrationSchedule.single_pass.value, RTNCalibrationSchedule.dependency_aware.value
-    ):
-        raise AutoQuantConfigurationError(
-            "requant.rtn_calibration_schedule must be the string 'single_pass' or "
-            f"'dependency_aware'; got {raw_schedule!r}"
         )
     a_bits = int(getattr(config, "a_bits", 16))
     requested_calib = parse_calib_act_quant(getattr(rq, "calib_act_quant", None))
@@ -773,14 +730,12 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         use_requant=use_requant,
         enabled=enabled,
         mismatch=mismatch,
-        beta=beta,
-        paired=enabled and mismatch == ReQuantMismatch.paired.value and beta != 0.0,
+        paired=enabled and mismatch == ReQuantMismatch.paired.value,
         alpha=float(getattr(config, "alpha", 0.25)) if algorithm == "gptaq" else None,
         a_bits=a_bits,
         calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
         threshold=threshold,
         min_gain_eps=float(getattr(rq, "min_gain_eps", 0.2)),
-        requested_rtn_calibration_schedule=schedule,
     )
 
 
@@ -834,7 +789,7 @@ class QuantConfig(BaseConfig):
 
     alpha: float = 0.25
     """GPTAQ Phase-1 correction strength (``algorithm: gptaq`` only; CLI ``--alpha``).
-    ``0`` makes Phase-1 plain GPTQ. Independent of ``requant.beta``."""
+    ``0`` makes Phase-1 plain GPTQ. Phase 1 only."""
 
     a_bits: int = 16
     """Activation bit-width. ``>=16`` makes ActQuant identity (W4A16). With

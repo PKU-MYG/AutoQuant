@@ -35,7 +35,6 @@ quant:
   requant:
     num_sweeps: 4
     num_candidates: 2
-    beta: 0.25
     min_gain_eps: 0.2
   rotation:
     enabled: true

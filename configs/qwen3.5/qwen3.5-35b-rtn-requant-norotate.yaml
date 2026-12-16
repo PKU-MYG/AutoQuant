@@ -33,11 +33,10 @@ quant:
   requant:
     num_sweeps: 2
     num_candidates: 2
-    # Phase-2 reference (default paired, beta 0.25): one extra reference forward
+    # Phase-2 reference (default paired): one extra reference forward
     # per block. Before this option RTN + ReQuant was H-only: `mismatch: none`
     # reproduces those runs.
     mismatch: paired
-    beta: 0.25
   rotation:
     enabled: false
 
