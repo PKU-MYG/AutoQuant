@@ -395,7 +395,25 @@ class ModelAnalyzer:
         )
 
     def get_sequential_groups(self, block: nn.Module) -> list[list[str]]:
-        """Group linears that share an input activation (GPTAQ-safe grouping)."""
+        """Shared-input groups of ``block`` in dependency order.
+
+        The groups of :meth:`get_registration_groups`, each behind the groups
+        that feed it (input projections before the output projection of their
+        branch; see :mod:`auto_quant.modeling.dependency`). Calibration solves
+        them in this order, so a group's quantized-stream statistics are
+        collected after everything upstream of it was written back.
+        """
+        from auto_quant.modeling.dependency import order_groups_by_dependency
+
+        return order_groups_by_dependency(self.get_registration_groups(block))
+
+    def get_registration_groups(self, block: nn.Module) -> list[list[str]]:
+        """Group linears that share an input activation, in module registration order.
+
+        Members of a group read the same activation (GPTAQ-safe grouping); the
+        order of the groups is whatever ``named_modules`` yields and need not
+        be the order the block's forward runs them in.
+        """
         linears = self.find_block_linears(block)
         groups: dict[tuple, list[str]] = {}
         order: list[tuple] = []
