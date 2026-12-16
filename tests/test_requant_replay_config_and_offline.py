@@ -37,7 +37,6 @@ from auto_quant.calibration import driver
 from auto_quant.calibration import qk_refinement
 from auto_quant.calibration.qk_refinement import QKRefineSettings
 from auto_quant.config import (
-    DEFAULT_REQUANT_BETA,
     AutoQuantConfigurationError,
     ExperimentConfig,
     check_quant_config_supported,
@@ -245,7 +244,7 @@ def test_requant_layer_passes_only_context_the_caller_has():
     grid.find_params(block.proj.weight.data)
     W = block.proj.weight.data.clone()
     block.proj.weight.data = grid.fake_quantize(W)[0]
-    args = SimpleNamespace(requant_sweeps=2, requant_candidates=2, requant_beta=0.0, requant_min_gain_eps=0.2,
+    args = SimpleNamespace(requant_sweeps=2, requant_candidates=2, requant_min_gain_eps=0.2,
                            solve_intra_parallel=1)
     out = requant_layer(block, {"proj": block.proj}, [["proj"]], 0, {"model.layers.0.proj": grid},
                         {"model.layers.0.proj": W}, torch.randn(4, 3, 2), torch.ones(1, 3, 1), None, None, args, CPU)
@@ -345,7 +344,7 @@ def test_zero_false_null_and_nested_values_survive(tmp_path):
     cli = t._load_cli()
     quant = dict(
         algorithm="gptaq", use_requant=True, alpha=0.0, a_bits=8, a_asym=False, act_order=False, clip_scale_search=False,
-        requant=dict(num_sweeps=0, beta=0.0, min_gain_eps=0.0, calib_act_quant=False, lambda_anchor=0.0,
+        requant=dict(num_sweeps=0, min_gain_eps=0.0, calib_act_quant=False, lambda_anchor=0.0,
                      early_stop_consecutive_cols=0, mismatch="none", threshold="exact",
                      qk=dict(proj_weight=0.0, topk=None, proposal_budget=0)),
         rotation=dict(enabled=False, tie_gating=False, spinquant_r1=False),
@@ -565,7 +564,7 @@ def test_invalid_group_sizes_are_refused_before_any_wrapping(groupsize):
 # -- 4. offline refinement and shared statistics ----------------------------------------
 
 
-def _offline_counterexample(beta, first=1.49, **settings):
+def _offline_counterexample(first=1.49, **settings):
     """``W = [first, 7]``, ``X = [1, -0.03]``, ``U = [0.927, 0]``, codes ``[1, 7]`` on the unit grid."""
     W = torch.tensor([[first, 7.0]])
     u = torch.tensor([[0.927], [0.0]])
@@ -573,61 +572,61 @@ def _offline_counterexample(beta, first=1.49, **settings):
     H, C = 2 * u @ u.T, 2 * (x - u) @ u.T
     side = QKSide(W_int=torch.tensor([[1.0, 7.0]]), scale=torch.ones(1, 2), zero=torch.zeros(1, 2),
                   n_heads=1, head_dim=1)
-    options = dict(mode="independent", rounds=4, radius=2, beta=beta, min_gain_eps=0.2, act_order=False)
+    options = dict(mode="independent", rounds=4, radius=2, min_gain_eps=0.2, act_order=False)
     options.update(settings)
 
     def loss(codes):
-        return float(2 * ((W.double() @ (u + beta * (x - u)).double() - codes.double() @ u.double()) ** 2))
+        # The paired objective: the reference output ``W X`` against ``codes U``.
+        return float(2 * ((W.double() @ x.double() - codes.double() @ u.double()) ** 2))
 
     return SimpleNamespace(W=W, H=H, C=C, side=side, settings=QKRefineSettings(**options), loss=loss)
 
 
-@pytest.mark.parametrize("beta", (0.25, 1.0))
 @pytest.mark.parametrize("act_order", (False, True))
-def test_offline_independent_refinement_keeps_the_teacher_column_of_a_dead_channel(beta, act_order):
-    """Before: the helper cleared ``W[:, 1]`` and ``dXXT[:, 1]`` and returned ``[1, 0]`` / ``[2, 0]``."""
-    fx = _offline_counterexample(beta, act_order=act_order)
+def test_offline_independent_refinement_keeps_the_teacher_column_of_a_dead_channel(act_order):
+    """Before: the helper cleared ``W[:, 1]`` and ``dXXT[:, 1]`` and returned ``[2, 0]``."""
+    fx = _offline_counterexample(act_order=act_order)
     H, C = fx.H.clone(), fx.C.clone()
     before = fx.loss(fx.side.W_int)
-    assert before == pytest.approx(0.367949 if beta == 0.25 else 0.249218, abs=2e-6)
+    assert before == pytest.approx(0.249218, abs=2e-6)
     moved = qk_refinement._independent_requant(fx.side, fx.W, fx.H, fx.C, (-8, 7), fx.settings)
     assert moved == 0 and fx.side.W_int.tolist() == [[1.0, 7.0]]
     assert fx.loss(fx.side.W_int) == before
     assert torch.equal(fx.H, H) and torch.equal(fx.C, C)  # shared by the q and k solves: untouched
-    if beta == 1.0:
-        assert fx.loss(torch.tensor([[2.0, 0.0]])) == pytest.approx(0.658952, abs=2e-6)  # what it used to return
+    assert fx.loss(torch.tensor([[2.0, 0.0]])) == pytest.approx(0.658952, abs=2e-6)  # what it used to return
 
 
-@pytest.mark.parametrize("beta", (0.25, 1.0))
 @pytest.mark.parametrize("act_order", (False, True))
-def test_offline_independent_refinement_still_moves_a_live_coordinate(beta, act_order):
-    fx = _offline_counterexample(beta, first=3.4, act_order=act_order)
+def test_offline_independent_refinement_still_moves_a_live_coordinate(act_order):
+    fx = _offline_counterexample(first=3.4, act_order=act_order)
     before = fx.loss(fx.side.W_int)
     moved = qk_refinement._independent_requant(fx.side, fx.W, fx.H, fx.C, (-8, 7), fx.settings)
     assert moved == 1 and fx.side.W_int.tolist() == [[3.0, 7.0]]  # the dead channel keeps its code
     assert fx.loss(fx.side.W_int) < 0.2 * before
 
 
-def test_offline_refinement_uses_the_run_default_beta_and_honours_an_explicit_one():
-    assert QKRefineSettings().beta == DEFAULT_REQUANT_BETA == 0.25
-    assert ReQuantConfig(num_sweeps=1).beta == DEFAULT_REQUANT_BETA
+def test_offline_refinement_has_no_compensation_coefficient():
+    """``beta`` is gone from the offline path: the settings, the kernel config, the solve and both scripts."""
+    with pytest.raises(TypeError, match="beta"):
+        QKRefineSettings(mode="independent", beta=0.3)
+    with pytest.raises(TypeError, match="beta"):
+        ReQuantConfig(num_sweeps=1, beta=0.25)
+    assert not hasattr(QKRefineSettings(), "beta") and not hasattr(ReQuantConfig(num_sweeps=1), "beta")
     seen = []
     real = qk_refinement.requant_from_config
 
     def spy(*args, **kwargs):
-        seen.append(args[9].beta)
+        seen.append((hasattr(args[9], "beta"), args[6]))
         return real(*args, **kwargs)
 
     with patch.object(qk_refinement, "requant_from_config", spy):
-        for beta in (None, 0.3):
-            fx = _offline_counterexample(0.25)
-            settings = QKRefineSettings(mode="independent") if beta is None else QKRefineSettings(mode="independent", beta=beta)
-            qk_refinement._independent_requant(fx.side, fx.W, fx.H, fx.C, (-8, 7), settings)
-    assert seen == [0.25, 0.3]
-    for script, flag in (("refine_qk_checkpoint.py", "--beta"), ("bench_requant_strategies.py", "--beta")):
+        fx = _offline_counterexample()
+        qk_refinement._independent_requant(fx.side, fx.W, fx.H, fx.C, (-8, 7), QKRefineSettings(mode="independent"))
+    # The solve receives the statistic as collected (full strength), and no coefficient.
+    assert len(seen) == 1 and seen[0][0] is False and torch.equal(seen[0][1], fx.C)
+    for script in ("refine_qk_checkpoint.py", "bench_requant_strategies.py"):
         text = (Path(__file__).parents[1] / "scripts" / script).read_text()
-        line = next(line for line in text.splitlines() if f'"{flag}"' in line)
-        assert "0.3" not in line.split("help")[0], (script, line)
+        assert '"--beta"' not in text, script
 
 
 def test_offline_refinement_scores_stored_weights_of_a_low_precision_checkpoint():
@@ -643,7 +642,7 @@ def test_offline_refinement_scores_stored_weights_of_a_low_precision_checkpoint(
                   storage_dtype=torch.bfloat16)
 
     def loss(weight):
-        return 2 * (((U + 0.25 * (X - U)).double() @ W.double().T - U.double() @ weight.double().T) ** 2).mean(0)
+        return 2 * ((X.double() @ W.double().T - U.double() @ weight.double().T) ** 2).mean(0)
 
     start = side.dequant(torch.float32)
     qk_refinement._independent_requant(side, W, H, C, (-8, 7),
@@ -709,14 +708,14 @@ def test_shared_statistics_are_not_copied_when_nothing_has_to_change():
 def test_a_subnormal_curvature_direction_is_moved_as_a_high_precision_oracle_says():
     """No cutoff on tiny Hessian diagonals: this one has a genuine (tiny) gain, and takes it.
 
-    ``w = [0.051, 0.051]``, ``U = [1, u]``, ``X = [1, 1]`` with ``u = 1e-21``,
-    grid step 0.01, codes ``[6, 5]``, ``beta = 0.25``. With 55 decimal digits
-    the loss falls by about ``3e-25`` when the second code goes 5 -> 7, and 7
-    is the best code of the grid. ``H[1, 1] = 2 u^2`` is subnormal in float32.
+    ``w = [0.051, 0.051]``, ``U = [1, u]``, ``X = [1, 0.25]`` with ``u = 1e-21``,
+    grid step 0.01, codes ``[6, 5]``, paired target ``w X``. With 55 decimal
+    digits the loss falls by about ``3e-25`` when the second code goes 5 -> 7,
+    and 7 is the best code of the grid. ``H[1, 1] = 2 u^2`` is subnormal in float32.
     """
     getcontext().prec = 55
     u = Decimal("1e-21")
-    target = Decimal("0.051") * (1 + u + Decimal("0.25") * (1 - u))
+    target = Decimal("0.051") * (1 + Decimal("0.25"))
 
     def exact(z):
         return 2 * (target - Decimal("0.06") - Decimal("0.01") * z * u) ** 2
@@ -725,12 +724,12 @@ def test_a_subnormal_curvature_direction_is_moved_as_a_high_precision_oracle_say
     assert min(range(-8, 8), key=exact) == 7
     W = torch.tensor([[0.051, 0.051]])
     U = torch.tensor([[1.0], [1e-21]])
-    X = torch.tensor([[1.0], [1.0]])
+    X = torch.tensor([[1.0], [0.25]])
     H, C = 2 * U @ U.T, 2 * (X - U) @ U.T
     assert 0.0 < float(H[1, 1]) < float(torch.finfo(torch.float32).tiny)  # subnormal, not zero
     for strategy in ("cyclic", "parallel_greedy"):
         for eps, want in ((0.0, [6.0, 7.0]), (0.2, [6.0, 5.0])):
-            cfg = ReQuantConfig(num_sweeps=4, num_candidates=2, beta=0.25, min_gain_eps=eps, strategy=strategy)
+            cfg = ReQuantConfig(num_sweeps=4, num_candidates=2, min_gain_eps=eps, strategy=strategy)
             codes = torch.tensor([[6.0, 5.0]])
             Q, Z, _ = requant_from_config(W.clone(), codes * 0.01, codes.clone(), torch.full((1, 2), 0.01),
                                           torch.zeros(1, 2), H, C, -8, 7, cfg)
@@ -738,31 +737,32 @@ def test_a_subnormal_curvature_direction_is_moved_as_a_high_precision_oracle_say
             assert Z.tolist() == [want] and bool(torch.isfinite(Q).all()), (strategy, eps, Z)
 
 
-# -- effective fingerprint of H-only runs with the joint Q/K solver ----------------------
+# -- effective fingerprint of H-only and paired runs with the joint Q/K solver -----------
 
 
 @pytest.mark.parametrize("algorithm", ("gptq", "gptaq"))
-def test_unused_beta_does_not_separate_h_only_runs_with_joint_qk_refinement(algorithm):
-    """``qk.mode=alternating`` with H-only ordinary ReQuant: nothing reads ``beta``.
+def test_an_unread_option_does_not_separate_h_only_runs_with_joint_qk_refinement(algorithm):
+    """``qk.mode=alternating`` with H-only ordinary ReQuant: nothing reads ``threshold``.
 
-    Checked on the result first (bit-identical weights for any ``beta`` and for
-    ``mismatch=paired`` with ``beta=0``), then on the effective fingerprint
-    that lets such runs resume each other.
+    Without a paired statistic the exact and the surrogate margin are one rule.
+    Checked on the result first (bit-identical weights for either
+    ``threshold``, other weights with ``mismatch=paired``), then on the
+    effective fingerprint that lets such runs resume each other.
     """
     import test_qk_joint_pipeline as joint
 
-    def run(mismatch, beta):
+    def run(mismatch, threshold):
         config = joint._config(algorithm=algorithm)
-        config.requant.mismatch, config.requant.beta = mismatch, beta
+        config.requant.mismatch, config.requant.threshold = mismatch, threshold
         model = joint._llama(seed=5)
         joint._run(model, config)
         return config, model.state_dict()
 
-    (c1, a), (c2, b), (c3, c), (c4, d) = run("none", 0.25), run("none", 0.9), run("paired", 0.0), run("paired", 0.9)
-    assert all(torch.equal(a[k], b[k]) and torch.equal(a[k], c[k]) for k in a)
-    assert any(not torch.equal(a[k], d[k]) for k in a)  # a paired beta is read
+    (c1, a), (c2, b), (c3, d) = run("none", "surrogate"), run("none", "exact"), run("paired", "exact")
+    assert all(torch.equal(a[k], b[k]) for k in a)
+    assert any(not torch.equal(a[k], d[k]) for k in a)  # the paired statistic is read
     effective = driver._effective_config_fingerprint
-    assert effective(c1) == effective(c2) == effective(c3) != effective(c4)
+    assert effective(c1) == effective(c2) != effective(c3)
     assert driver._config_fingerprint(c1) != driver._config_fingerprint(c2)  # the literal one keeps every value
 
 

@@ -4,18 +4,19 @@ Convention (``n`` calibration tokens, ``U`` quantized-stream inputs after any
 activation fake-quant, ``X`` full-precision inputs, both ``[features, n]``)::
 
     H = (2/n) U U^T                C = dXXT = (2/n) (X - U) U^T
-    G = (W - Q) H + beta_eff W C
-    L_beta(Q) = (2/n) || W [U + beta_eff (X - U)] - Q U ||_F^2
+    paired:  G = (W - Q) H + W C      L(Q) = (2/n) || W X - Q U ||_F^2
+    H-only:  G = (W - Q) H            L(Q) = (2/n) || W U - Q U ||_F^2
 
-``beta_eff = beta`` on eligible paired linears (``requant.mismatch=paired``:
-dense linears and the shared expert), 0 on H-only ones (``mismatch=none``,
-``beta=0``, routed experts). GPTAQ's Phase-1 ``alpha`` never enters Phase-2.
+There is no compensation coefficient: a solve that is given the statistic
+``C`` uses it at full strength (``requant.mismatch=paired``: dense linears and
+the shared expert); a solve without it is H-only (``mismatch=none``, routed
+experts). GPTAQ's Phase-1 ``alpha`` never enters Phase-2.
 
-What Phase-2 guarantees: every accepted move lowers the objective it scores,
-``L_beta`` (plus the anchor when one is set). Only ``beta_eff = 1`` without
-an anchor makes that the full reference-output loss ``L_1``; for any other
-``beta`` a move can lower ``L_beta`` and raise ``L_1``, whatever ``alpha``
-was (see ``test_interpolated_descent_can_raise_the_full_reference_loss``).
+What Phase-2 guarantees: every accepted move lowers the objective it scores
+(plus the anchor when one is set). The paired objective without an anchor is
+the full reference-output loss; an H-only move can lower its own loss and
+raise that one (see
+``test_paired_descent_scores_the_full_reference_loss_and_h_only_does_not``).
 """
 
 from __future__ import annotations
@@ -37,8 +38,8 @@ from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig
 from auto_quant.algorithms.quantization.act import ActQuantizer, ActQuantWrapper
 from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 from auto_quant.calibration import driver
+from auto_quant import config as config_module
 from auto_quant.config import (
-    DEFAULT_REQUANT_BETA,
     AutoQuantConfigurationError,
     ExperimentConfig,
     ReQuantHParams,
@@ -58,7 +59,8 @@ from auto_quant.modeling.resume_checkpoints import MANIFEST_NAME
 from test_disk_layerwise_resume import N_LAYERS, _context, _streamed
 from test_hybrid_requant import _build
 
-BETAS = (0.0, 0.25, 1.0)
+#: The two Phase-2 objectives: against the paired reference output, or H-only.
+OBJECTIVES = pytest.mark.parametrize("paired", (False, True), ids=("h_only", "paired"))
 T = 4
 
 
@@ -78,10 +80,10 @@ def _stats(U, X):
     return (2.0 / n) * U @ U.T, (2.0 / n) * (X - U) @ U.T
 
 
-def _loss(W, Q, U, X, beta):
-    """``L_beta`` per output row, straight from the data (float64)."""
+def _loss(W, Q, U, X, *, paired):
+    """Per-output-row loss against ``W X`` (paired) or ``W U`` (H-only), from the data (float64)."""
     W, Q, U, X = (t.double() for t in (W, Q, U, X))
-    residual = W @ (U + beta * (X - U)) - Q @ U
+    residual = W @ (X if paired else U) - Q @ U
     return (2.0 / U.shape[1]) * residual.pow(2).sum(dim=1)
 
 
@@ -115,19 +117,20 @@ def test_paired_inputs_of_different_token_counts_are_refused():
         accumulate_hessian_(H, 0, torch.randn(1, 5, 6), dXXT=C, fp_inp=torch.randn(6, 4))
 
 
-def _direct_descent(W, codes, scale, U, X, beta, *, K, sweeps, eps, lo, hi):
+def _direct_descent(W, codes, scale, U, X, *, paired, K, sweeps, eps, lo, hi):
     """Cyclic coordinate descent whose candidate scores are direct loss differences.
 
-    No Hessian, no gradient: every candidate is scored by evaluating ``L_beta``
+    No Hessian, no gradient: every candidate is scored by evaluating the loss
     on the data before and after the move. The acceptance rule is the
-    kernel's (``gain < -eps * L_row / d`` with the running row statistic,
-    which omits the code-independent ``beta^2 |W (X - U)|^2`` and is clamped).
+    kernel's surrogate one (``gain < -eps * L_row / d`` with the running row
+    statistic, which omits the code-independent ``|W (X - U)|^2`` of the
+    paired target and is clamped).
     """
     codes = codes.clone()
     rows, d = W.shape
     n = U.shape[1]
-    target = W @ (U + beta * (X - U))
-    constant = (2.0 / n) * (beta * W @ (X - U)).pow(2).sum(dim=1)
+    target = W @ (X if paired else U)
+    constant = (2.0 / n) * (W @ (X - U)).pow(2).sum(dim=1) if paired else torch.zeros(rows, dtype=W.dtype)
     row_loss = lambda r: (2.0 / n) * (target[r] - (codes[r] * scale[r]) @ U).pow(2).sum()  # noqa: E731
     L_row = torch.stack([row_loss(r) for r in range(rows)]) - constant
     L_row.clamp_(min=1e-12)
@@ -154,20 +157,21 @@ def _direct_descent(W, codes, scale, U, X, beta, *, K, sweeps, eps, lo, hi):
     return codes
 
 
-@pytest.mark.parametrize("beta", BETAS)
+@OBJECTIVES
 @pytest.mark.parametrize("eps", (0.0, 0.2))
-def test_kernel_scores_are_direct_loss_differences(beta, eps):
-    """The kernel takes exactly the moves a direct evaluation of ``L_beta`` takes."""
+def test_kernel_scores_are_direct_loss_differences(paired, eps):
+    """The kernel takes exactly the moves a direct evaluation of its loss takes."""
     U, X = _streams(seed=2, d=8, n=64)
     g = torch.Generator().manual_seed(3)
     W = torch.randn(5, 8, generator=g, dtype=torch.float64)
     scale, codes, lo, hi = _grid(W)
     H, C = _stats(U, X)
+    C = C if paired else None  # the statistic alone selects the objective
 
-    expected = _direct_descent(W, codes, scale, U, X, beta, K=2, sweeps=3, eps=eps, lo=lo, hi=hi)
+    expected = _direct_descent(W, codes, scale, U, X, paired=paired, K=2, sweeps=3, eps=eps, lo=lo, hi=hi)
     Q, W_int, updates = requant_from_config(
         W, codes * scale, codes.clone(), scale, torch.zeros_like(W), H, C, lo, hi,
-        ReQuantConfig(num_sweeps=3, num_candidates=2, beta=beta, min_gain_eps=eps),
+        ReQuantConfig(num_sweeps=3, num_candidates=2, min_gain_eps=eps),
     )
     # Float64 on both sides: decisions agree exactly (no candidate is a near tie).
     assert torch.equal(W_int, expected)
@@ -175,45 +179,42 @@ def test_kernel_scores_are_direct_loss_differences(beta, eps):
     assert torch.equal(Q, W_int * scale)
     # ... and the kernel's objective differs from the data loss by a per-row constant.
     for Q_a, Q_b in ((codes * scale, Q),):
-        scored = requant_objective(W, Q_b, H, C, beta) - requant_objective(W, Q_a, H, C, beta)
-        direct = _loss(W, Q_b, U, X, beta) - _loss(W, Q_a, U, X, beta)
+        scored = requant_objective(W, Q_b, H, C) - requant_objective(W, Q_a, H, C)
+        direct = _loss(W, Q_b, U, X, paired=paired) - _loss(W, Q_a, U, X, paired=paired)
         assert torch.allclose(scored, direct, rtol=1e-9, atol=1e-9)
         assert (direct <= 1e-12).all()
 
 
 @pytest.mark.parametrize("strategy", ("cyclic", "parallel_greedy"))
-def test_no_statistic_is_beta_zero_and_identical_streams_make_beta_irrelevant(strategy):
+def test_no_statistic_is_h_only_and_identical_streams_add_nothing(strategy):
     U, X = _streams(seed=4, d=8, n=64)
     g = torch.Generator().manual_seed(5)
     W = torch.randn(5, 8, generator=g, dtype=torch.float64)
     scale, codes, lo, hi = _grid(W)
     H, C = _stats(U, X)
 
-    def solve(dXXT, beta):
+    def solve(dXXT):
         _, W_int, _ = requant_from_config(
             W, codes * scale, codes.clone(), scale, torch.zeros_like(W), H, dXXT, lo, hi,
-            ReQuantConfig(num_sweeps=3, num_candidates=2, beta=beta, min_gain_eps=0.2, strategy=strategy),
+            ReQuantConfig(num_sweeps=3, num_candidates=2, min_gain_eps=0.2, strategy=strategy),
         )
         return W_int
 
-    h_only = solve(None, 0.25)
-    assert torch.equal(solve(C, 0.0), h_only)  # H-only is beta_eff = 0
-    assert torch.equal(solve(None, 1.0), h_only)  # beta is unused without the statistic
+    h_only = solve(None)
     identical = torch.zeros_like(C)  # X == U
-    assert torch.equal(solve(identical, 0.25), h_only)
-    assert torch.equal(solve(identical, 1.0), h_only)
-    assert not torch.equal(solve(C, 1.0), h_only)  # 30% mismatch: the reference matters
+    assert torch.equal(solve(identical), h_only)
+    assert not torch.equal(solve(C), h_only)  # 30% mismatch: the reference matters
 
 
 @pytest.mark.parametrize("strategy", ("cyclic", "parallel_greedy"))
-def test_interpolated_descent_can_raise_the_full_reference_loss(strategy):
-    """Unit grid, ``w = 1``, ``X = 2``, ``U = 1``, code ``q = 2``, ``beta = 0.25``.
+def test_paired_descent_scores_the_full_reference_loss_and_h_only_does_not(strategy):
+    """Unit grid, ``w = 1``, ``X = 2``, ``U = 1``, code ``q = 2``.
 
-    ``L_beta(q) = 2 (1.25 - q)^2`` and ``L_1(q) = 2 (2 - q)^2``: moving to
-    ``q = 1`` lowers the interpolated loss (1.125 -> 0.125) and raises the
-    full reference-output loss (0 -> 2). Nothing in the move depends on
-    GPTAQ's ``alpha``: Phase-2 sees codes, ``W``, ``H``, ``C`` and ``beta``.
-    So ``alpha = beta`` gives no monotonicity guarantee for ``L_1``.
+    H-only scores ``2 (1 - q)^2`` and the paired objective the full
+    reference-output loss ``2 (2 - q)^2``: the H-only move to ``q = 1``
+    lowers its own loss (2 -> 0) and raises the full reference-output loss
+    (0 -> 2), while the paired solve keeps the optimal code. Nothing in a move
+    depends on GPTAQ's ``alpha``: Phase-2 sees codes, ``W``, ``H`` and ``C``.
     """
     W = torch.tensor([[1.0]], dtype=torch.float64)
     U = torch.tensor([[1.0]], dtype=torch.float64)
@@ -223,26 +224,27 @@ def test_interpolated_descent_can_raise_the_full_reference_loss(strategy):
     scale, zero = torch.ones_like(W), torch.zeros_like(W)
     start = torch.tensor([[2.0]], dtype=torch.float64)
 
-    def solve(beta):
+    def solve(dXXT):
         Q, W_int, _ = requant_from_config(
-            W, start.clone(), start.clone(), scale, zero, H, C, -8, 7,
-            ReQuantConfig(num_sweeps=2, num_candidates=2, beta=beta, min_gain_eps=0.2, strategy=strategy),
+            W, start.clone(), start.clone(), scale, zero, H, dXXT, -8, 7,
+            ReQuantConfig(num_sweeps=2, num_candidates=2, min_gain_eps=0.2, strategy=strategy),
         )
         return Q
 
-    Q = solve(0.25)
+    Q = solve(None)
     assert Q.item() == 1.0
-    assert _loss(W, start, U, X, 0.25).item() == pytest.approx(1.125)
-    assert _loss(W, Q, U, X, 0.25).item() == pytest.approx(0.125)  # the scored objective falls
-    assert _loss(W, start, U, X, 1.0).item() == 0.0
-    assert _loss(W, Q, U, X, 1.0).item() == pytest.approx(2.0)  # the full reference loss rises
-    # beta = 1 scores the full reference output: the optimal code stays.
-    assert solve(1.0).item() == 2.0
+    assert _loss(W, start, U, X, paired=False).item() == pytest.approx(2.0)
+    assert _loss(W, Q, U, X, paired=False).item() == 0.0  # the scored objective falls
+    assert _loss(W, start, U, X, paired=True).item() == 0.0
+    assert _loss(W, Q, U, X, paired=True).item() == pytest.approx(2.0)  # the full reference loss rises
+    # The paired solve scores the full reference output: the optimal code stays.
+    assert solve(C).item() == 2.0
     assert not hasattr(ReQuantConfig(num_sweeps=1), "alpha")
+    assert not hasattr(ReQuantConfig(num_sweeps=1), "beta")
 
 
 def test_anchor_descends_the_augmented_objective():
-    """With ``lambda_anchor`` the scored objective is ``L_beta + lambda |Q - Q_start|^2``."""
+    """With ``lambda_anchor`` the scored objective is the paired loss ``+ lambda |Q - Q_start|^2``."""
     U, X = _streams(seed=6, d=8, n=64)
     g = torch.Generator().manual_seed(7)
     W = torch.randn(5, 8, generator=g, dtype=torch.float64)
@@ -254,28 +256,28 @@ def test_anchor_descends_the_augmented_objective():
     def solve(lambda_anchor):
         Q, _, _ = requant_from_config(
             W, start.clone(), codes.clone(), scale, torch.zeros_like(W), H, C, lo, hi,
-            ReQuantConfig(num_sweeps=3, num_candidates=2, beta=1.0, min_gain_eps=0.0, lambda_anchor=lambda_anchor),
+            ReQuantConfig(num_sweeps=3, num_candidates=2, min_gain_eps=0.0, lambda_anchor=lambda_anchor),
         )
         return Q
 
     anchored, free = solve(lam), solve(0.0)
-    augmented = lambda Q: _loss(W, Q, U, X, 1.0) + lam * (Q - start).pow(2).sum(dim=1)  # noqa: E731
+    augmented = lambda Q: _loss(W, Q, U, X, paired=True) + lam * (Q - start).pow(2).sum(dim=1)  # noqa: E731
     assert (augmented(anchored) <= augmented(start) + 1e-12).all()
     assert torch.allclose(
-        requant_objective(W, anchored, H, C, 1.0, Q_anchor=start, lambda_anchor=lam)
-        - requant_objective(W, start, H, C, 1.0, Q_anchor=start, lambda_anchor=lam),
+        requant_objective(W, anchored, H, C, Q_anchor=start, lambda_anchor=lam)
+        - requant_objective(W, start, H, C, Q_anchor=start, lambda_anchor=lam),
         augmented(anchored) - augmented(start),
         rtol=1e-9, atol=1e-9,
     )
-    # The anchor changes the solution, and the free solve reaches a lower L_1.
+    # The anchor changes the solution, and the free solve reaches a lower paired loss.
     assert not torch.equal(anchored, free)
-    assert _loss(W, free, U, X, 1.0).sum() < _loss(W, anchored, U, X, 1.0).sum()
+    assert _loss(W, free, U, X, paired=True).sum() < _loss(W, anchored, U, X, paired=True).sum()
 
 
 # -- GPTQ / GPTAQ Phase-1 followed by Phase-2 (real wrapper) ---------------------
 
 
-def _wrapper_job(alpha, beta, *, phase1, phase2=True, act_order=False, seed=8):
+def _wrapper_job(alpha, *, phase1, phase2=True, act_order=False, seed=8):
     """Run Phase-1 of one linear and return its deferred Phase-2 job."""
     U, X = _streams(seed=seed, d=12, n=160)
     torch.manual_seed(seed)
@@ -289,7 +291,7 @@ def _wrapper_job(alpha, beta, *, phase1, phase2=True, act_order=False, seed=8):
         wrapper.add_batch(U[:, start:start + 40].T.float().reshape(1, 40, 12), None)
     assert wrapper.paired_batches == wrapper.batches == 4
     wrapper.fasterquant(
-        actorder=act_order, alpha=alpha, requant_sweeps=4, requant_candidates=2, requant_beta=beta,
+        actorder=act_order, alpha=alpha, requant_sweeps=4, requant_candidates=2,
         requant_min_gain_eps=0.2, defer_requant=True, linear_name="proj",
     )
     return SimpleNamespace(
@@ -299,11 +301,11 @@ def _wrapper_job(alpha, beta, *, phase1, phase2=True, act_order=False, seed=8):
 
 
 @pytest.mark.parametrize("alpha", (0.0, 0.25, 1.0))
-@pytest.mark.parametrize("beta", BETAS)
+@OBJECTIVES
 @pytest.mark.parametrize("act_order", (False, True))
-def test_phase2_descends_the_objective_it_scores_for_any_alpha(alpha, beta, act_order):
-    """After GPTAQ Phase-1 at any ``alpha``, Phase-2 lowers ``L_beta``; ``L_1`` only for ``beta = 1``."""
-    run = _wrapper_job(alpha, beta, phase1=True, act_order=act_order)
+def test_phase2_descends_the_objective_it_scores_for_any_alpha(alpha, paired, act_order):
+    """After GPTAQ Phase-1 at any ``alpha``, Phase-2 lowers its loss: the full reference one when paired."""
+    run = _wrapper_job(alpha, phase1=True, phase2=paired, act_order=act_order)
     job = run.job
     H, C = _stats(run.U, run.X)
     back = job.invperm if act_order else torch.arange(12)
@@ -311,19 +313,21 @@ def test_phase2_descends_the_objective_it_scores_for_any_alpha(alpha, beta, act_
     # all in the solve's column order (float32 accumulation tolerance).
     assert torch.equal(job.W_orig[:, back], run.original)
     assert torch.allclose(job.H_orig[back][:, back].double(), H, rtol=1e-4, atol=1e-4)
-    assert torch.allclose(job.dXXT[back][:, back].double(), C, rtol=1e-4, atol=1e-4)
-    assert job.cfg.beta == beta
+    if paired:
+        assert torch.allclose(job.dXXT[back][:, back].double(), C, rtol=1e-4, atol=1e-4)
+    else:
+        assert job.dXXT is None
+    assert not hasattr(job.cfg, "beta")
 
-    before = _loss(run.original, run.phase1, run.U, run.X, beta)
+    before = _loss(run.original, run.phase1, run.U, run.X, paired=paired)
     requant_kernel._execute_requant_jobs([job], workers=1, device=torch.device("cpu"))
-    after = _loss(run.original, run.layer.weight.data, run.U, run.X, beta)
+    after = _loss(run.original, run.layer.weight.data, run.U, run.X, paired=paired)
     # float32 solve against float64 evaluation; accepted gains are >= 0.2 L_row / d.
     assert (after <= before + 1e-4 * (before.abs() + 1.0)).all()
 
 
-@pytest.mark.parametrize("beta", BETAS)
-def test_alpha_selects_the_start_and_never_the_phase2_objective(beta):
-    jobs = {alpha: _wrapper_job(alpha, beta, phase1=True).job for alpha in (0.0, 0.25, 1.0)}
+def test_alpha_selects_the_start_and_never_the_phase2_objective():
+    jobs = {alpha: _wrapper_job(alpha, phase1=True).job for alpha in (0.0, 0.25, 1.0)}
     reference = jobs[0.0]
     for alpha in (0.25, 1.0):
         for name in ("W_orig", "H_orig", "dXXT", "scale", "zero"):
@@ -331,10 +335,10 @@ def test_alpha_selects_the_start_and_never_the_phase2_objective(beta):
         assert not torch.equal(jobs[alpha].W_int, reference.W_int)  # a different Phase-1 start
 
 
-@pytest.mark.parametrize("beta", BETAS)
-def test_gptaq_with_alpha_zero_is_gptq_at_the_same_beta(beta):
-    gptaq = _wrapper_job(0.0, beta, phase1=True)
-    gptq = _wrapper_job(0.25, beta, phase1=False)  # alpha is unused by GPTQ
+@OBJECTIVES
+def test_gptaq_with_alpha_zero_is_gptq_under_the_same_objective(paired):
+    gptaq = _wrapper_job(0.0, phase1=True, phase2=paired)
+    gptq = _wrapper_job(0.25, phase1=False, phase2=paired)  # alpha is unused by GPTQ
     assert torch.equal(gptaq.phase1, gptq.phase1)
     for run in (gptaq, gptq):
         requant_kernel._execute_requant_jobs([run.job], workers=1, device=torch.device("cpu"))
@@ -342,9 +346,9 @@ def test_gptaq_with_alpha_zero_is_gptq_at_the_same_beta(beta):
 
 
 def test_phase2_flag_alone_decides_whether_the_statistic_reaches_the_job():
-    assert _wrapper_job(0.25, 0.25, phase1=True, phase2=True).job.dXXT is not None
-    assert _wrapper_job(0.25, 0.25, phase1=True, phase2=False).job.dXXT is None
-    assert _wrapper_job(0.25, 0.25, phase1=False, phase2=True).job.dXXT is not None
+    assert _wrapper_job(0.25, phase1=True, phase2=True).job.dXXT is not None
+    assert _wrapper_job(0.25, phase1=True, phase2=False).job.dXXT is None
+    assert _wrapper_job(0.25, phase1=False, phase2=True).job.dXXT is not None
 
 
 # -- a fixture built to cross decision boundaries --------------------------------
@@ -383,8 +387,8 @@ def _orthogonal_inputs(d, n, seed):
 def _boundary_fixture(name="proj", gamma=1.0, seed=11, wrap_act_quant=False):
     """One linear whose reference inputs are ``X = (1 + gamma) U``.
 
-    With decoupled coordinates the ``L_beta`` optimum on the grid is
-    ``clamp(round((1 + beta gamma) w / s))`` per weight, so the paired target
+    With decoupled coordinates the paired optimum on the grid is
+    ``clamp(round((1 + gamma) w / s))`` per weight, so the paired target
     crosses rounding boundaries by construction and the H-only optimum is RTN.
     """
     d, out, n = 6, 4, 48
@@ -410,19 +414,20 @@ def _boundary_fixture(name="proj", gamma=1.0, seed=11, wrap_act_quant=False):
     )
 
 
-def _predicted(fx, beta):
-    codes = torch.clamp(torch.round((1.0 + beta * fx.gamma) * fx.original / fx.scale), -8, 7)
+def _predicted(fx):
+    """The paired optimum on the grid (the H-only one is ``fx.rtn``)."""
+    codes = torch.clamp(torch.round((1.0 + fx.gamma) * fx.original / fx.scale), -8, 7)
     return codes * fx.scale
 
 
-def _refine_layer(fx, beta, *, paired, require_paired=False, fp_inputs="default", jobs=None):
+def _refine_layer(fx, *, paired, require_paired=False, fp_inputs="default", jobs=None):
     """``requant_layer`` (the RTN + ReQuant path) on the fixture, in two forward batches."""
     if fp_inputs == "default":
         fp_inputs = (
             {fx.name: [fx.X[i:i + 2].reshape(-1, fx.d).T.contiguous() for i in (0, 2)]} if paired else None
         )
     args = SimpleNamespace(
-        requant_sweeps=4, requant_candidates=2, requant_beta=beta, requant_min_gain_eps=0.0,
+        requant_sweeps=4, requant_candidates=2, requant_min_gain_eps=0.0,
         requant_strategy="cyclic", solve_intra_parallel=1,
     )
     real = requant_kernel._execute_requant_jobs
@@ -442,23 +447,21 @@ def _refine_layer(fx, beta, *, paired, require_paired=False, fp_inputs="default"
         )
 
 
-@pytest.mark.parametrize("beta", BETAS)
-def test_rtn_refinement_reaches_the_paired_optimum_only_with_the_cross_term(beta):
+def test_rtn_refinement_reaches_the_paired_optimum_only_with_the_cross_term():
     fx = _boundary_fixture()
-    assert not torch.equal(_predicted(fx, 0.25), fx.rtn)  # boundaries are crossed by construction
-    solved = _refine_layer(fx, beta, paired=True, require_paired=True)
-    assert solved == {"paired": 1, "h_only": 0, "h_only_routed": 0, "unobserved": 0}
-    assert torch.equal(fx.linear.weight.data, _predicted(fx, beta))
+    assert not torch.equal(_predicted(fx), fx.rtn)  # boundaries are crossed by construction
+    solved = _refine_layer(fx, paired=True, require_paired=True)
+    assert solved == {"paired": 1, "residual": 0, "h_only": 0, "h_only_routed": 0, "unobserved": 0}
+    assert torch.equal(fx.linear.weight.data, _predicted(fx))
 
     fx = _boundary_fixture()
-    solved = _refine_layer(fx, beta, paired=False)
-    assert solved == {"paired": 0, "h_only": 1, "h_only_routed": 0, "unobserved": 0}
+    solved = _refine_layer(fx, paired=False)
+    assert solved == {"paired": 0, "residual": 0, "h_only": 1, "h_only_routed": 0, "unobserved": 0}
     assert torch.equal(fx.linear.weight.data, fx.rtn)  # H-only: RTN is already optimal
 
 
 @pytest.mark.parametrize("phase1", (False, True), ids=("gptq", "gptaq"))
-@pytest.mark.parametrize("beta", BETAS)
-def test_gptq_family_refinement_reaches_the_paired_optimum_only_with_the_cross_term(phase1, beta):
+def test_gptq_family_refinement_reaches_the_paired_optimum_only_with_the_cross_term(phase1):
     """Same fixture through the GPTQ / GPTAQ wrapper: Phase-1 is RTN here (diagonal ``H`` and ``C``)."""
     fx = _boundary_fixture()
     for phase2 in (True, False):
@@ -471,37 +474,37 @@ def test_gptq_family_refinement_reaches_the_paired_optimum_only_with_the_cross_t
             wrapper.fp_inp = [fx.X[i:i + 2].reshape(-1, fx.d).T.contiguous()]
             wrapper.add_batch(fx.U[i:i + 2], None)
         wrapper.fasterquant(
-            alpha=1.0, requant_sweeps=4, requant_candidates=2, requant_beta=beta,
+            alpha=1.0, requant_sweeps=4, requant_candidates=2,
             requant_min_gain_eps=0.0, defer_requant=True, linear_name="proj",
         )
         assert torch.equal(layer.weight.data, fx.rtn)
         requant_kernel._execute_requant_jobs([wrapper._pending_requant], workers=1, device=torch.device("cpu"))
-        expected = _predicted(fx, beta) if phase2 else fx.rtn
+        expected = _predicted(fx) if phase2 else fx.rtn
         assert torch.equal(layer.weight.data, expected)
 
 
 def test_missing_or_incomplete_reference_inputs_raise_instead_of_falling_back():
     fx = _boundary_fixture()
     with pytest.raises(RuntimeError, match="Refusing to fall back to H-only"):
-        _refine_layer(fx, 0.25, paired=True, require_paired=True, fp_inputs={})
+        _refine_layer(fx, paired=True, require_paired=True, fp_inputs={})
     one_batch = {fx.name: [fx.X[0:2].reshape(-1, fx.d).T.contiguous()]}
     fx = _boundary_fixture()
     # A complete cache is checked before the first statistics forward.
     with pytest.raises(RuntimeError, match="1 full-precision input batches for 2 quantized calibration forwards"):
-        _refine_layer(fx, 0.25, paired=True, fp_inputs=one_batch)
+        _refine_layer(fx, paired=True, fp_inputs=one_batch)
     assert torch.equal(fx.linear.weight.data, fx.rtn)
     fx = _boundary_fixture()
     extra = {fx.name: [fx.X[i:i + 2].reshape(-1, fx.d).T.contiguous() for i in (0, 2, 0)]}
     with pytest.raises(RuntimeError, match="not paired"):
-        _refine_layer(fx, 0.25, paired=True, fp_inputs=extra)
+        _refine_layer(fx, paired=True, fp_inputs=extra)
     assert torch.equal(fx.linear.weight.data, fx.rtn)  # nothing was solved
 
 
 def test_routed_experts_stay_h_only_even_when_reference_inputs_are_offered():
     fx = _boundary_fixture(name="mlp.experts.0.down_proj")
     jobs = []
-    solved = _refine_layer(fx, 1.0, paired=True, require_paired=True, jobs=jobs)
-    assert solved == {"paired": 0, "h_only": 0, "h_only_routed": 1, "unobserved": 0}
+    solved = _refine_layer(fx, paired=True, require_paired=True, jobs=jobs)
+    assert solved == {"paired": 0, "residual": 0, "h_only": 0, "h_only_routed": 1, "unobserved": 0}
     assert [(name, dxxt is None) for name, _, dxxt in jobs] == [(fx.name, True)]
     assert torch.equal(fx.linear.weight.data, fx.rtn)
 
@@ -510,7 +513,7 @@ def test_statistics_use_the_inputs_after_activation_fake_quant():
     """``U`` is what the weight sees: hooks sit inside the activation quantizer."""
     fx = _boundary_fixture(wrap_act_quant=True)
     jobs = []
-    _refine_layer(fx, 0.25, paired=True, require_paired=True, jobs=jobs)
+    _refine_layer(fx, paired=True, require_paired=True, jobs=jobs)
     (_, H, C), = jobs
     quantizer = ActQuantizer()
     quantizer.configure(bits=4, sym=False, clip_ratio=0.9)
@@ -562,8 +565,10 @@ def _run_toy(config, *, n_layers=2, seed=5, batches=None, model=None, expert_par
     def record(pending):
         for job in pending:
             jobs.append(SimpleNamespace(
-                name=job.name, kind=_kind(job.name), beta=job.cfg.beta,
+                name=job.name, kind=_kind(job.name),
                 dxxt=None if job.dXXT is None else job.dXXT.clone(),
+                # A residual-stream writer carries its target as ``cross`` instead of ``dXXT``.
+                cross=None if job.cross is None else job.cross.clone(),
                 start=None if job.W_int is None else job.W_int.clone(),
             ))
 
@@ -597,23 +602,23 @@ def _same_weights(a, b):
 @pytest.mark.parametrize("algorithm", ("rtn", "gptq", "gptaq"))
 @pytest.mark.parametrize("a_bits", (16, 4))
 def test_every_initialiser_gets_the_same_phase2_statistic_policy(algorithm, a_bits):
-    paired = _run_toy(_toy_config(algorithm, a_bits=a_bits, mismatch="paired", beta=0.25))
+    paired = _run_toy(_toy_config(algorithm, a_bits=a_bits, mismatch="paired"))
     kinds = {kind: [job for job in paired.jobs if job.kind == kind] for kind in ("dense", "shared", "routed")}
     assert all(kinds.values()), {kind: len(found) for kind, found in kinds.items()}
-    assert all(job.dxxt is not None for job in kinds["dense"] + kinds["shared"])
-    assert all(job.dxxt is None for job in kinds["routed"])  # never paired by position
-    assert all(job.beta == 0.25 for job in paired.jobs)
+    reference = kinds["dense"] + kinds["shared"]
+    assert all((job.dxxt is None) != (job.cross is None) for job in reference)  # one reference statistic each
+    assert all(job.dxxt is None and job.cross is None for job in kinds["routed"])  # never paired by position
+    # RTN + ReQuant fits the verified residual writer of this block against the residual
+    # sum; the GPTQ family refines every paired linear against its paired output.
+    writers = {job.name.rsplit(".", 1)[-1] for job in reference if job.cross is not None}
+    assert writers == ({"out_proj"} if algorithm == "rtn" else set())
     assert not any(isinstance(m, ActQuantWrapper) for m in paired.model.modules())
 
-    none = _run_toy(_toy_config(algorithm, a_bits=a_bits, mismatch="none", beta=0.25))
+    none = _run_toy(_toy_config(algorithm, a_bits=a_bits, mismatch="none"))
     assert [job.name for job in none.jobs] == [job.name for job in paired.jobs]
-    assert all(job.dxxt is None for job in none.jobs)
-
-    zero = _run_toy(_toy_config(algorithm, a_bits=a_bits, mismatch="paired", beta=0.0))
-    assert all(job.dxxt is None for job in zero.jobs)  # an unused statistic is not collected
-    assert _same_weights(zero.model, none.model)
+    assert all(job.dxxt is None and job.cross is None for job in none.jobs)  # an unused statistic is not collected
     if algorithm == "rtn":
-        assert none.session.fp_inps is None and zero.session.fp_inps is None  # no unused FP bank
+        assert none.session.fp_inps is None  # no unused FP bank
         assert paired.session.fp_inps is not None
 
 
@@ -631,22 +636,23 @@ def test_first_group_statistic_is_zero_without_activation_quant_and_not_with_it(
 
 @pytest.mark.parametrize("a_bits", (16, 4))
 @pytest.mark.parametrize("mismatch", ("paired", "none"))
-def test_driver_gptaq_with_alpha_zero_is_gptq_at_the_same_beta(a_bits, mismatch):
-    gptq = _run_toy(_toy_config("gptq", a_bits=a_bits, mismatch=mismatch, beta=0.25))
-    gptaq = _run_toy(_toy_config("gptaq", a_bits=a_bits, alpha=0.0, mismatch=mismatch, beta=0.25))
+def test_driver_gptaq_with_alpha_zero_is_gptq_under_the_same_objective(a_bits, mismatch):
+    gptq = _run_toy(_toy_config("gptq", a_bits=a_bits, mismatch=mismatch))
+    gptaq = _run_toy(_toy_config("gptaq", a_bits=a_bits, alpha=0.0, mismatch=mismatch))
     assert _same_weights(gptq.model, gptaq.model)
 
 
-def test_driver_alpha_and_beta_are_independent():
+def test_driver_alpha_and_mismatch_are_independent():
     runs = {
-        (alpha, beta): _run_toy(_toy_config("gptaq", a_bits=4, alpha=alpha, beta=beta), n_layers=1)
-        for alpha in (0.0, 1.0) for beta in (0.0, 1.0)
+        (alpha, mismatch): _run_toy(_toy_config("gptaq", a_bits=4, alpha=alpha, mismatch=mismatch), n_layers=1)
+        for alpha in (0.0, 1.0) for mismatch in ("none", "paired")
     }
     start = {key: run.jobs[0].start for key, run in runs.items()}  # Phase-1 codes of the first job
-    assert torch.equal(start[0.0, 0.0], start[0.0, 1.0]) and torch.equal(start[1.0, 0.0], start[1.0, 1.0])
-    assert not torch.equal(start[0.0, 1.0], start[1.0, 1.0])  # alpha moves Phase-1 ...
-    assert not _same_weights(runs[1.0, 0.0].model, runs[1.0, 1.0].model)  # ... beta moves Phase-2
-    assert runs[1.0, 1.0].jobs[0].beta == 1.0 and runs[1.0, 0.0].jobs[0].dxxt is None
+    assert torch.equal(start[0.0, "none"], start[0.0, "paired"])
+    assert torch.equal(start[1.0, "none"], start[1.0, "paired"])
+    assert not torch.equal(start[0.0, "paired"], start[1.0, "paired"])  # alpha moves Phase-1 ...
+    assert not _same_weights(runs[1.0, "none"].model, runs[1.0, "paired"].model)  # ... mismatch moves Phase-2
+    assert runs[1.0, "paired"].jobs[0].dxxt is not None and runs[1.0, "none"].jobs[0].dxxt is None
 
 
 def _reference_output(model, batches):
@@ -678,9 +684,8 @@ def test_rtn_reference_stream_is_the_full_precision_model(a_bits):
 
 
 @pytest.mark.parametrize("a_bits", (16, 4))
-@pytest.mark.parametrize("beta", (0.25, 1.0))
-def test_rtn_streamed_reference_matches_the_cached_reference(a_bits, beta, monkeypatch):
-    config = _toy_config("rtn", a_bits=a_bits, beta=beta)
+def test_rtn_streamed_reference_matches_the_cached_reference(a_bits, monkeypatch):
+    config = _toy_config("rtn", a_bits=a_bits)
     streamed = _run_toy(config)
     with patch.object(driver, "_capture_fp_block_inputs", wraps=driver._capture_fp_block_inputs) as capture:
         assert _same_weights(_run_toy(config).model, streamed.model)
@@ -730,8 +735,8 @@ def test_failed_reference_forward_restores_quantized_weights_and_quantizers():
     seen = {}
     real_stream = driver._StreamedReference
 
-    def stream(session, block, fp_weights, groups):
-        seen["reference"] = real_stream(session, block, fp_weights, groups)
+    def stream(session, block, fp_weights, groups, **kwargs):
+        seen["reference"] = real_stream(session, block, fp_weights, groups, **kwargs)
         seen["layer"] = block.layer
         return seen["reference"]
 
@@ -771,14 +776,13 @@ def _cli_args(cli, *extra):
         return cli.get_args()
 
 
-def test_beta_default_is_shared_by_python_yaml_and_cli(tmp_path):
+def test_objective_defaults_are_shared_by_python_yaml_and_cli(tmp_path):
     cli = _load_cli()
-    assert ReQuantHParams().beta == DEFAULT_REQUANT_BETA == 0.25
     assert str(ReQuantHParams().mismatch) == "paired" and ReQuantHParams().calib_act_quant is None
     args = _cli_args(cli, "--requant")
-    assert args.requant_beta == 0.25 and args.requant_mismatch == "paired"
+    assert args.requant_mismatch == "paired"
     assert args.requant_calib_act_quant == "auto"
-    assert cli._build_standalone_quant_config(args).requant.beta == 0.25
+    assert str(cli._build_standalone_quant_config(args).requant.mismatch) == "paired"
 
     preset = tmp_path / "preset.yaml"
     preset.write_text(
@@ -786,9 +790,45 @@ def test_beta_default_is_shared_by_python_yaml_and_cli(tmp_path):
         encoding="utf-8",
     )
     loaded = ExperimentConfig.load(str(preset))
-    assert loaded.quant.requant.beta == 0.25 and str(loaded.quant.requant.mismatch) == "paired"
+    assert str(loaded.quant.requant.mismatch) == "paired" and loaded.quant.requant.calib_act_quant is None
     args = _cli_args(cli, "--config", str(preset))
-    assert (args.requant_beta, args.requant_mismatch, args.requant_calib_act_quant) == (0.25, "paired", "auto")
+    assert (args.requant_mismatch, args.requant_calib_act_quant) == ("paired", "auto")
+
+
+def test_the_removed_coefficient_is_refused_by_python_yaml_and_cli(tmp_path, capsys):
+    """``requant.beta`` is gone: every way of setting it fails with what replaced it."""
+    cli = _load_cli()
+    assert not hasattr(config_module, "DEFAULT_REQUANT_BETA")
+    assert "beta" in config_module.REMOVED_REQUANT_OPTIONS
+    assert not hasattr(ReQuantHParams(), "beta")
+    with pytest.raises(TypeError, match="beta"):
+        ReQuantHParams(beta=0.25)
+    assert not hasattr(_cli_args(cli, "--requant"), "requant_beta")
+
+    preset = tmp_path / "preset.yaml"
+    preset.write_text(
+        "pretrained_model: model\noutput_dir: out\nquant:\n  algorithm: gptq\n  use_requant: true\n"
+        "  requant:\n    beta: 0.25\n",
+        encoding="utf-8",
+    )
+    for load in (lambda: ExperimentConfig.load(str(preset)), lambda: _cli_args(cli, "--config", str(preset))):
+        with pytest.raises(AutoQuantConfigurationError, match="requant.beta was removed") as error:
+            load()
+        assert "requant.mismatch=none" in str(error.value)  # what beta=0 selected
+
+    # A namespace-like configuration still carrying the attribute, zero included.
+    for value in (0.0, 0.25, 1.0):
+        config = SimpleNamespace(
+            algorithm="gptq", use_requant=True, a_bits=16,
+            requant=SimpleNamespace(num_sweeps=2, mismatch="paired", beta=value),
+        )
+        with pytest.raises(AutoQuantConfigurationError, match="requant.beta was removed"):
+            resolve_requant_policy(config)
+
+    capsys.readouterr()
+    with pytest.raises(SystemExit):
+        _cli_args(cli, "--requant", "--requant-beta", "0.25")
+    assert "requant.beta was removed" in capsys.readouterr().err
 
 
 def test_explicit_overrides_round_trip_through_yaml_and_cli(tmp_path):
@@ -796,53 +836,53 @@ def test_explicit_overrides_round_trip_through_yaml_and_cli(tmp_path):
     preset = tmp_path / "preset.yaml"
     preset.write_text(
         "pretrained_model: model\noutput_dir: out\nquant:\n  algorithm: gptaq\n  a_bits: 4\n"
-        "  use_requant: true\n  requant:\n    beta: 0\n    mismatch: none\n    calib_act_quant: off\n",
+        "  use_requant: true\n  requant:\n    mismatch: none\n    calib_act_quant: off\n",
         encoding="utf-8",
     )
     loaded = ExperimentConfig.load(str(preset))
-    assert loaded.quant.requant.beta == 0 and loaded.quant.requant.calib_act_quant is False  # zero is honoured
+    assert str(loaded.quant.requant.mismatch) == "none" and loaded.quant.requant.calib_act_quant is False
     policy = resolve_requant_policy(loaded.quant)
     assert (policy.mismatch, policy.paired, policy.calib_act_quant) == ("none", False, False)
 
     args = _cli_args(cli, "--config", str(preset))
-    assert (args.requant_beta, args.requant_mismatch, args.requant_calib_act_quant) == (0, "none", "off")
-    # Explicit flags win over the preset, one at a time; alpha (CLI only) stays independent of beta.
-    args = _cli_args(
-        cli, "--config", str(preset), "--requant-mismatch", "paired", "--requant-beta", "1", "--alpha", "0.5"
-    )
-    assert (args.requant_beta, args.requant_mismatch, args.requant_calib_act_quant) == (1.0, "paired", "off")
+    assert (args.requant_mismatch, args.requant_calib_act_quant) == ("none", "off")
+    # Explicit flags win over the preset, one at a time; alpha (CLI only) stays independent of Phase-2.
+    args = _cli_args(cli, "--config", str(preset), "--requant-mismatch", "paired", "--alpha", "0.5")
+    assert (args.requant_mismatch, args.requant_calib_act_quant) == ("paired", "off")
     config = cli._build_standalone_quant_config(args)
     policy = resolve_requant_policy(config)
-    assert (policy.paired, policy.beta_eff, policy.alpha, policy.calib_act_quant) == (True, 1.0, 0.5, False)
+    assert (policy.paired, policy.alpha, policy.calib_act_quant) == (True, 0.5, False)
 
     saved = tmp_path / "resolved.yaml"
     cli._experiment_from_args(args).save(str(saved))
     again = ExperimentConfig.load(str(saved)).quant.requant
-    assert (again.beta, str(again.mismatch), again.calib_act_quant) == (1.0, "paired", False)
+    assert (str(again.mismatch), again.calib_act_quant) == ("paired", False)
     args = _cli_args(cli, "--config", str(saved))
-    assert (args.requant_beta, args.requant_mismatch, args.requant_calib_act_quant) == (1.0, "paired", "off")
+    assert (args.requant_mismatch, args.requant_calib_act_quant) == ("paired", "off")
 
 
 @pytest.mark.parametrize(
     "algorithm, a_bits, requant, expected",
     [
-        # (paired, calibration act-quant, computes what the path did before the switch existed)
+        # (paired, calibration act-quant, computes what the path did before the switch existed).
+        # Only the H-only GPTQ / GPTAQ refinement with the calibration policy of its
+        # path has an earlier equivalent: the paired objective has no coefficient
+        # any more and RTN + ReQuant always collects by dependency stage.
         ("rtn", 16, {}, (True, False, False)),
         ("rtn", 4, {}, (True, True, False)),
-        ("rtn", 16, {"mismatch": "none"}, (False, False, True)),
+        ("rtn", 16, {"mismatch": "none"}, (False, False, False)),
         ("rtn", 4, {"mismatch": "none"}, (False, True, False)),
-        ("rtn", 4, {"mismatch": "none", "calib_act_quant": False}, (False, False, True)),
-        ("rtn", 4, {"beta": 0.0, "calib_act_quant": "off"}, (False, False, True)),
-        ("gptq", 16, {}, (True, False, True)),
-        ("gptq", 4, {}, (True, True, True)),
-        ("gptq", 4, {"calib_act_quant": True}, (True, True, True)),
+        ("rtn", 4, {"mismatch": "none", "calib_act_quant": False}, (False, False, False)),
+        ("rtn", 4, {"mismatch": "none", "calib_act_quant": "off"}, (False, False, False)),
+        ("gptq", 16, {}, (True, False, False)),
+        ("gptq", 4, {}, (True, True, False)),
+        ("gptq", 4, {"calib_act_quant": True}, (True, True, False)),
         ("gptq", 4, {"calib_act_quant": False}, (True, False, False)),
-        ("gptq", 16, {"mismatch": "none"}, (False, False, False)),
-        ("gptq", 16, {"beta": 0.0}, (False, False, True)),
-        ("gptq", 16, {"mismatch": "none", "beta": 0.0}, (False, False, True)),
+        ("gptq", 16, {"mismatch": "none"}, (False, False, True)),
+        ("gptq", 4, {"mismatch": "none"}, (False, True, True)),
         ("gptaq", 16, {}, (True, False, False)),
         ("gptaq", 4, {"mismatch": "none"}, (False, True, True)),
-        ("gptaq", 16, {"beta": 0.0}, (False, False, True)),
+        ("gptaq", 16, {"mismatch": "none"}, (False, False, True)),
         ("gptaq", 4, {"mismatch": "none", "calib_act_quant": False}, (False, False, False)),
     ],
 )
@@ -850,10 +890,11 @@ def test_effective_policy_and_which_runs_reproduce_earlier_behaviour(algorithm, 
     config = _toy_config(algorithm, a_bits=a_bits, **requant)
     policy = resolve_requant_policy(config)
     assert (policy.paired, policy.calib_act_quant, policy.legacy_equivalent) == expected
-    assert policy.beta_eff == (policy.beta if policy.paired else 0.0)
+    assert not hasattr(policy, "beta") and not hasattr(policy, "beta_eff")
     payload = driver._fingerprint_payload(config)["requant"]
+    assert "beta" not in payload
     if policy.legacy_equivalent:
-        # The fingerprint is what it was before the fields existed: old checkpoints resume.
+        # The fingerprint does not record the two fields.
         assert "mismatch" not in payload and "calib_act_quant" not in payload
     else:
         assert payload["mismatch"] == ("paired" if policy.paired else "none")
@@ -872,10 +913,13 @@ def test_policy_edge_cases():
     with pytest.raises(AutoQuantConfigurationError, match="calib_act_quant"):
         resolve_requant_policy(_toy_config("gptq", calib_act_quant="sometimes"))
     summary = resolve_requant_policy(_toy_config("gptaq", a_bits=4)).summary()
-    assert summary["mismatch"] == "paired" and summary["alpha"] == 0.25 and summary["beta_eff"] == 0.25
+    assert summary["mismatch"] == "paired" and summary["alpha"] == 0.25
+    assert "beta" not in summary and "beta_eff" not in summary
+    assert set(summary["targets"]) == {"branch_internal", "residual_writer", "routed_expert"}
     assert summary["calib_act_quant"] is True and "routed MoE experts are H-only" in summary["fallbacks"][0]
-    zero = resolve_requant_policy(_toy_config("gptq", beta=0.0)).summary()
-    assert zero["mismatch"] == "none" and zero["requested_mismatch"] == "paired" and "beta=0" in zero["fallbacks"][0]
+    h_only = resolve_requant_policy(_toy_config("gptq", mismatch="none")).summary()
+    assert h_only["mismatch"] == "none" and h_only["requested_mismatch"] == "none"
+    assert set(h_only["targets"]) == {"all"} and h_only["fallbacks"] == []
     json.dumps(summary)
 
 
@@ -966,42 +1010,26 @@ def _as_previous_release(out):
     "algorithm, requant",
     [("gptq", {}), ("gptaq", {"mismatch": "none"}), ("rtn", {"mismatch": "none", "calib_act_quant": False})],
 )
-def test_checkpoints_of_the_previous_release_resume_under_the_same_objective(
+def test_checkpoints_of_the_previous_release_are_refused_with_an_explanation(
     source, tmp_path, algorithm, requant, monkeypatch
 ):
-    """Same configuration fingerprint as before ``requant.mismatch`` existed.
+    """A checkpoint written while ``requant.beta`` existed is never continued.
 
-    Such a checkpoint also predates the Phase-2 statistics fix, so it is
-    resumed only when the user vouches that its layers were not affected
-    (``tests/test_requant_phase2_correctness.py`` covers the refusal).
+    Its fingerprint covered the removed coefficient, so no configuration of
+    this release matches it, whatever the objective and even when the user
+    vouches for its layers (the environment switches of earlier fixes).
     """
     reference, src = source
-    config = _toy_config(algorithm, a_bits=4, beta=0.3, **requant)
-    assert resolve_requant_policy(config).legacy_equivalent
-    _disk_run(reference, src, tmp_path / "full", config)
+    config = _toy_config(algorithm, a_bits=4, **requant)
     with pytest.raises(RuntimeError, match="simulated crash"):
         _disk_run(reference, src, tmp_path / "out", config, crash_at=2)
     _as_previous_release(tmp_path / "out")
-    with pytest.raises(RuntimeError, match=driver._PRE_FIX_RESUME_ENV):
-        _disk_run(reference, src, tmp_path / "out", config, resume=True)
     monkeypatch.setenv(driver._PRE_FIX_RESUME_ENV, "1")
-    resumed = _disk_run(reference, src, tmp_path / "out", config, resume=True)
-    assert resumed.start_layer == 2
-    for got, expected in zip(_saved_layers(tmp_path / "out"), _saved_layers(tmp_path / "full")):
-        assert all(torch.equal(got[key], expected[key]) for key in got)
-
-
-def test_previous_release_checkpoint_with_another_beta_explains_the_default_change(source, tmp_path):
-    reference, src = source
-    out = tmp_path / "out"
-    with pytest.raises(RuntimeError, match="simulated crash"):
-        _disk_run(reference, src, out, _toy_config("gptq", beta=0.3), crash_at=2)
-    _as_previous_release(out)
-    with pytest.raises(RuntimeError, match="different run") as error:
-        _disk_run(reference, src, out, _toy_config("gptq"), resume=True)  # beta omitted: 0.25 now
+    with pytest.raises(RuntimeError, match="cannot be resumed") as error:
+        _disk_run(reference, src, tmp_path / "out", config, resume=True)
     message = str(error.value)
-    assert "predates requant.mismatch" in message and "defaults to 0.25" in message
-    assert "requant.mismatch=none" in message and "requant.calib_act_quant=false" in message
+    assert "run identity v2" in message and "requant.beta" in message
+    assert "Start from an empty checkpoint directory" in message
 
 
 # -- two ranks ----------------------------------------------------------------------
@@ -1017,7 +1045,7 @@ def _rank_worker(rank, world, init_file, out, algorithm, expert_parallel):
         torch.save(
             {
                 "state": run.model.state_dict(),
-                "jobs": [(job.name, job.kind, job.dxxt is not None) for job in run.jobs],
+                "jobs": [(job.name, job.kind, job.dxxt is not None or job.cross is not None) for job in run.jobs],
                 "fp_rows": None if run.session.fp_inps is None else run.session.fp_inps.shape[0],
             },
             f"{out}_{rank}.pt",
@@ -1027,7 +1055,7 @@ def _rank_worker(rank, world, init_file, out, algorithm, expert_parallel):
 
 
 def _two_rank_config(algorithm):
-    return _toy_config(algorithm, a_bits=4, beta=0.25)
+    return _toy_config(algorithm, a_bits=4)
 
 
 @pytest.mark.parametrize(

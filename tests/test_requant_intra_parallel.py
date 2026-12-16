@@ -54,7 +54,6 @@ def _make_jobs(n: int = 6, rows: int = 32, cols: int = 64, seed: int = 0, device
         cfg = ReQuantConfig(
             num_sweeps=2,
             num_candidates=2,
-            beta=0.0,
             min_gain_eps=0.2,
             quiet=True,
         )

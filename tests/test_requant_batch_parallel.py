@@ -23,7 +23,6 @@ def _make_linear_bundle(
     cols: int,
     seed: int,
     device: torch.device,
-    beta: float = 0.0,
     with_dxxt: bool = False,
 ):
     g = torch.Generator(device="cpu")
@@ -44,7 +43,6 @@ def _make_linear_bundle(
     cfg = ReQuantConfig(
         num_sweeps=2,
         num_candidates=2,
-        beta=beta,
         min_gain_eps=0.2,
         quiet=True,
     )
@@ -57,7 +55,6 @@ def _make_jobs(
     cols: int = 64,
     seed: int = 0,
     device="cpu",
-    beta: float = 0.0,
     with_dxxt: bool = False,
     shapes: list[tuple[int, int]] | None = None,
 ):
@@ -70,7 +67,6 @@ def _make_jobs(
             cols=c,
             seed=seed + 17 * i,
             device=device,
-            beta=beta,
             with_dxxt=with_dxxt,
         )
         mod = nn.Linear(c, r, bias=False).to(device)
@@ -99,7 +95,7 @@ def test_batched_kernel_matches_serial_cpu():
     device = torch.device("cpu")
     B, rows, cols = 5, 24, 48
     bundles = [
-        _make_linear_bundle(rows=rows, cols=cols, seed=100 + i, device=device, beta=0.0)
+        _make_linear_bundle(rows=rows, cols=cols, seed=100 + i, device=device)
         for i in range(B)
     ]
     cfg = bundles[0][-1]
@@ -146,7 +142,7 @@ def test_batched_kernel_matches_serial_with_dxxt_cpu():
     B, rows, cols = 4, 16, 32
     bundles = [
         _make_linear_bundle(
-            rows=rows, cols=cols, seed=200 + i, device=device, beta=0.25, with_dxxt=True
+            rows=rows, cols=cols, seed=200 + i, device=device, with_dxxt=True
         )
         for i in range(B)
     ]
@@ -211,7 +207,7 @@ def test_batched_kernel_matches_serial_cuda():
     device = torch.device("cuda:0")
     B, rows, cols = 6, 64, 128
     bundles = [
-        _make_linear_bundle(rows=rows, cols=cols, seed=300 + i, device=device, beta=0.0)
+        _make_linear_bundle(rows=rows, cols=cols, seed=300 + i, device=device)
         for i in range(B)
     ]
     cfg = bundles[0][-1]

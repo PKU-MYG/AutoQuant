@@ -1,8 +1,8 @@
 """ReQuant ``strategy="parallel_greedy"``: descent, optimality, grid and plumbing checks.
 
 The greedy strategy descends the cyclic solver's objective (reconstruction +
-``beta`` activation-mismatch term + optional anchor) with the quantization grid
-fixed. These tests check that every accepted move lowers its row's exact
+the paired activation-mismatch term ``2 e.(W dXXT)`` when ``dXXT`` is given +
+optional anchor) with the quantization grid fixed. These tests check that every accepted move lowers its row's exact
 objective by more than the acceptance threshold, that a converged solution has
 no acceptable single move left, that codes stay on the fixed grid, and that
 the batched / job / driver paths reach the same solver. CPU unless noted.
@@ -68,37 +68,38 @@ def _problem(rows=32, cols=64, *, seed=0, sym=False, group=None, device="cpu"):
 
 
 def _cfg(**kw):
-    base = dict(num_sweeps=8, num_candidates=2, beta=0.3, min_gain_eps=0.0, strategy="parallel_greedy", quiet=True)
+    base = dict(num_sweeps=8, num_candidates=2, min_gain_eps=0.0, strategy="parallel_greedy", quiet=True)
     base.update(kw)
     return ReQuantConfig(**base)
 
 
-def _solve(p, cfg, **kw):
+def _solve(p, cfg, *, paired=True, **kw):
+    """Greedy solve of ``p``; ``paired=False`` withholds ``dXXT`` (the H-only objective)."""
     return _requant_parallel_greedy(
-        p.W.clone(), p.Q.clone(), p.W_int.clone(), p.S, p.Z, p.H, p.dXXT,
+        p.W.clone(), p.Q.clone(), p.W_int.clone(), p.S, p.Z, p.H, p.dXXT if paired else None,
         p.min_int, p.max_int, cfg, **kw,
     )
 
 
 @pytest.mark.parametrize(
-    "beta,lam,eps",
-    [(0.0, 0.0, 0.0), (0.3, 0.0, 0.2), (0.3, 0.05, 0.0)],
-    ids=["mse", "beta+eps", "beta+anchor"],
+    "paired,lam,eps",
+    [(False, 0.0, 0.0), (True, 0.0, 0.2), (True, 0.05, 0.0)],
+    ids=["mse", "paired+eps", "paired+anchor"],
 )
-def test_every_step_lowers_each_moved_rows_exact_objective(beta, lam, eps):
+def test_every_step_lowers_each_moved_rows_exact_objective(paired, lam, eps):
     """Replay the solve step by step: moved rows drop by more than their threshold."""
     p = _problem(seed=1)
-    cfg = _cfg(beta=beta, lambda_anchor=lam, min_gain_eps=eps)
+    cfg = _cfg(lambda_anchor=lam, min_gain_eps=eps)
     d = p.Q.shape[1]
 
     def objective(Q):
-        return requant_objective(p.W, Q, p.H, p.dXXT, beta, Q_anchor=p.Q, lambda_anchor=lam)
+        return requant_objective(p.W, Q, p.H, p.dXXT if paired else None, Q_anchor=p.Q, lambda_anchor=lam)
 
     prev_Q, prev_L = p.Q.clone(), objective(p.Q)
     L_start = prev_L.clone()
     for t in range(1, 10_000):
         stats = {}
-        Q, _, _ = _solve(p, cfg, max_steps=t, stats=stats)
+        Q, _, _ = _solve(p, cfg, paired=paired, max_steps=t, stats=stats)
         if stats["steps"] < t:  # converged before step t
             assert stats["converged"] and torch.equal(Q, prev_Q)
             break
@@ -123,15 +124,14 @@ def test_every_step_lowers_each_moved_rows_exact_objective(beta, lam, eps):
 def test_converged_solution_has_no_acceptable_single_move(sym, eps):
     """At convergence no feasible +-k move (|k| <= K) beats the acceptance threshold."""
     p = _problem(seed=2, sym=sym, group=16)
-    beta = 0.3
     stats = {}
-    Q, W_int, n_upd = _solve(p, _cfg(beta=beta, min_gain_eps=eps, num_sweeps=50), stats=stats)
+    Q, W_int, n_upd = _solve(p, _cfg(min_gain_eps=eps, num_sweeps=50), stats=stats)
     assert stats["converged"] and n_upd > 0
 
     W, H, dX = p.W.double(), p.H.double(), p.dXXT.double()
     E = W - Q.double()
-    G = E @ H + beta * (W @ dX)
-    L = requant_objective(p.W, Q, p.H, p.dXXT, beta)
+    G = E @ H + W @ dX
+    L = requant_objective(p.W, Q, p.H, p.dXXT)
     d = Q.shape[1]
     eps_row = (eps * L.clamp_min(1e-12) / d).unsqueeze(1)
     tol = 1e-5 * L.abs().unsqueeze(1) / d + 1e-12
@@ -167,8 +167,8 @@ def test_greedy_beats_cyclic_objective_on_a_seeded_problem():
             p.W.clone(), p.Q.clone(), p.W_int.clone(), p.S, p.Z, p.H, p.dXXT,
             p.min_int, p.max_int, cfg,
         )
-        totals[strategy] = float(requant_objective(p.W, Q, p.H, p.dXXT, 0.3).sum())
-    start = float(requant_objective(p.W, p.Q, p.H, p.dXXT, 0.3).sum())
+        totals[strategy] = float(requant_objective(p.W, Q, p.H, p.dXXT).sum())
+    start = float(requant_objective(p.W, p.Q, p.H, p.dXXT).sum())
     assert totals["parallel_greedy"] < start
     assert totals["parallel_greedy"] <= totals["cyclic"]
 
@@ -263,36 +263,51 @@ def test_strategy_names_are_validated_and_default_to_cyclic():
 
 
 def test_default_strategy_keeps_the_resume_fingerprint():
-    """Checkpoints written before ``strategy`` existed must stay resumable at the default."""
+    """``strategy`` at its default is not part of the fingerprint; ``parallel_greedy`` is.
+
+    Pinned on the one configuration whose fingerprint is still the hash of
+    its fields without the later additions: H-only GPTQ + ReQuant under the
+    historical margin rule. (The paired objective and the ``exact`` margin,
+    both defaults now, are recorded; ``requant.beta`` and the RTN schedule
+    option are gone from the schema.)
+    """
     import dataclasses
     import hashlib
     import json
 
     from auto_quant import GPTQConfig
-    from auto_quant.calibration.driver import _config_fingerprint
+    from auto_quant.calibration.driver import _config_fingerprint, _fingerprint_payload
 
-    config = GPTQConfig(use_requant=True)
+    def h_only(**requant):
+        return GPTQConfig(use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate", **requant))
+
+    config = h_only()
     legacy = dataclasses.asdict(config)
+    assert "beta" not in legacy["requant"] and "rtn_calibration_schedule" not in legacy["requant"]
     del legacy["requant"]["strategy"]
     del legacy["requant"]["qk"]  # added later, also omitted at its default
     # Added later still, and omitted while the run computes what it did before
-    # (GPTQ + ReQuant always used the paired statistic).
+    # (H-only, no calibration activation quantization at A16).
     del legacy["requant"]["mismatch"]
     del legacy["requant"]["calib_act_quant"]
     del legacy["requant"]["threshold"]  # the margin rule: omitted at ``surrogate``, the historical one
-    # The RTN statistics schedule: omitted unless an RTN run schedules by dependency stage.
-    del legacy["requant"]["rtn_calibration_schedule"]
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
+    assert _config_fingerprint(h_only(strategy="parallel_greedy")) != legacy_hash
+    # The default configuration (paired, ``exact``) omits the default strategy as well.
+    default = GPTQConfig(use_requant=True)
+    payload = _fingerprint_payload(default)["requant"]
+    assert "strategy" not in payload and (payload["mismatch"], str(payload["threshold"])) == ("paired", "exact")
     greedy = GPTQConfig(use_requant=True, requant=ReQuantHParams(strategy="parallel_greedy"))
-    assert _config_fingerprint(greedy) != legacy_hash
+    assert _fingerprint_payload(greedy)["requant"]["strategy"] == "parallel_greedy"
+    assert _config_fingerprint(greedy) != _config_fingerprint(default) != legacy_hash
 
 
 def test_cyclic_strategy_is_the_unchanged_default_path():
     p = _problem(seed=7)
     default = requant_from_config(
         p.W.clone(), p.Q.clone(), p.W_int.clone(), p.S, p.Z, p.H, p.dXXT, 0, 15,
-        ReQuantConfig(num_sweeps=2, num_candidates=2, beta=0.3, min_gain_eps=0.2),
+        ReQuantConfig(num_sweeps=2, num_candidates=2, min_gain_eps=0.2),
     )
     with patch.object(rq, "_parallel_greedy_rows", side_effect=AssertionError("greedy called")):
         explicit = requant_from_config(
@@ -372,8 +387,8 @@ def test_accelerator_solve_matches_cpu_quality(device):
     Q_a, W_a, _ = _solve(acc, cfg)
     assert Q_a.device.type == device
     assert torch.equal(Q_a, (W_a - acc.Z) * acc.S)
-    L_c = float(requant_objective(cpu.W, Q_c, cpu.H, cpu.dXXT, 0.3).sum())
-    L_a = float(requant_objective(cpu.W, Q_a.cpu(), cpu.H, cpu.dXXT, 0.3).sum())
-    L_0 = float(requant_objective(cpu.W, cpu.Q, cpu.H, cpu.dXXT, 0.3).sum())
+    L_c = float(requant_objective(cpu.W, Q_c, cpu.H, cpu.dXXT).sum())
+    L_a = float(requant_objective(cpu.W, Q_a.cpu(), cpu.H, cpu.dXXT).sum())
+    L_0 = float(requant_objective(cpu.W, cpu.Q, cpu.H, cpu.dXXT).sum())
     assert L_a < L_0
     assert abs(L_a - L_c) <= 1e-3 * abs(L_0 - L_c)

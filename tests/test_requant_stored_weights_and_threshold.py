@@ -4,17 +4,21 @@ Convention (``n`` aligned tokens, ``w`` one original weight row, ``q`` its
 decoded codes, ``X`` full-precision inputs, ``U`` quantized-stream inputs)::
 
     H = (2/n) U U^T                  C = (2/n) (X - U) U^T
-    L_beta(q) = (2/n) |w [U + beta (X - U)] - q U|^2 = S(q) + K
-    S(q) = e H e^T + 2 beta e (w C)^T,  e = w - q
-    K    = beta^2 (2/n) |w (X - U)|^2 = beta^2 * row_energy   (independent of q)
-    dL   = d^2 H[j, j] - 2 d G[j]     for q[j] <- q[j] + d,  G = e H + beta w C
+    L(q) = (2/n) |w X - q U|^2 = S(q) + K          (paired: the solve is given C)
+    S(q) = e H e^T + 2 e (w C)^T,  e = w - q
+    K    = (2/n) |w (X - U)|^2 = row_energy        (independent of q)
+    dL   = d^2 H[j, j] - 2 d G[j]     for q[j] <- q[j] + d,  G = e H + w C
+
+Without ``C`` the solve is H-only: the target is ``w U``, ``L = S = e H e^T``
+and ``K = 0``. There is no coefficient between the two.
 
 1. Stored weights. A float32 solve of a bfloat16 / float16 linear has to score
    the move that is written: ``d = stored(z_new) - stored(z_old)`` with
    ``stored(z) = ((z - zero) * scale).to(weight_dtype)``, not ``k * scale``.
 2. Threshold. A move is accepted when ``dL < -min_gain_eps * loss / in``.
-   ``surrogate`` (default, historical): ``loss = max(S, 1e-12)``; ``exact``:
-   ``loss = max(S + K, 1e-12)``, the complete ``L_beta``.
+   ``surrogate`` (historical, the kernel's default): ``loss = max(S, 1e-12)``;
+   ``exact`` (the configuration's default): ``loss = max(S + K, 1e-12)``, the
+   complete ``L``.
 
 Every loss asserted here is recomputed from the samples in float64.
 """
@@ -63,10 +67,10 @@ def _stored(x, dtype):
     return x.to(dtype).to(x.dtype)
 
 
-def _loss(W, Q, X, U, beta):
-    """``L_beta`` per output row from the samples, float64. ``X`` / ``U``: ``[tokens, d]``."""
+def _loss(W, Q, X, U, paired=True):
+    """``L`` per output row from the samples, float64 (H-only target ``W U`` without ``paired``)."""
     W, Q, X, U = (v.double() for v in (W, Q, X, U))
-    return 2.0 * (((U + beta * (X - U)) @ W.T - U @ Q.T) ** 2).mean(dim=0)
+    return 2.0 * (((X if paired else U) @ W.T - U @ Q.T) ** 2).mean(dim=0)
 
 
 def _stats(X, U, dtype=torch.float32):
@@ -80,12 +84,18 @@ def _energy(W, X, U):
     return 2.0 * (((X.double() - U.double()) @ W.double().T) ** 2).mean(dim=0)
 
 
-def _problem(dtype, *, out=5, d=12, tokens=64, seed=0, mismatch=0.2, bits=4):
-    """A linear stored in ``dtype`` with its symmetric per-row RTN grid, in float32."""
+def _problem(dtype, *, out=5, d=12, tokens=64, seed=0, mismatch=0.2, bits=4, gap=1.0):
+    """A linear stored in ``dtype`` with its symmetric per-row RTN grid, in float32.
+
+    ``gap`` keeps the quantized-stream inputs ``U`` and moves the reference
+    inputs to ``U + gap (X - U)``: a smaller gap between the two streams of
+    the same draw (``gap=0.25``: most candidate moves are marginal).
+    """
     g = torch.Generator().manual_seed(seed)
     W = torch.randn(out, d, generator=g).to(dtype).float()  # the teacher as the module holds it
     X = torch.randn(tokens, d, generator=g)
     U = X + mismatch * torch.randn(tokens, d, generator=g)
+    X = U + gap * (X - U) if gap != 1.0 else X
     maxq = 2 ** (bits - 1) - 1
     scale = (W.abs().amax(dim=1, keepdim=True) / maxq).expand_as(W).contiguous()
     zero = torch.zeros_like(W)
@@ -93,18 +103,21 @@ def _problem(dtype, *, out=5, d=12, tokens=64, seed=0, mismatch=0.2, bits=4):
     return SimpleNamespace(W=W, X=X, U=U, scale=scale, zero=zero, codes=codes, lo=-(maxq + 1), hi=maxq)
 
 
-def _solve(p, dtype, strategy, beta, eps, *, threshold="surrogate", solve_dtype=torch.float32, batched=0,
+def _solve(p, dtype, strategy, paired, eps, *, threshold="surrogate", solve_dtype=torch.float32, batched=0,
            sweeps=4, radius=2, anchor=0.0):
+    """Kernel solve of ``p``; ``paired=False`` withholds ``C`` (H-only), the row energy is always offered."""
     H, C = _stats(p.X, p.U, solve_dtype)
+    if not paired:
+        C = None
     energy = _energy(p.W, p.X, p.U).to(solve_dtype)
     start = ((p.codes - p.zero) * p.scale).to(solve_dtype)
-    cfg = ReQuantConfig(num_sweeps=sweeps, num_candidates=radius, beta=beta, min_gain_eps=eps,
+    cfg = ReQuantConfig(num_sweeps=sweeps, num_candidates=radius, min_gain_eps=eps,
                         strategy=strategy, threshold=threshold, lambda_anchor=anchor, quiet=True)
     args = [v.to(solve_dtype).clone() for v in (p.W, start, p.codes, p.scale, p.zero)]
     if batched:
         stack = [torch.stack([v] * batched) for v in args]
         Q, Z, n = requant_from_config_batched(
-            *stack, torch.stack([H] * batched), torch.stack([C] * batched), p.lo, p.hi, cfg,
+            *stack, torch.stack([H] * batched), torch.stack([C] * batched) if paired else None, p.lo, p.hi, cfg,
             weight_dtype=dtype, row_energy=torch.stack([energy] * batched),
         )
         assert all(torch.equal(Q[b], Q[0]) and torch.equal(Z[b], Z[0]) for b in range(batched))
@@ -137,17 +150,17 @@ def test_the_reported_bfloat16_move_raises_the_stored_loss():
 @pytest.mark.parametrize("dtype", LOW, ids=str)
 @pytest.mark.parametrize("strategy", STRATEGIES)
 @pytest.mark.parametrize("eps", (0.0, 0.2))
-@pytest.mark.parametrize("beta", (0.0, 0.25, 1.0))
-def test_low_precision_solve_returns_stored_weights_and_never_raises_their_loss(dtype, strategy, eps, beta):
+@pytest.mark.parametrize("paired", (False, True))
+def test_low_precision_solve_returns_stored_weights_and_never_raises_their_loss(dtype, strategy, eps, paired):
     for seed in range(4):
         p = _problem(dtype, seed=seed)
-        Q, Z, moved = _solve(p, dtype, strategy, beta, eps)
+        Q, Z, moved = _solve(p, dtype, strategy, paired, eps)
         start = _stored((p.codes - p.zero) * p.scale, dtype)
         # What is returned is what the module will hold, and it decodes the returned codes.
         assert torch.equal(Q, _stored(Q, dtype))
         assert torch.equal(Q, _stored((Z - p.zero) * p.scale, dtype))
         assert int((Z != p.codes).sum()) > 0 or moved == 0
-        before, after = _loss(p.W, start, p.X, p.U, beta), _loss(p.W, Q, p.X, p.U, beta)
+        before, after = _loss(p.W, start, p.X, p.U, paired), _loss(p.W, Q, p.X, p.U, paired)
         # Internal (ideal-grid) loss and stored loss are reported apart; only the latter is deployed.
         assert bool((after <= before * (1 + 1e-5) + 1e-9).all()), (before, after)
         assert bool((Z >= p.lo).all() and (Z <= p.hi).all())
@@ -158,16 +171,18 @@ def test_ideal_step_scoring_would_have_raised_a_stored_row_loss(strategy):
     """Control on random bfloat16 linears: the legacy arithmetic followed by the cast raises some row.
 
     (float16 is eight times finer: random draws rarely show it, the
-    constructed case below does.)
+    constructed case below does.) The two streams are close (``gap=0.25``):
+    many moves are then marginal, which is where the cast decides the sign
+    of a gain.
     """
     dtype, worse = torch.bfloat16, 0
     for seed in range(40):
-        p = _problem(dtype, seed=seed, mismatch=0.05)
+        p = _problem(dtype, seed=seed, mismatch=0.05, gap=0.25)
         start = _stored((p.codes - p.zero) * p.scale, dtype)
-        Q, _, _ = _solve(p, None, strategy, 0.25, 0.0)  # ideal grid, cast afterwards
-        legacy = _loss(p.W, _stored(Q, dtype), p.X, p.U, 0.25)
-        fixed = _loss(p.W, _solve(p, dtype, strategy, 0.25, 0.0)[0], p.X, p.U, 0.25)
-        base = _loss(p.W, start, p.X, p.U, 0.25)
+        Q, _, _ = _solve(p, None, strategy, True, 0.0)  # ideal grid, cast afterwards
+        legacy = _loss(p.W, _stored(Q, dtype), p.X, p.U)
+        fixed = _loss(p.W, _solve(p, dtype, strategy, True, 0.0)[0], p.X, p.U)
+        base = _loss(p.W, start, p.X, p.U)
         worse += int((legacy > base * (1 + 1e-5)).sum())
         assert bool((fixed <= base * (1 + 1e-5) + 1e-9).all())
     assert worse > 0  # the fixture is able to show the defect
@@ -202,7 +217,7 @@ def test_a_constructed_rounding_case_is_rejected_on_stored_weights(dtype, strate
     def solve(weight_dtype):
         args = [v.view(1, 1).clone() for v in (w, q0, torch.tensor(float(z)), s, torch.tensor(0.0))]
         H = torch.full((1, 1), 2.0)
-        cfg = ReQuantConfig(num_sweeps=4, num_candidates=2, beta=0.25, min_gain_eps=0.0, strategy=strategy, quiet=True)
+        cfg = ReQuantConfig(num_sweeps=4, num_candidates=2, min_gain_eps=0.0, strategy=strategy, quiet=True)
         if batched:
             Q, Z, _ = requant_from_config_batched(*[torch.stack([v, v]) for v in args], torch.stack([H, H]), None,
                                                   -8, 7, cfg, weight_dtype=weight_dtype)
@@ -216,11 +231,11 @@ def test_a_constructed_rounding_case_is_rejected_on_stored_weights(dtype, strate
     assert float(fixed_Z) == z and float(fixed_Q) == float(q0)
 
 
-def _reference_descent(p, beta, eps, *, store, threshold, sweeps=4, radius=2, anchor=0.0):
-    """Cyclic descent written from the definition, float64, losses from the samples.
+def _reference_descent(p, eps, *, store, threshold, sweeps=4, radius=2, anchor=0.0):
+    """Cyclic descent of the paired loss written from the definition, float64, losses from the samples.
 
     Per column and row: decode each legal step as it is stored, take the
-    largest decrease of ``L_beta`` (first of equal ones, order ``-R..-1, 1..R``),
+    largest decrease of ``L`` (first of equal ones, order ``-R..-1, 1..R``),
     accept it when it beats ``eps * loss / d`` with ``loss = max(S, 1e-12)`` or
     ``max(S + K, 1e-12)``. With ``anchor`` the scored objective, and with it the
     tracked loss of both rules, gains ``anchor * |q - q_start|^2``.
@@ -235,10 +250,10 @@ def _reference_descent(p, beta, eps, *, store, threshold, sweeps=4, radius=2, an
 
     Q = torch.stack([decode(Z[:, j], j) for j in range(d)], dim=1)
     Q_start = Q.clone()
-    K = beta ** 2 * _energy(W, X, U)
+    K = _energy(W, X, U)
 
     def scored(q):
-        return _loss(W, q, X, U, beta) + anchor * (q - Q_start).pow(2).sum(dim=1)
+        return _loss(W, q, X, U) + anchor * (q - Q_start).pow(2).sum(dim=1)
 
     for _ in range(sweeps):
         changed = False
@@ -273,8 +288,8 @@ def test_cyclic_kernel_follows_the_descent_defined_on_stored_weights(dtype, thre
     """float64 kernel against the from-the-definition descent: same codes, ties aside."""
     for seed in range(3):
         p = _problem(dtype or torch.float32, seed=seed, out=3, d=6, tokens=24)
-        want = _reference_descent(p, 0.25, eps, store=dtype, threshold=threshold)
-        _, got, _ = _solve(p, dtype, "cyclic", 0.25, eps, threshold=threshold, solve_dtype=torch.float64)
+        want = _reference_descent(p, eps, store=dtype, threshold=threshold)
+        _, got, _ = _solve(p, dtype, "cyclic", True, eps, threshold=threshold, solve_dtype=torch.float64)
         assert torch.equal(got, want), (seed, got - want)
 
 
@@ -284,12 +299,12 @@ def test_anchor_belongs_to_the_scored_objective_and_to_the_margin_of_both_rules(
     """``lambda |q - q_start|^2`` is scored and tracked; the complete loss stays nonnegative."""
     moved = 0
     for seed in range(3):
-        p = _problem(torch.float32, seed=seed, out=3, d=6, tokens=24, mismatch=0.5)
-        want = _reference_descent(p, 0.25, 0.2, store=None, threshold=threshold, anchor=0.05)
-        _, got, _ = _solve(p, None, "cyclic", 0.25, 0.2, threshold=threshold, solve_dtype=torch.float64,
+        p = _problem(torch.float32, seed=seed, out=3, d=6, tokens=24, mismatch=0.5, gap=0.25)
+        want = _reference_descent(p, 0.2, store=None, threshold=threshold, anchor=0.05)
+        _, got, _ = _solve(p, None, "cyclic", True, 0.2, threshold=threshold, solve_dtype=torch.float64,
                            anchor=0.05, batched=batched)
         assert torch.equal(got, want), (seed, got - want)
-        free = _reference_descent(p, 0.25, 0.2, store=None, threshold=threshold)
+        free = _reference_descent(p, 0.2, store=None, threshold=threshold)
         moved += int((want != p.codes).sum())
         assert int((want != p.codes).sum()) <= int((free != p.codes).sum())
     assert moved  # the anchored descent still moves
@@ -300,8 +315,8 @@ def test_anchor_belongs_to_the_scored_objective_and_to_the_margin_of_both_rules(
 @pytest.mark.parametrize("threshold", ("surrogate", "exact"))
 def test_serial_and_batched_solves_agree_on_stored_weights(dtype, strategy, threshold):
     p = _problem(dtype, seed=7)
-    serial = _solve(p, dtype, strategy, 0.25, 0.2, threshold=threshold)
-    batched = _solve(p, dtype, strategy, 0.25, 0.2, threshold=threshold, batched=3)
+    serial = _solve(p, dtype, strategy, True, 0.2, threshold=threshold)
+    batched = _solve(p, dtype, strategy, True, 0.2, threshold=threshold, batched=3)
     assert torch.equal(serial[0], batched[0]) and torch.equal(serial[1], batched[1]) and serial[2] == batched[2]
 
 
@@ -357,8 +372,8 @@ def test_a_move_that_lowers_the_stored_loss_is_still_taken(dtype, strategy):
     p = _problem(dtype, seed=11)
     p.codes = torch.clamp(p.codes + 2.0, p.lo, p.hi)  # a start two steps off
     start = _stored((p.codes - p.zero) * p.scale, dtype)
-    Q, Z, moved = _solve(p, dtype, strategy, 0.25, 0.2)
-    before, after = _loss(p.W, start, p.X, p.U, 0.25), _loss(p.W, Q, p.X, p.U, 0.25)
+    Q, Z, moved = _solve(p, dtype, strategy, True, 0.2)
+    before, after = _loss(p.W, start, p.X, p.U), _loss(p.W, Q, p.X, p.U)
     assert moved > 0 and bool((after < 0.5 * before).all())
 
 
@@ -367,13 +382,22 @@ def test_float32_and_float64_weights_keep_the_uniform_step_arithmetic():
     p = _problem(torch.float32, seed=5)
     for strategy in STRATEGIES:
         for dtype in (torch.float32, torch.float64):
-            a = _solve(p, dtype, strategy, 0.25, 0.2)
-            b = _solve(p, None, strategy, 0.25, 0.2)
+            a = _solve(p, dtype, strategy, True, 0.2)
+            b = _solve(p, None, strategy, True, 0.2)
             assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
 
 
 class _Bf16Block(nn.Module):
-    """``second(h + first(h))``: the reviewer's full-rank bfloat16 counterexample."""
+    """``second(h + first(h))``: the reviewer's full-rank bfloat16 counterexample.
+
+    The case was reported at the removed coefficient 0.25 with
+    ``first[1, 0] = 0.287109375``, which RTN rounds to zero: ``second`` then
+    reads ``U = e_0`` for token 0 and its target was ``second[0] (U + 0.25 (X - U))``,
+    0.25 * 0.287109375 above ``second[0, 0]``. ``first[1, 0]`` is that quarter
+    here (exact in bfloat16, still rounded to zero), so the paired target
+    ``second[0] X`` is the reported number and the move 4/7 -> 5/7 of
+    ``second[0, 0]`` is as marginal as it was.
+    """
 
     D = 16
 
@@ -383,7 +407,7 @@ class _Bf16Block(nn.Module):
         self.second = nn.Linear(self.D, self.D, bias=False)
         with torch.no_grad():
             self.first.weight.zero_()
-            self.first.weight[1, 0] = 0.287109375
+            self.first.weight[1, 0] = 0.25 * 0.287109375
             self.first.weight[1, 2] = 4.25
             self.second.weight.copy_(torch.eye(self.D))
             self.second.weight[0, 0] = 0.5703125
@@ -413,7 +437,7 @@ def _bf16_run(dtype, strategy, eps=0.2):
     config = RTNConfig(
         bits=4, sym=True, group_size=-1, clip_scale_search=False, a_bits=16, use_requant=strategy is not None,
         rotation=RotationConfig(enabled=False),
-        requant=ReQuantHParams(num_sweeps=4, num_candidates=2, beta=0.25, mismatch="paired", min_gain_eps=eps,
+        requant=ReQuantHParams(num_sweeps=4, num_candidates=2, mismatch="paired", min_gain_eps=eps,
                                strategy=strategy or "cyclic"),
     )
     driver.run_rtn(model, config, [torch.arange(_Bf16Block.D)[None]], device="cpu", seqlen=_Bf16Block.D)
@@ -430,21 +454,24 @@ def test_rtn_driver_never_raises_the_stored_row_loss_of_the_full_rank_counterexa
     # Token ``t`` is the one-hot ``e_t``: ``second`` reads ``e_t + first[:, t]`` (rows are tokens).
     X = (torch.eye(D, dtype=torch.float64) + teacher.first.weight.detach().double()).T
     start, final = _bf16_run(dtype, None), _bf16_run(dtype, strategy, eps)
-    # RTN collects every group's statistics in one pass over the RTN-quantized block,
-    # so ``second`` is refined against the inputs produced by the RTN weights of ``first``.
-    U = (torch.eye(D, dtype=torch.float64) + start.first.weight.detach().double()).T
+    # RTN + ReQuant collects ``second``'s statistics after ``first`` was refined and written
+    # back, so ``second`` is refined against the inputs produced by the final weights of ``first``.
+    U = (torch.eye(D, dtype=torch.float64) + final.first.weight.detach().double()).T
     assert int(torch.linalg.matrix_rank(U)) == D  # every direction is observed
     W = teacher.second.weight.detach()
-    before = _loss(W, start.second.weight.detach(), X, U, 0.25)
-    after = _loss(W, final.second.weight.detach(), X, U, 0.25)
+    before = _loss(W, start.second.weight.detach(), X, U)
+    after = _loss(W, final.second.weight.detach(), X, U)
     assert bool((after <= before * (1 + 1e-6) + 1e-12).all()), (before - after).min()
     assert final.second.weight.dtype == dtype
 
 
 def test_rtn_driver_keeps_the_reported_bfloat16_weight():
     """Before the fix both strategies moved 0.5703125 to 0.71484375 (+2.74% row loss)."""
+    teacher = _Bf16Block().to(torch.bfloat16)
+    assert float(teacher.first.weight.detach()[1, 0]) == 0.25 * 0.287109375  # stored exactly
     for strategy in STRATEGIES:
         final = _bf16_run(torch.bfloat16, strategy)
+        assert float(final.first.weight.detach()[1, 0]) == 0.0  # the mismatch: RTN drops it
         assert float(final.second.weight.detach()[0, 0]) == 0.5703125
 
 
@@ -460,7 +487,7 @@ def test_gptq_family_wrapper_refines_the_weights_it_stores(dtype, phase1, strate
     W = linear.weight.data.clone()
     X = torch.randn(2, tokens // 2, d, generator=g)
     U = X + 0.15 * torch.randn(2, tokens // 2, d, generator=g)
-    opts = dict(requant_candidates=2, requant_beta=0.25, requant_min_gain_eps=0.2, requant_strategy=strategy)
+    opts = dict(requant_candidates=2, requant_min_gain_eps=0.2, requant_strategy=strategy)
 
     def run(sweeps):
         layer = copy.deepcopy(linear)
@@ -478,39 +505,44 @@ def test_gptq_family_wrapper_refines_the_weights_it_stores(dtype, phase1, strate
     phase1_weight, refined = run(0), run(4)
     assert refined.dtype == dtype
     Xf, Uf = X.reshape(-1, d), U.reshape(-1, d)
-    before, after = _loss(W, phase1_weight, Xf, Uf, 0.25), _loss(W, refined, Xf, Uf, 0.25)
+    before, after = _loss(W, phase1_weight, Xf, Uf), _loss(W, refined, Xf, Uf)
     assert bool((after <= before * (1 + 1e-5) + 1e-9).all()), (before, after)
 
 
 # -- 2. the relative margin -------------------------------------------------------------
 
+# The reported cases were stated at the removed coefficient 0.25 with reference inputs
+# ``[3.04, 0]``, ``[3.4, 0]`` and ``[3.4, 4]``. Their targets ``U + 0.25 (X - U)`` are given
+# here as the reference inputs themselves, so every loss, gain, ``S`` and ``K`` is the reported one.
 SCALAR_CASES = {
     # X, loss at code 1, loss at code 2, surrogate accepts, exact accepts
-    "gain-0.02": ([3.04, 0.0], 0.2601, 0.2401, True, False),
-    "small-K": ([3.4, 0.0], 0.36, 0.16, True, True),
-    "large-K": ([3.4, 4.0], 1.36, 1.16, True, False),
+    "gain-0.02": ([1.51, 0.0], 0.2601, 0.2401, True, False),
+    "small-K": ([1.6, 0.0], 0.36, 0.16, True, True),
+    "large-K": ([1.6, 1.0], 1.36, 1.16, True, False),
 }
 
 
-def _scalar(X, threshold, strategy, *, eps=0.2, beta=0.25, batched=0):
+def _scalar(X, threshold, strategy, *, eps=0.2, batched=0):
     X, U = torch.tensor(X).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)
     p = SimpleNamespace(W=torch.ones(1, 1), X=X, U=U, scale=torch.ones(1, 1), zero=torch.zeros(1, 1),
                         codes=torch.ones(1, 1), lo=-8, hi=7)
-    Q, Z, _ = _solve(p, None, strategy, beta, eps, threshold=threshold, batched=batched)
+    Q, Z, _ = _solve(p, None, strategy, True, eps, threshold=threshold, batched=batched)
     return float(Z), p
 
 
 def test_scalar_cases_are_the_reported_ones():
-    """``W = Q = 1``, ``U = [1, 0]``, unit grid, ``beta = 0.25``, ``eps = 0.2``."""
+    """``W = Q = 1``, ``U = [1, 0]``, unit grid, paired target ``W X``, ``eps = 0.2``."""
     for X, at_one, at_two, _, _ in SCALAR_CASES.values():
         X, U = torch.tensor(X).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)
-        one = float(_loss(torch.ones(1, 1), torch.ones(1, 1), X, U, 0.25))
-        two = float(_loss(torch.ones(1, 1), 2 * torch.ones(1, 1), X, U, 0.25))
+        one = float(_loss(torch.ones(1, 1), torch.ones(1, 1), X, U))
+        two = float(_loss(torch.ones(1, 1), 2 * torch.ones(1, 1), X, U))
         assert one == pytest.approx(at_one, abs=1e-6) and two == pytest.approx(at_two, abs=1e-6)
+        # At the start ``e = 0``: the tracked surrogate is 0 and the whole loss is the row constant.
+        assert float(_energy(torch.ones(1, 1), X, U)) == pytest.approx(at_one, abs=1e-6)
     # Moving 1 -> 2 gains 0.02000; the full margin is 0.2 * 0.2601 = 0.05202.
     assert 0.2601 - 0.2401 == pytest.approx(0.02) and 0.2 * 0.2601 == pytest.approx(0.05202)
     # Two streams with identical H and C but different losses: H and C cannot hold K.
-    a, b = (_stats(torch.tensor(v).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)) for v in ([3.4, 0.0], [3.4, 4.0]))
+    a, b = (_stats(torch.tensor(v).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)) for v in ([1.6, 0.0], [1.6, 1.0]))
     assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
 
 
@@ -527,18 +559,22 @@ def test_surrogate_and_exact_margins_on_the_scalar_cases(case, strategy, batched
 
 
 def test_tracked_surrogate_plus_row_constant_is_the_sample_loss():
-    """``S + beta^2 row_energy = L_beta`` and ``S`` alone can be negative."""
+    """``S + row_energy = L`` (no factor on the constant) and ``S`` alone can be negative."""
     negative = 0
     for seed in range(6):
         p = _problem(torch.float32, seed=seed, mismatch=0.6)
         H, C = _stats(p.X, p.U, torch.float64)
         Q = ((p.codes - p.zero) * p.scale).double()
-        for beta in (0.25, 1.0):
-            S = requant_objective(p.W.double(), Q, H, C, beta)
-            K = beta ** 2 * _energy(p.W, p.X, p.U)
-            assert torch.allclose(S + K, _loss(p.W, Q, p.X, p.U, beta), rtol=1e-10, atol=1e-12)
-            assert bool((K >= 0).all())
-            negative += int((S < 0).sum())
+        S = requant_objective(p.W.double(), Q, H, C)
+        K = _energy(p.W, p.X, p.U)
+        assert torch.allclose(S + K, _loss(p.W, Q, p.X, p.U), rtol=1e-10, atol=1e-12)
+        assert torch.allclose(requant_objective(p.W.double(), Q, H, C, row_energy=K), S + K, rtol=1e-12, atol=0)
+        assert bool((K >= 0).all())
+        negative += int((S < 0).sum())
+        # Without the statistic the objective is the H-only loss and has no constant.
+        h_only = requant_objective(p.W.double(), Q, H)
+        assert torch.allclose(h_only, _loss(p.W, Q, p.X, p.U, paired=False), rtol=1e-10, atol=1e-12)
+        assert bool((h_only >= 0).all())
     assert negative > 0  # the historical margin is at its floor on such rows
 
 
@@ -571,13 +607,14 @@ def test_exact_equals_surrogate_where_the_constant_cannot_matter(strategy):
     p = _problem(torch.float32, seed=9, mismatch=0.4)
     same_inputs = copy.copy(p)
     same_inputs.X = p.U.clone()
-    for case, beta, eps in ((p, 0.25, 0.0), (p, 0.0, 0.2), (same_inputs, 0.25, 0.2)):
-        a = _solve(case, None, strategy, beta, eps, threshold="surrogate")
-        b = _solve(case, None, strategy, beta, eps, threshold="exact")
+    # A zero margin, no paired statistic (H-only), identical streams (``K = 0``).
+    for case, paired, eps in ((p, True, 0.0), (p, False, 0.2), (same_inputs, True, 0.2)):
+        a = _solve(case, None, strategy, paired, eps, threshold="surrogate")
+        b = _solve(case, None, strategy, paired, eps, threshold="exact")
         assert torch.equal(a[1], b[1])
     # ... and differs where it does: fewer, larger moves under the complete loss.
-    a = _solve(p, None, strategy, 1.0, 0.2, threshold="surrogate")
-    b = _solve(p, None, strategy, 1.0, 0.2, threshold="exact")
+    a = _solve(p, None, strategy, True, 0.2, threshold="surrogate")
+    b = _solve(p, None, strategy, True, 0.2, threshold="exact")
     assert b[2] < a[2]
 
 
@@ -586,7 +623,7 @@ def test_exact_threshold_without_the_statistic_is_refused(strategy):
     p = _problem(torch.float32, seed=1)
     H, C = _stats(p.X, p.U)
     start = (p.codes - p.zero) * p.scale
-    cfg = ReQuantConfig(num_sweeps=1, beta=0.25, min_gain_eps=0.2, strategy=strategy, threshold="exact")
+    cfg = ReQuantConfig(num_sweeps=1, min_gain_eps=0.2, strategy=strategy, threshold="exact")
     with pytest.raises(ValueError, match="row_energy"):
         requant_from_config(p.W.clone(), start, p.codes.clone(), p.scale, p.zero, H, C, p.lo, p.hi, cfg)
     with pytest.raises(ValueError, match="one value per output row"):
@@ -622,7 +659,7 @@ def _shared_group(threshold, *, phase1="gptq", act_order=False, strategy="cyclic
     jobs = []
     for solver in solvers:
         solver.fasterquant(alpha=0.25, actorder=act_order, requant_sweeps=4, requant_candidates=2,
-                           requant_beta=1.0, requant_min_gain_eps=eps, requant_strategy=strategy,
+                           requant_min_gain_eps=eps, requant_strategy=strategy,
                            requant_threshold=threshold, defer_requant=True, linear_name="proj")
         jobs.append(solver.take_pending_requant_job())
     return SimpleNamespace(jobs=jobs, layers=layers, weights=weights, X=X.reshape(-1, d), U=U.reshape(-1, d))
@@ -654,7 +691,7 @@ def test_wrapper_jobs_apply_the_margin_of_their_threshold(phase1, strategy, work
         moved[threshold] = sum(results.values())
         final[threshold] = [layer.weight.data.clone() for layer in fx.layers]
         for W, a, b in zip(fx.weights, start, final[threshold]):
-            assert bool((_loss(W, b, fx.X, fx.U, 1.0) <= _loss(W, a, fx.X, fx.U, 1.0) * (1 + 1e-5)).all())
+            assert bool((_loss(W, b, fx.X, fx.U) <= _loss(W, a, fx.X, fx.U) * (1 + 1e-5)).all())
     assert 0 < moved["exact"] < moved["surrogate"]
     zero = [_shared_group(th, phase1=phase1, strategy=strategy, eps=0.0) for th in ("surrogate", "exact")]
     for fx in zero:
@@ -663,8 +700,11 @@ def test_wrapper_jobs_apply_the_margin_of_their_threshold(phase1, strategy, work
         assert torch.equal(a.weight, b.weight)  # a zero margin: one result
 
 
-def _rtn_layer(X, threshold, strategy, *, eps=0.2, beta=0.25, forward_batch_size=1):
-    """The scalar case through ``requant_layer`` (RTN path), two tokens in ``forward_batch_size`` batches."""
+def _rtn_layer(X, threshold, strategy, *, eps=0.2, paired=True, forward_batch_size=1):
+    """The scalar case through ``requant_layer`` (RTN path), two tokens in ``forward_batch_size`` batches.
+
+    ``paired=False`` offers no reference inputs: the H-only solve of the same linear.
+    """
     block = t._OneLinearBlock(1, 1)
     linear = block.linear()
     W = torch.ones(1, 1)
@@ -683,13 +723,13 @@ def _rtn_layer(X, threshold, strategy, *, eps=0.2, beta=0.25, forward_batch_size
         seen.extend((job.cfg.threshold, None if job.row_energy is None else job.row_energy.clone()) for job in jobs)
         return real(jobs, **kwargs)
 
-    args = SimpleNamespace(requant_sweeps=4, requant_candidates=2, requant_beta=beta, requant_min_gain_eps=eps,
+    args = SimpleNamespace(requant_sweeps=4, requant_candidates=2, requant_min_gain_eps=eps,
                            requant_strategy=strategy, requant_threshold=threshold, solve_intra_parallel=1)
     with patch.object(kernel, "_execute_requant_jobs", spy):
         requant_layer(
             block, {"proj": linear}, [["proj"]], 0, {"model.layers.0.proj": grid}, {"model.layers.0.proj": W},
-            U, None, None, None, args, CPU, fp_inputs_cache={"proj": refs},
-            forward_batch_size=forward_batch_size, context_batch_size=forward_batch_size, require_paired=True,
+            U, None, None, None, args, CPU, fp_inputs_cache={"proj": refs} if paired else None,
+            forward_batch_size=forward_batch_size, context_batch_size=forward_batch_size, require_paired=paired,
         )
     return float(linear.weight.detach()), seen
 
@@ -705,9 +745,13 @@ def test_rtn_refinement_applies_the_margin_of_its_threshold(case, strategy, forw
     assert weight == (2.0 if exact_moves else 1.0)
     want = float(_energy(torch.ones(1, 1), torch.tensor(X).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)))
     assert seen[0][0] == "exact" and float(seen[0][1]) == pytest.approx(want, rel=1e-6)
-    # Not collected when the margin cannot read it.
-    assert _rtn_layer(X, "exact", strategy, eps=0.0)[1][0][1] is None
-    assert _rtn_layer(X, "exact", strategy, beta=0.0)[1][0][1] is None
+    # A zero margin takes the improving move under both rules; ``exact`` still collects the row
+    # constant (the complete row loss is reported at any margin), ``surrogate`` never does.
+    weight, seen = _rtn_layer(X, "exact", strategy, eps=0.0)
+    assert weight == 2.0 and seen[0][0] == "exact" and float(seen[0][1]) == pytest.approx(want, rel=1e-6)
+    assert _rtn_layer(X, "surrogate", strategy, eps=0.0) == (2.0, [("surrogate", None)])
+    # Not collected without a paired statistic: there is no constant.
+    assert _rtn_layer(X, "exact", strategy, paired=False)[1][0][1] is None
 
 
 def test_rtn_exact_threshold_needs_the_original_weight_on_every_rank():
@@ -716,7 +760,7 @@ def test_rtn_exact_threshold_needs_the_original_weight_on_every_rank():
     grid = WeightQuantizer()
     grid.configure(4, perchannel=True, sym=True, clip_scale_search=False)
     grid.find_params(torch.full((1, 1), 7.0))
-    args = SimpleNamespace(requant_sweeps=1, requant_candidates=1, requant_beta=0.25, requant_min_gain_eps=0.2,
+    args = SimpleNamespace(requant_sweeps=1, requant_candidates=1, requant_min_gain_eps=0.2,
                            requant_threshold="exact", solve_intra_parallel=1)
     with pytest.raises(RuntimeError, match="original weight of every paired linear"):
         requant_layer(
@@ -729,16 +773,24 @@ def test_rtn_exact_threshold_needs_the_original_weight_on_every_rank():
 # -- the drivers ------------------------------------------------------------------------
 
 
-def _toy(algorithm, threshold, *, eps=0.2, a_bits=4, strategy="cyclic", **kwargs):
-    """The real driver on the toy MoE model; returns the model and each job's row energy."""
-    config = t._toy_config(algorithm, a_bits=a_bits, beta=0.25, min_gain_eps=eps, threshold=threshold,
-                           strategy=strategy)
+def _toy(algorithm, threshold, *, eps=0.2, a_bits=4, strategy="cyclic", mismatch="paired", **kwargs):
+    """The real driver on the toy MoE model; returns the model and each job's row energy.
+
+    Per job: ``(name, kind, target, threshold, row_energy)`` with ``target`` the
+    form of its cross statistic: ``"paired"`` (``dXXT``, target ``W X``),
+    ``"residual"`` (``cross``, a residual-sum target) or ``None`` (H-only).
+    """
+    config = t._toy_config(algorithm, a_bits=a_bits, min_gain_eps=eps, threshold=threshold, strategy=strategy,
+                           mismatch=mismatch)
     seen = []
     real_driver, real_kernel = driver._execute_requant_jobs, kernel._execute_requant_jobs
 
     def record(jobs):
-        seen.extend((job.name, t._kind(job.name), job.dXXT is not None, job.cfg.threshold,
-                     None if job.row_energy is None else job.row_energy.clone()) for job in jobs)
+        for job in jobs:
+            assert job.dXXT is None or job.cross is None, job.name  # one form of the statistic per job
+            target = "paired" if job.dXXT is not None else "residual" if job.cross is not None else None
+            seen.append((job.name, t._kind(job.name), target, job.cfg.threshold,
+                         None if job.row_energy is None else job.row_energy.clone()))
 
     def spy_driver(jobs, **kw):
         record(jobs)
@@ -759,25 +811,43 @@ def _toy(algorithm, threshold, *, eps=0.2, a_bits=4, strategy="cyclic", **kwargs
 def test_drivers_collect_the_row_energy_only_for_paired_linears_under_exact(algorithm, strategy):
     model, jobs = _toy(algorithm, "exact", strategy=strategy)
     assert {kind for _n, kind, *_ in jobs} == {"dense", "shared", "routed"}
-    for name, kind, paired, threshold, energy in jobs:
-        assert paired == (kind != "routed"), name
-        assert (energy is not None) == paired, name  # routed experts are H-only: K = 0
+    for name, kind, target, threshold, energy in jobs:
+        assert (target is not None) == (kind != "routed"), name
+        # Only the RTN driver scores residual-stream writers against a residual-sum target.
+        assert target != "residual" or algorithm == "rtn", name
+        assert (energy is not None) == (target is not None), name  # routed experts are H-only: K = 0
         if energy is not None:
             assert bool((energy >= 0).all()) and bool(torch.isfinite(energy).all()) and float(energy.sum()) > 0
     surrogate_model, surrogate_jobs = _toy(algorithm, "surrogate", strategy=strategy)
-    assert all(energy is None for *_x, energy in surrogate_jobs)
+    # Under ``surrogate`` no margin reads the row constant. A paired linear then collects none; a
+    # residual-sum target always carries its own (it is accumulated with the target), and the
+    # solver leaves it out of the margin.
+    for name, _kind, target, threshold, energy in surrogate_jobs:
+        assert threshold == "surrogate", name
+        assert (energy is not None) == (target == "residual"), name
+        if energy is not None:
+            cfg = kernel.ReQuantConfig(num_sweeps=1, num_candidates=2, min_gain_eps=0.2, threshold="surrogate")
+            assert kernel._row_loss_constant(cfg, energy, True, energy) is None
     assert not t._same_weights(model, surrogate_model)  # the margin differs where K > 0
 
 
 @pytest.mark.parametrize("algorithm", ("rtn", "gptq", "gptaq"))
 def test_exact_with_a_zero_margin_or_without_pairing_is_the_surrogate_run(algorithm):
+    # A zero margin: both rules accept every strict decrease, so the weights are the same. The row
+    # constant is still collected under ``exact``, which reports the complete row loss at any margin.
     exact_model, exact_jobs = _toy(algorithm, "exact", eps=0.0)
     surrogate_model, _ = _toy(algorithm, "surrogate", eps=0.0)
     assert t._same_weights(exact_model, surrogate_model)
-    assert all(energy is None for *_x, energy in exact_jobs)  # nothing collected
-    for requant in (dict(mismatch="none"), dict(beta=0.0), dict(min_gain_eps=0.0), dict(num_sweeps=0)):
+    assert all((energy is not None) == (target is not None) for _n, _k, target, _t, energy in exact_jobs)
+    # No pairing: there is no row constant, nothing is collected and the margin is the surrogate one.
+    exact_model, exact_jobs = _toy(algorithm, "exact", mismatch="none")
+    surrogate_model, _ = _toy(algorithm, "surrogate", mismatch="none")
+    assert t._same_weights(exact_model, surrogate_model)
+    assert exact_jobs and all(target is None and energy is None for _n, _k, target, _t, energy in exact_jobs)
+    for requant in (dict(mismatch="none"), dict(num_sweeps=0)):
         assert not resolve_requant_policy(t._toy_config(algorithm, a_bits=4, threshold="exact", **requant)).exact_threshold
-    assert resolve_requant_policy(t._toy_config(algorithm, a_bits=4, threshold="exact")).exact_threshold
+    for requant in ({}, dict(min_gain_eps=0.0)):
+        assert resolve_requant_policy(t._toy_config(algorithm, a_bits=4, threshold="exact", **requant)).exact_threshold
 
 
 def _rank_worker(rank, world, init_file, out, algorithm, expert_parallel):
@@ -840,47 +910,64 @@ def test_two_ranks_merge_the_row_energy_token_weighted(tmp_path, algorithm, expe
 
 def test_threshold_is_named_the_same_in_python_yaml_cli_and_the_run_summary(tmp_path):
     cli = t._load_cli()
-    assert ReQuantHParams().threshold == "surrogate"
-    assert cli._experiment_from_args(t._cli_args(cli)).quant.requant.threshold == "surrogate"
-    args = t._cli_args(cli, "--algorithm", "gptq", "--requant", "--requant-threshold", "exact")
+    # The configuration default is the complete row loss; the kernel keeps the historical rule
+    # for callers that pass no row energy.
+    assert ReQuantHParams().threshold == "exact"
+    assert cli._experiment_from_args(t._cli_args(cli)).quant.requant.threshold == "exact"
+    assert ReQuantConfig(num_sweeps=1).threshold == "surrogate"
+    default = cli._build_standalone_quant_config(t._cli_args(cli, "--algorithm", "gptq", "--requant"))
+    summary = resolve_requant_policy(default).summary()
+    assert summary["threshold"] == "exact" and summary["requested_threshold"] == "exact"
+    assert summary["min_gain_eps"] == 0.2
+    args = t._cli_args(cli, "--algorithm", "gptq", "--requant", "--requant-threshold", "surrogate")
     experiment = cli._experiment_from_args(args)
-    assert str(experiment.quant.requant.threshold) == "exact"
+    assert str(experiment.quant.requant.threshold) == "surrogate"
     path = tmp_path / "config.yaml"
     experiment.save(str(path))
-    assert "threshold: exact" in path.read_text()
+    assert "threshold: surrogate" in path.read_text()
     loaded = cli._build_standalone_quant_config(t._cli_args(cli, "--config", str(path)))
-    assert str(loaded.requant.threshold) == "exact"
+    assert str(loaded.requant.threshold) == "surrogate"
     summary = resolve_requant_policy(loaded).summary()
-    assert summary["threshold"] == "exact" and summary["requested_threshold"] == "exact"
+    assert summary["threshold"] == "surrogate" and summary["requested_threshold"] == "surrogate"
     assert summary["min_gain_eps"] == 0.2
     # An explicit CLI value wins over the preset.
     back = cli._build_standalone_quant_config(
-        t._cli_args(cli, "--config", str(path), "--requant-threshold", "surrogate"))
-    assert str(back.requant.threshold) == "surrogate"
+        t._cli_args(cli, "--config", str(path), "--requant-threshold", "exact"))
+    assert str(back.requant.threshold) == "exact"
+    assert resolve_requant_policy(back).summary()["threshold"] == "exact"
     with pytest.raises(AutoQuantConfigurationError, match="requant.threshold must be"):
         resolve_requant_policy(t._toy_config("gptq", threshold="full"))
-    # Requested but without effect: reported as what runs.
-    idle = resolve_requant_policy(t._toy_config("gptq", threshold="exact", min_gain_eps=0.0)).summary()
+    # Requested but without effect (no paired linear, so no row constant): reported as what runs.
+    idle = resolve_requant_policy(t._toy_config("gptq", threshold="exact", mismatch="none")).summary()
     assert idle["threshold"] == "surrogate" and idle["requested_threshold"] == "exact"
+    # A zero margin keeps it in effect: the row constant is still collected and reported.
+    zero = resolve_requant_policy(t._toy_config("gptq", threshold="exact", min_gain_eps=0.0)).summary()
+    assert (zero["threshold"], zero["requested_threshold"], zero["min_gain_eps"]) == ("exact", "exact", 0.0)
 
 
 @pytest.mark.parametrize("algorithm", ("rtn", "gptq", "gptaq"))
-def test_default_threshold_leaves_fingerprints_and_identities_as_they_were(algorithm):
-    """``surrogate`` runs resume checkpoints written before the field existed."""
-    default = t._toy_config(algorithm, a_bits=4)
-    payload = driver._fingerprint_payload(default)
+def test_surrogate_threshold_is_left_out_of_fingerprints_and_the_exact_default_is_recorded(algorithm):
+    """``surrogate`` is omitted from fingerprints and identities; ``exact``, the default, is recorded."""
+    surrogate = t._toy_config(algorithm, a_bits=4, threshold="surrogate")
+    payload = driver._fingerprint_payload(surrogate)
     assert "threshold" not in payload["requant"]
-    assert "threshold" not in driver._requant_objective_identity(default)
-    exact = t._toy_config(algorithm, a_bits=4, threshold="exact")
-    assert driver._config_fingerprint(exact) != driver._config_fingerprint(default)
-    assert driver._effective_config_fingerprint(exact) != driver._effective_config_fingerprint(default)
+    assert "threshold" not in driver._requant_objective_identity(surrogate)
+    exact = t._toy_config(algorithm, a_bits=4)
+    assert str(exact.requant.threshold) == "exact"  # nothing requested: the default
+    explicit = t._toy_config(algorithm, a_bits=4, threshold="exact")
+    assert driver._config_fingerprint(exact) == driver._config_fingerprint(explicit)
+    assert driver._config_fingerprint(exact) != driver._config_fingerprint(surrogate)
+    assert driver._effective_config_fingerprint(exact) != driver._effective_config_fingerprint(surrogate)
     assert driver._requant_objective_identity(exact)["threshold"] == "exact"
     assert "threshold=exact" in driver._describe_objective(driver._requant_objective_identity(exact))
-    # ``exact`` that computes what ``surrogate`` does is the same effective configuration.
-    idle = t._toy_config(algorithm, a_bits=4, threshold="exact", min_gain_eps=0.0)
-    same = t._toy_config(algorithm, a_bits=4, min_gain_eps=0.0)
+    # ``exact`` that computes what ``surrogate`` does (no paired linear) is the same effective configuration.
+    idle = t._toy_config(algorithm, a_bits=4, threshold="exact", mismatch="none")
+    same = t._toy_config(algorithm, a_bits=4, threshold="surrogate", mismatch="none")
     assert driver._effective_config_fingerprint(idle) == driver._effective_config_fingerprint(same)
     assert driver._requant_objective_identity(idle) == driver._requant_objective_identity(same)
+    # With a zero margin it still collects and reports the row constant: it stays recorded.
+    zero = t._toy_config(algorithm, a_bits=4, threshold="exact", min_gain_eps=0.0)
+    assert driver._requant_objective_identity(zero)["threshold"] == "exact"
 
 
 def _identity(dtype, *, use_requant=True):
@@ -905,9 +992,13 @@ def test_low_precision_refining_checkpoints_from_before_the_stored_weight_rule(m
     assert problem and "stored weights" in problem and driver._PRE_STORED_WEIGHT_RESUME_ENV in problem
     monkeypatch.setenv(driver._PRE_STORED_WEIGHT_RESUME_ENV, "1")
     assert driver._pre_fix_resume_problem(before, current) is None
+    # The variable vouches for the stored-weight rule only: an identity that old also predates
+    # the coefficient-free objective, and that refusal has no override.
+    assert "requant.beta" in driver._pre_coefficient_free_resume_problem(before, current)
     monkeypatch.delenv(driver._PRE_STORED_WEIGHT_RESUME_ENV)
     assert driver._pre_fix_resume_problem(current, current) is None
-    # A float32 checkpoint of the previous identity version resumes as before.
+    assert driver._pre_coefficient_free_resume_problem(current, current) is None
+    # The stored-weight rule does not concern a float32 checkpoint, whatever its identity version.
     f32 = _identity(torch.float32)
     old = dict({k: v for k, v in f32.items() if k != "phase2_stored_weights"}, version=4)
     assert identity_changes(old, f32) == [] and driver._pre_fix_resume_problem(old, f32) is None

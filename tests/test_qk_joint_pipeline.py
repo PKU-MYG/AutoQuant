@@ -604,22 +604,6 @@ def test_data_parallel_kernel_takes_the_single_process_decisions(tmp_path, bound
     assert shard_only["trace"] != single["trace"]
 
 
-def _two_rank_config():
-    """``_config()`` at the ``beta`` this fixture was written with.
-
-    The test below asks for bit-equal codes between two ranks and one
-    process. The merged statistics differ from the single-process ones in
-    summation order, so a near tie can flip: at the current default
-    (``beta=0.25``) one does on this fixture, before and after the default
-    changed. ``beta=0.3`` keeps the comparison on the fixture it was built on;
-    the default is covered, with the tie traced, by
-    ``test_two_ranks_at_the_default_beta_agree_and_differ_from_one_process_only_by_summation_order``.
-    """
-    config = _config()
-    config.requant.beta = 0.3
-    return config
-
-
 def _pipeline_worker(rank, world, init_file, out, ep):
     import torch.distributed as dist
 
@@ -635,7 +619,7 @@ def _pipeline_worker(rank, world, init_file, out, ep):
             return real_solve(step, *args)
 
         with patch.object(qk_phase2.JointQKStep, "solve", solve):
-            _run(model, _two_rank_config(), _batches(n=4), expert_parallel_solve="true" if ep else "false")
+            _run(model, _config(), _batches(n=4), expert_parallel_solve="true" if ep else "false")
         torch.save({"state": model.state_dict(), "rows": steps}, f"{out}_{rank}.pt")
     finally:
         dist.destroy_process_group()
@@ -650,9 +634,9 @@ def test_two_rank_pipeline_uses_all_shards_and_ends_identical(tmp_path, ep):
         assert torch.equal(tensor, ranks[1]["state"][name]), name  # identical on every rank
     with patch.object(qk_phase2, "KERNEL_DTYPE", torch.float64):
         single = _llama(seed=5)
-        _run(single, _two_rank_config(), _batches(n=4))
+        _run(single, _config(), _batches(n=4))
         rank0_only = _llama(seed=5)
-        _run(rank0_only, _two_rank_config(), _batches(n=4)[:2])
+        _run(rank0_only, _config(), _batches(n=4)[:2])
     state = single.state_dict()
     for i in (0, 1):
         for name in QK:
@@ -662,8 +646,8 @@ def test_two_rank_pipeline_uses_all_shards_and_ends_identical(tmp_path, ep):
     assert not torch.equal(ranks[0]["state"][key], rank0_only.state_dict()[key])
 
 
-# The same pipeline at the default ``beta`` (0.25), with the two questions kept apart:
-# do the ranks agree with each other, and what makes two ranks differ from one process.
+# The same pipeline with the two questions kept apart: do the ranks agree with each
+# other, and what makes two ranks differ from one process.
 
 
 def _record_statistics(log, inject=None):
@@ -683,7 +667,7 @@ def _record_statistics(log, inject=None):
     return patch.object(driver, "_fasterquant", fasterquant)
 
 
-def _default_beta_worker(rank, world, init_file, out, mode):
+def _statistics_worker(rank, world, init_file, out, mode):
     import torch.distributed as dist
 
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
@@ -705,23 +689,21 @@ def _calibration_logit_error(state, windows):
 
 
 @pytest.mark.parametrize("mode", ["alternating", "independent"])
-def test_two_ranks_at_the_default_beta_agree_and_differ_from_one_process_only_by_summation_order(tmp_path, mode):
+def test_two_ranks_agree_and_differ_from_one_process_only_by_summation_order(tmp_path, mode):
     """Rank agreement is exact; world size enters through the merged statistics' rounding alone.
 
     The merged ``H`` is the single-process one up to float32 summation order
     (one ulp here). GPTQ Phase-1 rounds error-compensated weights, so a
     weight within that perturbation of a rounding boundary can take the
-    other code: in alternating mode on this fixture one does (layer 1
-    ``q_proj``: ``w / scale = 0.5000038`` against ``0.4999993``), and its row
-    then differs downstream. That is a tie, not a rank-dependent decision:
-    one process given the merged statistics reproduces the two-rank model bit
-    for bit. Bit equality with the plain single-process run is therefore
-    asserted only where no tie is crossed (the ``beta=0.3`` fixture above).
+    other code, and its row then differs downstream (seen on this fixture in
+    alternating mode while ReQuant still had a compensation coefficient, at
+    0.25: layer 1 ``q_proj``, ``w / scale = 0.5000038`` against
+    ``0.4999993``). That is a tie, not a rank-dependent decision: one process
+    given the merged statistics reproduces the two-rank model bit for bit.
+    Bit equality with the plain single-process run is asserted only where no
+    tie is crossed (the q/k weights of the test above).
     """
-    from auto_quant.config import DEFAULT_REQUANT_BETA
-
-    assert _config(mode).requant.beta == DEFAULT_REQUANT_BETA == 0.25  # the default, not pinned
-    mp.spawn(_default_beta_worker, args=(2, str(tmp_path / "init"), str(tmp_path / "res"), mode),
+    mp.spawn(_statistics_worker, args=(2, str(tmp_path / "init"), str(tmp_path / "res"), mode),
              nprocs=2, join=True)
     ranks = [torch.load(tmp_path / f"res_{r}.pt", weights_only=False) for r in range(2)]
 
@@ -747,8 +729,7 @@ def test_two_ranks_at_the_default_beta_agree_and_differ_from_one_process_only_by
     # Given the merged statistics, one process makes every decision the two ranks made.
     for name, tensor in ranks[0]["state"].items():
         assert torch.equal(tensor, replay.state_dict()[name]), name
-    # A crossed tie changes codes, not quality (measured: 3.4% lower error in
-    # alternating mode, none crossed in independent mode).
+    # A crossed tie changes codes, not quality.
     windows = _batches(n=4)
     one = _calibration_logit_error(single.state_dict(), windows)
     two = _calibration_logit_error(ranks[0]["state"], windows)
