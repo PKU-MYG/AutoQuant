@@ -1,0 +1,29 @@
+diff --git a/auto_quant/calibration/driver.py b/auto_quant/calibration/driver.py
+index 34ff9ab..4df672d 100644
+--- a/auto_quant/calibration/driver.py
++++ b/auto_quant/calibration/driver.py
+@@ -2956,13 +2956,23 @@ def _rtn_stages(block: _Block, config) -> list:
+     them. No group of a stage can feed another group of the same stage (see
+     :func:`~auto_quant.modeling.dependency.dependency_stages`).
+     """
+-    return dependency_stages(
++    stages = dependency_stages(
+         [
+             list(names)
+             for names in block.sequential
+             if any(not _skip(n, config) and block.linears.get(n) is not None for n in names)
+         ]
+     )
++    # EXPERIMENT G ONLY (never shipped): the linear-attention order of releases
++    # before the dependency fix, under per-stage replay. ``linear_attn.out_proj``
++    # is collected and refined before the ``in_proj_*`` that feed it; group
++    # membership, replay code and objective are untouched.
++    writer = [k for k, stage in enumerate(stages) if any(n == "linear_attn.out_proj" for names in stage for n in names)]
++    readers = [k for k, stage in enumerate(stages)
++               if any(n.startswith("linear_attn.in_proj_") for names in stage for n in names)]
++    if writer and readers and writer[0] > readers[0]:
++        stages.insert(readers[0], stages.pop(writer[0]))
++    return stages
+ 
+ 
+ def _refine_rtn_block_by_stage(

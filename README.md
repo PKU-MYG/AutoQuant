@@ -13,6 +13,8 @@ Core numerics (weight quantizer, Hessian Cholesky, GPTQ / GPTAQ error feedback, 
 
 **Quantization results:** [Qwen3.5 / Qwen3.8 results (2026-11-03)](docs/quantization_results.md), including PPL, 10-task accuracy, evaluation settings, and [archived source records](docs/results/2026-11-03/README.md). These results were measured with an earlier release, whose configuration still had the ReQuant compensation coefficient `requant.beta` (the archived `config.yaml` files show it); they are records, not runnable presets, and their ReQuant rows were not produced by the current Phase-2 objective.
 
+**Experimental results of the current objective:** [Experimental Results](#experimental-results) (beta-free ReQuant on Qwen3.5-35B-A3B and Llama-3.1-8B-Instruct, December 2026), with every run and complete tables in [docs/experimental_results.md](docs/experimental_results.md).
+
 ---
 
 ## Method overview
@@ -181,6 +183,230 @@ python scripts/run_quantization.py \
   --rotate --rotation-mode spinquant \
   --optimized-rotation-path outputs/R.bin --online-compensation
 ```
+
+---
+
+## Experimental Results
+
+This section reports a December 2026 study of the beta-free Phase-2 objective (RTN + ReQuant, W4A16) on Qwen3.5-35B-A3B and Llama-3.1-8B-Instruct. Every number is recomputed from the per-window scores in [`docs/assets/experiments/beta_free_results.json`](docs/assets/experiments/beta_free_results.json) by [`scripts/experiments/beta_free_analysis.py`](scripts/experiments/beta_free_analysis.py) (Python standard library only); the figures are drawn from the same file by [`scripts/experiments/plot_beta_free_results.py`](scripts/experiments/plot_beta_free_results.py). Complete tables, every run, the historical controls and the test-failure records are in [docs/experimental_results.md](docs/experimental_results.md). Earlier archived results ([2026-11-03](docs/quantization_results.md)) used earlier code and settings and are not part of these comparisons.
+
+### 3.1 Experimental Setup
+
+| Item | Setting |
+| --- | --- |
+| Models | Qwen3.5-35B-A3B (40 blocks of linear or full attention, sparse MoE with a shared expert) and Llama-3.1-8B-Instruct (32 dense blocks): the original BF16 weights of `Qwen/Qwen3.5-35B-A3B` and `meta-llama/Llama-3.1-8B-Instruct`, read from local copies (the Hub revision was not recorded). Qwen3-0.6B served for debugging only and is reported separately |
+| Precision and storage | W4A16: 4-bit symmetric weights with group size 128 (`--bits 4 --group-size 128`, `sym: true`) and 16-bit activations (`--a-bits 16`). Weights are stored as BF16 fake-quant values, and Phase 2 scores the stored BF16 values |
+| What is quantized | Every decoder linear. Kept in BF16: `lm_head`, embeddings, norms, the MoE routers (`mlp.gate`, `mlp.shared_expert_gate`), the linear-attention `conv1d` and the MTP modules |
+| Initializer | RTN without clip-scale search (`--no-clip-scale-search`) and without rotation. GPTQ and GPTAQ were not run. The GPTQ fields saved in every `config.yaml` (block size 128, damping 0.01, `act_order: true`, `static_groups: false`) and GPTAQ's `alpha: 0.25` are not read by RTN + ReQuant |
+| Calibration | WikiText-2 raw train: 512 windows of 1,024 tokens at random offsets, seed 20261215, batch size 8. One token cache per model is shared by all of that model's runs. Calibration activations are not quantized (`a_bits` 16) |
+| Phase 2 | `--requant-strategy parallel_greedy`, radius 2 (`--requant-candidates 2`: moves of ±1 or ±2 integer steps), 4 sweeps (at most `4 × in_features` steps per row), `--requant-threshold exact`, `--requant-mismatch paired`, `--requant-lambda-anchor 0`. Acceptance margin `--requant-min-gain-eps` 0.2 (default) or 0.0 |
+| Statistics schedule | Release and β sweep: staged, dependency-aware collection (four stages per dense block, five per sparse-MoE block). Historical controls: block-wide collection (`a879a1b`) or staged collection (`ead2e6b`, four stages per block on both models), see [3.3](#33-effect-of-mismatch-correction) |
+| Evaluation | WikiText-2 raw test, every complete non-overlapping 2,048-token window (Qwen3.5: 145 windows, 296,815 predicted tokens; Llama: 141, 288,627), PPL = exp(Σ window NLL / Σ predicted tokens), scored with this repository's layer-wise evaluator. The validation split, windowed the same way, is used only to choose a tuned β. Historical controls: the same test tokens in 1,024-token windows |
+| Statistics | Paired per-window differences of mean NLL, Student-t intervals, Bonferroni-adjusted within a family of comparisons, Holm-adjusted p-values, and a percentile bootstrap (20,000 resamples) as a check. The analysis plan was written before the first run of either model |
+| Hardware and software | One RTX 4090 (24 GB) per run, up to four runs at a time on one host (2 × AMD EPYC 7543, 1,007 GiB RAM) whose other four GPUs ran other users' jobs; calibration activations on the CPU (`--acts-device cpu`). Driver 550.54.14, Python 3.10.20, PyTorch 2.9.1 (CUDA 12.8 build), Transformers 5.8.1, Datasets 3.6.0 |
+| Code | Release (beta-free): commit `62391ea`; the later commits of the beta-free branch (up to `64fb53f`, and the documentation of these results) change tests and documentation only. β sweep: the same commit plus a research-only patch, [`research_beta_sweep.patch`](docs/assets/experiments/research_beta_sweep.patch), selected by `AQ_RESEARCH_BETA`. Historical controls: `a879a1b` (block-wide collection) and `ead2e6b` (optional staged collection), both with the coefficient `requant.beta` |
+
+Exact commands, environment variables and every run's code state are in [docs/experimental_results.md](docs/experimental_results.md#2-setup).
+
+### 3.2 Main Quantization Results
+
+Margin 0.2, WikiText-2 test PPL. Baseline: the same model quantized with RTN alone (no calibration), evaluated identically; the release build (`rtn-prod`) and `a879a1b` (`rtn`) wrote the same RTN checkpoint on both models (SHA-256 `e130f390d6bb…` and `9a7b47ee8359…`). ΔPPL = ReQuant − baseline; relative improvement = −ΔPPL / baseline. Bold: the lowest PPL per model. *Statistics*: block-wide = collected once per block on the RTN block; staged = collected per dependency stage, after the stage's inputs are final. "+ β patch" marks the research build of [3.4](#34-beta-free-requant).
+
+| Model | Precision | Initializer | ReQuant objective | Statistics | Code | Baseline PPL ↓ | ReQuant PPL ↓ | ΔPPL ↓ | Relative Improvement |
+| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | W4A16 g128 | RTN | mismatch-weighted, β = 0.25 (earlier default) | block-wide | `a879a1b` | 6.9800 | 6.7895 | -0.1905 | +2.73% |
+| Qwen3.5-35B-A3B | W4A16 g128 | RTN | shared input (β = 0) | staged | `62391ea` + β patch | 6.9800 | 6.7786 | -0.2014 | +2.89% |
+| Qwen3.5-35B-A3B | W4A16 g128 | RTN | mismatch-weighted, β = 0.25 | staged | `62391ea` + β patch | 6.9800 | **6.7498** | -0.2302 | +3.30% |
+| Qwen3.5-35B-A3B | W4A16 g128 | RTN | mismatch-weighted, β = 0.5 | staged | `62391ea` + β patch | 6.9800 | 6.7548 | -0.2252 | +3.23% |
+| Qwen3.5-35B-A3B | W4A16 g128 | RTN | beta-free (release) | staged | `62391ea` | 6.9800 | 6.7597 | -0.2203 | +3.16% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | shared input (β = 0) | block-wide | `a879a1b` | 7.9731 | 7.5249 | -0.4482 | +5.62% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | mismatch-weighted, β = 0.25 (earlier default) | block-wide | `a879a1b` | 7.9731 | 7.5075 | -0.4656 | +5.84% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | paired target `W X` (β = 1) | block-wide | `a879a1b` | 7.9731 | 28.0992 | +20.1261 (regression) | -252.42% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | shared input (β = 0) | staged | `ead2e6b` | 7.9731 | 7.5200 | -0.4532 | +5.68% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | paired target `W X` (β = 1) | staged | `ead2e6b` | 7.9731 | 7.4901 | -0.4831 | +6.06% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | shared input (β = 0) | staged | `62391ea` + β patch | 7.9731 | 7.5200 | -0.4532 | +5.68% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | mismatch-weighted, β = 0.25 | staged | `62391ea` + β patch | 7.9731 | 7.4611 | -0.5120 | +6.42% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | mismatch-weighted, β = 0.5 | staged | `62391ea` + β patch | 7.9731 | **7.4608** | -0.5123 | +6.43% |
+| Llama-3.1-8B-Instruct | W4A16 g128 | RTN | beta-free (release) | staged | `62391ea` | 7.9731 | 7.4694 | -0.5037 | +6.32% |
+
+- Every refined run improves on RTN except Llama-3.1-8B-Instruct's `B` (block-wide, β = 1, +20.1261 PPL), a regression; the others gain 2.73% to 3.30% on Qwen3.5-35B-A3B and 5.62% to 6.43% on Llama-3.1-8B-Instruct.
+- The original BF16 checkpoints score 6.5894 (Qwen3.5-35B-A3B) and 7.2167 (Llama-3.1-8B-Instruct) on the same windows; the beta-free release closes 56% and 67% of the gap between RTN and BF16.
+- The two staged β = 0 rows of Llama-3.1-8B-Instruct (`ead2e6b` and `62391ea` + β patch) are the same checkpoint (SHA-256 `13c8f375c98d…`).
+- The best tested β (β = 0.25 on Qwen3.5-35B-A3B, β = 0.5 on Llama-3.1-8B-Instruct) is 0.0099 and 0.0086 PPL below the beta-free release ([3.4](#34-beta-free-requant)).
+- Qwen3.5-35B-A3B's controls `B`, `C`, `D`, `G` were scored on 1,024-token windows only; they appear in [3.3](#33-effect-of-mismatch-correction), where `B` and `G` are regressions (far worse than RTN).
+- Not finished when this section was written: Qwen3.5-35B-A3B: `A` (block-wide, β = 0).
+
+**Archived GPTQ + ReQuant pairs.** GPTQ and GPTAQ were not run in this study. Earlier records of this repository contain GPTQ runs with and without ReQuant whose configuration files differ only in that respect (four comparisons on three baselines); they used the earlier objective (β = 0.25), other calibration sets and evaluation windows, and are not comparable with the table above or with each other. GPTAQ appears in those records only with ReQuant, without a baseline of its own. Values are read from the records, not re-run; the records of three of the four rows are in commit `4b0e02b` of the earlier `main`, not in this version ([provenance](docs/experimental_results.md#11-earlier-results-in-this-repository)).
+
+| Model | Precision | Initializer | Baseline PPL ↓ | ReQuant PPL ↓ | ΔPPL ↓ | Relative Improvement |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | W4A16 per-channel sym | GPTQ + QuaRot + ClipSearch | 7.3071 | 7.2603 | -0.0468 | +0.64% |
+| Meta-Llama-3-8B | W4A4 per-channel asym | GPTQ + QuaRot + ClipSearch (ReQuant `qk_coupled: true`) | 7.8587 | 7.3646 | -0.4940 | +6.29% |
+| Meta-Llama-3-8B | W4A4 per-channel asym | GPTQ + QuaRot + ClipSearch (ReQuant `qk_coupled: false`) | 7.8587 | 7.5931 | -0.2656 | +3.38% |
+| Qwen3-8B | W4A16 per-channel asym | GPTQ + QuaRot + ClipSearch | 10.1045 | 10.1363 | +0.0317 (regression) | -0.31% |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/experiments/accuracy_vs_cost-dark.svg">
+  <img alt="Two panels, Qwen3.5-35B-A3B and Llama-3.1-8B-Instruct: WikiText-2 test perplexity against quantization wall time for the refined runs at margin 0.2 (beta-free release, the validation-chosen beta, beta 0, and the earlier block-wide runs where measured) and the beta-free release at margin 0.0. RTN only is far above every refined run and is given as a note. The refined runs differ by a few hundredths of a perplexity point; margin 0.0 costs more time without lowering perplexity." src="docs/assets/experiments/accuracy_vs_cost.svg" width="100%">
+</picture>
+
+### 3.3 Effect of Mismatch Correction
+
+Mismatch correction fits a refined linear to the reference stream (`W X`, or the reference residual sum) instead of its own quantized-stream inputs (`W U`, shared input).
+
+**On the release code.** Correction (beta-free) against no correction (β = 0, the same staged statistics), test windows, simultaneous 95% intervals: Qwen3.5-35B-A3B -0.0188 PPL, NLL -0.00278 [-0.00533, -0.00024]; Llama-3.1-8B-Instruct -0.0505 PPL, -0.00674 [-0.00830, -0.00518]. At margin 0.0: -0.0199 and -0.0297 PPL, both intervals below zero.
+
+**Historical controls.** Whether the correction helps depends on how statistics are collected and which targets are fitted. The same test tokens in 1,024-token windows, margin 0.2, 95% intervals of paired NLL differences:
+
+| Model | Run | Code | Statistics collection | Target | β | Test PPL, 1,024-token windows ↓ | Δ vs RTN |
+| --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | `rtn` | `a879a1b` | — | — (RTN only) | — | 7.6713 | — |
+| Qwen3.5-35B-A3B | `hist025` | `a879a1b` | block-wide | `W[U + β(X − U)]` at every non-routed linear | 0.25 | 7.4048 | -0.2665 |
+| Qwen3.5-35B-A3B | `B` | `a879a1b` | block-wide | paired `W X` at every non-routed linear | 1 | 105.7550 | +98.0836 (regression) |
+| Qwen3.5-35B-A3B | `C` | `ead2e6b` | staged | shared input `W U` at every linear | 0 | 7.3772 | -0.2941 |
+| Qwen3.5-35B-A3B | `D` | `ead2e6b` | staged | paired `W X` at every non-routed linear | 1 | 7.4096 | -0.2618 |
+| Qwen3.5-35B-A3B | `G` | `ead2e6b` + order control | staged, earlier linear-attention order | paired `W X` at every non-routed linear | 1 | 27.1017 | +19.4303 (regression) |
+| Qwen3.5-35B-A3B | `free-m02` | `62391ea` | staged | `W X` inside branches, residual sum at residual writers | — | **7.3582** | -0.3132 |
+| Llama-3.1-8B-Instruct | `rtn` | `a879a1b` | — | — (RTN only) | — | 8.9140 | — |
+| Llama-3.1-8B-Instruct | `A` | `a879a1b` | block-wide | shared input `W U` at every linear | 0 | 8.4028 | -0.5112 |
+| Llama-3.1-8B-Instruct | `hist025` | `a879a1b` | block-wide | `W[U + β(X − U)]` at every non-routed linear | 0.25 | 8.3756 | -0.5384 |
+| Llama-3.1-8B-Instruct | `B` | `a879a1b` | block-wide | paired `W X` at every non-routed linear | 1 | 30.9059 | +21.9919 (regression) |
+| Llama-3.1-8B-Instruct | `C` | `ead2e6b` | staged | shared input `W U` at every linear | 0 | 8.4004 | -0.5136 |
+| Llama-3.1-8B-Instruct | `D` | `ead2e6b` | staged | paired `W X` at every non-routed linear | 1 | 8.3649 | -0.5490 |
+| Llama-3.1-8B-Instruct | `free-m02` | `62391ea` | staged | `W X` inside branches, residual sum at residual writers | — | **8.3440** | -0.5700 |
+
+- **Block-wide statistics.** Collected once per block on the RTN block, a projection's statistics describe inputs it no longer receives once its predecessors in the block are refined. With full correction (β = 1) on such statistics: Qwen3.5-35B-A3B `B` 105.75 against RTN 7.67 (`B` − `D`: NLL +2.65835 [+2.61610, +2.70061]); Llama-3.1-8B-Instruct `B` 30.91 against RTN 8.91 (`B` − `D`: NLL +1.30690 [+1.27951, +1.33429]).
+- **Collection order.** Collecting Qwen3.5-35B-A3B's linear-attention projections in the earlier order (`out_proj` before `in_proj_*`, control `G`) leaves `out_proj` with stale inputs: 27.10 PPL (+19.69 against `D`, NLL +1.29682 [+1.25906, +1.33459]).
+- **Targets at residual writers** (all runs here collect staged statistics; on Qwen3.5-35B-A3B `ead2e6b` stages a sparse-MoE block in four steps and the release in five, so the release − `D` and release − `C` differences there also include that change). Qwen3.5-35B-A3B: full correction with paired targets everywhere against none (`D` − `C`) is worse, NLL +0.00437 [+0.00298, +0.00577]; release − `D`: NLL -0.00696 [-0.00834, -0.00557] (-0.0514 PPL); release − `C`: NLL -0.00258 [-0.00396, -0.00120] (-0.0190 PPL). Llama-3.1-8B-Instruct: full correction with paired targets everywhere against none (`D` − `C`) is better, NLL -0.00423 [-0.00559, -0.00286]; release − `D`: NLL -0.00251 [-0.00368, -0.00133] (-0.0209 PPL); release − `C`: NLL -0.00673 [-0.00818, -0.00528] (-0.0564 PPL).
+- **Against the earlier default.** Qwen3.5-35B-A3B: release − earlier default (`hist025`, block-wide, β = 0.25): NLL -0.00632 [-0.00784, -0.00480] (-0.0466 PPL). Llama-3.1-8B-Instruct: release − earlier default (`hist025`, block-wide, β = 0.25): NLL -0.00378 [-0.00505, -0.00252] (-0.0316 PPL); release − block-wide shared input (`A`): NLL -0.00702 [-0.00844, -0.00561] (-0.0588 PPL); block-wide β = 0.25 − β = 0: NLL -0.00324 [-0.00436, -0.00212] (-0.0272 PPL); block-wide β = 1 − β = 0: NLL +1.30238 [+1.27493, +1.32983] (+22.5031 PPL).
+- Not finished when this section was written, so not reported: Qwen3.5-35B-A3B: `A` (block-wide, β = 0).
+
+### 3.4 Beta-Free ReQuant
+
+**Why β was studied.** Earlier releases scaled the mismatch correction by `requant.beta` (default 0.25): a paired linear was fitted to `W[U + β(X − U)]`, between the shared-input target `W U` (β = 0) and the reference output `W X` (β = 1). A coefficient below 1 shrinks a correction estimated from finite or stale statistics, the argument [docs/gptaq_alpha_dXXT_noise.md](docs/gptaq_alpha_dXXT_noise.md) makes for GPTAQ's α. This release collects each stage's statistics after its inputs are final and fits residual writers to the reference residual sum, so the study asks whether β is still needed.
+
+**The objective as implemented.** For one refined row, with `D` the stage's fresh quantized-stream inputs, `W` the original weight, `e = w − q` and `k = 2/n`:
+
+```
+L_i = k ||T_i − q_i D||^2 = e_i H e_i^T + 2 e_i · cross_i + energy_i
+H = k D D^T,   cross = k (T − W D) D^T,   energy_i = k ||(T − W D)_i||^2
+```
+
+- **Release (beta-free).** `T` is the target of the [Method overview](#method-overview) table: `W X` inside a branch (`cross = W dXXT`), the reference residual sum at residual writers, `W U` for routed experts. There is no coefficient.
+- **Research family (the β sweep, never shipped).** `cross` is multiplied by β and `energy` by β², which is exactly the loss of the target `T_β = W D + β (T − W D)`. β = 0 gives `T_0 = W D`, the shared-input objective `k ||(w − q) D||^2` at every linear. Each change of the patch is guarded by `β ≠ 1`, so β = 1 runs the release arithmetic: the four β = 1 checkpoints are bit-identical to the release checkpoints (SHA-256 over every tensor). On branch linears `T_β` is the historical target `W[U + β(X − U)]`; at residual writers it interpolates towards the residual sum.
+- **Historical objective (up to `ead2e6b`).** `k ||W[U + β(X − U)] − q U||^2` at every non-routed linear, residual writers included, on block-wide statistics unless the dependency-aware schedule was selected. Historical β = 1 is therefore a different objective from the beta-free release (see [3.3](#33-effect-of-mismatch-correction)).
+- **GPTAQ's α is a different parameter in a different phase.** α interpolates GPTAQ's Phase-1 target input (`X_α = (1 − α) U + α X`, the same shrinkage idea) inside the column-wise error feedback. Phase 2 never reads it: it receives the original weight, the undamped `H` and the raw cross statistics whatever α is. α stays because removing it would change the GPTAQ initializer itself, which this study did not run; RTN + ReQuant does not use it.
+- **Eliminated options.** `requant.beta` / `--requant-beta` and `requant.rtn_calibration_schedule` / `--requant-rtn-calibration-schedule` are refused with a migration message. Phase 2 keeps its sweeps, radius, margin and threshold rule.
+
+WikiText-2 test PPL; bold: the lowest in each row. Only the listed β values were run.
+
+| Model | Margin | β = 0 | β = 0.25 | β = 0.5 | β = 1 | Beta-free | Beta-free − best β |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | 0.2 | 6.7786 | **6.7498** | 6.7548 | 6.7597 | 6.7597 | +0.0099 (β = 0.25) |
+| Qwen3.5-35B-A3B | 0.0 | 6.7854 | 6.7538 | **6.7473** | 6.7655 | 6.7655 | +0.0182 (β = 0.5) |
+| Llama-3.1-8B-Instruct | 0.2 | 7.5200 | 7.4611 | **7.4608** | 7.4694 | 7.4694 | +0.0086 (β = 0.5) |
+| Llama-3.1-8B-Instruct | 0.0 | 7.5288 | 7.4651 | **7.4649** | 7.4990 | 7.4990 | +0.0342 (β = 0.5) |
+
+- **At the default margin 0.2, removing β costs at most 0.0099 PPL against the best tested β**: +0.0099 on Qwen3.5-35B-A3B (best β = 0.25) and +0.0086 on Llama-3.1-8B-Instruct (best β = 0.5). Scope: these two models, RTN W4A16 g128, this calibration set, WikiText-2 test, the four tested β values, the best β picked after seeing the test scores. Simultaneous 95% intervals of beta-free against β = 0.25 and β = 0.5 include zero on both models.
+- **A β chosen on the validation split** (β = 0.25 on Qwen3.5-35B-A3B, 0.5 on Llama-3.1-8B-Instruct) and compared once on test: beta-free − chosen = +0.0099 PPL, NLL +0.00147 [-0.00025, +0.00318] on Qwen3.5-35B-A3B; +0.0086 PPL, +0.00116 [+0.00007, +0.00225] on Llama-3.1-8B-Instruct (this interval just excludes zero).
+- **Beta-free is better than β = 0** (shared input) at both margins on both models; every interval lies below zero ([3.3](#33-effect-of-mismatch-correction)).
+- **Under strict descent (margin 0.0) the gap grows** to +0.0182 (Qwen3.5-35B-A3B, best β = 0.5) and +0.0342 PPL (Llama-3.1-8B-Instruct, best β = 0.5); against the validation-chosen β (β = 0.5 and 0.25) the NLL differences are +0.00269 [+0.00116, +0.00423] and +0.00454 [+0.00312, +0.00596].
+- **Beta-free does not outperform a tuned β** on these runs: β ∈ {0.25, 0.5} was slightly better on test. Removing β removes one hyperparameter and its tuning runs for at most 0.0099 PPL at the default margin on these two models.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/experiments/beta_sensitivity-dark.svg">
+  <img alt="Two panels, Qwen3.5-35B-A3B and Llama-3.1-8B-Instruct: test perplexity at beta 0, 0.25, 0.5 and 1, markers only, for margin 0.2 and margin 0.0. Beta 0 is worst everywhere; 0.25 and 0.5 are lowest; beta 1, which is bit-identical to the beta-free build, lies between them and beta 0." src="docs/assets/experiments/beta_sensitivity.svg" width="100%">
+</picture>
+
+### 3.5 Effect of the Acceptance Threshold
+
+A move is accepted when it lowers its row loss by more than `min_gain_eps · max(L_i, 1e-12) / in_features` (`exact` rule). Each target was run at the default margin 0.2 and at 0.0 (strict descent) from the same calibration tokens. Accepted updates: accepted coordinate moves summed over every refined row. Time: wall time of the quantization command. Bold: the better value of each pair. β = 1 is omitted: its checkpoints equal the beta-free ones.
+
+| Model | Objective | Margin | PPL ↓ | Accepted Updates | Time (s) ↓ |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | beta-free (release) | 0.2 | **6.7597** | 2,693,298,521 | **9,187** |
+| Qwen3.5-35B-A3B | beta-free (release) | 0.0 | 6.7655 | 2,968,494,680 | 9,709 |
+| Qwen3.5-35B-A3B | β = 0 (shared input) | 0.2 | **6.7786** | 2,702,899,656 | **8,930** |
+| Qwen3.5-35B-A3B | β = 0 (shared input) | 0.0 | 6.7854 | 2,872,043,574 | 9,352 |
+| Qwen3.5-35B-A3B | β = 0.25 | 0.2 | **6.7498** | 2,696,621,316 | **9,117** |
+| Qwen3.5-35B-A3B | β = 0.25 | 0.0 | 6.7538 | 2,883,099,386 | 9,691 |
+| Qwen3.5-35B-A3B | β = 0.5 | 0.2 | 6.7548 | 2,692,764,331 | **8,815** |
+| Qwen3.5-35B-A3B | β = 0.5 | 0.0 | **6.7473** | 2,905,602,104 | 9,859 |
+| Llama-3.1-8B-Instruct | beta-free (release) | 0.2 | **7.4694** | 672,942,032 | **3,622** |
+| Llama-3.1-8B-Instruct | beta-free (release) | 0.0 | 7.4990 | 1,062,652,698 | 5,409 |
+| Llama-3.1-8B-Instruct | β = 0 (shared input) | 0.2 | **7.5200** | 591,969,729 | **3,223** † |
+| Llama-3.1-8B-Instruct | β = 0 (shared input) | 0.0 | 7.5288 | 669,125,276 | 3,434 |
+| Llama-3.1-8B-Instruct | β = 0.25 | 0.2 | **7.4611** | 605,672,854 | **3,385** |
+| Llama-3.1-8B-Instruct | β = 0.25 | 0.0 | 7.4651 | 719,686,945 | 3,875 |
+| Llama-3.1-8B-Instruct | β = 0.5 | 0.2 | **7.4608** | 627,892,755 | **3,256** |
+| Llama-3.1-8B-Instruct | β = 0.5 | 0.0 | 7.4649 | 813,240,711 | 4,380 |
+
+† The margin-0.2 run shared its GPU with another job; its time is inflated.
+
+- **More accepted updates and more time in all eight pairs.** Strict descent accepted 6% to 58% more coordinate updates and took 5% to 49% longer (beta-free: +10.2% updates and +5.7% wall time on Qwen3.5-35B-A3B, +57.9% and +49.3% on Llama-3.1-8B-Instruct; solver time +13.3% and +90.8%).
+- **Lower calibration error, not lower test perplexity.** Strict descent ended with a lower summed calibration objective in all eight pairs (beta-free: -3.9% on Qwen3.5-35B-A3B, -7.8% on Llama-3.1-8B-Instruct) and, on the calibration windows, a full-model NLL that was measurably lower in five of the eight (interval below zero; beta-free on Llama-3.1-8B-Instruct: -0.00392 [-0.00467, -0.00317]) and measurably higher in one (β = 0 on Qwen3.5-35B-A3B). On test, seven of the eight intervals include zero; the eighth, beta-free on Llama-3.1-8B-Instruct, is a loss: NLL +0.00396 [+0.00236, +0.00556] per token, +0.0296 PPL (simultaneous 95% over five targets).
+- **Why the default stays 0.2.** Strict descent costs time in every case and never improved test perplexity measurably; for the beta-free release on Llama-3.1-8B-Instruct it made it worse. `--requant-min-gain-eps 0` (or `requant.min_gain_eps: 0.0`) remains an explicit, supported setting, for instance to study the calibration objective itself; no default was changed with these results.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/experiments/acceptance_threshold-dark.svg">
+  <img alt="Two forest plots of margin 0.0 minus margin 0.2 at a fixed target, simultaneous 95% intervals. Left, calibration windows: most intervals lie left of zero, so strict descent fits the calibration text better; beta 0 on Qwen3.5 lies right of zero. Right, test windows: every interval includes zero except Llama beta-free, which lies right of zero." src="docs/assets/experiments/acceptance_threshold.svg" width="100%">
+</picture>
+
+### 3.6 Computational Efficiency
+
+Measured on one RTX 4090 per run; calibration activations on the CPU. Wall time is the whole quantization command (model load to saved checkpoint); solver time is the Phase-2 time reported in the run log.
+
+| Model | Run | Quantization wall time (s) | Solver (s) | Outside the solver (s) | Accepted updates | Peak allocated / reserved (MiB) | Checkpoint (bytes) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B | RTN only | 929 | — | — | — | 2,722 / 2,798 | 71,015,014,280 |
+| Qwen3.5-35B-A3B | RTN only (release) | 370 | — | — | — | 2,722 / 2,798 | 71,015,014,280 |
+| Qwen3.5-35B-A3B | earlier default (β = 0.25, block-wide) | 8,405 | — | — | — | 10,619 / 11,590 | 71,015,014,280 |
+| Qwen3.5-35B-A3B | beta-free, margin 0.2 | 9,187 | 6,256 | 2,931 | 2,693,298,521 | 10,017 / 11,174 | 71,015,014,280 |
+| Qwen3.5-35B-A3B | beta-free, margin 0.0 | 9,709 | 7,088 | 2,621 | 2,968,494,680 | 10,017 / 11,174 | 71,015,014,280 |
+| Llama-3.1-8B-Instruct | RTN only | 107 | — | — | — | 1,985 / 2,184 | 16,060,556,616 |
+| Llama-3.1-8B-Instruct | RTN only (release) | 119 | — | — | — | 1,985 / 2,184 | 16,060,556,616 |
+| Llama-3.1-8B-Instruct | earlier default (β = 0.25, block-wide) | 3,124 | — | — | — | 6,857 / 9,358 | 16,060,556,616 |
+| Llama-3.1-8B-Instruct | beta-free, margin 0.2 | 3,622 | 2,116 | 1,506 | 672,942,032 | 5,401 / 7,726 | 16,060,556,616 |
+| Llama-3.1-8B-Instruct | beta-free, margin 0.0 | 5,409 | 4,037 | 1,372 | 1,062,652,698 | 5,401 / 7,726 | 16,060,556,616 |
+
+- **Verified (measured).** RTN alone took 370 s and 929 s on Qwen3.5-35B-A3B and 107 s and 119 s on Llama-3.1-8B-Instruct (two runs each, same checkpoint); RTN + ReQuant (beta-free, margin 0.2) took 9,187 s and 3,622 s, 10× to 25× and 30× to 34× as long. The solver accounts for 68% and 58% of it; the remainder ("outside the solver") is model loading, RTN, the calibration forwards and saving. Peak GPU memory allocated by PyTorch rises from 2,722 to 10,017 MiB (Qwen3.5-35B-A3B) and from 1,985 to 5,401 MiB (Llama-3.1-8B-Instruct). Refined checkpoints are exactly as large as the RTN ones (Qwen3.5-35B-A3B 71,015,014,280 bytes, 66.1 GiB; Llama-3.1-8B-Instruct 16,060,556,616 bytes, 15.0 GiB). No run stopped a row at its step budget.
+- **Analytical (from the schedule, not timed separately).** Per block, RTN + ReQuant with `mismatch: paired` runs one statistics replay per dependency stage (4 on a dense block, 5 on a sparse-MoE block), one reference replay per stage that pairs anything (4 on both block types: the routed `down_proj` stage needs none), one probe forward of one batch, and one final replay that advances the quantized activation bank, over all 512 calibration windows; RTN alone runs no block forward. It keeps a second (reference) activation bank on `--acts-device`. ReQuant moves integer codes on the initializer's grids and leaves the grids unchanged, so a packed export of the result has the initializer's format, size and inference cost (not measured here). Host memory was not measured.
+- **Timing noise and GPU contention.** Runs shared the host with other jobs (four of its GPUs ran other users' work), so wall times carry a few percent of noise: the bit-identical β = 1 and beta-free checkpoints differed in wall time by 0.5% to 3.5%, and a repeat of the Llama-3.1-8B-Instruct beta-free run at margin 0.2 reproduced the checkpoint bit for bit (same SHA-256) in 3,547 s against 3,622 s (solver 2,120.6 s against 2,115.5 s). Differences of a few percent between single runs are not evidence, and short runs vary more: the two RTN-only runs of Qwen3.5-35B-A3B above wrote the same checkpoint 2.5× apart in time. The Llama-3.1-8B-Instruct β = 0 run at margin 0.2 also shared its GPU with a diagnostic job; its time is marked † and not used.
+
+### 3.7 Numerical Correctness and Reproducibility
+
+| Claim | Tests that check it (`tests/`) |
+| --- | --- |
+| Moves are scored on the stored BF16 / FP16 values, and an accepted move never raises the stored row loss | `test_requant_stored_weights_and_threshold.py`: `test_low_precision_solve_returns_stored_weights_and_never_raises_their_loss`, `test_ideal_step_scoring_would_have_raised_a_stored_row_loss`, `test_greedy_stored_search_equals_exhaustive_evaluation`, `test_rtn_driver_never_raises_the_stored_row_loss_of_the_full_rank_counterexample` |
+| Dependency-aware calibration: each stage's statistics come from the committed weights of the stages that feed it | `test_rtn_calibration_schedule.py`: `test_run_matches_the_independent_reference`, `test_run_matches_the_reference_across_grids_and_dtypes`, `test_collected_statistics_are_those_of_the_committed_block`, `test_block_wide_collection_is_stale` (negative control); `test_gptq_dependency_order.py`: `test_qwen35_statistics_are_collected_on_finalized_predecessors`; `test_calibration_dependency.py` |
+| The teacher stream keeps the original weights with activation quantization off, and advances once per block | `test_requant_mismatch_policy.py`: `test_rtn_reference_stream_is_the_full_precision_model`, `test_rtn_streamed_reference_matches_the_cached_reference`, `test_failed_reference_forward_restores_quantized_weights_and_quantizers`; `test_rtn_calibration_schedule.py`: `test_banks_advance_exactly_once_per_block` |
+| Shared-input (H-only) statistics: `mismatch: none` and routed experts | `test_requant_mismatch_policy.py`: `test_no_statistic_is_h_only_and_identical_streams_add_nothing`, `test_routed_experts_stay_h_only_even_when_reference_inputs_are_offered`, `test_h_only_refinement_does_no_reference_work`, `test_every_initialiser_gets_the_same_phase2_statistic_policy` |
+| Dead activation channels keep their Phase-1 codes and their teacher contribution | `test_requant_phase2_correctness.py`: `test_zero_activation_channel_keeps_the_teacher_contribution`, `test_candidate_scores_equal_direct_loss_differences_with_a_zero_channel`, `test_phase1_stabilization_stays_out_of_phase2_and_of_shared_statistics` |
+| Unobserved MoE experts keep their Phase-1 weights and quantizers | `test_requant_phase2_correctness.py`: `test_unobserved_experts_keep_their_phase1_weights_and_quantizers`, `test_two_ranks_skip_globally_unobserved_experts_and_refine_locally_empty_ones`; `test_rtn_calibration_schedule.py`: `test_unobserved_expert_keeps_its_rtn_weights` |
+| Distributed synchronization: two ranks collect in dependency order, merge statistics and take the same decisions as one process | `test_calibration_order_distributed.py`: `test_two_rank_statistics_follow_the_dependency_order`, `test_two_ranks_reproduce_the_single_process_run`, `test_two_rank_block_wide_collection_is_the_negative_control`; `test_requant_mismatch_policy.py`: `test_two_ranks_refine_against_the_paired_target_and_stay_in_sync`; `test_checkpoint_generations.py`: `test_two_rank_generations` (CPU, gloo; the NCCL variants need two CUDA devices) |
+| Checkpoint resume reproduces an uninterrupted run and refuses a different one | `test_calibration_order_resume.py`: `test_interrupted_run_resumes_bit_for_bit`, `test_run_interrupted_twice_resumes_bit_for_bit`, `test_checkpoint_of_another_objective_is_refused`; `test_requant_mismatch_policy.py`: `test_paired_rtn_resumes_both_streams_bit_for_bit`; `test_requant_acceptance_margin.py`: `test_margin_is_part_of_the_checkpoint_identity` |
+| Acceptance rule, strict ties and the 0.0 margin | `test_requant_acceptance_margin.py`: `test_one_row_decision` (a `d = 128` row at loss 677: margin 0.2 rejects a change of −1, strict descent accepts it, both reject an exact tie), `test_strict_descent_keeps_the_budget_and_stops_when_nothing_improves`, `test_cli_and_saved_config_margin_reaches_the_row_solver` |
+
+**Reproducibility.** The bit-identical checkpoints of the β = 1 and beta-free runs (four pairs) and of the repeated Llama-3.1-8B-Instruct run are in [3.6](#36-computational-efficiency). Across code revisions, `a879a1b` and `62391ea` wrote the same RTN-only checkpoint on both models, and on Llama-3.1-8B-Instruct the staged β = 0 control `C` (`ead2e6b`) and the sweep's β = 0 run (`62391ea` + β patch) wrote the same checkpoint. On Qwen3.5-35B-A3B these two differ (held-out PPL 7.3772 and 7.3859); there `ead2e6b` stages a sparse-MoE block in four steps and `62391ea` in five, and the cause of the difference was not isolated. A real command-line smoke test (Qwen3-0.6B, 64 windows, `--disk-layerwise`) killed a run after block 10, continued it with `--resume-from` and obtained the uninterrupted run's checkpoint bit for bit; resuming with a different margin was refused as a different run, and the exported checkpoint reloads with `transformers`.
+
+**Test suite.** It is not fully passing:
+
+| Tree | Passed | Skipped | Failed | Notes |
+| --- | ---: | ---: | ---: | --- |
+| code at `64fb53f`, full suite (CPU) | 1,365 | 35 | 16 | the same 16 fail on its base `ead2e6b` in the same environment |
+| code at `64fb53f`, the ten files of the table above and `test_hybrid_requant.py` (CPU) | 581 | 10 | 0 | the 10 skips are the NCCL variants (two CUDA devices) |
+
+The pre-existing failures are environmental or unrelated to Phase 2: five lm-eval / vLLM accuracy tests (vLLM is not installed; lm-eval's vLLM adapter raises `NameError: name 'LLM' is not defined`), four tensor-parallel speed tests (Transformers 5.8.1's `DistributedConfig` has no `tp_plan`), and six Qwen3.5 MTP-rotation tests, five on tolerances (absolute differences up to 5.7e-6 against 1e-10 or 1e-12, main-logit drift 1.07e-5 and 1.91e-5 against 1e-5) and one with a real discrepancy between the regular and disk-layerwise GPTQ + rotation exports of a toy model (relative logit difference 1.40 against 1e-3), which is not fixed here; the sixteenth, a Q/K-refinement test, fails on float32 rounding of a reported statistic (teacher mass 1.0000000298 > 1), on `ead2e6b` as well; the one-line clamp of that value made on the earlier `main` (commit `1578444`) is not part of this version. Records: [docs/experimental_results.md](docs/experimental_results.md#9-test-suite).
+
+### 3.8 Limitations
+
+- **Lower calibration error is not lower held-out perplexity.** Strict descent lowered the calibration objective in every run and still raised Llama-3.1-8B-Instruct's test NLL for the beta-free build ([3.5](#35-effect-of-the-acceptance-threshold)).
+- **The descent guarantee is conditional.** It holds for the objective that is scored, with one stage's statistics held fixed, for the stored (BF16) weights, up to floating-point rounding of the tracked loss. It says nothing about held-out data.
+- **Removing β is a simplification with a cost:** up to 0.0099 PPL against the best tested β at the default margin on these models, more under strict descent. It is not shown to be free, and beta-free is not better than a tuned β.
+- **Scope.** Two models, one precision (W4A16 g128), one initializer (RTN), one calibration set and seed, WikiText-2 perplexity only (no downstream accuracy), four β values, one run per configuration. GPTQ / GPTAQ + ReQuant with the current objective were not measured on a GPU in this study.
+- **Windows of one document are not independent:** the intervals describe window-to-window variation, not sampling of new text.
+- **Historical numbers** depend on earlier solvers, collection schedules, coefficients, calibration sets and evaluation conventions; the archived results and the controls of [3.3](#33-effect-of-mismatch-correction) are records, not comparisons with the release. Some historical controls had not finished: Qwen3.5-35B-A3B: `A` (block-wide, β = 0).
+- **A frozen-input (single-block) diagnostic for Llama-3.1-8B-Instruct is missing:** it ran out of GPU memory (`torch.OutOfMemoryError` while accumulating a float64 Hessian after layer 0) and was not repeated; the diagnostic exists for the debugging model only.
 
 ---
 

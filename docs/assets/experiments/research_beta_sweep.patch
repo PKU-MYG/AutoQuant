@@ -1,0 +1,133 @@
+diff --git a/auto_quant/kernels/requant.py b/auto_quant/kernels/requant.py
+index 00c3de7..4d44da7 100644
+--- a/auto_quant/kernels/requant.py
++++ b/auto_quant/kernels/requant.py
+@@ -187,6 +187,14 @@ class ReQuantConfig:
+         self.threshold = normalize_requant_threshold(self.threshold)
+ 
+ 
++# RESEARCH PATCH (beta study only, never shipped): one global scale of the compensation.
++import os as _os
++
++_RESEARCH_BETA = float(_os.environ.get("AQ_RESEARCH_BETA", "1"))
++if _RESEARCH_BETA != 1.0:
++    logger.warning("RESEARCH PATCH: ReQuant compensation scaled by beta=%g (AQ_RESEARCH_BETA)", _RESEARCH_BETA)
++
++
+ def _row_loss_constant(
+     cfg: ReQuantConfig, row_energy: Optional[torch.Tensor], paired: bool, like: torch.Tensor
+ ) -> Optional[torch.Tensor]:
+@@ -208,6 +216,8 @@ def _row_loss_constant(
+             "threshold='surrogate'."
+         )
+     energy = row_energy.to(device=like.device, dtype=like.dtype)
++    if _RESEARCH_BETA != 1.0:  # RESEARCH PATCH: |beta C|^2 = beta^2 |C|^2
++        energy = energy * (_RESEARCH_BETA * _RESEARCH_BETA)
+     if tuple(energy.shape) != tuple(like.shape):
+         raise ValueError(
+             f"row_energy is shaped {tuple(energy.shape)}; expected one value per output row "
+@@ -290,6 +300,8 @@ def _cross_statistic(
+     if cross is not None:
+         cross = cross.to(device=W_orig.device, dtype=W_orig.dtype)
+         out = cross.clone() if out is None else out.add_(cross)
++    if out is not None and _RESEARCH_BETA != 1.0:  # RESEARCH PATCH: cross statistic of beta C
++        out = out.mul_(_RESEARCH_BETA)
+     return out
+ 
+ 
+@@ -1016,6 +1028,8 @@ def requant_from_config_batched(
+         WB = torch.empty_like(E)
+         for b in range(B):
+             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
++        if _RESEARCH_BETA != 1.0:  # RESEARCH PATCH
++            WB.mul_(_RESEARCH_BETA)
+         G.add_(WB)
+         L_row.add_(2.0 * (E * WB).sum(dim=2))
+         del WB
+@@ -1515,6 +1529,8 @@ def _requant_parallel_greedy_batched(
+         WB = torch.empty_like(E)
+         for b in range(B):
+             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
++        if _RESEARCH_BETA != 1.0:  # RESEARCH PATCH
++            WB.mul_(_RESEARCH_BETA)
+         G.add_(WB)
+         L_row.add_(2.0 * (E * WB).sum(dim=2))
+         del WB
+diff --git a/tests/test_research_beta.py b/tests/test_research_beta.py
+new file mode 100644
+index 0000000..1b15ac4
+--- /dev/null
++++ b/tests/test_research_beta.py
+@@ -0,0 +1,72 @@
++"""RESEARCH PATCH ONLY: the beta family against direct loss recomputation."""
++import pytest
++import torch
++
++import auto_quant.kernels.requant as rk
++from auto_quant.kernels.hessian import accumulate_hessian_, accumulate_target_
++
++BETAS = (0.0, 0.25, 0.5, 1.0)
++
++
++def _problem(form, seed=0, d=20, rows=5, tokens=64):
++    g = torch.Generator().manual_seed(seed)
++    D = torch.randn(tokens, d, generator=g)
++    W = torch.randn(rows, d, generator=g) * 0.5
++    X = D + 0.3 * torch.randn(tokens, d, generator=g)
++    skip = 0.2 * torch.randn(tokens, rows, generator=g)
++    H = torch.zeros(d, d)
++    energy = torch.zeros(rows)
++    if form == "residual":
++        T = X @ W.t() + skip  # teacher post-addition minus the student skip
++        cross, dXXT = torch.zeros(rows, d), None
++        accumulate_target_(H, cross, energy, 0, D, T, W)
++    else:
++        T = X @ W.t()
++        cross, dXXT = None, torch.zeros(d, d)
++        accumulate_hessian_(H, 0, D.unsqueeze(0), dXXT=dXXT, fp_inp=X.t(), row_energy=[(energy, W)])
++    return D, W, T, H, dXXT, cross, energy
++
++
++def _direct(D, W, T, Q, beta):
++    """(2/n) |T_beta - Q D|^2 per row in float64, T_beta = W D + beta (T - W D)."""
++    D, W, T, Q = (t.double() for t in (D, W, T, Q))
++    base = D @ W.t()
++    target = base + beta * (T - base)
++    return (2.0 / D.shape[0]) * (target - D @ Q.t()).pow(2).sum(0)
++
++
++@pytest.mark.parametrize("eps", [0.2, 0.0])
++@pytest.mark.parametrize("beta", BETAS)
++@pytest.mark.parametrize("form", ["residual", "paired"])
++def test_beta_family_matches_direct_loss(form, beta, eps, monkeypatch):
++    monkeypatch.setattr(rk, "_RESEARCH_BETA", beta)
++    D, W, T, H, dXXT, cross, energy = _problem(form)
++    scale = torch.full_like(W, 0.25)
++    codes = torch.clamp(torch.round(W / scale), -8, 7)
++    Q = codes * scale
++    cfg = rk.ReQuantConfig(num_sweeps=4, num_candidates=2, lambda_anchor=0.0, min_gain_eps=eps, quiet=True,
++                           strategy="parallel_greedy", threshold="exact")
++    with rk.solver_tally() as tally:
++        refined, _, moves = rk.requant_from_config(W, Q.clone(), codes.clone(), scale, torch.zeros_like(Q), H, dXXT,
++                                                   -8, 7, cfg, weight_dtype=torch.float32, row_energy=energy, cross=cross)
++    start, end = _direct(D, W, T, Q, beta), _direct(D, W, T, refined, beta)
++    assert float(start.sum()) == pytest.approx(tally.loss_start, rel=2e-5)
++    assert float(end.sum()) == pytest.approx(tally.loss_end, rel=2e-5)
++    assert bool((end <= start + 1e-9).all()) and moves > 0
++    if beta == 0.0:
++        # The same-input target: nothing of the reference enters.
++        again, _, _ = rk.requant_from_config(W, Q.clone(), codes.clone(), scale, torch.zeros_like(Q), H, None,
++                                             -8, 7, cfg, weight_dtype=torch.float32)
++        assert torch.equal(again, refined)
++
++
++@pytest.mark.parametrize("form", ["residual", "paired"])
++def test_beta_one_is_the_production_arithmetic(form, monkeypatch):
++    D, W, T, H, dXXT, cross, energy = _problem(form, seed=3)
++    outs = []
++    for beta in (1.0, 0.5):
++        monkeypatch.setattr(rk, "_RESEARCH_BETA", beta)
++        outs.append(rk._cross_statistic(W, dXXT, cross))
++    reference = W @ dXXT if cross is None else cross
++    assert torch.equal(outs[0], reference)  # untouched at beta = 1
++    assert torch.equal(outs[1], reference * 0.5)
