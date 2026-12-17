@@ -37,7 +37,6 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from auto_quant.config import DEFAULT_REQUANT_BETA  # noqa: E402
 from auto_quant.kernels.hessian import accumulate_hessian_  # noqa: E402
 from auto_quant.kernels.quant_primitives import WeightQuantizer  # noqa: E402
 from auto_quant.kernels.requant import (  # noqa: E402
@@ -167,13 +166,13 @@ def _run_moe(jobs, device, cfg, repeats):
     return Q.cpu(), int(n_upd.sum()), statistics.median(times), stats.get("steps")
 
 
-def _row_objectives(payload, Q, beta):
+def _row_objectives(payload, Q):
     """Exact float64 objective of every output row (all experts concatenated)."""
     if isinstance(payload, list):
         return torch.cat([
-            requant_objective(j.W_orig, Q[b], j.H_orig, None, beta) for b, j in enumerate(payload)
+            requant_objective(j.W_orig, Q[b], j.H_orig, None) for b, j in enumerate(payload)
         ])
-    return requant_objective(payload.W_orig, Q, payload.H_orig, payload.dXXT, beta)
+    return requant_objective(payload.W_orig, Q, payload.H_orig, payload.dXXT)
 
 
 def _off_grid_jobs(payload):
@@ -206,8 +205,6 @@ def main():
     parser.add_argument("--sym", action="store_true")
     parser.add_argument("--bits", type=int, default=4)
     parser.add_argument("--candidates", type=int, default=2)
-    parser.add_argument("--beta", type=float, default=DEFAULT_REQUANT_BETA,
-                        help="the run default (0.25); this benchmark used 0.3 before")
     parser.add_argument("--min-gain-eps", type=float, default=0.2)
     parser.add_argument("--conv-sweeps", type=int, default=100, help="sweep cap of the cyclic-conv reference")
     parser.add_argument("--skip-conv-on", nargs="*", default=["cpu"], help="devices without cyclic-conv runs")
@@ -234,13 +231,13 @@ def main():
 
     rows = []
     print(f"torch {torch.__version__} on {platform.platform()}; group_size={args.group_size} "
-          f"sym={args.sym} K={args.candidates} beta={args.beta} min_gain_eps={args.min_gain_eps}")
+          f"sym={args.sym} K={args.candidates} min_gain_eps={args.min_gain_eps}")
     header = f"{'case':>18} {'device':>6} {'strategy':>12} {'time_s':>9} {'speedup':>8} {'obj_red%':>9} {'updates':>9} {'steps':>6}"
     print(header)
     print("-" * len(header))
     for kind, shape, payload in cases:
         start_Q = torch.stack([j.Q_w for j in payload]) if kind == "moe" else payload.Q_w
-        L0_rows = _row_objectives(payload, start_Q, args.beta)
+        L0_rows = _row_objectives(payload, start_Q)
         L0 = float(L0_rows.sum())
         for device_name in args.devices:
             device = torch.device(device_name)
@@ -249,13 +246,13 @@ def main():
                 if label == "cyclic-conv" and device_name in args.skip_conv_on:
                     continue
                 cfg = ReQuantConfig(
-                    num_sweeps=sweeps, num_candidates=args.candidates, beta=args.beta,
+                    num_sweeps=sweeps, num_candidates=args.candidates,
                     min_gain_eps=args.min_gain_eps, strategy=strategy, quiet=True,
                 )
                 runner = _run_moe if kind == "moe" else _run_dense
                 repeats = 1 if label == "cyclic-conv" else args.repeats
                 Q, n_upd, seconds, steps = runner(payload, device, cfg, repeats)
-                L_rows = _row_objectives(payload, Q, args.beta)
+                L_rows = _row_objectives(payload, Q)
                 L = float(L_rows.sum())
                 reduction = 100.0 * (L0 - L) / abs(L0)
                 # Both strategies only accept moves that lower their row's objective.

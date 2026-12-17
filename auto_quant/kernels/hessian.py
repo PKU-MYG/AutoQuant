@@ -175,6 +175,68 @@ def accumulate_hessian_(
     return n_acc
 
 
+def accumulate_target_(
+    H: torch.Tensor,
+    cross: torch.Tensor,
+    energy: torch.Tensor,
+    n_acc: int,
+    feat: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor,
+) -> int:
+    """Fold one batch of an explicit-target least-squares problem into its statistics.
+
+    ``feat`` (``[tokens, in]``: the inputs ``D`` the stored weight multiplies)
+    and ``target`` (``[tokens, out]``: ``T``, what the weight's output should
+    be) cover the same tokens in the same order. With the original ``weight``
+    (``[out, in]``), ``k = 2/n`` and ``n`` the token count, the running
+    statistics are
+
+        H      = k sum_t D_t D_t^T                    ([in, in])
+        cross  = k sum_t (T_t - W D_t) D_t^T          ([out, in])
+        energy = k sum_t (T_t - W D_t)^2  per row     ([out])
+
+    so that for any ``Q`` the row loss ``k sum_t (T_t - Q D_t)_i^2`` equals
+    ``e H e^T + 2 e.cross_i + energy_i`` with ``e = W_i - Q_i``. All three are
+    token-normalized exactly like :func:`accumulate_hessian_`, and an empty
+    batch changes nothing. The products run in float32 on ``H``'s device (the
+    operands are cast before the subtraction); the squares are summed in
+    float64. Returns the new token count.
+    """
+    feat = feat.reshape(-1, feat.shape[-1])
+    target = target.reshape(-1, target.shape[-1])
+    if feat.shape[0] != target.shape[0]:
+        raise ValueError(
+            "target statistics need features and targets of the same tokens: "
+            f"{feat.shape[0]} feature rows, {target.shape[0]} target rows."
+        )
+    if tuple(cross.shape) != (target.shape[1], feat.shape[1]) or tuple(weight.shape) != tuple(cross.shape):
+        raise ValueError(
+            f"cross statistic {tuple(cross.shape)} / weight {tuple(weight.shape)} do not match "
+            f"targets x features ({target.shape[1]}, {feat.shape[1]})."
+        )
+    tmp = feat.shape[0]
+    if tmp == 0:
+        return n_acc
+    factor = n_acc / (n_acc + tmp)
+    H.mul_(factor)
+    cross.mul_(factor)
+    energy.mul_(factor)
+    n_acc += tmp
+    hdev = H.device
+    scale = math.sqrt(2 / n_acc)
+    feat = feat.to(device=hdev, dtype=torch.float32) * scale
+    H.add_(feat.t().matmul(feat))
+    residual = target.to(device=hdev, dtype=torch.float32) * scale
+    residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=torch.float32).t()))
+    cross.add_(residual.t().matmul(feat))
+    if hdev.type == "mps":  # MPS has no float64
+        energy.add_(residual.square_().sum(dim=0))
+    else:
+        energy.add_(residual.double().square_().sum(dim=0).to(energy.dtype))
+    return n_acc
+
+
 #: Elements of one ``out x tokens`` product of the row-energy accumulation
 #: (128 MiB of float32); longer batches are folded in token chunks.
 _ROW_ENERGY_CHUNK_ELEMENTS = 1 << 25

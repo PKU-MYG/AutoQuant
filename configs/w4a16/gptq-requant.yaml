@@ -17,10 +17,8 @@ quant:
   requant:
     num_sweeps: 4
     num_candidates: 2
-    # Phase-2 reference (default paired). beta was 0.3 when a preset omitted it;
-    # the default is 0.25 on every path now. Set `beta: 0.3` to reproduce older runs.
+    # Phase-2 reference (default paired).
     mismatch: paired
-    beta: 0.25
 
 calibration:
   nsamples: 128

@@ -65,7 +65,6 @@ from auto_quant.kernels.qk_refine import (
     resolve_qk_objective,
     rotate_half_rope,
 )
-from auto_quant.config import DEFAULT_REQUANT_BETA
 from auto_quant.kernels.requant import (
     ReQuantConfig,
     _phase2_statistics,
@@ -83,9 +82,6 @@ class QKRefineSettings:
     """Q sweeps and K sweeps (``independent``: ReQuant ``num_sweeps`` per projection)."""
     radius: int = 2
     """Integer search radius (ReQuant ``num_candidates``)."""
-    beta: float = DEFAULT_REQUANT_BETA
-    """``independent`` only: ReQuant activation-mismatch weight (the run default, 0.25; it was
-    0.3 here before: pass ``beta=0.3`` to reproduce a refinement made with the old default)."""
     min_gain_eps: float = 0.2
     """``independent`` only: ReQuant relative acceptance threshold."""
     act_order: bool = True
@@ -406,7 +402,7 @@ def _independent_requant(side: QKSide, W_fp, H, dXXT, bounds, s: QKRefineSetting
         if dX is not None:
             dX = dX[perm][:, perm]
         invperm = torch.argsort(perm)
-    cfg = ReQuantConfig(num_sweeps=s.rounds, num_candidates=s.radius, beta=s.beta,
+    cfg = ReQuantConfig(num_sweeps=s.rounds, num_candidates=s.radius,
                         min_gain_eps=s.min_gain_eps, quiet=True)
     _, W_int, n = requant_from_config(
         W_orig, Q, W_int, scale, zero, H, dX, bounds[0], bounds[1], cfg, weight_dtype=side.storage_dtype

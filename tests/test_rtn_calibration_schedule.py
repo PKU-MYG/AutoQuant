@@ -1,15 +1,19 @@
-"""RTN + ReQuant statistics schedules (``requant.rtn_calibration_schedule``).
+"""RTN + ReQuant: staged statistics collection and its residual targets.
 
-``single_pass`` (the default) collects every projection's statistics on the
-block as RTN left it. ``dependency_aware`` refines one dependency stage at a
-time and replays the block before each stage, so a projection is refined on
-the inputs its refined predecessors produce.
+RTN fixes the grid and the starting codes of a block; ReQuant then collects,
+solves and commits one dependency stage at a time, so every projection is
+refined on the inputs its *committed* predecessors produce. With
+``mismatch=paired`` a projection inside a branch is refined against its paired
+reference output, a projection that writes the residual stream against the
+reference residual sum minus what the quantized stream already carries.
 
 The references never use the calibration driver
 (``_dependency_models.reference_rtn_requant``): whole-model forwards with
 plain hooks, statistics accumulated per linear in execution order. The
 production runs must match them bit for bit, and the statistics they solved
-with must equal the closed forms in float64.
+with must equal the closed forms in float64 on the inputs independent
+pre-hooks observe in a replay of the committed model. The block-wide
+collection of earlier releases is rebuilt here as a negative control only.
 """
 from __future__ import annotations
 
@@ -38,16 +42,25 @@ from _dependency_models import (
     reference_rtn_requant,
     relative_error,
 )
+from _residual_models import build_native_model, expected_sites, residual_states
 
 STEPS = 6
 EXACT = 2e-4
-SCHEDULES = ("single_pass", "dependency_aware")
+#: Toy decoders: ``scaled`` rescales the attention output before the residual
+#: addition (its attention writers must fall back to the paired target), the
+#: ``native`` ones add both branches directly, like Llama / Qwen3 / Qwen3.5.
+MODELS = {
+    "scaled-moe": lambda **kw: build_model(**kw),
+    "scaled-dense": lambda **kw: build_model(mlp="dense", **kw),
+    "native-dense": lambda **kw: build_native_model(mlp="dense", **kw),
+    "native-moe": lambda **kw: build_native_model(mlp="moe", **kw),
+}
 
 
-def _config(schedule="single_pass", beta=0.25, *, bits=4, group_size=-1, use_requant=True, **requant):
+def _config(*, bits=4, group_size=-1, use_requant=True, **requant):
     hparams = dict(
-        num_sweeps=4, num_candidates=2, beta=beta, strategy="parallel_greedy", threshold="exact",
-        mismatch="paired", min_gain_eps=0.2, lambda_anchor=0.0, rtn_calibration_schedule=schedule,
+        num_sweeps=4, num_candidates=2, strategy="parallel_greedy", threshold="exact",
+        mismatch="paired", min_gain_eps=0.2, lambda_anchor=0.0,
     )
     hparams.update(requant)
     return RTNConfig(
@@ -71,13 +84,16 @@ def recorded_run(model):
     ``jobs[(layer, name)]``: the raw statistics and the start weight of every
     ReQuant job. ``stages``: one entry per ``requant_layer`` call (the groups
     it collects, whether either bank moved). ``blocks``: both banks after each
-    block. ``teacher_batches``: streamed reference forwards.
+    block. ``teacher_batches``: streamed reference forwards. ``forwards``: every
+    block forward of a bank, ``(layer, "student" | "teacher", bank rows,
+    writes back)`` in execution order.
     """
-    record = SimpleNamespace(jobs={}, stages=[], blocks=[], teacher_batches=0)
+    record = SimpleNamespace(jobs={}, stages=[], blocks=[], teacher_batches=0, forwards=[])
     names = _named_linears(model)
     state = {}
     real_execute, real_layer = requant_kernel._execute_requant_jobs, driver.requant_layer
     real_block, real_reference = driver._quantize_rtn_block, driver._StreamedReference.__call__
+    real_forward = driver._forward_bank_batch
 
     def copy(bank):
         return None if bank is None else bank.detach().clone()
@@ -91,6 +107,7 @@ def recorded_run(model):
                 "H": job.H_orig.detach().double().cpu().clone(),
                 "dXXT": None if job.dXXT is None else job.dXXT.detach().double().cpu().clone(),
                 "energy": None if job.row_energy is None else job.row_energy.detach().double().cpu().clone(),
+                "cross": None if job.cross is None else job.cross.detach().double().cpu().clone(),
                 "start": job.mod.weight.detach().clone(),
             }
         return real_execute(jobs, **kwargs)
@@ -125,7 +142,14 @@ def recorded_run(model):
         record.teacher_batches += 1
         return real_reference(self, indices)
 
+    def forward(layer, activations, indices, ctx, layer_idx, dev, *, update=False):
+        session = state.get("session")
+        bank = "teacher" if session is not None and activations is session.fp_inps else "student"
+        record.forwards.append((layer_idx, bank, list(indices), bool(update)))
+        return real_forward(layer, activations, indices, ctx, layer_idx, dev, update=update)
+
     with patch.object(requant_kernel, "_execute_requant_jobs", execute), \
+            patch.object(driver, "_forward_bank_batch", forward), \
             patch.object(driver, "requant_layer", layer_call), \
             patch.object(driver, "_quantize_rtn_block", block_call), \
             patch.object(driver._StreamedReference, "__call__", reference_call):
@@ -166,50 +190,56 @@ def _assert_on_grid(model, quantizers, bits):
 
 
 CASES = {
-    # name: (model kwargs, batch kwargs, config kwargs)
-    "w4": ({}, {}, {}),
-    "dense-w4": ({"mlp": "dense"}, {}, {}),
-    "g128-w4": ({"d": 128, "h": 256, "n_exp": 3, "blocked": (2,)}, {"windows": 9, "steps": 16}, {"group_size": 128}),
-    "g128-w3": ({"d": 128, "h": 256, "n_exp": 3, "blocked": (2,)}, {"windows": 9, "steps": 16},
+    # name: (model, model kwargs, batch kwargs, config kwargs)
+    "dense-w4": ("scaled-dense", {}, {}, {}),
+    "native-moe-w4": ("native-moe", {}, {}, {}),
+    "g128-w4": ("native-moe", {"d": 128, "h": 256, "n_exp": 3, "blocked": (2,)}, {"windows": 9, "steps": 16},
+                {"group_size": 128}),
+    "g128-w3": ("native-moe", {"d": 128, "h": 256, "n_exp": 3, "blocked": (2,)}, {"windows": 9, "steps": 16},
                 {"group_size": 128, "bits": 3}),
-    "bf16-w4": ({"dtype": torch.bfloat16}, {}, {}),
-    "fp16-w4": ({"dtype": torch.float16}, {}, {}),
+    "bf16-w4": ("native-moe", {"dtype": torch.bfloat16}, {}, {}),
+    "bf16-dense": ("native-dense", {"dtype": torch.bfloat16}, {}, {}),
+    "fp16-w4": ("scaled-moe", {"dtype": torch.float16}, {}, {}),
+    "llama-like": ("native-dense", {"layer_types": ("full_attention", "full_attention"), "reverse": False}, {}, {}),
 }
 
 
 def _case(case):
-    model_kwargs, batch_kwargs, config_kwargs = CASES[case]
+    kind, model_kwargs, batch_kwargs, config_kwargs = CASES[case]
     batch_kwargs = {"steps": STEPS, **batch_kwargs}
-    return build_model(**model_kwargs), calibration_batches(**batch_kwargs), batch_kwargs["steps"], config_kwargs
+    return MODELS[kind](**model_kwargs), calibration_batches(**batch_kwargs), batch_kwargs["steps"], config_kwargs
 
 
-@pytest.mark.parametrize("beta", [0.0, 0.25, 1.0])
-@pytest.mark.parametrize("schedule", SCHEDULES)
+@pytest.mark.parametrize("kind", sorted(MODELS))
 @pytest.mark.parametrize("reference_mode", ["stream", "cache"])
-def test_schedule_matches_the_independent_reference(schedule, beta, reference_mode, monkeypatch):
-    """Weights, codes and grids of both schedules, bit for bit, for either reference mode."""
+def test_run_matches_the_independent_reference(kind, reference_mode, monkeypatch):
+    """Weights, codes and grids, bit for bit, for either reference mode and every block shape."""
     monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
-    original, batches, steps, _ = _case("w4")
+    original, batches = MODELS[kind](), calibration_batches(steps=STEPS)
     model = clone(original)
-    quantizers = driver.run_rtn(model, _config(schedule, beta), batches, device="cpu", seqlen=steps)
-    reference, reference_quantizers, records = reference_rtn_requant(original, batches, schedule=schedule, beta=beta)
+    with recorded_run(model) as record:
+        quantizers = driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
+    sites = expected_sites(original)
+    reference, reference_quantizers, records = reference_rtn_requant(original, batches, sites=sites)
     _assert_same_model(model, reference, quantizers, reference_quantizers)
     _assert_on_grid(model, quantizers, 4)
     moved = sum(
         int((records[key]["start"] != linear.weight).sum()) for key, linear in _quantized(model).items()
     )
     assert moved > 1000  # the comparison is not between two untouched RTN models
+    # The driver found exactly the residual writers the block definitions state.
+    found = {key for key, stats in record.jobs.items() if stats["cross"] is not None}
+    assert found == {(layer, name) for layer, names in sites.items() for name in names}
 
 
-@pytest.mark.parametrize("schedule", SCHEDULES)
-@pytest.mark.parametrize("case", [name for name in CASES if name != "w4"])
-def test_schedule_matches_the_reference_across_grids_and_dtypes(case, schedule):
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_run_matches_the_reference_across_grids_and_dtypes(case):
     """Dense MLPs, symmetric G128 at W4 and W3 on wide projections, BF16 / FP16 storage."""
     original, batches, steps, config_kwargs = _case(case)
     model = clone(original)
-    quantizers = driver.run_rtn(model, _config(schedule, 0.25, **config_kwargs), batches, device="cpu", seqlen=steps)
+    quantizers = driver.run_rtn(model, _config(**config_kwargs), batches, device="cpu", seqlen=steps)
     reference, reference_quantizers, records = reference_rtn_requant(
-        original, batches, schedule=schedule, beta=0.25,
+        original, batches, sites=expected_sites(original),
         bits=config_kwargs.get("bits", 4), group_size=config_kwargs.get("group_size", -1),
     )
     _assert_same_model(model, reference, quantizers, reference_quantizers)
@@ -218,33 +248,70 @@ def test_schedule_matches_the_reference_across_grids_and_dtypes(case, schedule):
     assert all(torch.isfinite(param).all() for param in model.parameters())
 
 
-def _statistics_errors(record, model, original, student, teacher, beta):
-    """Recorded statistics against the closed forms on ``student`` / ``teacher`` inputs."""
+def _site_problem(kind, key, student_inputs, states, teacher_states):
+    """``(D, T)`` of the residual writer ``key`` in float64, from independent whole-model hooks."""
+    layer, _name = key
+    D = student_inputs[key]
+    student, teacher = states[layer], teacher_states[layer]
+    if kind == "attention":
+        return D, teacher["r"] - student["h"]
+    T = teacher["y"] - student["r"]
+    if kind == "shared_expert":
+        return D * student["g"], T - student["Z"]
+    return D, T
+
+
+def _statistics_errors(record, model, original, student, teacher, sites=None, states=None, teacher_states=None):
+    """Recorded statistics against the closed forms on ``student`` / ``teacher`` inputs.
+
+    Per job: the Gram ``H``, the cross statistic (``dXXT`` of a paired linear,
+    ``cross`` of a residual writer), the row energy and the row loss at the
+    start and final weights, evaluated from the recorded statistics and
+    directly from the tensors.
+    """
     errors = {}
     for key, stats in record.jobs.items():
         layer, name = key
         U, X = student[key], teacher[key]
         W = original.model.layers[layer].get_submodule(name).weight.detach().double()
-        paired = stats["dXXT"] is not None
-        H, C, energy = closed_form(U, X if paired else None, W)
-        error = {"H": relative_error(stats["H"], H)}
-        losses = {}
         final = model.model.layers[layer].get_submodule(name).weight.detach()
-        for label, Q in (("start", stats["start"]), ("final", final)):
-            D = W - Q.detach().double()
-            loss = torch.einsum("ij,jk,ik->", D, stats["H"], D)
+        losses, error = {}, {}
+        if stats["cross"] is not None:
+            D, T = _site_problem(sites[layer][name], key, student, states, teacher_states)
+            n = D.shape[0]
+            R = T - D @ W.T
+            error["H"] = relative_error(stats["H"], (2.0 / n) * D.T @ D)
+            scale = (2.0 / n) * R.norm() * D.norm()
+            error["cross"] = float((stats["cross"] - (2.0 / n) * R.T @ D).norm() / scale.clamp_min(1e-30))
+            error["energy"] = relative_error(stats["energy"], (2.0 / n) * R.pow(2).sum(0))
+            for label, Q in (("start", stats["start"]), ("final", final)):
+                E = W - Q.detach().double()
+                loss = (
+                    torch.einsum("ij,jk,ik->", E, stats["H"], E)
+                    + 2.0 * (E * stats["cross"]).sum() + stats["energy"].sum()
+                )
+                direct = (2.0 / n) * (T - D @ Q.detach().double().T).pow(2).sum()
+                losses[label] = float(loss)
+                error[f"loss_{label}"] = float(abs(loss - direct) / direct.clamp_min(1e-30))
+        else:
+            paired = stats["dXXT"] is not None
+            H, C, energy = closed_form(U, X if paired else None, W)
+            error["H"] = relative_error(stats["H"], H)
+            for label, Q in (("start", stats["start"]), ("final", final)):
+                E = W - Q.detach().double()
+                loss = torch.einsum("ij,jk,ik->", E, stats["H"], E)
+                if paired:
+                    loss = loss + 2.0 * torch.einsum("ij,jk,ik->", W, stats["dXXT"], E)
+                    if stats["energy"] is not None:
+                        loss = loss + stats["energy"].sum()
+                direct = paired_loss(W, Q, U, X if paired else None).sum()
+                losses[label] = float(loss)
+                error[f"loss_{label}"] = float(abs(loss - direct) / direct.clamp_min(1e-30))
             if paired:
-                loss = loss + 2.0 * beta * torch.einsum("ij,jk,ik->", W, stats["dXXT"], D)
+                scale = (2.0 / U.shape[0]) * (X - U).norm() * U.norm()
+                error["dXXT"] = float((stats["dXXT"] - C).norm() / scale.clamp_min(1e-30))
                 if stats["energy"] is not None:
-                    loss = loss + beta**2 * stats["energy"].sum()
-            direct = paired_loss(W, Q, U, X if paired else None, beta if paired else 0.0).sum()
-            losses[label] = float(loss)
-            error[f"loss_{label}"] = float(abs(loss - direct) / direct.clamp_min(1e-30))
-        if paired:
-            scale = (2.0 / U.shape[0]) * (X - U).norm() * U.norm()
-            error["dXXT"] = float((stats["dXXT"] - C).norm() / scale.clamp_min(1e-30))
-            if stats["energy"] is not None:
-                error["energy"] = relative_error(stats["energy"], energy)
+                    error["energy"] = relative_error(stats["energy"], energy)
         error["descent"] = losses["final"] - losses["start"]
         errors[key] = error
     return errors
@@ -257,51 +324,122 @@ def _worst(errors, fields):
     )
 
 
-@pytest.mark.parametrize("beta", [0.25, 1.0])
-@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
-def test_dependency_aware_statistics_are_those_of_the_refined_block(beta, reference_mode, monkeypatch):
-    """``H``, ``dXXT``, the row energy and ``L_beta`` on the inputs of finalized predecessors.
+STATS = ("H", "dXXT", "cross", "energy")
 
-    Once a stage is refined nothing that feeds it changes, so its inputs are
-    those of the finished model. The teacher inputs are those of the original
-    model. ``L_beta(Q) = (2/n) |W [U + beta (X - U)] - Q U|^2`` evaluated from
-    the recorded statistics (``dXXT`` in its stored orientation, the constant
-    with its exact ``beta^2``) must equal the direct evaluation.
+
+def _committed_errors(record, model, original, batches):
+    """Statistics errors against a clean replay of the committed model (independent pre-hooks)."""
+    return _statistics_errors(
+        record, model, original, linear_inputs(model, batches), linear_inputs(original, batches),
+        expected_sites(original), residual_states(model, batches), residual_states(original, batches),
+    )
+
+
+@pytest.mark.parametrize("kind", ["scaled-moe", "native-dense", "native-moe"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_collected_statistics_are_those_of_the_committed_block(kind, reference_mode, monkeypatch):
+    """Every linear is refined on what its forward pre-hook observes in the committed model.
+
+    Two blocks, so the first block's refinement changes what the second
+    receives. Once a stage is committed nothing that feeds it changes, so the
+    inputs a projection was collected on must be those an independent
+    pre-hook sees in a replay of the finished model; the teacher inputs and
+    residual sums are those of the original model, paired token by token.
+    Checked per linear: the Gram, the cross statistic (``dXXT`` inside a
+    branch, ``cross`` of a residual writer with ``T = r - h_hat``,
+    ``y - r_hat`` or ``y - r_hat - Z_hat`` and the gated features of the
+    shared expert), the row energy, and the row loss ``(2/n) |T - Q D|^2``
+    rebuilt from them at the start and the final weights.
     """
     monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
-    original, batches = build_model(), calibration_batches(steps=STEPS)
+    original, batches = MODELS[kind](), calibration_batches(steps=STEPS)
     model = clone(original)
     with recorded_run(model) as record:
-        driver.run_rtn(model, _config("dependency_aware", beta), batches, device="cpu", seqlen=STEPS)
-    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
-    errors = _statistics_errors(record, model, original, student, teacher, beta)
+        driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
+    errors = _committed_errors(record, model, original, batches)
 
+    student = linear_inputs(model, batches)
     observed = {key for key in _quantized(model) if student[key].shape[0]}
     assert set(errors) == observed
-    assert _worst(errors, ("H", "dXXT", "energy"))[2] < EXACT, _worst(errors, ("H", "dXXT", "energy"))
+    assert _worst(errors, STATS)[2] < EXACT, _worst(errors, STATS)
     assert _worst(errors, ("loss_start", "loss_final"))[2] < 1e-3, _worst(errors, ("loss_start", "loss_final"))
-    # Routed experts are H-only; everything else is paired and carries the exact constant.
-    for (layer, name), stats in record.jobs.items():
-        assert (stats["dXXT"] is None) == (".experts." in name), (layer, name)
-        assert (stats["energy"] is None) == (".experts." in name), (layer, name)
+    sites = {(layer, name) for layer, names in expected_sites(original).items() for name in names}
+    for key, stats in record.jobs.items():
+        routed = ".experts." in key[1]
+        # Routed experts are H-only, residual writers carry ``cross``, the rest ``dXXT``.
+        assert (stats["cross"] is not None) == (key in sites), key
+        assert (stats["dXXT"] is not None) == (not routed and key not in sites), key
+        assert (stats["energy"] is None) == routed, key
     # Phase 2 descends the objective it was given, at the statistics it was given.
     assert all(error["descent"] <= 1e-9 for error in errors.values())
+    # The upstream refinement did change what downstream projections read.
+    rtn_only = clone(original)
+    driver.run_rtn(rtn_only, _config(use_requant=False), batches, device="cpu", seqlen=STEPS)
+    assert relative_error(linear_inputs(rtn_only, batches)[(1, "mlp.gate_proj" if "dense" in kind else "mlp.shared_expert.gate_proj")],
+                          student[(1, "mlp.gate_proj" if "dense" in kind else "mlp.shared_expert.gate_proj")]) > 100 * EXACT
 
 
-def test_single_pass_statistics_are_those_of_the_rtn_block():
-    """The default schedule: every projection is refined on the inputs of the RTN block.
-
-    Negative control of the dependency-aware schedule: the same statistics are
-    measurably off the inputs the projections receive once their predecessors
-    are refined, for every projection that reads another one's output.
-    """
-    original, batches = build_model(), calibration_batches(steps=STEPS)
-    assert str(ReQuantHParams().rtn_calibration_schedule) == "single_pass"
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_statistics_forwards_pair_the_same_bank_rows_in_order(reference_mode, monkeypatch):
+    """Token indices: every stage replays every bank row once, teacher and student on the same rows."""
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
+    original, batches = MODELS["native-moe"](), calibration_batches(windows=5, steps=STEPS)
     model = clone(original)
     with recorded_run(model) as record:
-        driver.run_rtn(model, _config(beta=1.0), batches, device="cpu", seqlen=STEPS)
+        driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
+    rows = [[0, 1], [2, 3], [4]]
+    for layer in range(len(model.model.layers)):
+        forwards = [entry[1:] for entry in record.forwards if entry[0] == layer]
+        student = [entry for entry in forwards if entry[0] == "student"]
+        teacher = [entry for entry in forwards if entry[0] == "teacher"]
+        # probe + five stages + the one advancing replay, each over the rows in bank order
+        assert [entry[1] for entry in student] == [rows[0]] + rows * 6
+        assert [entry[2] for entry in student] == [False] * 16 + [True] * 3
+        if reference_mode == "cache":
+            assert teacher == [("teacher", r, True) for r in rows]
+            continue
+        # The routed-expert output stage (the fourth) is H-only: no reference forward for it.
+        expected = [("student", rows[0], False)]
+        for stage in range(5):
+            for r in rows:
+                if stage != 3:
+                    # the reference forward of a batch right before its statistics forward;
+                    # only the last reference replay writes the teacher bank
+                    expected.append(("teacher", r, stage == 4))
+                expected.append(("student", r, False))
+        expected += [("student", r, True) for r in rows]
+        assert forwards == expected
+        assert len(teacher) == 12
+
+
+def _block_wide(real_stages):
+    """The collection of earlier releases: one stage holding every group of the block."""
+    def stages(block, config, last=()):
+        return [[group for stage in real_stages(block, config) for group in stage]]
+    return stages
+
+
+@pytest.mark.parametrize("kind", ["scaled-moe", "native-dense"])
+def test_block_wide_collection_is_stale(kind, monkeypatch):
+    """Negative control: the historical block-wide capture, rebuilt for this test only.
+
+    One collection pass over the block as RTN left it supplies every solve.
+    The recorded statistics then are those of the RTN block (checked against
+    a clean replay of it) and measurably not those of the committed model for
+    every projection that reads another one's output: exactly the mismatch
+    the staged collection removes
+    (:func:`test_collected_statistics_are_those_of_the_committed_block`).
+    """
+    monkeypatch.setenv("AUTOQUANT_FORWARD_ORDER_CHECK", "0")
+    original, batches = MODELS[kind](), calibration_batches(steps=STEPS)
+    model = clone(original)
+    with recorded_run(model) as record, patch.object(driver, "_rtn_stages", _block_wide(driver._rtn_stages)), \
+            patch.object(driver.ResidualTargets, "probe", lambda self, forward, label="": self.sites.clear()):
+        driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
+    assert {len(stage["groups"]) > 1 for stage in record.stages} == {True}
+    assert len(record.stages) == len(model.model.layers)
     teacher = linear_inputs(original, batches)
-    final = _statistics_errors(record, model, original, linear_inputs(model, batches), teacher, 1.0)
+    final = _statistics_errors(record, model, original, linear_inputs(model, batches), teacher)
 
     # The block as RTN left it, layer by layer: earlier layers final, this one at its start weights.
     as_collected = {}
@@ -312,29 +450,33 @@ def test_single_pass_statistics_are_those_of_the_rtn_block():
                 probe.model.layers[index].get_submodule(name).weight.data = stats["start"].clone()
         inputs = linear_inputs(probe, batches)
         as_collected.update({key: value for key, value in inputs.items() if key[0] == layer})
-    collected = _statistics_errors(record, model, original, as_collected, teacher, 1.0)
-    assert _worst(collected, ("H", "dXXT", "energy"))[2] < EXACT, _worst(collected, ("H", "dXXT", "energy"))
+    collected = _statistics_errors(record, model, original, as_collected, teacher)
+    assert _worst(collected, STATS)[2] < EXACT, _worst(collected, STATS)
 
     downstream = [
         key for key in record.jobs
         if key[1].rsplit(".", 1)[-1] in ("out_proj", "o_proj", "down_proj")
     ]
-    assert len(downstream) >= 8
+    assert len(downstream) >= 4
     stale = {key: final[key]["H"] for key in downstream}
     assert min(stale.values()) > 20 * EXACT, stale
     # Projections that read the block input directly see the same input either way.
     assert final[(0, "linear_attn.in_proj_qkv")]["H"] < EXACT
+    # The same independent reference, told to collect block-wide, reproduces it bit for bit.
+    reference, _, _ = reference_rtn_requant(original, batches, schedule="block_wide")
+    expected = dict(reference.named_parameters())
+    assert all(torch.equal(param, expected[name]) for name, param in model.named_parameters())
 
 
 @pytest.mark.parametrize("reference_mode", ["stream", "cache"])
-@pytest.mark.parametrize("schedule", SCHEDULES)
-def test_banks_advance_exactly_once_per_block(schedule, reference_mode, monkeypatch):
+@pytest.mark.parametrize("kind", ["scaled-moe", "native-moe", "native-dense"])
+def test_banks_advance_exactly_once_per_block(kind, reference_mode, monkeypatch):
     """Stage replays start from the incoming states; both banks end at the block's outputs."""
     monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
-    original, batches = build_model(), calibration_batches(steps=STEPS)
+    original, batches = MODELS[kind](), calibration_batches(steps=STEPS)
     model = clone(original)
     with recorded_run(model) as record:
-        driver.run_rtn(model, _config(schedule, 1.0), batches, device="cpu", seqlen=STEPS)
+        driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
     n_layers, n_batches = len(model.model.layers), len(batches)
     student_out, teacher_out = block_outputs(model, batches), block_outputs(original, batches)
 
@@ -348,7 +490,8 @@ def test_banks_advance_exactly_once_per_block(schedule, reference_mode, monkeypa
         assert not torch.equal(block["inps"], block["inps_before"])
         assert not torch.equal(block["fp_inps"], block["fp_before"])
 
-    stages_per_block = 4 if schedule == "dependency_aware" else 1
+    # The gated shared expert waits for the routed experts in a fifth stage.
+    stages_per_block = 5 if kind == "native-moe" else 4
     assert len(record.stages) == stages_per_block * n_layers
     for layer in range(n_layers):
         stages = [stage for stage in record.stages if stage["layer"] == layer]
@@ -363,19 +506,55 @@ def test_banks_advance_exactly_once_per_block(schedule, reference_mode, monkeypa
             # the last one writes its outputs back.
             assert all(stage["teacher_in"] for stage in stages)
             assert moved == [False] * (len(stages) - 1) + [True]
-    if schedule == "dependency_aware":
-        first = [stage["groups"] for stage in record.stages if stage["layer"] == 0]
-        assert first[0] == [["linear_attn.in_proj_qkv"], ["linear_attn.in_proj_z"],
-                            ["linear_attn.in_proj_b"], ["linear_attn.in_proj_a"]]
-        assert first[1] == [["linear_attn.out_proj"]]
+    first = [stage["groups"] for stage in record.stages if stage["layer"] == 0]
+    assert first[0] == [["linear_attn.in_proj_qkv"], ["linear_attn.in_proj_z"],
+                        ["linear_attn.in_proj_b"], ["linear_attn.in_proj_a"]]
+    assert first[1] == [["linear_attn.out_proj"]]
+    if kind == "native-dense":
+        assert first[2:] == [[["mlp.gate_proj", "mlp.up_proj"]], [["mlp.down_proj"]]]
+    else:
         assert sorted(names[0] for names in first[2]) == sorted(
             [f"mlp.experts.{k}.gate_proj" for k in range(4)] + ["mlp.shared_expert.gate_proj"]
         )
-        assert sorted(names[0] for names in first[3]) == sorted(
-            [f"mlp.experts.{k}.down_proj" for k in range(4)] + ["mlp.shared_expert.down_proj"]
-        )
-    expected = stages_per_block * n_layers * n_batches if reference_mode == "stream" else 0
+        routed_down = [f"mlp.experts.{k}.down_proj" for k in range(4)]
+        if kind == "native-moe":
+            assert sorted(names[0] for names in first[3]) == routed_down
+            assert first[4] == [["mlp.shared_expert.down_proj"]]
+        else:
+            assert sorted(names[0] for names in first[3]) == sorted(routed_down + ["mlp.shared_expert.down_proj"])
+    # One streamed reference replay per stage that pairs anything: all but the
+    # routed-expert output stage of the gated MoE, which is H-only throughout.
+    replays = 4
+    expected = replays * n_layers * n_batches if reference_mode == "stream" else 0
     assert record.teacher_batches == expected
+
+
+def test_residual_writers_are_verified_before_they_are_used(caplog):
+    """A projection is a residual writer only if one forward confirms the addition.
+
+    ``scaled`` blocks rescale the attention output before adding it: the
+    probe measures it, says so, and the projection keeps the direct paired
+    target. ``native`` blocks pass for every candidate.
+    """
+    batches = calibration_batches(steps=STEPS)
+    with caplog.at_level("WARNING", logger="auto_quant"):
+        scaled = clone(MODELS["scaled-dense"]())
+        with recorded_run(scaled) as record:
+            driver.run_rtn(scaled, _config(), batches, device="cpu", seqlen=STEPS)
+    dropped = [r.getMessage() for r in caplog.records if "not a direct addition" in r.getMessage()]
+    assert len(dropped) == 2 and "linear_attn.out_proj" in dropped[0] and "self_attn.o_proj" in dropped[1]
+    assert record.jobs[(0, "linear_attn.out_proj")]["cross"] is None
+    assert record.jobs[(0, "linear_attn.out_proj")]["dXXT"] is not None
+    assert record.jobs[(0, "mlp.down_proj")]["cross"] is not None
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="auto_quant"):
+        native = clone(MODELS["native-moe"]())
+        with recorded_run(native) as record:
+            driver.run_rtn(native, _config(), batches, device="cpu", seqlen=STEPS)
+    assert not [r for r in caplog.records if "not a direct addition" in r.getMessage()]
+    assert {name for (layer, name), stats in record.jobs.items() if layer == 0 and stats["cross"] is not None} == {
+        "linear_attn.out_proj", "mlp.shared_expert.down_proj"
+    }
 
 
 def _calibration_stream_inputs(model, batches, a_bits):
@@ -399,7 +578,7 @@ def test_wrapped_projections_are_calibrated_at_the_innermost_linear():
     """
     original, batches = build_model(), calibration_batches(steps=STEPS)
     model = clone(original)
-    config = _config("dependency_aware", 1.0)
+    config = _config()
     config.a_bits = 8
     with recorded_run(model) as record:
         driver.run_rtn(model, config, batches, device="cpu", seqlen=STEPS)
@@ -407,40 +586,41 @@ def test_wrapped_projections_are_calibrated_at_the_innermost_linear():
     assert len(record.stages) == 4 * len(model.model.layers)
     teacher = linear_inputs(original, batches)
     errors = _statistics_errors(
-        record, model, original, _calibration_stream_inputs(model, batches, 8), teacher, 1.0
+        record, model, original, _calibration_stream_inputs(model, batches, 8), teacher
     )
-    assert _worst(errors, ("H", "dXXT", "energy"))[2] < EXACT, _worst(errors, ("H", "dXXT", "energy"))
+    assert _worst(errors, STATS)[2] < EXACT, _worst(errors, STATS)
     # Without the wrappers the inputs are different ones: the check above is not vacuous.
-    plain = _statistics_errors(record, model, original, linear_inputs(model, batches), teacher, 1.0)
+    plain = _statistics_errors(record, model, original, linear_inputs(model, batches), teacher)
     assert _worst(plain, ("H",))[2] > 100 * EXACT
 
 
-@pytest.mark.parametrize("schedule", SCHEDULES)
-@pytest.mark.parametrize("requant", [{"beta": 0.0}, {"beta": 0.25, "mismatch": "none"}], ids=["beta0", "h-only"])
-def test_no_reference_stream_without_a_paired_objective(schedule, requant):
-    """``beta = 0`` and ``mismatch = none`` run no teacher forward and keep no teacher bank."""
-    original, batches = build_model(), calibration_batches(steps=STEPS)
+@pytest.mark.parametrize("kind", ["scaled-moe", "native-moe"])
+def test_no_reference_stream_without_a_paired_objective(kind):
+    """``mismatch = none`` runs no teacher forward, keeps no teacher bank and uses no residual target."""
+    original, batches = MODELS[kind](), calibration_batches(steps=STEPS)
     model = clone(original)
     with recorded_run(model) as record, patch.object(
         driver, "_capture_fp_block_inputs", side_effect=AssertionError("reference capture")
-    ):
-        driver.run_rtn(model, _config(schedule, **requant), batches, device="cpu", seqlen=STEPS)
+    ), patch.object(driver, "ResidualTargets", side_effect=AssertionError("residual targets")):
+        driver.run_rtn(model, _config(mismatch="none"), batches, device="cpu", seqlen=STEPS)
     assert record.teacher_batches == 0
     assert all(block["fp_inps"] is None and block["fp_before"] is None for block in record.blocks)
-    assert all(stats["dXXT"] is None and stats["energy"] is None for stats in record.jobs.values())
-    reference, _, _ = reference_rtn_requant(original, batches, schedule=schedule, **requant)
+    assert all(
+        stats["dXXT"] is None and stats["cross"] is None and stats["energy"] is None
+        for stats in record.jobs.values()
+    )
+    reference, _, _ = reference_rtn_requant(original, batches, mismatch="none")
     expected = dict(reference.named_parameters())
     assert all(torch.equal(param, expected[name]) for name, param in model.named_parameters())
 
 
-@pytest.mark.parametrize("schedule", SCHEDULES)
-def test_unobserved_expert_keeps_its_rtn_weights(schedule):
+def test_unobserved_expert_keeps_its_rtn_weights():
     """No token reaches expert 3 on any rank: it is not solved and keeps its RTN weights and grid."""
-    original, batches = build_model(), calibration_batches(steps=STEPS)
+    original, batches = build_native_model(mlp="moe"), calibration_batches(steps=STEPS)
     assert linear_inputs(original, batches)[(0, "mlp.experts.3.down_proj")].shape[0] == 0
     model, rtn_only = clone(original), clone(original)
     with recorded_run(model) as record:
-        quantizers = driver.run_rtn(model, _config(schedule, 1.0), batches, device="cpu", seqlen=STEPS)
+        quantizers = driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
     rtn_quantizers = driver.run_rtn(rtn_only, _config(use_requant=False), batches, device="cpu", seqlen=STEPS)
     for layer in range(len(model.model.layers)):
         for leaf in ("gate_proj", "up_proj", "down_proj"):
@@ -471,12 +651,13 @@ def test_missing_paired_statistics_raise_in_every_stage(reference_mode, monkeypa
     with patch.object(driver, "_reference_groups", without_shared_down), pytest.raises(
         RuntimeError, match=r"mlp\.shared_expert\.down_proj: mismatch=paired needs .* Refusing to fall back"
     ):
-        driver.run_rtn(model, _config("dependency_aware", 1.0), batches, device="cpu", seqlen=STEPS)
+        driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
 
 
-def test_hooks_and_wrappers_are_removed_when_a_stage_fails():
-    """A failure inside a later stage leaves no hook and no swapped-in weight behind."""
-    original, batches = build_model(), calibration_batches(steps=STEPS)
+@pytest.mark.parametrize("kind", ["scaled-moe", "native-moe"])
+def test_hooks_and_wrappers_are_removed_when_a_stage_fails(kind):
+    """A failure inside a later stage leaves no hook, no wrapper and no swapped-in weight behind."""
+    original, batches = MODELS[kind](), calibration_batches(steps=STEPS)
     model = clone(original)
     real = driver.requant_layer
     calls = []
@@ -490,9 +671,11 @@ def test_hooks_and_wrappers_are_removed_when_a_stage_fails():
         return real(*args, **kwargs)
 
     with patch.object(driver, "requant_layer", failing), pytest.raises(RuntimeError, match="stage failure"):
-        driver.run_rtn(model, _config("dependency_aware", 1.0), batches, device="cpu", seqlen=STEPS)
+        driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
     for module in model.modules():
         assert not module._forward_pre_hooks and not module._forward_hooks, type(module).__name__
+        # The routed-sum recorder of the residual targets is an instance attribute over the method.
+        assert "experts_forward" not in vars(module), type(module).__name__
     # The interrupted block holds quantized weights again (not the reference's originals).
     block, source = model.model.layers[0], original.model.layers[0]
     assert not torch.equal(block.linear_attn.out_proj.weight, source.linear_attn.out_proj.weight)
@@ -502,67 +685,47 @@ def test_hooks_and_wrappers_are_removed_when_a_stage_fails():
 # -- configuration and run summary ----------------------------------------------------------
 
 
-def test_schedule_is_named_the_same_in_python_yaml_cli_and_the_run_summary(tmp_path):
+def test_removed_options_are_refused_in_python_yaml_and_cli(tmp_path, capsys):
+    """``requant.beta`` and ``requant.rtn_calibration_schedule`` no longer exist anywhere."""
+    import dataclasses
+
+    import yaml
+
     import test_requant_mismatch_policy as t
-    from auto_quant.config import ExperimentConfig, RTNCalibrationSchedule, resolve_requant_policy
-
-    cli = t._load_cli()
-    assert ReQuantHParams().rtn_calibration_schedule == RTNCalibrationSchedule.single_pass == "single_pass"
-    assert cli._experiment_from_args(t._cli_args(cli)).quant.requant.rtn_calibration_schedule == "single_pass"
-    default = resolve_requant_policy(_config()).summary()
-    assert default["rtn_calibration_schedule"] == default["calibration_order"] == "single_pass"
-
-    args = t._cli_args(
-        cli, "--algorithm", "rtn", "--requant", "--requant-rtn-calibration-schedule", "dependency_aware"
-    )
-    experiment = cli._experiment_from_args(args)
-    assert str(experiment.quant.requant.rtn_calibration_schedule) == "dependency_aware"
-    path = tmp_path / "config.yaml"
-    experiment.save(str(path))
-    assert "rtn_calibration_schedule: dependency_aware" in path.read_text()
-    assert str(ExperimentConfig.load(str(path)).quant.requant.rtn_calibration_schedule) == "dependency_aware"
-    loaded = cli._build_standalone_quant_config(t._cli_args(cli, "--config", str(path)))
-    summary = resolve_requant_policy(loaded).summary()  # what ``run_summary.json`` records
-    assert summary["rtn_calibration_schedule"] == summary["requested_rtn_calibration_schedule"] == "dependency_aware"
-    assert summary["calibration_order"] == "dependency_aware"
-    assert "rtn_calibration_schedule=dependency_aware" in resolve_requant_policy(loaded).describe()
-    # An explicit CLI value wins over the preset.
-    back = cli._build_standalone_quant_config(
-        t._cli_args(cli, "--config", str(path), "--requant-rtn-calibration-schedule", "single_pass"))
-    assert str(back.requant.rtn_calibration_schedule) == "single_pass"
-    with pytest.raises(SystemExit):
-        t._cli_args(cli, "--requant-rtn-calibration-schedule", "staged")
-
-
-def test_schedule_is_refused_where_it_would_be_ignored():
-    import test_requant_mismatch_policy as t
-    from auto_quant.config import resolve_requant_policy
+    from auto_quant.config import ExperimentConfig, QuantConfig, resolve_requant_policy
     from auto_quant.exceptions import AutoQuantConfigurationError
 
-    for algorithm in ("gptq", "gptaq"):
-        with pytest.raises(AutoQuantConfigurationError, match="applies to RTN \\+ ReQuant only"):
-            resolve_requant_policy(t._toy_config(algorithm, rtn_calibration_schedule="dependency_aware")).check_supported(
-                t._toy_config(algorithm, rtn_calibration_schedule="dependency_aware"))
-        summary = resolve_requant_policy(t._toy_config(algorithm)).summary()
-        assert summary["calibration_order"] == "dependency" and summary["rtn_calibration_schedule"] is None
-    with pytest.raises(AutoQuantConfigurationError, match="rtn_calibration_schedule must be"):
-        resolve_requant_policy(t._toy_config("rtn", rtn_calibration_schedule="staged"))
-    # Requested without refinement: reported as what runs.
-    for idle in (
-        t._toy_config("rtn", use_requant=False, rtn_calibration_schedule="dependency_aware"),
-        t._toy_config("rtn", num_sweeps=0, rtn_calibration_schedule="dependency_aware"),
+    fields = {field.name for field in dataclasses.fields(ReQuantHParams)}
+    assert "beta" not in fields and "rtn_calibration_schedule" not in fields
+    for option, value, hint in (
+        ("beta", 0.25, "fixed 0.5 of the mismatch"),
+        ("rtn_calibration_schedule", "dependency_aware", "always collects"),
     ):
-        policy = resolve_requant_policy(idle)
-        assert not policy.dependency_aware_rtn
-        assert policy.summary()["rtn_calibration_schedule"] == "single_pass"
-        assert policy.summary()["requested_rtn_calibration_schedule"] == "dependency_aware"
-    # The driver refuses it too, before any block is touched.
-    model, batches = build_model(), calibration_batches(steps=STEPS)
-    before = clone(model)
-    import test_gptq_dependency_order as gptq_tests
-
-    config = gptq_tests._config("gptq", 0.25)
-    config.requant.rtn_calibration_schedule = "dependency_aware"
-    with pytest.raises(AutoQuantConfigurationError, match="applies to RTN \\+ ReQuant only"):
-        driver.run_gptq_family(model, config, batches, device="cpu", seqlen=STEPS)
-    assert all(torch.equal(a, b) for a, b in zip(model.parameters(), before.parameters()))
+        with pytest.raises(TypeError):
+            ReQuantHParams(**{option: value})
+        with pytest.raises(AutoQuantConfigurationError, match=f"requant.{option} was removed.*{hint}"):
+            QuantConfig.new(algorithm="rtn", use_requant=True, requant={option: value})
+        # A namespace config (or an attribute smuggled onto the dataclass) is refused too.
+        config = _config()
+        setattr(config.requant, option, value)
+        with pytest.raises(AutoQuantConfigurationError, match=f"requant.{option} was removed"):
+            resolve_requant_policy(config)
+        path = tmp_path / f"{option}.yaml"
+        experiment = t._load_cli()._experiment_from_args(t._cli_args(t._load_cli(), "--algorithm", "rtn", "--requant"))
+        experiment.save(str(path))
+        saved = yaml.safe_load(path.read_text())
+        assert option not in saved["quant"]["requant"]  # resolved configs never carry it
+        saved["quant"]["requant"][option] = value
+        path.write_text(yaml.safe_dump(saved))
+        with pytest.raises(AutoQuantConfigurationError, match=f"requant.{option} was removed"):
+            ExperimentConfig.load(str(path))
+    cli = t._load_cli()
+    for argv in (("--requant-beta", "1"), ("--requant-beta=0",),
+                 ("--requant-rtn-calibration-schedule", "dependency_aware")):
+        with pytest.raises(SystemExit):
+            t._cli_args(cli, "--algorithm", "rtn", "--requant", *argv)
+        assert "was removed" in capsys.readouterr().err
+    summary = resolve_requant_policy(_config()).summary()
+    assert not {"beta", "beta_eff", "rtn_calibration_schedule"} & set(summary)
+    assert summary["calibration_order"] == "dependency" and summary["targets"]["residual_writer"]
+    assert resolve_requant_policy(_config(use_requant=False)).summary()["calibration_order"] is None

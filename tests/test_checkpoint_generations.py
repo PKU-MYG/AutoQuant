@@ -13,6 +13,7 @@ run must reproduce the uninterrupted run bit for bit. No download.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 import os
@@ -53,7 +54,12 @@ def source(tmp_path):
     return _write_source(tmp_path)
 
 
-def _run(reference, src, out, *, resume=False, crash_at=None, batches=None, **kwargs):
+def _plain():
+    """The same run without ReQuant: the kind that still resumes directories without a run identity."""
+    return dataclasses.replace(_config(), use_requant=False)
+
+
+def _run(reference, src, out, *, resume=False, crash_at=None, batches=None, config=None, **kwargs):
     """One disk-layerwise GPTQ+ReQuant run; ``crash_at`` raises before hydrating that block."""
     model = _streamed(reference)
     ctx = DiskLayerwiseContext(
@@ -69,7 +75,7 @@ def _run(reference, src, out, *, resume=False, crash_at=None, batches=None, **kw
 
         ctx.load_block = _load
     quantizers = driver.run_gptq_family(
-        model, _config(), batches or _batches(), device="cpu", seqlen=4, disk_ctx=ctx
+        model, config or _config(), batches or _batches(), device="cpu", seqlen=4, disk_ctx=ctx
     )
     return ctx, quantizers
 
@@ -282,32 +288,29 @@ def _as_v1(identity):
     return {**{k: v for k, v in identity.items() if k not in _V2_IDENTITY_FIELDS}, "version": 1}
 
 
-def test_previous_release_identities_resume_with_a_warning(source, tmp_path, expected, caplog):
-    """Version-1 identities (before source fingerprints) are compared on their own fields."""
+@pytest.mark.parametrize("version", [1, 6], ids=["v1", "v6"])
+def test_previous_release_identities_are_refused_before_anything_changes(source, tmp_path, version):
+    """Identities written while ``requant.beta`` existed (version < 7) are not resumed.
+
+    Their configuration fingerprint covers the removed option, so nothing of
+    them can be matched to this release: the resume is refused with what
+    happened and what to do, and the directory is left as it was.
+    """
     reference, src = source
     out = tmp_path / "out"
     _crash(reference, src, out, crash_at=2)
     manifest = _manifest(out)
-    manifest["run_identity"] = _as_v1(manifest["run_identity"])
+    identity = manifest["run_identity"]
+    manifest["run_identity"] = _as_v1(identity) if version == 1 else {**identity, "version": version}
     (out / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+    before = _files(out)
 
-    with caplog.at_level(logging.WARNING, logger="auto_quant"):
-        resumed, _ = _run(reference, src, out, resume=True)
-    assert resumed.start_layer == 2
-    assert "written by an older release" in caplog.text
-    assert "['dtype', 'model_semantics', 'source']" in caplog.text
-    _assert_same_layers(out, expected)
-
-
-def test_previous_release_identities_still_check_their_own_fields(source, tmp_path):
-    reference, src = source
-    out = tmp_path / "out"
-    _crash(reference, src, out, crash_at=2)
-    manifest = _manifest(out)
-    manifest["run_identity"] = {**_as_v1(manifest["run_identity"]), "calibration_tokens": "0" * 64}
-    (out / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(RuntimeError, match=r"changed: \['calibration_tokens'\]"):
+    with pytest.raises(RuntimeError, match="cannot be resumed") as error:
         _run(reference, src, out, resume=True)
+    message = str(error.value)
+    assert f"run identity v{version}" in message and "requant.beta" in message
+    assert "Start from an empty checkpoint directory" in message
+    assert _files(out) == before  # nothing adopted or pruned
 
 
 def test_identity_comparison_across_versions():
@@ -328,12 +331,17 @@ def test_run_identity_records_source_semantics_and_dtype(source, tmp_path):
     reference, src = source
     ctx, _ = _run(reference, src, tmp_path / "out")
     identity = _manifest(tmp_path / "out")["run_identity"]
-    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 6
+    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 8
     # v6: this model registers its projections in forward order, so the
     # dependency order changes nothing and the run stays what it was.
     assert identity["calibration_order"] is None
     assert identity["phase2_stored_weights"] is None  # v5: float32 weights are stored exactly
     assert identity["requant_objective"]["mismatch"] == "paired"  # v3: the effective Phase-2 objective
+    # v7: no compensation coefficient option; a paired run names what it scores against instead.
+    assert not {"beta", "beta_eff"} & set(identity["requant_objective"])
+    assert identity["requant_objective"]["targets"]
+    # v8: the fixed compensation of the paired objective is recorded with it.
+    assert identity["requant_objective"]["compensation"] == 0.5
     assert identity["source"] == ctx.source_identity()
     assert identity["source"]["shards"][0][:2] == ["model.safetensors", (src / "model.safetensors").stat().st_size]
     assert identity["dtype"] == "torch.float32"
@@ -420,47 +428,69 @@ def _recording_resume_starts():
     return starts, patch.object(DiskLayerwiseContext, "plan_resume", _plan)
 
 
-def test_legacy_directory_resumes_by_filename(source, tmp_path, expected, caplog):
+@pytest.fixture
+def expected_plain(source, tmp_path):
+    reference, src = source
+    out = tmp_path / "expected_plain"
+    _run(reference, src, out, config=_plain())
+    return out
+
+
+def test_legacy_directory_of_a_requant_run_is_refused(source, tmp_path):
+    """Nothing in a directory without a run identity tells which Phase-2 objective wrote it."""
     reference, src = source
     out = tmp_path / "out"
     _crash(reference, src, out, crash_at=2)
     _to_legacy(out)
+    before = sorted((p.relative_to(out), p.stat().st_size) for p in out.rglob("*") if p.is_file())
+    with pytest.raises(RuntimeError, match="record no run identity") as error:
+        _run(reference, src, out, resume=True)
+    assert "requant.beta was removed" in str(error.value)
+    assert "Start from an empty checkpoint directory" in str(error.value)
+    assert sorted((p.relative_to(out), p.stat().st_size) for p in out.rglob("*") if p.is_file()) == before
+
+
+def test_legacy_directory_resumes_by_filename(source, tmp_path, expected_plain, caplog):
+    reference, src = source
+    out = tmp_path / "out"
+    _crash(reference, src, out, crash_at=2, config=_plain())
+    _to_legacy(out)
 
     with caplog.at_level(logging.WARNING, logger="auto_quant"):
-        resumed, _ = _run(reference, src, out, resume=True)
+        resumed, _ = _run(reference, src, out, resume=True, config=_plain())
     assert resumed.start_layer == 2
     assert "no checkpoint manifest" in caplog.text
-    _assert_same_layers(out, expected)
+    _assert_same_layers(out, expected_plain)
     assert _manifest(out)["generations"][-1]["final"] is True
 
 
-def test_repeated_interruptions_after_legacy_adoption_keep_the_boundary(source, tmp_path, expected):
+def test_repeated_interruptions_after_legacy_adoption_keep_the_boundary(source, tmp_path, expected_plain):
     """Adopted legacy generations used to expect an attempt token their files lack:
     a second resume before the next commit fell back to block 0 (N4)."""
     reference, src = source
     out = tmp_path / "out"
-    _crash(reference, src, out, crash_at=2)
+    _crash(reference, src, out, crash_at=2, config=_plain())
     _to_legacy(out)
 
     starts, recording = _recording_resume_starts()
     with recording:
-        _crash(reference, src, out, crash_at=2, resume=True)  # adopts, then stops before a commit
+        _crash(reference, src, out, crash_at=2, resume=True, config=_plain())  # adopts, then stops before a commit
         adopted = _manifest(out)["generations"]
         assert [(g["boundary"], g["attempt"]) for g in adopted] == [(0, "legacy"), (1, "legacy")]
-        _crash(reference, src, out, crash_at=2, resume=True)
+        _crash(reference, src, out, crash_at=2, resume=True, config=_plain())
         assert _manifest(out)["generations"] == adopted  # idempotent
-        _run(reference, src, out, resume=True)
+        _run(reference, src, out, resume=True, config=_plain())
     assert starts == [2, 2, 2]
-    _assert_same_layers(out, expected)
+    _assert_same_layers(out, expected_plain)
 
 
 def test_legacy_generation_rejects_files_with_an_attempt_token(source, tmp_path, caplog):
     """The legacy marker accepts token-less files only; new files keep the attempt check."""
     reference, src = source
     out = tmp_path / "out"
-    _crash(reference, src, out, crash_at=2)
+    _crash(reference, src, out, crash_at=2, config=_plain())
     _to_legacy(out)
-    _crash(reference, src, out, crash_at=2, resume=True)
+    _crash(reference, src, out, crash_at=2, resume=True, config=_plain())
     path = out / "activations" / "layer_0001_inps_rank0.pt"
     payload = torch.load(path, weights_only=False)
     payload["attempt"] = "f" * 32
@@ -470,7 +500,7 @@ def test_legacy_generation_rejects_files_with_an_attempt_token(source, tmp_path,
     (out / MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
 
     with caplog.at_level(logging.WARNING, logger="auto_quant"):
-        resumed, _ = _run(reference, src, out, resume=True)
+        resumed, _ = _run(reference, src, out, resume=True, config=_plain())
     assert resumed.start_layer == 1  # falls back to the legacy boundary 0
     assert "layer_0001_inps_rank0.pt was written by another attempt" in caplog.text
 
@@ -579,9 +609,9 @@ def _scenario_fatal_on_one_rank(rank, root, reference, src):
 def _scenario_repeated_legacy_resume(rank, root, reference, src):
     import torch.distributed as dist
 
-    _run(reference, src, root / "ref")
+    _run(reference, src, root / "ref", config=_plain())
     out = root / "out"
-    _crash(reference, src, out, crash_at=2)
+    _crash(reference, src, out, crash_at=2, config=_plain())
     dist.barrier()
     _to_legacy(out, rank=rank, drop_manifest=rank == 0)
     dist.barrier()
@@ -589,9 +619,9 @@ def _scenario_repeated_legacy_resume(rank, root, reference, src):
     starts, recording = _recording_resume_starts()
     with recording:
         for _ in range(2):  # adopt, interrupt before a commit, twice
-            _crash(reference, src, out, crash_at=2, resume=True)
+            _crash(reference, src, out, crash_at=2, resume=True, config=_plain())
             dist.barrier()
-        _run(reference, src, out, resume=True)
+        _run(reference, src, out, resume=True, config=_plain())
     assert starts == [2, 2, 2]
     dist.barrier()
     if rank == 0:

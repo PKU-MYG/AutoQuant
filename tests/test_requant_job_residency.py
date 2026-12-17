@@ -196,7 +196,7 @@ def _shared_pairs(jobs):
 
 
 def test_group_statistics_are_shared_and_stacked_once(monkeypatch):
-    jobs = _shared_pairs(_make_jobs(n=4, rows=8, cols=16, with_dxxt=True, beta=0.3))
+    jobs = _shared_pairs(_make_jobs(n=4, rows=8, cols=16, with_dxxt=True))
     reference = copy.deepcopy(jobs)
     for first, second in zip(jobs[::2], jobs[1::2]):
         requant._share_group_statistics([first, second])
@@ -224,7 +224,7 @@ def test_unequal_statistics_are_not_merged():
 
 
 def test_measured_chunk_peak_is_within_the_estimate():
-    jobs = _shared_pairs(_make_jobs(n=6, rows=16, cols=32, with_dxxt=True, beta=0.3))
+    jobs = _shared_pairs(_make_jobs(n=6, rows=16, cols=32, with_dxxt=True))
     for first, second in zip(jobs[::2], jobs[1::2]):
         requant._share_group_statistics([first, second])
     estimate = requant._chunk_peak_bytes(jobs)
@@ -260,8 +260,8 @@ def test_byte_budget_bounds_chunks_without_changing_results(monkeypatch):
         sizes.append(len(jobs))
         return real_batched(jobs, **kwargs)
 
-    reference = _make_jobs(n=6, rows=8, cols=16, with_dxxt=True, beta=0.3)
-    budgeted = _make_jobs(n=6, rows=8, cols=16, with_dxxt=True, beta=0.3)
+    reference = _make_jobs(n=6, rows=8, cols=16, with_dxxt=True)
+    budgeted = _make_jobs(n=6, rows=8, cols=16, with_dxxt=True)
     two_jobs = requant._chunk_peak_bytes(budgeted[:2])
     requant._execute_requant_jobs(reference, workers=6, device=torch.device("cpu"))
     monkeypatch.setattr(requant, "_run_requant_jobs_batched", _record)
@@ -278,7 +278,7 @@ def test_byte_budget_bounds_chunks_without_changing_results(monkeypatch):
 def test_cuda_chunk_peak_is_within_the_estimate():
     """CUDA allocator peak of one chunk vs the estimate (unverified without CUDA)."""
     device = torch.device("cuda:0")
-    jobs = _make_jobs(n=8, rows=256, cols=512, with_dxxt=True, beta=0.3)
+    jobs = _make_jobs(n=8, rows=256, cols=512, with_dxxt=True)
     estimate = requant._chunk_peak_bytes(jobs)
     torch.cuda.synchronize(device)
     base = torch.cuda.memory_allocated(device)

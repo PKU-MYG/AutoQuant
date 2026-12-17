@@ -5,8 +5,16 @@ at a time. A projection's quantized-stream ("student") statistics are valid
 when every projection that feeds it has reached its final weights before they
 are collected: nothing upstream changes afterwards, so the input the
 statistics were collected on is the input the projection receives in the
-finished block. This page describes how the order is chosen, what changed,
-and what the order does and does not guarantee.
+finished block. This page describes the collection order every run uses, how
+it maps to the GPTAQ reference loop, the targets RTN + ReQuant refines
+against, and what the order does and does not guarantee.
+
+No option selects another order. `requant.rtn_calibration_schedule` /
+`--requant-rtn-calibration-schedule` were removed together with the ReQuant
+compensation option `requant.beta` / `--requant-beta` (Phase-2 now compensates
+a fixed 0.5 of the mismatch, which no option changes). A config, YAML
+file, namespace or command line that still carries one of them is refused
+with a message that says what to do (remove the option).
 
 ## What was wrong
 
@@ -21,13 +29,14 @@ were quantized afterwards. Only models with such a registration are affected
 (Qwen3.5 linear-attention blocks); for Llama and dense Qwen3 the two orders
 coincide.
 
-**RTN + ReQuant.** The block is rounded to nearest, one set of forwards
-through the rounded block collects every projection's statistics, then all
-projections are refined. A projection that reads another one's output
+**RTN + ReQuant.** The block was rounded to nearest, one set of forwards
+through the rounded block collected every projection's statistics, then all
+projections were refined. A projection that reads another one's output
 (`o_proj`, `out_proj`, `down_proj`, and the MLP's `gate_proj` / `up_proj`,
-which read what the attention wrote) is refined on the inputs its *unrefined*
-predecessors produce. This is the documented historical behaviour and stays
-the default; an opt-in schedule removes the staleness.
+which read what the attention wrote) was refined on the inputs its
+*unrefined* predecessors produce. That block-wide collection (`single_pass`)
+no longer exists: RTN + ReQuant always collects one dependency stage at a
+time (what `dependency_aware` selected).
 
 ## Dependency order (`auto_quant/modeling/dependency.py`)
 
@@ -80,127 +89,232 @@ This changes the result of every GPTQ-family run on a model whose dependency
 order differs from its registration order, plain GPTQ included, and of no
 other run.
 
-## RTN + ReQuant: `requant.rtn_calibration_schedule`
+With ReQuant, Phase-2 of the GPTQ family refines every non-routed linear,
+projections that write the residual stream included, against the paired
+reference output `W X` (`requant.mismatch: paired`) or against `W U`
+(`mismatch: none`). A paired solve fits `W U + 0.5 (W X - W U)`: the fixed
+compensation `REQUANT_COMPENSATION` applies to every paired target, the
+residual-sum targets below included, which are used by RTN + ReQuant only.
 
-| value | behaviour |
+## RTN + ReQuant: staged collection
+
+RTN fixes the grid and the starting codes of the whole block. ReQuant then
+refines the block one dependency stage at a time. Per stage:
+
+1. replay the block from the block's incoming reference state with the
+   original weights (one streamed reference forward per batch, or a cached
+   one) to read the reference inputs / residual states this stage needs;
+2. replay the block from the block's incoming quantized state with the
+   weights committed so far and collect the statistics of this stage only;
+3. solve this stage, write the stored weights back, synchronise ranks.
+
+Only after the last stage is the block run once more to advance the quantized
+activation bank; the reference bank advances once as well. Stages are built
+from actual dependencies (the shared group builder
+`ModelAnalyzer.get_sequential_groups`), never from module registration order.
+Siblings that read the same unchanged tensor share one pass.
+
+This applies whenever RTN + ReQuant refines. Without refinement (plain RTN,
+`num_sweeps: 0`) no block forward runs. `run_summary.json` records the order
+and the targets under `requant_objective` (`calibration_order`, `targets`).
+The objective, the row solver, the candidate radius, the acceptance threshold
+and stored-weight scoring are described in the README.
+
+### Stages per block type
+
+| block | stages |
 | --- | --- |
-| `single_pass` (default) | Historical. One collection on the RTN block, then every projection is refined. Bit-identical to previous releases. |
-| `dependency_aware` | Opt-in. The block is refined one dependency stage at a time; before each stage the calibration batches are replayed through the block as refined so far. |
+| dense block (Llama, Qwen3) | `[q, k, v]` -> `[o_proj]` -> `[gate, up]` -> `[down_proj]` |
+| Qwen3.5 full attention | the same attention stages |
+| Qwen3.5 linear attention (GatedDeltaNet) | `[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a]` -> `[out_proj]`, replayed through the native forward (convolution, recurrence, gates, normalisation) with fresh state every time |
+| sparse-MoE MLP | expert `gate/up` projections (+ shared expert's) -> routed `down_proj` -> shared expert `down_proj` last (its target subtracts the committed routed sum) |
 
-YAML `quant.requant.rtn_calibration_schedule`, Python
-`ReQuantHParams(rtn_calibration_schedule=...)`, CLI
-`--requant-rtn-calibration-schedule`. The option only changes *when* student
-statistics are collected: the objective `L_β`, the solver, the candidate
-radius, the acceptance threshold, stored-weight scoring and the pairing
-policy are the same. It applies to RTN + ReQuant; GPTQ / GPTAQ always
-calibrate in dependency order and refuse `dependency_aware` instead of
-ignoring it. Without refinement (plain RTN, `num_sweeps: 0`) no block forward
-runs and the effective schedule is `single_pass`. `run_summary.json` records
-the requested and the effective value under `requant_objective`.
+A dense block has 4 stages, a block with a sparse-MoE MLP 5. Groups that hold
+no quantized linear are not refined and nothing waits for them. Independent
+experts are collected and solved together within a stage: a stage costs one
+set of block forwards, not one per expert. The per-block log line reports the
+number of dependency stages.
 
-What `dependency_aware` does for one block:
+### Mapping to the GPTAQ reference loop
 
-1. RTN-initialize every projection once (weights, codes, scales, zero points
-   and group indices as in `single_pass`); keep one copy of the original
-   weights.
-2. For each dependency stage: replay this rank's calibration shard from the
-   block's **incoming** student states through the block as refined so far;
-   collect the statistics of that stage's groups only; merge them across
-   ranks; refine every eligible projection once; write the weights back and,
-   under expert-parallel solve, synchronize them.
-3. Propagate the finished block's outputs to the student bank, once.
+This is the collection order of the GPTAQ reference loop
+([`fake_quant/gptaq_utils.py`, `gptaq_fwrd`](https://github.com/Intelligent-Computing-Lab-Panda/GPTAQ/blob/d6bd2e41e9abc8f22a76d6ea789c450b6c143ced/fake_quant/gptaq_utils.py#L192-L266)):
 
-Teacher and student streams:
+| GPTAQ reference loop | RTN + ReQuant |
+| --- | --- |
+| one clean teacher traversal per layer | the reference stream runs the block with the original weights and activation quantization off, from the block's incoming reference state |
+| for each sequential group: replay the layer from the same incoming student activations with the weights updated so far | for each dependency stage: replay the block from the block's incoming quantized state with the weights committed so far |
+| statistics on the group's input | the statistics of this stage only |
+| solve, write back | solve this stage, write the stored weights back, synchronise ranks |
+| next group | next stage |
+| the layer output is propagated once at the end | the block is run once more after the last stage to advance the quantized activation bank |
 
-- every teacher capture uses the block's incoming teacher states and the
+Differences kept on purpose:
+
+- ReQuant starts from RTN codes on a fixed grid and refines with its discrete
+  row solver; GPTAQ runs its column-wise OBS update.
+- The teacher may be replayed per stage in streamed mode instead of caching
+  every clean input.
+
+### Teacher and student streams
+
+- every reference forward uses the block's incoming reference states and the
   original weights, with activation quantization off;
-- every student replay starts from the same incoming student states, and no
-  statistics replay writes to the student bank;
-- the student bank advances once per block, after the last stage; the
-  teacher bank advances once per block (`AUTOQUANT_RTN_REFERENCE=stream`:
-  one reference replay per stage that has a paired group, the last of which
-  writes its outputs back; `cache`, used with expert-parallel solve: the
-  reference inputs are captured once before RTN);
-- without a paired objective (`beta: 0` or `mismatch: none`) no reference
-  forward runs and no teacher bank exists, as before.
+- every statistics replay starts from the same incoming quantized states, and
+  no statistics replay writes to the quantized bank;
+- the quantized bank advances once per block, after the last stage; the
+  reference bank advances once per block (`AUTOQUANT_RTN_REFERENCE=stream`:
+  one reference replay per stage that needs the reference, the last of which
+  writes its outputs back, or one plain reference forward when no stage needs
+  it; `cache`, used with expert-parallel solve: the reference inputs and
+  residual states are captured once, before RTN). Both modes give the same
+  statistics;
+- with `mismatch: none` no reference forward runs and no reference bank
+  exists.
 
 Routed experts stay H-only, an expert without a calibration token on any
 rank keeps its RTN weights and grid, a rank without local tokens for an
 expert still takes part when another rank has some, and an eligible paired
-projection without reference inputs raises. Independent experts are
-collected and solved together within a stage: the schedule costs one set of
-block forwards per stage (four for an attention + MLP block) instead of one,
-not one per expert.
+projection without reference inputs raises.
+
+### Residual-sum targets
+
+For one linear with original weight `W` (`[out, in]`), stored quantized
+weight `Q`, `n` calibration tokens and `k = 2/n`, every refined output row
+`i` descends
+
+```
+L_i(Q) = k * || T_i - q_i D ||^2
+```
+
+where `D` (`[in, tokens]`) are the inputs the quantized stream gives this
+linear once every projection that feeds it holds its final (committed,
+stored) weights, and `T` is the target:
+
+| Where the linear sits | Features `D` | Target `T` |
+| --- | --- | --- |
+| inside a branch (q/k/v, `in_proj_*`, gate/up, ...) with `mismatch: paired` | fresh quantized-stream input `U` | paired reference output `W X` (`X`: the reference stream's input of the same tokens) |
+| attention output writing the residual stream (`self_attn.o_proj`, `linear_attn.out_proj`) | fresh input of the projection | `r - h_hat`: reference state after the attention addition minus the quantized stream's block input |
+| dense MLP output (`mlp.down_proj`) | fresh `act(gate(x)) * up(x)` | `y - r_hat`: reference block output minus the quantized stream's post-attention state |
+| shared expert of a sparse-MoE block (`mlp.shared_expert.down_proj`) | `V * g_hat` (its input times the quantized stream's sigmoid gate) | `y - r_hat - Z_hat` (`Z_hat`: the quantized stream's routed-expert sum, copied before the gated shared output is added to it in place); a fixed bias `b` is subtracted once as `g_hat * b` |
+| routed experts | shared inputs | `W U` (H-only: the two streams route different tokens to an expert, so its inputs cannot be paired) |
+| any linear with `mismatch: none` | shared inputs | `W U` (H-only) |
+
+`hat` marks the quantized (student) stream; un-hatted states are the
+reference (teacher: original weights, activation quantization off). Stored
+BF16 states are cast to FP32 before the subtraction. In exact arithmetic `L`
+at a residual writer is `k * ||reference post-addition state - quantized
+post-addition state||^2`, so descending it lowers the error of the residual
+stream itself, including the error the block inherited; no skip term is
+subtracted twice.
+
+A projection is treated as a residual writer only after one forward of the
+block confirms it: `end = start (+ Z) + gate * output` must be reproduced
+within a relative tolerance of 1e-3 (`PROBE_TOLERANCE` in
+`auto_quant/calibration/residual_targets.py`). Otherwise a warning is logged
+and the projection keeps the paired target `W X`. The per-block log line
+lists the residual targets in use (`name -> target`).
+
+Statistics (`auto_quant/kernels/hessian.py`), all token-normalised with
+`k = 2/n`:
+
+```
+H      = k D D^T                      ([in, in])
+cross  = k (T - W D) D^T              ([out, in])   residual writers (`accumulate_target_`)
+dXXT   = k (X - U) U^T                ([in, in])    paired linears (cross = W @ dXXT)
+energy = k ||(T - W D)_i||^2 per row  ([out])       the move-independent part of L_i
+```
+
+With `e = W - Q`: `L_i = e_i H e_i^T + 2 e_i . cross_i + energy_i` and the
+half gradient is `G = e H + cross = k (T - Q D) D^T`.
 
 ## What the order guarantees, and what it does not
 
-For fixed statistics Phase-2 descends the objective it is given, `L_β`.
+For fixed statistics Phase-2 descends the row objective it is given, `L_i`.
 
-- `single_pass` descends each projection's `L_β` on the inputs of the RTN
-  block. On the inputs the refined block produces, the objective of a
-  projection downstream of a refined one can get worse (a *reversal*).
-- `dependency_aware` (and the GPTQ family) descends each projection's `L_β`
-  on the inputs its finalized predecessors produce, which are its inputs in
-  the finished block. On the calibration set there is no reversal.
-- Neither controls the block's **output** error. With `e` the error of the
-  incoming states and `d` the error of the block's increment,
+- Every projection is refined on the inputs its committed predecessors
+  produce, which are its inputs in the finished block. On the calibration
+  set there is no *reversal*: no later refinement changes the inputs an
+  objective was descended on. This holds for RTN + ReQuant and for the GPTQ
+  family.
+- With RTN + ReQuant and `mismatch: paired`, a verified residual writer is
+  refined against the residual sum, so its objective is the error of the
+  residual stream after the addition (see above).
+- A projection refined against its paired output `W X` (a projection inside
+  a branch; with the GPTQ family every non-routed projection; a residual
+  writer the probe did not confirm) controls the error of its own output, not
+  of the block's **output**. With `e` the error of the incoming states and
+  `d` the error of the block's increment,
 
   ```
   ‖e + d_after‖² − ‖e + d_before‖² = ‖d_after‖² − ‖d_before‖² + 2⟨e, d_after − d_before⟩
   ```
 
-  so a refinement can make the increment more accurate and the output less
-  accurate. Correcting stale inputs does not remove the cross term, does not
-  make `beta: 1` optimal, and is not a statement about perplexity.
-
-`auto_quant/calibration/residual_diagnostics.py` measures these quantities
-offline (projection losses on frozen and updated inputs, reversals, increment
-and output error, the cross term). For the GPTQ family it compares the inputs
-each projection's statistics were collected on with its inputs in the
-finished block (`input_staleness`: the two quantization losses and the
-relative distance of the two second-moment matrices; both are zero in
-dependency order). It is not imported by the calibration drivers.
+  so such a refinement can make the increment more accurate and the output
+  less accurate.
+- Nothing here is a held-out guarantee or a statement about perplexity.
 
 ## Resume
 
-Run identities are version 6 and carry `calibration_order`:
+Run identities are version 8. They carry `calibration_order` and, for a run
+with ReQuant, `requant_objective` with the Phase-2 `targets`, the fixed
+`compensation` of a paired objective and `min_gain_eps`, so runs that differ in
+the order, the targets, the compensation or the margin never resume each other.
 
-| run | `calibration_order` | checkpoints from earlier releases |
+| run | `calibration_order` | `requant_objective.targets` with `mismatch: paired` |
 | --- | --- | --- |
-| GPTQ / GPTAQ, dependency order ≠ registration order (Qwen3.5 linear attention) | `dependency` | refused: their committed layers were calibrated in registration order. Start from an empty checkpoint directory. |
-| GPTQ / GPTAQ, orders coincide (Llama, dense Qwen3) | `null` | resumed as before |
-| RTN, `single_pass` | `null` | resumed as before (the configuration fingerprint is unchanged) |
-| RTN, `dependency_aware` | `rtn_dependency_aware` | not continued from a `single_pass` checkpoint, and the reverse |
+| RTN + ReQuant (refinement on) | `rtn_dependency_stages` | `branch:paired_output,residual_writer:residual_sum,routed_expert:shared_input` |
+| GPTQ / GPTAQ, dependency order ≠ registration order (Qwen3.5 linear attention) | `dependency` | `branch:paired_output,residual_writer:paired_output,routed_expert:shared_input` (with ReQuant) |
+| GPTQ / GPTAQ, orders coincide (Llama, dense Qwen3) | `null` | as above |
+| plain RTN, or `num_sweeps: 0` | `null` | none |
 
-A checkpoint directory that records no run identity at all is refused by a
-run whose `calibration_order` is not `null`. The order is derived from the
-model (after `ignore_layers`), so a configuration that skips every reordered
-projection keeps resuming.
+With `mismatch: none`, `targets` is `null`.
 
-## Acceptance runs
+- A checkpoint directory whose manifest records a run identity of an earlier
+  version is refused, for every algorithm, with an explanation: its
+  configuration fingerprint covers the removed `requant.beta`, and where it
+  refined it did so under an objective that no longer exists (a
+  coefficient-weighted paired target, block-wide RTN statistics). Start from
+  an empty checkpoint directory. The refusal has no override.
+- A version-7 directory (the coefficient-free commits, up to `203ebe7`) is
+  refused when it refined paired linears: it fitted them to the full
+  reference targets, and this release compensates a fixed 0.5. A version-7
+  run that never read a reference target (`mismatch: none`, or no ReQuant)
+  still resumes. This refusal has no override either.
+- A checkpoint directory that records no run identity at all is refused by a
+  run whose `calibration_order` is not `null` and by any run that refines
+  with ReQuant (nothing tells which order or objective wrote it). A run that
+  does neither still resumes such a directory, with a warning.
+- For GPTQ / GPTAQ the order is derived from the model after `ignore_layers`:
+  a configuration that skips every reordered projection records `null`.
 
-`scripts/acceptance/calibration_order_run.py` performs one real-model run
-(fresh checkpoint load, disjoint seeded calibration windows, held-out
-perplexity, no model export) and writes `result.json` with token hashes, the
-effective objective and solver, the dependency stages, wall time, peak GPU
-memory, a digest of the quantized weights and the diagnostics (RTN:
-projection losses and reversals; GPTQ family: `input_staleness`; all: the
-residual decomposition per block).
-`scripts/acceptance/calibration_order_matrix.sh` lists the runs of both
-experiments (A: GPTQ-family order, original against corrected; B: RTN
-`single_pass` against `dependency_aware`).
+## Cost
+
+Per block, RTN + ReQuant runs:
+
+- one statistics replay per stage (4 stages on dense blocks, 5 on sparse-MoE
+  blocks);
+- with `mismatch: paired`, one reference replay per stage that pairs
+  anything (on sparse-MoE blocks one stage, routed `down_proj`, needs none)
+  in streamed mode, or one reference pass before RTN in cached mode;
+- with `mismatch: paired`, one probe forward of one batch;
+- the final replay that advances the quantized activation bank.
+
+`mismatch: paired` keeps a second activation bank. `mismatch: none` runs no
+reference forward and no probe, and keeps no reference bank.
 
 ## Tests
 
 ```bash
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q \
   tests/test_calibration_dependency.py tests/test_gptq_dependency_order.py \
-  tests/test_rtn_calibration_schedule.py tests/test_residual_diagnostics.py \
-  tests/test_calibration_order_resume.py tests/test_calibration_order_distributed.py
+  tests/test_rtn_calibration_schedule.py tests/test_calibration_order_resume.py \
+  tests/test_calibration_order_distributed.py
 ```
 
 The references in these tests do not use the calibration driver: activations
-come from plain hooks on whole-model forwards, statistics from the closed
-forms in float64 (`H = (2/n) UᵀU`, `C = (2/n)(X − U)ᵀU` in the stored
-`dXXT` orientation, row energy `(2/n)‖w_i(X − U)‖²`), and RTN + ReQuant is
-re-implemented per linear in execution order and compared bit for bit.
+come from plain hooks on whole-model forwards and statistics are accumulated
+per linear in execution order. The production runs must match the references
+bit for bit, and the statistics they solved with must equal the closed forms
+in float64. The block-wide collection of earlier releases is rebuilt in
+`tests/test_rtn_calibration_schedule.py` as a negative control only.

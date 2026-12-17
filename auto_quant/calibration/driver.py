@@ -41,7 +41,8 @@ from auto_quant.calibration.qk_phase2 import (
     joint_qk_settings,
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
-from auto_quant.config import check_quant_config_supported, resolve_requant_policy
+from auto_quant.calibration.residual_targets import ResidualTargets
+from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
@@ -49,10 +50,12 @@ from auto_quant.kernels.quant_primitives import WeightQuantizer
 from auto_quant.kernels.requant import (
     FPInputsCache,
     GPTQReQuant,
+    SolverTally,
     _execute_gptq_phase1_shape_batched,
     _execute_requant_jobs,
     _share_group_statistics,
     requant_layer,
+    solver_tally,
     stored_weight_dtype,
 )
 from auto_quant.modeling.analyzer import ModelAnalyzer
@@ -338,8 +341,13 @@ def _capture_fp_block_inputs(
     layer_idx: int,
     compute_device: torch.device,
     cache_device: torch.device,
+    residual: ResidualTargets | None = None,
 ) -> FPInputsCache:
-    """Advance FP activations while caching inputs consumed by dXXT."""
+    """Advance FP activations while caching inputs consumed by dXXT.
+
+    ``residual`` also records the reference residual sums of every batch
+    (the targets of the projections that write the residual stream).
+    """
     cache = FPInputsCache(
         sequential,
         device=cache_device,
@@ -347,15 +355,9 @@ def _capture_fp_block_inputs(
     )
     cache.add_hook(linears)
     try:
-        _forward_calibration_batches(
-            layer,
-            fp_inps,
-            input_indices,
-            ctx,
-            layer_idx,
-            compute_device,
-            update=True,
-        )
+        for indices in _iter_index_batches(input_indices, ctx.batch_size):
+            with residual.teacher() if residual is not None and residual.sites else nullcontext():
+                _forward_bank_batch(layer, fp_inps, indices, ctx, layer_idx, compute_device, update=True)
     finally:
         cache.clear_hook()
     return cache
@@ -374,9 +376,10 @@ def _clone_requant_fp_weights(
     With ``expert_parallel_solve`` that is the linears this rank solves;
     otherwise every quantized linear (which is also what a streamed
     reference forward swaps back in, see :class:`_StreamedReference`).
-    ``keep_paired`` (``requant.threshold=exact``) also keeps the linears that
+    ``keep_paired`` (``requant.mismatch=paired``) also keeps the linears that
     can be paired (everything but routed experts) on every rank: each rank
-    measures their row loss on its own shard before the merge.
+    measures their row loss and the residual-target statistics on its own
+    shard before the merge.
 
     Clones keep the weight dtype (half the residency of fp32 for bf16 / fp16
     models); ``requant_layer`` upcasts them to fp32 exactly when it builds a
@@ -626,7 +629,6 @@ def _fasterquant(
             requant_sweeps=rq.num_sweeps if phase2 else 0,
             requant_candidates=rq.num_candidates,
             requant_anchor_lambda=rq.lambda_anchor,
-            requant_beta=rq.beta,
             requant_min_gain_eps=rq.min_gain_eps,
             requant_early_stop_consecutive_cols=rq.early_stop_consecutive_cols,
             defer_requant=defer_requant,
@@ -907,15 +909,29 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
 # compute the same thing) and ``phase2_statistics`` (see below).
 # v5 adds ``phase2_stored_weights`` (see ``_PHASE2_STORED_WEIGHTS``).
 # v6 adds ``calibration_order`` (see :func:`_calibration_order_identity`).
-_RUN_IDENTITY_VERSION = 6
+# v7: ordinary Phase-2 has no compensation coefficient (``requant.beta`` is
+# gone from the configuration and from every fingerprint), its paired
+# objective uses residual-sum targets, and RTN + ReQuant always collects by
+# dependency stage. Checkpoints of earlier versions are not resumed
+# (:func:`_pre_coefficient_free_resume_problem`).
+# v8: the paired objective compensates a fixed ``REQUANT_COMPENSATION`` (0.5)
+# of the mismatch, recorded as ``requant_objective["compensation"]``; v7
+# checkpoints that refined paired linears fitted the full reference targets
+# and are not resumed (:func:`_full_compensation_resume_problem`). Runs that
+# never read the reference stream compute what they did and still resume.
+_RUN_IDENTITY_VERSION = 8
+#: First identity version without the ReQuant compensation coefficient.
+_COEFFICIENT_FREE_IDENTITY_VERSION = 7
+#: First identity version whose paired objective compensates ``REQUANT_COMPENSATION``.
+_FIXED_COMPENSATION_IDENTITY_VERSION = 8
 
 #: ``calibration_order`` of a GPTQ / GPTAQ run on a model whose dependency
 #: order differs from its module registration order: the groups of a block are
 #: solved with every group behind the groups that feed it.
 _CALIBRATION_ORDER_DEPENDENCY = "dependency"
-#: ``calibration_order`` of RTN + ReQuant with
-#: ``requant.rtn_calibration_schedule=dependency_aware``.
-_CALIBRATION_ORDER_RTN_STAGES = "rtn_dependency_aware"
+#: ``calibration_order`` of RTN + ReQuant: statistics are collected one
+#: dependency stage at a time, each after the stages that feed it were refined.
+_CALIBRATION_ORDER_RTN_STAGES = "rtn_dependency_stages"
 
 #: How Phase-2 treats a weight dtype coarser than its float32 solve (bfloat16 /
 #: float16 models), recorded in the run identity of such refining runs:
@@ -955,9 +971,8 @@ def _effective_config_fingerprint(config) -> str:
     :func:`_config_fingerprint` keeps every configured value, so that
     checkpoints written before a field existed stay resumable; two spellings
     of one computation then differ. Here the fields ordinary Phase-2 does not
-    read are canonical: the effective ``mismatch`` and calibration policy,
-    ``beta = 0`` when no linear is paired (``mismatch=none`` equals
-    ``mismatch=paired`` with ``beta=0``), and no ``alpha`` outside GPTAQ.
+    read are canonical: the effective ``mismatch`` and calibration policy, and
+    no ``alpha`` outside GPTAQ.
     """
     payload = _fingerprint_payload(config)
     policy = resolve_requant_policy(config)
@@ -965,14 +980,8 @@ def _effective_config_fingerprint(config) -> str:
     if isinstance(requant, dict):
         requant["mismatch"] = "paired" if policy.paired else "none"
         requant["calib_act_quant"] = policy.calib_act_quant
-        if not policy.paired:
-            # H-only everywhere: nothing reads ``beta``. That includes
-            # ``qk.mode=alternating``, whose joint solver has its own
-            # objective and never reads the ordinary ``beta``.
-            requant["beta"] = 0.0
         if not policy.exact_threshold:
-            # ``exact`` without a paired linear or with a zero margin computes
-            # what ``surrogate`` does.
+            # ``exact`` without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
     if policy.algorithm != "gptaq":
         payload.pop("alpha", None)
@@ -1013,13 +1022,6 @@ def _fingerprint_payload(config) -> dict:
         # existed, and RTN never reads it.
         payload.pop("alpha", None)
     if isinstance(requant, dict):
-        # Added after checkpoints existed: ``single_pass`` (and every run that
-        # does not read the field) is what all earlier checkpoints were written
-        # with, so only a run that schedules RTN by dependency stage records it.
-        requant.pop("rtn_calibration_schedule", None)
-        if policy.dependency_aware_rtn:
-            requant["rtn_calibration_schedule"] = policy.rtn_calibration_schedule
-    if isinstance(requant, dict):
         # ``mismatch`` / ``calib_act_quant`` were added after checkpoints
         # existed. A run that computes what its path always did keeps the old
         # fingerprint (and can resume older checkpoints); any other run
@@ -1034,12 +1036,21 @@ def _fingerprint_payload(config) -> dict:
     return payload
 
 
+#: ``requant_objective["targets"]`` of a paired run.
+#: What a paired run scores a refined linear against, by where it sits. Only
+#: RTN + ReQuant fits residual-stream writers against the residual sum; the
+#: GPTQ family refines them against their paired output like any other linear.
+_PHASE2_TARGETS = {
+    True: "branch:paired_output,residual_writer:residual_sum,routed_expert:shared_input",
+    False: "branch:paired_output,residual_writer:paired_output,routed_expert:shared_input",
+}
+
+
 def _requant_objective_identity(config) -> dict | None:
     """Effective ReQuant objective and calibration policy, as stored in run identities.
 
     Only what changes the computation: two configurations that request
-    different settings but compute the same thing (``mismatch=none`` and
-    ``mismatch=paired`` with ``beta=0``) have one identity.
+    different settings but compute the same thing have one identity.
     """
     policy = resolve_requant_policy(config)
     if not policy.use_requant:
@@ -1048,35 +1059,35 @@ def _requant_objective_identity(config) -> dict | None:
         "algorithm": policy.algorithm,
         "enabled": policy.enabled,
         "mismatch": "paired" if policy.paired else "none",
-        "beta_eff": policy.beta_eff,
+        # The reference targets of the paired objective: the paired output
+        # inside a branch, the residual sum where a projection writes the
+        # residual stream. A solve fits W D + compensation * (T - W D).
+        "targets": _PHASE2_TARGETS[policy.staged_rtn] if policy.paired else None,
+        # Recorded only where it enters (paired runs), so the identities of
+        # runs that never read the reference stream are what they were.
+        **({"compensation": REQUANT_COMPENSATION} if policy.paired else {}),
+        "min_gain_eps": policy.min_gain_eps if policy.enabled else None,
         "alpha": policy.alpha,
         "a_bits": policy.a_bits,
         "calib_act_quant": policy.calib_act_quant,
         # The margin rule, recorded only where it differs from the historical
         # one, so identities of ``surrogate`` runs are what they were.
         **({"threshold": "exact"} if policy.exact_threshold else {}),
-        # Same for the RTN statistics schedule.
-        **(
-            {"rtn_calibration_schedule": policy.rtn_calibration_schedule}
-            if policy.dependency_aware_rtn
-            else {}
-        ),
     }
 
 
 def _calibration_order_identity(analyzer: ModelAnalyzer, config) -> str | None:
     """How this run orders a block's statistics collection, where that changed results.
 
-    ``None`` when the run computes what every earlier release did, so its
-    checkpoints stay resumable: RTN with the ``single_pass`` schedule (its
-    statistics are collected at once, in no order), and GPTQ / GPTAQ on a
-    model whose module registration order already is a dependency order
-    (Llama, dense Qwen). Otherwise the order is recorded, and a checkpoint
-    written without it is refused (:func:`_stale_order_resume_problem`).
+    ``None`` when the order cannot matter: plain RTN (no statistics), and
+    GPTQ / GPTAQ on a model whose module registration order already is a
+    dependency order (Llama, dense Qwen). Otherwise the order is recorded,
+    and a checkpoint written without it is refused
+    (:func:`_stale_order_resume_problem`).
     """
     policy = resolve_requant_policy(config)
     if policy.algorithm == "rtn":
-        return _CALIBRATION_ORDER_RTN_STAGES if policy.dependency_aware_rtn else None
+        return _CALIBRATION_ORDER_RTN_STAGES if policy.staged_rtn else None
     for block in analyzer.get_layers():
         if _filtered_groups(analyzer.get_sequential_groups(block), config) != _filtered_groups(
             analyzer.get_registration_groups(block), config
@@ -1094,15 +1105,22 @@ def _filtered_groups(sequential, config) -> list:
 def _describe_objective(objective: dict | None) -> str:
     if not objective:
         return "ReQuant off"
-    text = "%s+ReQuant: mismatch=%s, beta_eff=%g" % (
-        objective.get("algorithm"), objective.get("mismatch"), objective.get("beta_eff", 0.0)
-    )
+    text = "%s+ReQuant: mismatch=%s" % (objective.get("algorithm"), objective.get("mismatch"))
+    if "residual_writer:residual_sum" in (objective.get("targets") or ""):
+        text += ", residual-sum targets"
+    if objective.get("mismatch") == "paired":
+        if objective.get("compensation") is not None:
+            text += ", compensation=%g" % objective["compensation"]
+        elif objective.get("beta_eff") is not None:  # identities before v7
+            text += ", beta=%g" % objective["beta_eff"]
+        else:  # v7: the coefficient-free objective
+            text += ", compensation=1 (full reference targets)"
+    if objective.get("min_gain_eps") is not None:
+        text += ", min_gain_eps=%g" % objective["min_gain_eps"]
     if objective.get("alpha") is not None:
         text += ", alpha=%g" % objective["alpha"]
     if objective.get("threshold", "surrogate") != "surrogate":
         text += ", threshold=%s" % objective["threshold"]
-    if objective.get("rtn_calibration_schedule"):
-        text += ", rtn_calibration_schedule=%s" % objective["rtn_calibration_schedule"]
     return text + ", a_bits=%s, calibration act-quant=%s" % (
         objective.get("a_bits"), "on" if objective.get("calib_act_quant") else "off"
     )
@@ -1167,9 +1185,20 @@ def _pre_stored_weight_resume_problem(saved: dict, current: dict) -> str | None:
 #: Why a run whose calibration order is recorded does not resume checkpoints
 #: that carry no run identity at all (``DiskLayerwiseContext.requires_identity``).
 _UNIDENTIFIED_ORDER_RESUME = (
-    "this run solves each block's projections in forward dependency order, which in this model "
-    "differs from the module registration order earlier releases used, and nothing tells which "
-    "order wrote these checkpoints. Start from an empty checkpoint directory."
+    "this run collects each block's statistics in forward dependency order (stage by stage for "
+    "RTN + ReQuant); earlier releases used the module registration order or one block-wide "
+    "pass, and nothing tells which wrote these checkpoints. Start from an empty checkpoint "
+    "directory."
+)
+
+#: The same for any other run that refines with ReQuant: its objective changed with the
+#: removal of ``requant.beta`` and again with the fixed compensation, and an unidentified
+#: directory cannot be told apart.
+_UNIDENTIFIED_OBJECTIVE_RESUME = (
+    "this run refines with ReQuant, whose objective changed when the compensation coefficient "
+    "requant.beta was removed and again when the compensation was fixed at "
+    f"{REQUANT_COMPENSATION:g}, and nothing tells which objective wrote these checkpoints. "
+    "Start from an empty checkpoint directory."
 )
 
 
@@ -1186,9 +1215,9 @@ def _stale_order_resume_problem(saved: dict | None, current: dict | None) -> str
         return None  # a differing value shows up as an identity change
     if current["calibration_order"] == _CALIBRATION_ORDER_RTN_STAGES:
         return (
-            "it was written with the single-pass RTN statistics schedule, and this run uses "
-            "requant.rtn_calibration_schedule=dependency_aware. Start from an empty checkpoint "
-            "directory, or set the schedule back to single_pass to continue it"
+            "it was written by a release that collected the statistics of a whole RTN block "
+            "at once, before any refinement. RTN + ReQuant now collects them one dependency "
+            "stage at a time and does not mix the two. Start from an empty checkpoint directory"
         )
     return (
         "it was written by a release that solved a block's projections in module registration "
@@ -1197,6 +1226,58 @@ def _stale_order_resume_problem(saved: dict | None, current: dict | None) -> str
         "were calibrated on the inputs of unquantized predecessors. This run solves them in "
         "forward dependency order and does not mix the two. Start from an empty checkpoint "
         "directory"
+    )
+
+
+def _pre_coefficient_free_resume_problem(saved: dict | None, current: dict | None) -> str | None:
+    """Why a checkpoint written before ``requant.beta`` was removed is not resumed.
+
+    Its configuration fingerprint covers the removed option, so it cannot be
+    matched to a configuration of this release; and where it refined, it did
+    so under an objective (a coefficient-weighted paired target, block-wide
+    RTN statistics) that no longer exists.
+    """
+    if not saved or not current:
+        return None
+    try:
+        version = int(saved.get("version", 1))
+    except (TypeError, ValueError):
+        version = 1
+    if version >= _COEFFICIENT_FREE_IDENTITY_VERSION:
+        return None
+    return (
+        f"it was written by an earlier release (run identity v{version}) whose configuration "
+        "still had the ReQuant compensation coefficient requant.beta. The option was removed "
+        f"(Phase-2 now compensates a fixed {REQUANT_COMPENSATION:g} of the mismatch, not "
+        "configurable), so its fingerprint cannot be matched to this release and its layers are "
+        "not mixed with new ones. Start from an empty checkpoint directory"
+    )
+
+
+def _full_compensation_resume_problem(saved: dict | None, current: dict | None) -> str | None:
+    """Why a coefficient-free (v7) checkpoint that refined paired linears is not resumed.
+
+    It fitted every paired linear to its full reference target; this release
+    fits ``W D + REQUANT_COMPENSATION (T - W D)``. A v7 run that never read
+    the reference stream (no refinement, ``mismatch=none``) computed what
+    this release computes and is not concerned.
+    """
+    if not saved or not current:
+        return None
+    try:
+        version = int(saved.get("version", 1))
+    except (TypeError, ValueError):
+        version = 1
+    if not _COEFFICIENT_FREE_IDENTITY_VERSION <= version < _FIXED_COMPENSATION_IDENTITY_VERSION:
+        return None
+    objective = saved.get("requant_objective") or {}
+    if objective.get("mismatch") != "paired" or not objective.get("enabled", True):
+        return None
+    return (
+        f"it was written by the coefficient-free release (run identity v{version}), which fitted "
+        "every paired linear to its full reference target; this release compensates a fixed "
+        f"{REQUANT_COMPENSATION:g} of the mismatch, so its layers are not mixed with new ones. "
+        "Start from an empty checkpoint directory"
     )
 
 
@@ -1221,14 +1302,18 @@ def _reconcile_resume_identity(disk_ctx, identity: dict) -> dict:
     * A refining checkpoint from before the Phase-2 statistics fix is refused
       with an explanation (:func:`_pre_fix_resume_problem`).
     * A checkpoint written under another spelling of the same computation
-      (equal ``config_effective``, e.g. ``mismatch=none`` vs ``mismatch=paired``
-      with ``beta=0``) is adopted: the run continues under the checkpoint's
+      (equal ``config_effective``) is adopted: the run continues under the checkpoint's
       ``config`` fingerprint, so every later equality check holds. Anything
       else that differs is still refused by those checks.
     """
     saved = _saved_run_identity(disk_ctx)
     if not saved:
         return identity
+    problem = _pre_coefficient_free_resume_problem(saved, identity) or _full_compensation_resume_problem(
+        saved, identity
+    )
+    if problem:
+        raise RuntimeError(f"disk-layerwise resume: {disk_ctx.manifest_path} cannot be resumed: {problem}.")
     effective = identity.get("config_effective")
     if effective and saved.get("config_effective") == effective and saved.get("config") != identity.get("config"):
         if dp.is_main():
@@ -1264,16 +1349,11 @@ def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
             f"[{_describe_objective(saved.get('requant_objective'))}], this run uses "
             f"[{_describe_objective(objective)}]."
         )
-    if "config" in changed and "requant_objective" not in saved and objective:
-        return (
-            " The checkpoint predates requant.mismatch. Since then ordinary ReQuant applies "
-            "one Phase-2 objective to every initialiser, and requant.beta defaults to 0.25 "
-            "(configs that omitted it used 0.3). To continue such a run, set what its path "
-            "did before: GPTQ+ReQuant requant.mismatch=paired; GPTAQ+ReQuant "
-            "requant.mismatch=none; RTN+ReQuant requant.mismatch=none with "
-            "requant.calib_act_quant=false; and the beta it used. This run: "
-            f"[{_describe_objective(objective)}]."
-        )
+    problem = _pre_coefficient_free_resume_problem(saved, current) or _full_compensation_resume_problem(
+        saved, current
+    )
+    if problem:
+        return " The checkpoint cannot be continued: " + problem + "."
     return ""
 
 
@@ -1540,9 +1620,11 @@ class _StageTimer:
 
 #: What became of the linears ordinary Phase-2 was asked to refine (keys of
 #: :attr:`_Block.objectives`): solved against the paired target, solved H-only
-#: (``h_only_routed``: routed experts, by design), or skipped because no
-#: calibration token reached them on any rank (``unobserved``).
-_OBJECTIVES = ("paired", "h_only", "h_only_routed", "unobserved")
+#: (``residual``: against the reference residual sum, for the projections
+#: that write the residual stream), solved H-only (``h_only_routed``: routed
+#: experts, by design), or skipped because no calibration token reached them
+#: on any rank (``unobserved``).
+_OBJECTIVES = ("paired", "residual", "h_only", "h_only_routed", "unobserved")
 
 
 @dataclasses.dataclass
@@ -1602,7 +1684,7 @@ def _quantizer_key(layer_idx: int, name: str) -> str:
 def _count_objectives(block: _Block, jobs, *, paired: bool, owned_groups=()) -> None:
     """Record the objective every ordinary Phase-2 job of ``block`` solves.
 
-    ``paired`` jobs carry the cross term (target ``W[U + beta (X - U)]``).
+    ``paired`` jobs carry the cross term (target ``W X``).
     Routed experts are H-only by design. With ``paired`` policy any other
     H-only job means a required statistic was lost, which is an error rather
     than a silent fallback. Linears of ``owned_groups`` that got no job
@@ -1629,8 +1711,12 @@ def _count_objectives(block: _Block, jobs, *, paired: bool, owned_groups=()) -> 
 
 
 def _describe_objectives(objectives: dict) -> str:
-    return "phase2 jobs: paired=%d h_only=%d routed_h_only=%d; skipped (no calibration token on any rank)=%d" % (
-        objectives["paired"], objectives["h_only"], objectives["h_only_routed"], objectives["unobserved"],
+    return (
+        "phase2 jobs: paired=%d residual=%d h_only=%d routed_h_only=%d; "
+        "skipped (no calibration token on any rank)=%d"
+    ) % (
+        objectives["paired"], objectives.get("residual", 0), objectives["h_only"],
+        objectives["h_only_routed"], objectives["unobserved"],
     )
 
 
@@ -1734,6 +1820,8 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
     calibration_order = _calibration_order_identity(session.analyzer, session.config)
     if calibration_order is not None:
         disk_ctx.requires_identity = _UNIDENTIFIED_ORDER_RESUME
+    elif resolve_requant_policy(session.config).enabled:
+        disk_ctx.requires_identity = _UNIDENTIFIED_OBJECTIVE_RESUME
     disk_ctx.run_identity = _reconcile_resume_identity(
         disk_ctx,
         _checkpoint_run_identity(
@@ -1882,9 +1970,9 @@ class _GPTQPolicy:
     use_requant: bool
     #: GPTAQ: the Phase-1 solve consumes the dXXT cross term (strength ``alpha``).
     use_phase1_dxxt: bool
-    #: Ordinary ReQuant Phase-2 scores eligible linears against
-    #: ``W[U + beta (X - U)]`` (``requant.mismatch=paired`` with ``beta != 0``),
-    #: whatever the initialiser. Independent of ``use_phase1_dxxt``.
+    #: Ordinary ReQuant Phase-2 scores eligible linears against the paired
+    #: target ``W X`` (``requant.mismatch=paired``), whatever the initialiser.
+    #: Independent of ``use_phase1_dxxt``.
     use_phase2_dxxt: bool
     #: Collect dXXT: either stage needs it.
     collect_dxxt: bool
@@ -2534,7 +2622,7 @@ def run_gptq_family(
 
     The paired-input statistic ``dXXT`` is collected when either stage needs
     it: GPTAQ's Phase-1 (strength ``alpha``) or ReQuant's Phase-2 with
-    ``requant.mismatch=paired`` (strength ``beta``, independent of
+    ``requant.mismatch=paired`` (independent of
     ``alpha``). Both initialisers get the same Phase-2 objective; routed
     experts are H-only in both phases.
 
@@ -2625,16 +2713,14 @@ def _run_gptq_family(
     use_requant = bool(getattr(config, "use_requant", False))
     # GPTAQ's Phase-1 correction is ``alpha * (...)``: at ``alpha = 0`` it is
     # exactly zero and the solve is GPTQ's, so the statistic is not collected
-    # for it (bit-identical, tested). A nonzero ``alpha`` keeps it whatever
-    # ``beta`` is.
+    # for it (bit-identical, tested).
     use_phase1_dxxt = config.algorithm == "gptaq" and float(getattr(config, "alpha", 0.25)) != 0.0
     # One Phase-2 objective for every initialiser: whether refinement scores
-    # the paired-input statistic follows from ``requant.mismatch`` / ``beta``,
-    # not from the algorithm. GPTAQ's Phase-1 use (``alpha``) is independent.
+    # the paired-input statistic follows from ``requant.mismatch``, not from
+    # the algorithm. GPTAQ's Phase-1 use (``alpha``) is independent.
     # With neither consumer (and no joint Q/K solver) there is no reference
     # capture and no FP bank.
     rq_policy = resolve_requant_policy(config)
-    rq_policy.check_calibration_schedule()
     collect_dxxt = use_phase1_dxxt or rq_policy.paired
     policy = _GPTQPolicy(
         use_requant=use_requant,
@@ -2660,7 +2746,7 @@ def _run_gptq_family(
             "(X: full-precision stream, U: quantized stream%s).",
             rq_policy.describe(),
             "alpha=%g" % rq_policy.alpha if use_phase1_dxxt else "unused",
-            "beta=%g" % rq_policy.beta if policy.use_phase2_dxxt else "unused",
+            "used" if policy.use_phase2_dxxt else "unused",
             " after activation fake-quant" if policy.calib_act_quant else "",
         )
         if policy.collect_dxxt:
@@ -2757,14 +2843,23 @@ def run_rtn(
 ):
     """RTN / RTN+ReQuant block-wise driver.
 
-    With ReQuant and ``requant.mismatch=paired`` (default) two streams are
-    propagated block by block: the reference stream through the original
-    weights without activation quant, and the quantized stream through the
-    refined block. Their paired inputs give Phase-2 its target
-    ``W[U + beta (X - U)]`` for dense linears and the shared expert; routed
-    experts stay H-only. That costs one extra block forward per block and a
-    second activation bank. ``requant.mismatch=none`` (or ``beta=0``) runs
-    no reference forward and keeps no reference bank. Below 16 activation
+    RTN fixes every linear's grid and starting codes for the whole block.
+    ReQuant then refines the block one dependency stage at a time: collect
+    the statistics of the stage on the block as refined so far, solve,
+    write back, synchronize, and only then collect the next stage
+    (:func:`_refine_rtn_block_by_stage`). No projection is refined on inputs
+    its predecessors no longer produce.
+
+    With ``requant.mismatch=paired`` (default) two streams are propagated
+    block by block: the reference stream through the original weights without
+    activation quant, and the quantized stream through the refined block.
+    A projection inside a branch is refined against its paired reference
+    output ``W X``, a projection that writes the residual stream against the
+    reference residual sum minus what the quantized stream already carries
+    (:mod:`auto_quant.calibration.residual_targets`); routed experts stay
+    H-only. That costs reference forwards and a second activation bank.
+    ``requant.mismatch=none`` runs no reference forward and keeps no
+    reference bank. Below 16 activation
     bits the quantized stream is activation-quantized during calibration
     unless ``requant.calib_act_quant`` is false; the wrappers are removed
     again, also when the run fails.
@@ -2811,11 +2906,10 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
     return SimpleNamespace(
         requant_sweeps=rq.num_sweeps,
         requant_candidates=rq.num_candidates,
-        requant_beta=rq.beta,
         requant_min_gain_eps=rq.min_gain_eps,
         requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
         requant_strategy=str(getattr(rq, "strategy", "cyclic")),
-        requant_threshold=str(getattr(rq, "threshold", "surrogate")),
+        requant_threshold=str(getattr(rq, "threshold", "exact")),
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )
@@ -2826,7 +2920,8 @@ class _RTNPolicy:
     """Switches of one RTN(+ReQuant) run (from :func:`resolve_requant_policy`)."""
 
     use_requant: bool
-    #: Eligible linears score moves against ``W[U + beta (X - U)]``.
+    #: Eligible linears are scored against the reference stream (paired
+    #: output inside a branch, residual sum for a residual-stream writer).
     paired: bool
     #: The quantized calibration stream is activation fake-quantized.
     calib_act_quant: bool
@@ -2836,10 +2931,6 @@ class _RTNPolicy:
     reference: str
     group_size: int
     rq_args: SimpleNamespace | None
-    #: ``requant.rtn_calibration_schedule=dependency_aware``: statistics are
-    #: collected and refined one dependency stage at a time
-    #: (:func:`_refine_rtn_block_by_stage`) instead of once for the block.
-    dependency_aware: bool = False
 
 
 def _rtn_reference_mode(expert_parallel: bool) -> str:
@@ -2890,14 +2981,21 @@ class _StreamedReference:
     inputs is alive, instead of the whole calibration set.
 
     ``advance=False`` leaves the full-precision bank untouched: the forward
-    only records. The dependency-aware schedule replays the reference once
-    per stage, always from the block's incoming reference states, and lets
-    exactly one of those replays write the outputs back.
+    only records. The reference is replayed once per stage that needs it,
+    always from the block's incoming reference states, and exactly one of
+    those replays writes the outputs back.
+
+    ``residual`` additionally records the reference residual sums of each
+    batch (the stage refines a projection that writes the residual stream).
     """
 
-    def __init__(self, session: _Session, block: _Block, fp_weights: dict, groups, *, advance: bool = True):
+    def __init__(
+        self, session: _Session, block: _Block, fp_weights: dict, groups, *,
+        advance: bool = True, residual: ResidualTargets | None = None,
+    ):
         self.session, self.block = session, block
         self.advance = advance
+        self.residual = residual
         self.cache = FPInputsCache(groups, device=block.dev, names=_fp_cache_names(groups))
         self.cache.recording = False
         self.cache.add_hook(block.linears)
@@ -2930,10 +3028,11 @@ class _StreamedReference:
             for quantizer in self.act_quantizers:
                 quantizer.bits = 16
             self.cache.recording = True
-            _forward_bank_batch(
-                block.layer, session.fp_inps, indices, session.ctx, block.index, block.dev,
-                update=self.advance,
-            )
+            with self.residual.teacher() if self.residual is not None else nullcontext():
+                _forward_bank_batch(
+                    block.layer, session.fp_inps, indices, session.ctx, block.index, block.dev,
+                    update=self.advance,
+                )
         finally:
             self.cache.recording = False
             for (module, _), weight in zip(self.swaps, quantized):
@@ -2947,7 +3046,7 @@ class _StreamedReference:
         self.cache.clear_cache()
 
 
-def _rtn_stages(block: _Block, config) -> list:
+def _rtn_stages(block: _Block, config, last: Sequence[str] = ()) -> list:
     """Dependency stages of the groups RTN + ReQuant refines in ``block``.
 
     The groups as ``requant_layer`` sees them (``block.sequential``: a group's
@@ -2955,46 +3054,86 @@ def _rtn_stages(block: _Block, config) -> list:
     quantized linear: they are not refined, so nothing downstream waits for
     them. No group of a stage can feed another group of the same stage (see
     :func:`~auto_quant.modeling.dependency.dependency_stages`).
+
+    ``last`` names single-linear groups that get a stage of their own behind
+    all others: a residual writer whose target reads what its parallel
+    branches add to the same sum (the shared expert's ``down_proj``: its
+    target subtracts the routed sum the committed routed experts produce).
+    Nothing in the block reads such a projection's output.
     """
-    return dependency_stages(
+    stages = dependency_stages(
         [
             list(names)
             for names in block.sequential
             if any(not _skip(n, config) and block.linears.get(n) is not None for n in names)
         ]
     )
+    for name in last:
+        for k, stage in enumerate(stages):
+            group = next((names for names in stage if list(names) == [name]), None)
+            if group is None:
+                continue
+            if len(stage) > 1 or k != len(stages) - 1:
+                stage.remove(group)
+                if not stage:
+                    del stages[k]
+                stages.append([group])
+            break
+    return stages
 
 
 def _refine_rtn_block_by_stage(
-    session: _Session, policy: _RTNPolicy, block: _Block, fp_weights: dict, times: dict
+    session: _Session, policy: _RTNPolicy, block: _Block, fp_weights: dict, times: dict,
+    residual: ResidualTargets | None = None,
 ) -> dict:
-    """ReQuant of an RTN block, one dependency stage at a time (``dependency_aware``).
+    """ReQuant of an RTN block, one dependency stage at a time.
 
-    Each stage replays this rank's calibration shard through the block as
-    refined so far, collects the statistics of its own groups only, merges
-    them across ranks, refines every eligible linear once, writes the result
-    back and (expert-parallel solve) synchronizes it; ``requant_layer`` does
-    all of that for the groups it is given. The next stage therefore reads
-    the inputs its finalized predecessors produce.
+    The loop is the calibration loop of GPTAQ with RTN as the initialiser and
+    ReQuant as the solver: for each stage, in forward dependency order,
+
+    1. replay this rank's calibration shard through the block as refined so
+       far, starting from the block's incoming quantized-stream states, and
+       collect the statistics of the stage's groups only;
+    2. merge them across ranks, refine every eligible linear once, write the
+       result back and (expert-parallel solve) synchronize it.
+
+    ``requant_layer`` does both for the groups it is given, so the next stage
+    reads the inputs its finalized predecessors produce: ``q/k/v`` (or
+    ``in_proj_*``) before the attention output projection, the committed
+    attention sum before ``gate/up``, those before ``down_proj``.
+
+    ``residual`` holds the projections that write the residual stream. They
+    are verified on one forward of the RTN block first
+    (:meth:`ResidualTargets.probe`); a verified one is refined against the
+    reference residual sum, and one whose target reads the parallel branches
+    of its sum (the shared expert) moves behind them into a last stage.
 
     Neither bank moves in between:
 
     * every replay starts from ``session.inps``, the block's incoming
       quantized-stream states; the caller advances that bank once, after the
       last stage;
-    * the reference inputs come either from the cache captured before RTN
+    * the reference comes either from the pass captured before RTN
       (``reference="cache"``: one reference forward, which advanced the
       full-precision bank) or from one streamed reference replay per stage
-      that has a paired group. Those replays use the original weights and the
-      block's incoming reference states; only the last of them writes its
-      outputs to the full-precision bank (a block without a paired group gets
-      one plain reference forward instead).
+      that needs it. Those replays use the original weights and the block's
+      incoming reference states; only the last of them writes its outputs to
+      the full-precision bank (a block without such a stage gets one plain
+      reference forward instead).
 
     Returns the per-objective job counts of the block.
     """
     config, dpc = session.config, session.dpc
     i, layer, dev = block.index, block.layer, block.dev
-    stages = _rtn_stages(block, config)
+    if residual is not None and residual.sites:
+        first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
+        if first is not None:
+            residual.probe(
+                lambda: _forward_bank_batch(layer, session.inps, first, session.ctx, i, dev),
+                label=f"layer {i}: ",
+            )
+    sites = residual.sites if residual is not None else {}
+    stages = _rtn_stages(block, config, last=[name for name, site in sites.items() if site.parallel])
     cached = block.fp_cache.fp_cache if block.fp_cache is not None else None
     streamed = policy.reference == "stream"
     paired = {tuple(names) for names in _reference_groups(block, config)} if streamed else set()
@@ -3017,12 +3156,17 @@ def _refine_rtn_block_by_stage(
                 _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
             witness.check(f"layer {i}: ")
 
+        sited = residual is not None and any(residual.site_for(names) is not None for names in stage)
         reference, fp_inputs = None, cached
         if streamed:
-            groups = [names for names in stage if tuple(names) in paired]
-            if groups:
+            groups = [
+                names for names in stage
+                if tuple(names) in paired and (residual is None or residual.site_for(names) is None)
+            ]
+            if groups or sited:
                 reference = _StreamedReference(
-                    session, block, fp_weights, groups, advance=k == advance_at
+                    session, block, fp_weights, groups, advance=k == advance_at,
+                    residual=residual if sited else None,
                 )
                 fp_inputs = reference.inputs
         try:
@@ -3038,6 +3182,7 @@ def _refine_rtn_block_by_stage(
                 context_batch_size=session.ctx.batch_size,
                 require_paired=policy.paired,
                 before_batch=reference,
+                residual=residual,
             )
         finally:
             if reference is not None:
@@ -3047,7 +3192,7 @@ def _refine_rtn_block_by_stage(
             objectives[key] += count
         block.finalized.update(collected)
     if streamed and advance_at is None:
-        # No paired group in this block: the reference stream still advances once.
+        # No stage needed the reference: its stream still advances once.
         reference = _StreamedReference(session, block, fp_weights, [], advance=True)
         try:
             for indices in _iter_index_batches(session.local_rows, session.ctx.batch_size):
@@ -3056,147 +3201,119 @@ def _refine_rtn_block_by_stage(
             reference.close()
             times["ref_fwd"] += reference.seconds
     times["stages"] = len(stages)
+    times["sites"] = {name: site.target for name, site in sites.items()}
     return objectives
 
 
 def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) -> dict:
     """RTN one block, refine it with ReQuant and advance the quantized bank.
 
-    With ``policy.paired`` the reference (full-precision) stream is advanced
-    through the original block as well, with activation fake-quant off, and
-    its inputs pair with the quantized stream's in ``dXXT`` (see
-    :class:`_StreamedReference`; ``reference="cache"`` captures them before
-    RTN instead). Without it no reference forward runs and no FP bank exists.
-    Returns the stage timings.
+    RTN initialises the grid and the starting codes of every linear of the
+    block. It supplies no activation snapshot: ReQuant then collects, solves
+    and commits one dependency stage at a time
+    (:func:`_refine_rtn_block_by_stage`), and the quantized bank advances
+    exactly once, through the finished block.
 
-    The statistics are collected once for the whole block (``single_pass``,
-    the default: every group sees the block as RTN left it) or one dependency
-    stage at a time (``policy.dependency_aware``, see
-    :func:`_refine_rtn_block_by_stage`). Either way both banks advance exactly
-    once per block.
+    With ``policy.paired`` the reference (full-precision) stream is advanced
+    through the original block as well, with activation fake-quant off (see
+    :class:`_StreamedReference`; ``reference="cache"`` captures it before RTN
+    instead). Without it no reference forward runs and no FP bank exists.
+    Returns the stage timings.
     """
     config, dpc, quantizers = session.config, session.dpc, session.quantizers
     i, layer, full, dev = block.index, block.layer, block.linears, block.dev
     times = dict.fromkeys(("fp", "rtn", "rtn_sync", "requant", "ref_fwd", "inps"), 0.0)
-    times["stages"] = 1
+    times["stages"] = 0
+    times["solver"] = SolverTally()
 
     fp_weights = None
-    fp_inputs = None
-    if policy.use_requant:
-        _t = time.time()
-        fp_weights = _clone_requant_fp_weights(
-            full, i, config, dpc, session.ep_solve,
-            keep_paired=policy.paired and resolve_requant_policy(config).exact_threshold,
-        )
-        if policy.reference == "cache":
-            # Before RTN: the block still holds its original weights.
-            bits_config = disable_act_quant(layer) if policy.calib_act_quant else None
-            try:
-                block.fp_cache = _capture_fp_block_inputs(
-                    layer,
-                    full,
-                    _reference_groups(block, config),
-                    session.fp_inps,
-                    session.local_rows,
-                    session.ctx,
-                    i,
-                    dev,
-                    session.plan.inps_device,
-                )
-            finally:
-                if bits_config is not None:
-                    enable_act_quant(layer, bits_config)
-            fp_inputs = block.fp_cache.fp_cache
-        times["fp"] = time.time() - _t
-
-    # Phase-1 RTN: fit scale/zero (optional clip_scale_search grid), then
-    # overwrite weights with fake-quant. Phase-2 ReQuant (below) only moves
-    # integer codes and keeps these scales fixed.
-    layer_dtype = next(iter(layer.parameters())).dtype
-    sync_names: list[str] = []
-    qkeys_by_name: dict[str, str] = {}
-    name_to_owner: dict[str, int] = {}
-    _t = time.time()
-    for name, mod in full.items():
-        if _skip(name, config):
-            continue
-        q_key = _quantizer_key(i, name)
-        owner = dpc.owner_for_linear(name) if session.ep_solve else dpc.rank
-        sync_names.append(name)
-        qkeys_by_name[name] = q_key
-        name_to_owner[name] = owner
-        quantizer = _make_quantizer(config, weight_groupsize=policy.group_size)
-        if (not session.ep_solve) or owner == dpc.rank:
-            weight = mod.weight.data
-            quantizer.find_params(weight)
-            q_weight, _, _ = quantizer.fake_quantize(weight)
-            mod.weight.data = q_weight.to(layer_dtype)
-        quantizers[q_key] = quantizer
-    block.qkeys.extend(qkeys_by_name.values())
-    times["rtn"] = time.time() - _t
-
-    if session.ep_solve and sync_names:
-        _t = time.time()
-        dpc.sync_module_weights_(full, sync_names, name_to_owner, device=dev)
-        dpc.sync_quantizer_state_(
-            quantizers,
-            qkeys_by_name,
-            name_to_owner,
-            modules_by_name=full,
-            device=dev,
-        )
-        times["rtn_sync"] = time.time() - _t
-
-    if policy.use_requant and policy.dependency_aware:
-        _t = time.time()
-        block.objectives.update(_refine_rtn_block_by_stage(session, policy, block, fp_weights, times))
-        del fp_weights, fp_inputs
-        if block.fp_cache is not None:
-            block.fp_cache.clear_cache()
-            block.fp_cache = None
-        times["requant"] = time.time() - _t
-        _t = time.time()
-        _forward_calibration_batches(
-            layer, session.inps, session.local_rows, session.ctx, i, dev, update=True
-        )
-        times["inps"] = time.time() - _t
-    elif policy.use_requant:
-        _t = time.time()
-        reference = None
-        if policy.reference == "stream":
-            reference = _StreamedReference(session, block, fp_weights, _reference_groups(block, config))
-            fp_inputs = reference.inputs
-
-        def statistics_forward(indices) -> None:
-            # The block replay of every other pass: the captured positional
-            # and keyword arguments, resized to the batch, nothing else.
-            _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
-
-        try:
-            solved = requant_layer(
-                layer, full, block.sequential, i, quantizers, fp_weights,
-                session.inps, None, None, None, policy.rq_args, dev,
-                forward_batch=statistics_forward,
-                input_indices=session.local_rows,
-                group=dpc.group,
-                fp_inputs_cache=fp_inputs,
-                expert_parallel_solve=session.ep_solve,
-                forward_batch_size=session.ctx.batch_size,
-                context_batch_size=session.ctx.batch_size,
-                require_paired=policy.paired,
-                before_batch=reference,
+    residual = None
+    try:
+        if policy.use_requant:
+            _t = time.time()
+            fp_weights = _clone_requant_fp_weights(
+                full, i, config, dpc, session.ep_solve, keep_paired=policy.paired,
             )
-        finally:
-            if reference is not None:
-                reference.close()
-                times["ref_fwd"] = reference.seconds
-        if solved:
-            block.objectives.update(solved)
-        del fp_weights, fp_inputs, reference
+            if policy.paired:
+                residual = ResidualTargets(
+                    session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
+                    keep=policy.reference == "cache", store_device=session.plan.inps_device,
+                )
+            if policy.reference == "cache":
+                # Before RTN: the block still holds its original weights.
+                bits_config = disable_act_quant(layer) if policy.calib_act_quant else None
+                try:
+                    block.fp_cache = _capture_fp_block_inputs(
+                        layer,
+                        full,
+                        _reference_groups(block, config),
+                        session.fp_inps,
+                        session.local_rows,
+                        session.ctx,
+                        i,
+                        dev,
+                        session.plan.inps_device,
+                        residual=residual,
+                    )
+                finally:
+                    if bits_config is not None:
+                        enable_act_quant(layer, bits_config)
+            times["fp"] = time.time() - _t
+
+        # Phase-1 RTN: fit scale/zero (optional clip_scale_search grid), then
+        # overwrite weights with fake-quant. Phase-2 ReQuant (below) only moves
+        # integer codes and keeps these scales fixed.
+        layer_dtype = next(iter(layer.parameters())).dtype
+        sync_names: list[str] = []
+        qkeys_by_name: dict[str, str] = {}
+        name_to_owner: dict[str, int] = {}
+        _t = time.time()
+        for name, mod in full.items():
+            if _skip(name, config):
+                continue
+            q_key = _quantizer_key(i, name)
+            owner = dpc.owner_for_linear(name) if session.ep_solve else dpc.rank
+            sync_names.append(name)
+            qkeys_by_name[name] = q_key
+            name_to_owner[name] = owner
+            quantizer = _make_quantizer(config, weight_groupsize=policy.group_size)
+            if (not session.ep_solve) or owner == dpc.rank:
+                weight = mod.weight.data
+                quantizer.find_params(weight)
+                q_weight, _, _ = quantizer.fake_quantize(weight)
+                mod.weight.data = q_weight.to(layer_dtype)
+            quantizers[q_key] = quantizer
+        block.qkeys.extend(qkeys_by_name.values())
+        times["rtn"] = time.time() - _t
+
+        if session.ep_solve and sync_names:
+            _t = time.time()
+            dpc.sync_module_weights_(full, sync_names, name_to_owner, device=dev)
+            dpc.sync_quantizer_state_(
+                quantizers,
+                qkeys_by_name,
+                name_to_owner,
+                modules_by_name=full,
+                device=dev,
+            )
+            times["rtn_sync"] = time.time() - _t
+
+        if policy.use_requant:
+            _t = time.time()
+            with solver_tally() as tally:
+                block.objectives.update(
+                    _refine_rtn_block_by_stage(session, policy, block, fp_weights, times, residual)
+                )
+            times["requant"] = time.time() - _t
+            times["solver"] = tally
+    finally:
+        if residual is not None:
+            residual.close()
+        del fp_weights
         if block.fp_cache is not None:
             block.fp_cache.clear_cache()
             block.fp_cache = None
-        times["requant"] = time.time() - _t
+    if policy.use_requant:
         _t = time.time()
         _forward_calibration_batches(
             layer, session.inps, session.local_rows, session.ctx, i, dev, update=True
@@ -3253,7 +3370,6 @@ def _run_rtn(
         reference=_rtn_reference_mode(session.ep_solve) if rq_policy.paired else "none",
         group_size=_group_size(config),
         rq_args=_requant_args(config, solve_intra_parallel) if use_requant else None,
-        dependency_aware=rq_policy.dependency_aware_rtn,
     )
 
     if use_requant:
@@ -3278,11 +3394,8 @@ def _run_rtn(
                     "token subsets to an expert, so its inputs are not paired."
                 )
             logger.info(
-                "RTN statistics schedule: %s.",
-                "dependency_aware (one collection per dependency stage, each after the stages "
-                "that feed it were refined and written back)"
-                if policy.dependency_aware
-                else "single_pass (every group collected on the RTN block, before any refinement)",
+                "RTN + ReQuant collects per dependency stage: each stage's statistics after "
+                "the stages that feed it were refined and written back."
             )
         # The FP bank exists only when the paired statistic is collected.
         _capture_calibration(session, batches, seqlen, keep_fp=policy.paired)
@@ -3294,6 +3407,7 @@ def _run_rtn(
         "Quantizing · RTN%s" % ("+ReQuant" if use_requant else ""), total=n_layers - session.start_layer
     )
     objectives = dict.fromkeys(_OBJECTIVES, 0)
+    solver = SolverTally()
     for i in range(session.start_layer, n_layers):
         _t0 = time.time()
         block = _open_block(session, i, actquant=policy.calib_act_quant)
@@ -3310,6 +3424,8 @@ def _run_rtn(
         progress.advance(task)
         for key, count in block.objectives.items():
             objectives[key] += count
+        if use_requant:
+            solver.add(times["solver"])
         if dpc.is_main:
             logger.info(
                 "RTN%s layer %d/%d done on %s (%d groups) in %.1fs "
@@ -3321,7 +3437,13 @@ def _run_rtn(
                 "; reference forwards %.1fs (within requant); %s%s"
                 % (
                     times["ref_fwd"], _describe_objectives(block.objectives),
-                    "; %d dependency stages" % times["stages"] if policy.dependency_aware else "",
+                    "; %d dependency stages%s%s" % (
+                        times["stages"],
+                        "; residual targets: " + ", ".join(
+                            f"{name} -> {target}" for name, target in times["sites"].items()
+                        ) if times.get("sites") else "",
+                        "; " + times["solver"].summary() if times["solver"].solves else "",
+                    ),
                 )
                 if use_requant else "",
             )
@@ -3330,4 +3452,6 @@ def _run_rtn(
         logger.info(
             "RTN+requant: %s on this rank (%s)", _describe_objectives(objectives), rq_policy.describe()
         )
+        if solver.solves:
+            logger.info("RTN+requant solver totals (this rank): %s", solver.summary())
     return session.quantizers.result()

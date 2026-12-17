@@ -180,18 +180,31 @@ def test_witness_reports_a_pending_projection_that_ran_first():
     witness.check()
 
 
-@pytest.mark.parametrize("runner", ["gptq", "rtn"])
+#: Both drivers, with and without a paired Phase 2 (RTN + ReQuant always collects by stage).
+UNDECLARED_RUNS = {
+    "gptq-plain": (driver.run_gptq_family, lambda: gptq_tests._config("gptq")),
+    "gptq": (driver.run_gptq_family, lambda: gptq_tests._config("gptq", "paired")),
+    "gptaq": (driver.run_gptq_family, lambda: gptq_tests._config("gptaq", "paired")),
+    "rtn": (driver.run_rtn, lambda: rtn_tests._config()),
+    "rtn-h-only": (driver.run_rtn, lambda: rtn_tests._config(mismatch="none")),
+}
+
+
+@pytest.mark.parametrize("runner", sorted(UNDECLARED_RUNS))
 def test_undeclared_projections_registered_against_the_forward_are_refused(runner, monkeypatch):
     """Names the declaration does not know cannot be reordered: the run stops instead of going stale."""
     batches = calibration_batches(steps=6)
+    run_driver, make_config = UNDECLARED_RUNS[runner]
 
     def run(model):
-        if runner == "gptq":
-            return driver.run_gptq_family(model, gptq_tests._config("gptq", 0.25), batches, device="cpu", seqlen=6)
-        return driver.run_rtn(model, rtn_tests._config("dependency_aware", 0.25), batches, device="cpu", seqlen=6)
+        return run_driver(model, make_config(), batches, device="cpu", seqlen=6)
 
+    refused = build_model(mlp="unnamed", reverse=True)
     with pytest.raises(CalibrationOrderError, match=r"layer 0: .*mlp\.fc_a runs before mlp\.fc_b"):
-        run(build_model(mlp="unnamed", reverse=True))
+        run(refused)
+    # The refusal leaves no hook behind.
+    for module in refused.modules():
+        assert not module._forward_pre_hooks and not module._forward_hooks
     # Registered in forward order the same projections are calibrated normally.
     forward = build_model(mlp="unnamed", reverse=False)
     before = clone(forward)

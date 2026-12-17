@@ -397,38 +397,92 @@ def merged_execution_order(model, batches):
 
 
 @torch.no_grad()
-def reference_rtn_requant(original, batches, *, schedule, bits=4, group_size=-1, beta=0.25,
+def block_states(model, batch, layer):
+    """Residual states of block ``layer`` in one whole-model forward of ``batch`` (stored dtype).
+
+    ``h`` (block input), ``r`` (input of the post-attention norm), ``y`` (block
+    output) and, for an MoE with an ``experts_forward`` method, ``Z`` (the
+    routed sum, copied before anything is added to it in place) and ``g``
+    (the sigmoid of the shared-expert gate).
+    """
+    block = model.model.layers[layer]
+    seen: dict = {}
+    handles = [
+        block.register_forward_pre_hook(lambda _m, args: seen.__setitem__("h", args[0].detach().clone())),
+        block.post_attention_layernorm.register_forward_pre_hook(
+            lambda _m, args: seen.__setitem__("r", args[0].detach().clone())
+        ),
+        block.register_forward_hook(lambda _m, _args, out: seen.__setitem__("y", out.detach().clone())),
+    ]
+    routed = getattr(block.mlp, "experts_forward", None)
+    if routed is not None:
+        def experts_forward(*args, **kwargs):
+            out = routed(*args, **kwargs)
+            seen["Z"] = out.detach().clone()
+            return out
+
+        block.mlp.experts_forward = experts_forward
+        handles.append(
+            block.mlp.shared_expert_gate.register_forward_hook(
+                lambda _m, _args, out: seen.__setitem__("g", torch.sigmoid(out.detach()))
+            )
+        )
+    try:
+        model(batch)
+    finally:
+        for handle in handles:
+            handle.remove()
+        if routed is not None:
+            del block.mlp.experts_forward
+    return seen
+
+
+@torch.no_grad()
+def reference_rtn_requant(original, batches, *, schedule="dependency", bits=4, group_size=-1,
                           mismatch="paired", threshold="exact", min_gain_eps=0.2, sweeps=4,
-                          candidates=2, skip=("shared_expert_gate",)):
+                          candidates=2, skip=("shared_expert_gate",), sites=None):
     """RTN + ReQuant written out without the calibration driver.
 
     Layers are processed in order with whole-model forwards (every earlier
     layer is final), so no activation bank exists here. Per layer every
     quantized linear is first rounded to nearest. Then
 
-    * ``schedule="dependency_aware"``: the linears are refined one at a time
-      in the order the forward runs them, each on the inputs it receives at
-      that moment (all its predecessors refined);
-    * ``schedule="single_pass"``: the statistics of every linear are collected
-      on the rounded block first, then all are refined.
+    * ``schedule="dependency"`` (what the driver does): the linears are
+      refined one at a time in the order the forward runs them, each on the
+      inputs it receives at that moment (all its predecessors refined);
+    * ``schedule="block_wide"`` (the collection of earlier releases, kept
+      here only as a negative control): the statistics of every linear are
+      collected on the rounded block first, then all are refined.
 
-    Statistics are accumulated batch by batch with the shared kernel
-    ``accumulate_hessian_`` and solved with ``requant_from_config``, so the
-    result can be compared bit for bit; teacher inputs come from ``original``.
-    Returns ``(model, quantizers, records)`` with ``records[(layer, name)] =
-    {"H", "dXXT", "energy", "n", "start"}`` (``start``: the rounded weight).
+    ``sites`` maps a layer to ``{name: kind}`` for the linears that write the
+    residual stream (``kind``: ``"attention"``, ``"mlp"`` or
+    ``"shared_expert"``). Such a linear is refined against the reference
+    residual sum minus what the student already carries, read with plain
+    hooks from whole-model forwards of ``original`` and of the model as
+    refined so far (:func:`block_states`); the shared expert is refined after
+    every routed expert, because its target subtracts their committed sum.
+    Every other linear outside the routed experts is refined against its
+    paired reference output, routed experts on shared inputs.
+
+    Statistics are accumulated batch by batch with the shared kernels
+    ``accumulate_hessian_`` / ``accumulate_target_`` and solved with
+    ``requant_from_config``, so the result can be compared bit for bit;
+    teacher inputs come from ``original``. Returns ``(model, quantizers,
+    records)`` with ``records[(layer, name)] = {"H", "dXXT", "cross",
+    "energy", "n", "start"}`` (``start``: the rounded weight).
     """
-    from auto_quant.kernels.hessian import accumulate_hessian_
+    from auto_quant.kernels.hessian import accumulate_hessian_, accumulate_target_
     from auto_quant.kernels.quant_primitives import WeightQuantizer
     from auto_quant.kernels.requant import ReQuantConfig, _phase2_statistics, requant_from_config
 
     model = clone(original)
-    paired_run = mismatch == "paired" and beta != 0.0
+    paired_run = mismatch == "paired"
     exact = paired_run and threshold == "exact" and min_gain_eps != 0.0
     order = merged_execution_order(original, batches)
     quantizers, records = {}, {}
     for layer, block in enumerate(model.model.layers):
         teacher_block = original.model.layers[layer]
+        layer_sites = dict((sites or {}).get(layer, {})) if paired_run else {}
         linears = {
             name: linear for name, linear in block_linears(block).items()
             if not any(part in name for part in skip)
@@ -444,7 +498,37 @@ def reference_rtn_requant(original, batches, *, schedule, bits=4, group_size=-1,
             linear.weight.data = rounded.to(linear.weight.dtype)
             quantizers[f"model.layers.{layer}.{name}"] = quantizer
 
+        def collect_site(name, kind):
+            linear = linears[name]
+            H = torch.zeros(linear.in_features, linear.in_features)
+            cross = torch.zeros(linear.out_features, linear.in_features)
+            energy = torch.zeros(linear.out_features)
+            n = 0
+            for batch in batches:
+                teacher = block_states(original, batch, layer)
+                seen = []
+                handle = linear.register_forward_pre_hook(lambda _m, args: seen.append(args[0].detach()))
+                try:
+                    student = block_states(model, batch, layer)
+                finally:
+                    handle.remove()
+                (feat,) = seen
+                feat = feat.reshape(-1, feat.shape[-1]).float()
+                if kind == "attention":
+                    target = teacher["r"].float() - student["h"].float()
+                else:
+                    target = teacher["y"].float() - student["r"].float()
+                target = target.reshape(-1, target.shape[-1])
+                if kind == "shared_expert":
+                    target = target - student["Z"].reshape(-1, target.shape[-1]).float()
+                    feat = feat * student["g"].reshape(-1, 1).float()
+                n = accumulate_target_(H, cross, energy, n, feat, target, originals[name])
+            return {"H": H, "dXXT": None, "cross": cross, "energy": energy, "n": n,
+                    "start": linear.weight.data.clone()}
+
         def collect(name):
+            if name in layer_sites:
+                return collect_site(name, layer_sites[name])
             linear = linears[name]
             pair = paired_run and ".experts." not in name
             cols = linear.in_features
@@ -461,7 +545,8 @@ def reference_rtn_requant(original, batches, *, schedule, bits=4, group_size=-1,
                         fp_inp=None if x is None else x.reshape(-1, x.shape[-1]).t(),
                         row_energy=[(energy, originals[name])] if energy is not None else None,
                     )
-            return {"H": H, "dXXT": C, "energy": energy, "n": n, "start": linear.weight.data.clone()}
+            return {"H": H, "dXXT": C, "cross": None, "energy": energy, "n": n,
+                    "start": linear.weight.data.clone()}
 
         def refine(name, stats):
             records[(layer, name)] = stats
@@ -474,17 +559,20 @@ def reference_rtn_requant(original, batches, *, schedule, bits=4, group_size=-1,
             maxq = int(quantizer.maxq.item())
             codes = torch.clamp(torch.round(Q / scale), -(maxq + 1), maxq)
             H, C = _phase2_statistics(stats["H"], stats["dXXT"])
-            config = ReQuantConfig(num_sweeps=sweeps, num_candidates=candidates, beta=beta, lambda_anchor=0.0,
+            config = ReQuantConfig(num_sweeps=sweeps, num_candidates=candidates, lambda_anchor=0.0,
                                    min_gain_eps=min_gain_eps, quiet=True, strategy="parallel_greedy",
                                    threshold=threshold)
             refined, _, _ = requant_from_config(
                 originals[name].to(torch.float32), Q, codes, scale, torch.zeros_like(Q), H, C,
                 -(maxq + 1), maxq, config, weight_dtype=linear.weight.dtype, row_energy=stats["energy"],
+                cross=stats["cross"],
             )
             linear.weight.data = refined.to(linear.weight.dtype)
 
         names = [name for name in order[layer] if name in linears]
-        if schedule == "single_pass":
+        waiting = [name for name in names if layer_sites.get(name) == "shared_expert"]
+        names = [name for name in names if name not in waiting] + waiting
+        if schedule == "block_wide":
             collected = {name: collect(name) for name in names}
             for name in names:
                 refine(name, collected[name])
@@ -493,14 +581,14 @@ def reference_rtn_requant(original, batches, *, schedule, bits=4, group_size=-1,
                 refine(name, collect(name))
         for name in linears:
             if name not in names:  # never called: unobserved
-                records[(layer, name)] = {"H": None, "dXXT": None, "energy": None, "n": 0,
+                records[(layer, name)] = {"H": None, "dXXT": None, "cross": None, "energy": None, "n": 0,
                                           "start": linears[name].weight.data.clone()}
     return model, quantizers, records
 
 
-def paired_loss(W, Q, U, X, beta):
-    """``L_beta(Q) = (2/n) |W[U + beta (X - U)] - Q U|^2`` per output row, in float64."""
+def paired_loss(W, Q, U, X=None):
+    """``(2/n) |W X - Q U|^2`` per output row in float64 (``X=None``: the shared-input ``W U``)."""
     W, Q = W.to(torch.float64), Q.to(torch.float64)
-    target = U + beta * (X - U) if X is not None else U
+    target = X if X is not None else U
     residual = target @ W.T - U @ Q.T
     return (2.0 / U.shape[0]) * residual.pow(2).sum(0)

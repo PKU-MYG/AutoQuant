@@ -1,0 +1,414 @@
+"""Targets of the projections whose output is added to the residual stream.
+
+Phase-2 refines a linear against a target ``T`` for its output on fresh
+quantized-stream inputs ``D``. For a projection inside a branch that is the
+paired reference output ``W X``. A projection that *writes the residual
+stream* is different: its output lands on top of whatever the quantized stream
+already carries, so the reference to match is the residual *sum*. With
+``h`` / ``r`` / ``y`` the block input, the stored attention sum (the input of
+the post-attention norm) and the block output of the reference stream, and a
+hat for the quantized stream:
+
+==================  =========================  ============================
+projection          ``D``                      ``T``
+==================  =========================  ============================
+attention output    its input                  ``r - h_hat``
+dense MLP down      its input                  ``y - r_hat``
+shared-expert down  ``V * g_hat`` per token    ``y - r_hat - Z_hat``
+==================  =========================  ============================
+
+(``V`` the shared expert's down-projection input, ``g_hat`` its scalar sigmoid
+gate, ``Z_hat`` the weighted routed sum before the gated shared output is
+added in place; a bias is subtracted where the model adds it.) Minimising
+``|Q D - T|^2`` would minimise the error of the stored residual sum itself;
+no skip is subtracted twice. The statistics collected here describe that full
+target; the solve compensates a fixed part of it and fits
+``W D + REQUANT_COMPENSATION (T - W D)`` (:mod:`auto_quant.config`).
+
+Nothing here assumes the table: a site is used only after one forward of the
+block confirmed the identity ``end = start + gate * output (+ parallel)`` on
+real tensors (:meth:`ResidualTargets.probe`). A site that fails it (an output
+wrapper, a scaled or gated residual this module does not know) is dropped and
+its projection keeps the direct paired target.
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import logging
+from typing import Callable, Mapping, Optional, Sequence
+
+import torch
+import torch.nn as nn
+
+from auto_quant.modeling.dependency import projection_site
+from auto_quant.algorithms.quantization.act import unwrap_weight_module
+
+logger = logging.getLogger("auto_quant")
+
+#: Largest relative error ``|end - (start + ...)| / |end|`` of a verified site.
+PROBE_TOLERANCE = 1e-3
+
+
+@dataclasses.dataclass(frozen=True)
+class ResidualSite:
+    """One projection that writes the residual stream (see the module docstring)."""
+
+    name: str
+    #: ``"attention"``, ``"mlp"`` or ``"shared_expert"``.
+    kind: str
+    #: Quantized-stream state the output is added to: ``"h"`` or ``"r"``.
+    start: str
+    #: Reference state holding the sum to match: ``"r"`` or ``"y"``.
+    end: str
+    #: The output is multiplied by a per-token scalar gate before the addition.
+    gated: bool = False
+    #: A parallel branch (the weighted routed sum) lands in the same sum.
+    parallel: bool = False
+
+    @property
+    def target(self) -> str:
+        text = f"{self.end} - {self.start}_hat"
+        return text + " - Z_hat" if self.parallel else text
+
+
+def _strip(name: str) -> str:
+    return name[: -len(".module")] if name.endswith(".module") else name
+
+
+def _child_name(parent: nn.Module, child: Optional[nn.Module]) -> Optional[str]:
+    for name, module in parent.named_children():
+        if module is child:
+            return name
+    return None
+
+
+def find_residual_sites(analyzer, layer: nn.Module, names: Sequence[str]) -> dict:
+    """Candidate sites among the refined linears ``names`` of ``layer`` (unverified).
+
+    Needs the post-attention norm (its input is the stored attention sum). An
+    attention branch or dense MLP contributes its single output projection;
+    a sparse MoE block with a gated shared expert (``shared_expert``,
+    ``shared_expert_gate``, ``experts_forward``) contributes the shared
+    expert's ``down_proj``. Routed experts never are sites: their token
+    subsets differ between the streams.
+    """
+    norms = analyzer.get_layernorms(layer)
+    if len(norms) < 2 or norms[1] is None:
+        return {}
+    sites: dict = {}
+    by_branch: dict = {}
+    for name in names:
+        site = projection_site(name)
+        if site.role == "out":
+            by_branch.setdefault(site.branch, []).append(name)
+    attn_attr, attn = analyzer.get_attn_module(layer)
+    if attn is not None and len(by_branch.get(attn_attr, ())) == 1:
+        name = by_branch[attn_attr][0]
+        sites[name] = ResidualSite(name, "attention", "h", "r")
+    mlp = analyzer._mlp(layer)
+    mlp_attr = _child_name(layer, mlp) if mlp is not None else None
+    if mlp_attr is None:
+        return sites
+    shared = f"{mlp_attr}.shared_expert"
+    if (
+        isinstance(getattr(mlp, "shared_expert", None), nn.Module)
+        and isinstance(getattr(mlp, "shared_expert_gate", None), nn.Module)
+        and callable(getattr(mlp, "experts_forward", None))
+    ):
+        if len(by_branch.get(shared, ())) == 1:
+            name = by_branch[shared][0]
+            sites[name] = ResidualSite(name, "shared_expert", "r", "y", gated=True, parallel=True)
+    elif len(by_branch.get(mlp_attr, ())) == 1:
+        name = by_branch[mlp_attr][0]
+        sites[name] = ResidualSite(name, "mlp", "r", "y")
+    return sites
+
+
+def _hidden(value):
+    """The hidden-state tensor of a block input / output (tensor, tuple or ``ModelOutput``)."""
+    if isinstance(value, (tuple, list)):
+        value = value[0] if value else None
+    elif not torch.is_tensor(value):
+        value = getattr(value, "last_hidden_state", None)
+    return value if torch.is_tensor(value) else None
+
+
+class ResidualTargets:
+    """Residual-sum targets of one decoder block (see the module docstring).
+
+    The object owns light hooks on the block (input, post-attention norm
+    input, output and, for a gated shared expert, the routed sum and the
+    gate). They record only inside :meth:`teacher` (a reference forward: the
+    sums ``r`` / ``y``) and :meth:`student` (a quantized-stream forward:
+    ``h_hat`` / ``r_hat`` / ``Z_hat`` / ``g_hat``). :meth:`target` then turns
+    the input a site's linear saw in that student forward into ``(D, T)``.
+
+    Reference batches are paired with student forwards by position.
+    ``keep=False`` (streamed reference: the reference forward of a batch runs
+    right before its statistics forward) holds one batch; ``keep=True``
+    (cached reference: one reference pass over the shard up front) holds all
+    of them on ``store_device`` and :meth:`rewind` restarts the pairing for
+    each new collection pass.
+    """
+
+    def __init__(
+        self,
+        analyzer,
+        layer: nn.Module,
+        linears: Mapping[str, nn.Module],
+        names: Sequence[str],
+        *,
+        keep: bool = False,
+        store_device=None,
+    ):
+        self.layer = layer
+        self.linears = linears
+        self.sites: dict = find_residual_sites(analyzer, layer, [_strip(n) for n in names])
+        self.keep = keep
+        self.store_device = store_device
+        self.dropped: dict = {}
+        self._role: Optional[str] = None
+        self._now: dict = {}
+        self._student: dict = {}
+        self._teacher: list = []
+        self._cursor = 0
+        self._handles: list = []
+        self._mlp = analyzer._mlp(layer)
+        self._wrapped = False
+        self._norm = None
+        if self.sites:
+            self._norm = analyzer.get_layernorms(layer)[1]
+            self._attach()
+
+    # -- hooks ---------------------------------------------------------
+    def _attach(self) -> None:
+        layer = self.layer
+        self._handles.append(layer.register_forward_pre_hook(self._on_block_input, with_kwargs=True))
+        self._handles.append(layer.register_forward_hook(self._on_block_output))
+        self._handles.append(self._norm.register_forward_pre_hook(self._on_norm_input))
+        if any(site.parallel or site.gated for site in self.sites.values()):
+            mlp = self._mlp
+            self._handles.append(mlp.shared_expert_gate.register_forward_hook(self._on_gate))
+            inner = mlp.experts_forward
+
+            def experts_forward(*args, **kwargs):
+                out = inner(*args, **kwargs)
+                if self._role is not None:
+                    # Before the gated shared output is added to it in place.
+                    self._now["Z"] = out.detach().clone()
+                return out
+
+            mlp.experts_forward = experts_forward  # instance attribute over the method
+            self._wrapped = True
+
+    def _on_block_input(self, _module, args, kwargs):
+        if self._role is not None:
+            hidden = _hidden(args[0]) if args else _hidden(kwargs.get("hidden_states"))
+            if hidden is not None:
+                self._now["h"] = hidden.detach()
+
+    def _on_block_output(self, _module, _args, output):
+        if self._role is not None:
+            hidden = _hidden(output)
+            if hidden is not None:
+                self._now["y"] = hidden.detach()
+
+    def _on_norm_input(self, _module, args):
+        if self._role is not None and args:
+            self._now["r"] = args[0].detach()
+
+    def _on_gate(self, _module, _args, output):
+        if self._role is not None:
+            self._now["g"] = torch.sigmoid(output.detach())
+
+    def close(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+        if self._wrapped:
+            del self._mlp.experts_forward
+            self._wrapped = False
+        self._teacher.clear()
+        self._student.clear()
+        self._now.clear()
+
+    # -- recording -----------------------------------------------------
+    @property
+    def needs_reference(self) -> bool:
+        return bool(self.sites)
+
+    def site_for(self, names: Sequence[str]) -> Optional[ResidualSite]:
+        """The site refined by the sequential group ``names`` (single-linear groups only)."""
+        if len(names) != 1:
+            return None
+        return self.sites.get(_strip(names[0]))
+
+    @contextlib.contextmanager
+    def _recording(self, role: str):
+        if self._role is not None:
+            raise RuntimeError("nested residual-target recordings")
+        self._role, self._now = role, {}
+        try:
+            yield
+        finally:
+            self._role = None
+
+    @contextlib.contextmanager
+    def teacher(self):
+        """Record the reference sums of one reference forward of the block."""
+        with self._recording("teacher"):
+            yield
+        entry = {}
+        for key in sorted({site.end for site in self.sites.values()}):
+            if key not in self._now:
+                raise RuntimeError(f"reference forward did not expose the residual state {key!r}")
+            value = self._now[key]
+            entry[key] = value.to(self.store_device) if self.keep and self.store_device is not None else value
+        self._now = {}
+        if self.keep:
+            self._teacher.append(entry)
+        else:
+            self._teacher = [entry]
+
+    @contextlib.contextmanager
+    def student(self):
+        """Record the quantized-stream states of one statistics forward of the block."""
+        with self._recording("student"):
+            yield
+        self._student, self._now = self._now, {}
+
+    def rewind(self) -> None:
+        """Pair the next student forward with the first kept reference batch again."""
+        self._cursor = 0
+
+    def advance(self) -> None:
+        """The current student forward is consumed: move on to the next reference batch."""
+        self._student = {}
+        if self.keep:
+            self._cursor += 1
+        else:
+            self._teacher = []
+
+    # -- targets -------------------------------------------------------
+    def _reference(self, key: str, like: torch.Tensor) -> torch.Tensor:
+        index = self._cursor if self.keep else 0
+        if index >= len(self._teacher):
+            raise RuntimeError(
+                "no reference batch is paired with this statistics forward "
+                f"({len(self._teacher)} recorded, position {index})."
+            )
+        value = self._teacher[index][key]
+        if tuple(value.shape) != tuple(like.shape):
+            raise ValueError(
+                f"reference state {key!r} is shaped {tuple(value.shape)}, the quantized stream's "
+                f"{tuple(like.shape)}: the two streams do not cover the same tokens."
+            )
+        return value.to(like.device)
+
+    def _gate(self, site: ResidualSite, tokens: int) -> Optional[torch.Tensor]:
+        if not site.gated:
+            return None
+        gate = self._student.get("g")
+        if gate is None:
+            raise RuntimeError(f"{site.name}: the statistics forward did not run the shared-expert gate")
+        gate = gate.reshape(-1, gate.shape[-1])
+        if gate.shape != (tokens, 1):
+            raise ValueError(f"{site.name}: gate shaped {tuple(gate.shape)}, expected ({tokens}, 1)")
+        return gate.float()
+
+    def target(self, site: ResidualSite, feat: torch.Tensor):
+        """``(D, T)`` of ``site`` for the last student forward (``[tokens, in]`` / ``[tokens, out]``).
+
+        ``feat`` is the input the site's linear saw in that forward. Stored
+        operands are cast to float32 before any subtraction.
+        """
+        student = self._student
+        if site.start not in student:
+            raise RuntimeError(f"{site.name}: the statistics forward did not expose {site.start!r}")
+        start = student[site.start]
+        target = self._reference(site.end, start).float() - start.float()
+        target = target.reshape(-1, target.shape[-1])
+        feat = feat.reshape(-1, feat.shape[-1]).float()
+        if feat.shape[0] != target.shape[0]:
+            raise ValueError(
+                f"{site.name}: {feat.shape[0]} input tokens, {target.shape[0]} residual tokens."
+            )
+        if site.parallel:
+            routed = student.get("Z")
+            if routed is None:
+                raise RuntimeError(f"{site.name}: the statistics forward did not run the routed experts")
+            target = target - routed.reshape(-1, routed.shape[-1]).float()
+        gate = self._gate(site, feat.shape[0])
+        if gate is not None:
+            feat = feat * gate
+        bias = getattr(unwrap_weight_module(self._module(site)), "bias", None)
+        if bias is not None:
+            bias = bias.detach().float().to(target.device)
+            target = target - (bias if gate is None else gate * bias)
+        return feat, target
+
+    def _module(self, site: ResidualSite) -> nn.Module:
+        module = self.linears.get(site.name)
+        if module is None:
+            module = self.linears.get(site.name + ".module")
+        return module
+
+    # -- verification --------------------------------------------------
+    def probe(self, forward: Callable[[], None], *, label: str = "") -> dict:
+        """Check every candidate site on one forward of the block; drop the ones that fail.
+
+        ``forward()`` runs one quantized-stream batch through the block. For
+        each site the stored sum is rebuilt from the recorded pieces in the
+        model's own dtype and order, ``start + [parallel +] gate * output``,
+        and compared with the state the block produced. Returns the relative
+        errors; sites above :data:`PROBE_TOLERANCE` are removed (their
+        projections keep the direct paired target) and listed in
+        :attr:`dropped`.
+        """
+        if not self.sites:
+            return {}
+        outputs: dict = {}
+        handles = []
+        for name, site in self.sites.items():
+            module = unwrap_weight_module(self._module(site))
+            handles.append(
+                module.register_forward_hook(
+                    lambda _m, _inp, out, name=name: outputs.__setitem__(name, out.detach())
+                )
+            )
+        try:
+            with self.student():
+                forward()
+        finally:
+            for handle in handles:
+                handle.remove()
+        student, errors = self._student, {}
+        for name, site in list(self.sites.items()):
+            error = float("inf")
+            out = outputs.get(name)
+            if out is not None and site.start in student and site.end in student:
+                start, end = student[site.start], student[site.end]
+                inner = out.reshape(-1, out.shape[-1])
+                if site.gated and "g" in student:
+                    inner = student["g"].reshape(-1, 1).to(inner.dtype) * inner
+                if site.parallel and "Z" in student:
+                    inner = student["Z"].reshape(-1, inner.shape[-1]) + inner
+                if (site.gated and "g" not in student) or (site.parallel and "Z" not in student):
+                    inner = None
+                if inner is not None and inner.numel() == end.numel():
+                    rebuilt = start + inner.reshape(start.shape)
+                    scale = float(end.float().norm())
+                    error = float((rebuilt.float() - end.float()).norm()) / max(scale, 1e-30)
+            errors[name] = error
+            if not error <= PROBE_TOLERANCE:
+                self.dropped[name] = error
+                del self.sites[name]
+                logger.warning(
+                    "%s%s: its output is not a direct addition to the residual stream "
+                    "(relative error %.3g rebuilding %s = %s + output); Phase-2 keeps the "
+                    "direct paired target for it.",
+                    label, name, error, site.end, site.start,
+                )
+        self._student = {}
+        return errors
