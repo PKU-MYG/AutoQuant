@@ -696,8 +696,8 @@ def test_two_ranks_agree_and_differ_from_one_process_only_by_summation_order(tmp
     (one ulp here). GPTQ Phase-1 rounds error-compensated weights, so a
     weight within that perturbation of a rounding boundary can take the
     other code, and its row then differs downstream (seen on this fixture in
-    alternating mode while ReQuant still had a compensation coefficient, at
-    0.25: layer 1 ``q_proj``, ``w / scale = 0.5000038`` against
+    alternating mode while ReQuant still had a configurable compensation
+    coefficient, at 0.25: layer 1 ``q_proj``, ``w / scale = 0.5000038`` against
     ``0.4999993``). That is a tie, not a rank-dependent decision: one process
     given the merged statistics reproduces the two-rank model bit for bit.
     Bit equality with the plain single-process run is asserted only where no

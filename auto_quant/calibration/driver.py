@@ -42,7 +42,7 @@ from auto_quant.calibration.qk_phase2 import (
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets
-from auto_quant.config import check_quant_config_supported, resolve_requant_policy
+from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
@@ -914,9 +914,16 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
 # objective uses residual-sum targets, and RTN + ReQuant always collects by
 # dependency stage. Checkpoints of earlier versions are not resumed
 # (:func:`_pre_coefficient_free_resume_problem`).
-_RUN_IDENTITY_VERSION = 7
+# v8: the paired objective compensates a fixed ``REQUANT_COMPENSATION`` (0.5)
+# of the mismatch, recorded as ``requant_objective["compensation"]``; v7
+# checkpoints that refined paired linears fitted the full reference targets
+# and are not resumed (:func:`_full_compensation_resume_problem`). Runs that
+# never read the reference stream compute what they did and still resume.
+_RUN_IDENTITY_VERSION = 8
 #: First identity version without the ReQuant compensation coefficient.
 _COEFFICIENT_FREE_IDENTITY_VERSION = 7
+#: First identity version whose paired objective compensates ``REQUANT_COMPENSATION``.
+_FIXED_COMPENSATION_IDENTITY_VERSION = 8
 
 #: ``calibration_order`` of a GPTQ / GPTAQ run on a model whose dependency
 #: order differs from its module registration order: the groups of a block are
@@ -1052,10 +1059,13 @@ def _requant_objective_identity(config) -> dict | None:
         "algorithm": policy.algorithm,
         "enabled": policy.enabled,
         "mismatch": "paired" if policy.paired else "none",
-        # What the paired objective scores against (no coefficient): the
-        # paired output inside a branch, the residual sum where a projection
-        # writes the residual stream.
+        # The reference targets of the paired objective: the paired output
+        # inside a branch, the residual sum where a projection writes the
+        # residual stream. A solve fits W D + compensation * (T - W D).
         "targets": _PHASE2_TARGETS[policy.staged_rtn] if policy.paired else None,
+        # Recorded only where it enters (paired runs), so the identities of
+        # runs that never read the reference stream are what they were.
+        **({"compensation": REQUANT_COMPENSATION} if policy.paired else {}),
         "min_gain_eps": policy.min_gain_eps if policy.enabled else None,
         "alpha": policy.alpha,
         "a_bits": policy.a_bits,
@@ -1098,6 +1108,13 @@ def _describe_objective(objective: dict | None) -> str:
     text = "%s+ReQuant: mismatch=%s" % (objective.get("algorithm"), objective.get("mismatch"))
     if "residual_writer:residual_sum" in (objective.get("targets") or ""):
         text += ", residual-sum targets"
+    if objective.get("mismatch") == "paired":
+        if objective.get("compensation") is not None:
+            text += ", compensation=%g" % objective["compensation"]
+        elif objective.get("beta_eff") is not None:  # identities before v7
+            text += ", beta=%g" % objective["beta_eff"]
+        else:  # v7: the coefficient-free objective
+            text += ", compensation=1 (full reference targets)"
     if objective.get("min_gain_eps") is not None:
         text += ", min_gain_eps=%g" % objective["min_gain_eps"]
     if objective.get("alpha") is not None:
@@ -1175,10 +1192,12 @@ _UNIDENTIFIED_ORDER_RESUME = (
 )
 
 #: The same for any other run that refines with ReQuant: its objective changed with the
-#: removal of ``requant.beta`` and an unidentified directory cannot be told apart.
+#: removal of ``requant.beta`` and again with the fixed compensation, and an unidentified
+#: directory cannot be told apart.
 _UNIDENTIFIED_OBJECTIVE_RESUME = (
     "this run refines with ReQuant, whose objective changed when the compensation coefficient "
-    "requant.beta was removed, and nothing tells which objective wrote these checkpoints. "
+    "requant.beta was removed and again when the compensation was fixed at "
+    f"{REQUANT_COMPENSATION:g}, and nothing tells which objective wrote these checkpoints. "
     "Start from an empty checkpoint directory."
 )
 
@@ -1229,9 +1248,36 @@ def _pre_coefficient_free_resume_problem(saved: dict | None, current: dict | Non
     return (
         f"it was written by an earlier release (run identity v{version}) whose configuration "
         "still had the ReQuant compensation coefficient requant.beta. The option was removed "
-        "(Phase-2 now uses coefficient-free reference targets), so its fingerprint cannot be "
-        "matched to this release and its layers are not mixed with new ones. Start from an "
-        "empty checkpoint directory"
+        f"(Phase-2 now compensates a fixed {REQUANT_COMPENSATION:g} of the mismatch, not "
+        "configurable), so its fingerprint cannot be matched to this release and its layers are "
+        "not mixed with new ones. Start from an empty checkpoint directory"
+    )
+
+
+def _full_compensation_resume_problem(saved: dict | None, current: dict | None) -> str | None:
+    """Why a coefficient-free (v7) checkpoint that refined paired linears is not resumed.
+
+    It fitted every paired linear to its full reference target; this release
+    fits ``W D + REQUANT_COMPENSATION (T - W D)``. A v7 run that never read
+    the reference stream (no refinement, ``mismatch=none``) computed what
+    this release computes and is not concerned.
+    """
+    if not saved or not current:
+        return None
+    try:
+        version = int(saved.get("version", 1))
+    except (TypeError, ValueError):
+        version = 1
+    if not _COEFFICIENT_FREE_IDENTITY_VERSION <= version < _FIXED_COMPENSATION_IDENTITY_VERSION:
+        return None
+    objective = saved.get("requant_objective") or {}
+    if objective.get("mismatch") != "paired" or not objective.get("enabled", True):
+        return None
+    return (
+        f"it was written by the coefficient-free release (run identity v{version}), which fitted "
+        "every paired linear to its full reference target; this release compensates a fixed "
+        f"{REQUANT_COMPENSATION:g} of the mismatch, so its layers are not mixed with new ones. "
+        "Start from an empty checkpoint directory"
     )
 
 
@@ -1263,7 +1309,9 @@ def _reconcile_resume_identity(disk_ctx, identity: dict) -> dict:
     saved = _saved_run_identity(disk_ctx)
     if not saved:
         return identity
-    problem = _pre_coefficient_free_resume_problem(saved, identity)
+    problem = _pre_coefficient_free_resume_problem(saved, identity) or _full_compensation_resume_problem(
+        saved, identity
+    )
     if problem:
         raise RuntimeError(f"disk-layerwise resume: {disk_ctx.manifest_path} cannot be resumed: {problem}.")
     effective = identity.get("config_effective")
@@ -1301,7 +1349,9 @@ def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
             f"[{_describe_objective(saved.get('requant_objective'))}], this run uses "
             f"[{_describe_objective(objective)}]."
         )
-    problem = _pre_coefficient_free_resume_problem(saved, current)
+    problem = _pre_coefficient_free_resume_problem(saved, current) or _full_compensation_resume_problem(
+        saved, current
+    )
     if problem:
         return " The checkpoint cannot be continued: " + problem + "."
     return ""

@@ -12,8 +12,8 @@ before damping.
 
 Every case runs plain (no ReQuant), with ReQuant ``mismatch="none"`` (Phase 2
 on shared inputs, H-only) and with ``mismatch="paired"`` (Phase 2 against the
-paired reference output; the statistic is used at full strength, there is no
-coefficient).
+paired reference output; the statistic is passed as collected and the solve
+applies the fixed compensation ``REQUANT_COMPENSATION`` itself).
 """
 from __future__ import annotations
 

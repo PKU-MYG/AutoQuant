@@ -114,14 +114,31 @@ class ReQuantThreshold(StrEnum):
     ``min_gain_eps = 0`` and on H-only linears (``K = 0``)."""
 
 
+#: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
+#: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``
+#: the inputs the stored weight multiplies, ``W`` the original weight and ``T`` a solve's
+#: reference target (the paired output ``W X`` of a projection inside a branch, the
+#: reference residual sum at a residual writer), a paired solve fits
+#:
+#:     T_c = W D + REQUANT_COMPENSATION * (T - W D),
+#:
+#: so its cross statistic is ``REQUANT_COMPENSATION * c`` and its row constant
+#: ``REQUANT_COMPENSATION ** 2 * K`` (``c``, ``K`` as collected for ``T``). The solves
+#: apply it (:func:`auto_quant.kernels.requant.phase2_compensation`); shared-input (H-only)
+#: solves, routed experts and ``mismatch=none``, have neither term and do not change. One
+#: value shared by every model and initializer, not tuned per model.
+REQUANT_COMPENSATION = 0.5
+
 #: Options of ``quant.requant`` that no longer exist, with what replaced them.
 REMOVED_REQUANT_OPTIONS = {
     "beta": (
-        "requant.beta was removed. Phase-2 has no compensation coefficient any more: with "
-        "requant.mismatch=paired a projection inside a branch is refined against its paired "
-        "reference output and a projection that writes the residual stream against the "
-        "reference residual sum; requant.mismatch=none is the shared-input (H-only) objective "
-        "that beta=0 selected. Remove the option"
+        "requant.beta was removed. Phase-2 compensates a fixed "
+        f"{REQUANT_COMPENSATION:g} of the mismatch, an implementation constant that is not "
+        "configurable: with requant.mismatch=paired a projection inside a branch is refined "
+        "toward its paired reference output and a projection that writes the residual stream "
+        "toward the reference residual sum, fitting W D + "
+        f"{REQUANT_COMPENSATION:g} (T - W D); requant.mismatch=none is the shared-input (H-only) "
+        "objective that beta=0 selected. Remove the option"
     ),
     "rtn_calibration_schedule": (
         "requant.rtn_calibration_schedule was removed. RTN + ReQuant always collects a "
@@ -512,7 +529,7 @@ class ReQuantPolicy:
         Only runs whose Phase-2 never reads the reference stream and whose
         collection order is the historical one: no refinement at all, or
         GPTQ / GPTAQ + ReQuant with ``mismatch=none``. The paired objective
-        (residual-sum targets, no coefficient) and RTN + ReQuant's staged
+        (residual-sum targets, fixed compensation) and RTN + ReQuant's staged
         collection have no earlier equivalent.
         """
         rtn = self.algorithm == "rtn"
@@ -551,7 +568,9 @@ class ReQuantPolicy:
             "algorithm": self.algorithm,
             "mismatch": "paired" if self.paired else "none",
             "requested_mismatch": self.mismatch,
-            # What a refined linear is scored against, by where it sits.
+            # Reference targets T by where a refined linear sits; a paired solve
+            # fits W D + compensation * (T - W D) (H-only solves read no T).
+            "compensation": REQUANT_COMPENSATION if self.paired else None,
             "targets": (
                 {
                     "branch_internal": "paired reference output W X",
@@ -591,6 +610,8 @@ class ReQuantPolicy:
         else:
             target = "paired (W X; routed experts H-only)"
         parts = [f"mismatch={target}"]
+        if self.paired:
+            parts.append(f"compensation={REQUANT_COMPENSATION:g} (fixed)")
         if self.alpha is not None:
             parts.append(f"alpha={self.alpha:g} (Phase 1 only)")
         parts.append(

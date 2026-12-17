@@ -331,15 +331,17 @@ def test_run_identity_records_source_semantics_and_dtype(source, tmp_path):
     reference, src = source
     ctx, _ = _run(reference, src, tmp_path / "out")
     identity = _manifest(tmp_path / "out")["run_identity"]
-    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 7
+    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 8
     # v6: this model registers its projections in forward order, so the
     # dependency order changes nothing and the run stays what it was.
     assert identity["calibration_order"] is None
     assert identity["phase2_stored_weights"] is None  # v5: float32 weights are stored exactly
     assert identity["requant_objective"]["mismatch"] == "paired"  # v3: the effective Phase-2 objective
-    # v7: no compensation coefficient; a paired run names what it scores against instead.
+    # v7: no compensation coefficient option; a paired run names what it scores against instead.
     assert not {"beta", "beta_eff"} & set(identity["requant_objective"])
     assert identity["requant_objective"]["targets"]
+    # v8: the fixed compensation of the paired objective is recorded with it.
+    assert identity["requant_objective"]["compensation"] == 0.5
     assert identity["source"] == ctx.source_identity()
     assert identity["source"]["shards"][0][:2] == ["model.safetensors", (src / "model.safetensors").stat().st_size]
     assert identity["dtype"] == "torch.float32"

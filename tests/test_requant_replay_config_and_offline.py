@@ -37,6 +37,7 @@ from auto_quant.calibration import driver
 from auto_quant.calibration import qk_refinement
 from auto_quant.calibration.qk_refinement import QKRefineSettings
 from auto_quant.config import (
+    REQUANT_COMPENSATION,
     AutoQuantConfigurationError,
     ExperimentConfig,
     check_quant_config_supported,
@@ -605,7 +606,7 @@ def test_offline_independent_refinement_still_moves_a_live_coordinate(act_order)
     assert fx.loss(fx.side.W_int) < 0.2 * before
 
 
-def test_offline_refinement_has_no_compensation_coefficient():
+def test_offline_refinement_has_no_coefficient_option():
     """``beta`` is gone from the offline path: the settings, the kernel config, the solve and both scripts."""
     with pytest.raises(TypeError, match="beta"):
         QKRefineSettings(mode="independent", beta=0.3)
@@ -622,7 +623,8 @@ def test_offline_refinement_has_no_compensation_coefficient():
     with patch.object(qk_refinement, "requant_from_config", spy):
         fx = _offline_counterexample()
         qk_refinement._independent_requant(fx.side, fx.W, fx.H, fx.C, (-8, 7), QKRefineSettings(mode="independent"))
-    # The solve receives the statistic as collected (full strength), and no coefficient.
+    # The solve receives the statistic as collected and no coefficient; it applies the fixed
+    # compensation (``REQUANT_COMPENSATION``) itself, like every Phase-2 solve.
     assert len(seen) == 1 and seen[0][0] is False and torch.equal(seen[0][1], fx.C)
     for script in ("refine_qk_checkpoint.py", "bench_requant_strategies.py"):
         text = (Path(__file__).parents[1] / "scripts" / script).read_text()
@@ -709,9 +711,12 @@ def test_a_subnormal_curvature_direction_is_moved_as_a_high_precision_oracle_say
     """No cutoff on tiny Hessian diagonals: this one has a genuine (tiny) gain, and takes it.
 
     ``w = [0.051, 0.051]``, ``U = [1, u]``, ``X = [1, 0.25]`` with ``u = 1e-21``,
-    grid step 0.01, codes ``[6, 5]``, paired target ``w X``. With 55 decimal
-    digits the loss falls by about ``3e-25`` when the second code goes 5 -> 7,
-    and 7 is the best code of the grid. ``H[1, 1] = 2 u^2`` is subnormal in float32.
+    grid step 0.01, codes ``[6, 5]``, compensated paired target ``w X``: the
+    statistic is collected for the reference input ``X_ref = U + (X - U) / c``
+    (``c = REQUANT_COMPENSATION``), so the solve fits exactly ``w X``. With 55
+    decimal digits the loss falls by about ``3e-25`` when the second code goes
+    5 -> 7, and 7 is the best code of the grid. ``H[1, 1] = 2 u^2`` is subnormal
+    in float32.
     """
     getcontext().prec = 55
     u = Decimal("1e-21")
@@ -724,8 +729,10 @@ def test_a_subnormal_curvature_direction_is_moved_as_a_high_precision_oracle_say
     assert min(range(-8, 8), key=exact) == 7
     W = torch.tensor([[0.051, 0.051]])
     U = torch.tensor([[1.0], [1e-21]])
-    X = torch.tensor([[1.0], [0.25]])
-    H, C = 2 * U @ U.T, 2 * (X - U) @ U.T
+    X = torch.tensor([[1.0], [0.25]])  # the compensated input: the solve fits w X
+    X_ref = U + (X - U) / REQUANT_COMPENSATION
+    H, C = 2 * U @ U.T, 2 * (X_ref - U) @ U.T
+    assert torch.equal(REQUANT_COMPENSATION * C, 2 * (X - U) @ U.T)  # exact: a power-of-two scale
     assert 0.0 < float(H[1, 1]) < float(torch.finfo(torch.float32).tiny)  # subnormal, not zero
     for strategy in ("cyclic", "parallel_greedy"):
         for eps, want in ((0.0, [6.0, 7.0]), (0.2, [6.0, 5.0])):

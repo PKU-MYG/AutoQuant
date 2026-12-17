@@ -1,4 +1,4 @@
-"""Run identity and resume of dependency-ordered runs (run identity v7).
+"""Run identity and resume of dependency-ordered runs (run identity v8).
 
 * What a run records: ``calibration_order`` in the policy summary and in the
   run identity, and the Phase-2 targets of its objective.
@@ -6,7 +6,9 @@
   is refused with an explanation, for RTN, GPTQ and GPTAQ, with or without
   ReQuant, whatever the registration order of the model: its configuration
   still had the compensation coefficient, and where it refined it did so under
-  an objective and a collection order that no longer exist.
+  an objective and a collection order that no longer exist. (A coefficient-free
+  v7 checkpoint that refined paired linears is refused too, see
+  ``test_requant_fixed_compensation.py``.)
 * A run interrupted and resumed with the same configuration finishes bit for
   bit like an uninterrupted one, including RTN + ReQuant on blocks whose
   residual writers are refined against residual-sum targets.
@@ -249,7 +251,7 @@ def test_identities_separate_what_changes_the_computation(algorithm):
 
 
 def test_older_identities_name_the_migration():
-    current = {"version": 7, "config": "c", "calibration_order": "dependency"}
+    current = {"version": driver._RUN_IDENTITY_VERSION, "config": "c", "calibration_order": "dependency"}
     problem_of = driver._pre_coefficient_free_resume_problem
     for version in range(1, 7):
         before = {"version": version, "config": "c"}
@@ -264,7 +266,8 @@ def test_older_identities_name_the_migration():
         assert f"run identity v{version}" in hint and "requant.beta" in hint
     assert "run identity v1" in problem_of({"config": "c"}, current)  # written before versions existed
     assert problem_of(current, current) is None and problem_of(None, current) is None
-    assert problem_of(dict(current, version=8), current) is None
+    assert problem_of(dict(current, version=7), current) is None  # v7 has a refusal of its own
+    assert problem_of(dict(current, version=driver._RUN_IDENTITY_VERSION + 1), current) is None
 
     # Second line: an identity without a recorded order is not continued by a run that records one.
     unordered = {"version": 7, "config": "c"}
@@ -294,7 +297,7 @@ def test_interrupted_run_resumes_bit_for_bit(tmp_path, run):
     out = tmp_path / "out"
     _crash(reference, src, out, config)
     identity = _manifest(out)["run_identity"]
-    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 7
+    assert identity["version"] == driver._RUN_IDENTITY_VERSION == 8
     assert identity["calibration_order"] == order
     policy = resolve_requant_policy(config)
     if policy.use_requant:

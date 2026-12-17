@@ -1,8 +1,9 @@
 """ReQuant ``strategy="parallel_greedy"``: descent, optimality, grid and plumbing checks.
 
 The greedy strategy descends the cyclic solver's objective (reconstruction +
-the paired activation-mismatch term ``2 e.(W dXXT)`` when ``dXXT`` is given +
-optional anchor) with the quantization grid fixed. These tests check that every accepted move lowers its row's exact
+the paired activation-mismatch term ``2 c e.(W dXXT)`` when ``dXXT`` is given,
+``c = REQUANT_COMPENSATION`` fixed at 0.5 + optional anchor) with the
+quantization grid fixed. These tests check that every accepted move lowers its row's exact
 objective by more than the acceptance threshold, that a converged solution has
 no acceptable single move left, that codes stay on the fixed grid, and that
 the batched / job / driver paths reach the same solver. CPU unless noted.
@@ -19,7 +20,7 @@ import torch
 import torch.nn as nn
 
 import auto_quant.kernels.requant as rq
-from auto_quant.config import ExperimentConfig, ReQuantHParams, ReQuantStrategy
+from auto_quant.config import REQUANT_COMPENSATION, ExperimentConfig, ReQuantHParams, ReQuantStrategy
 from auto_quant.kernels.requant import (
     ReQuantConfig,
     _RequantJob,
@@ -130,7 +131,7 @@ def test_converged_solution_has_no_acceptable_single_move(sym, eps):
 
     W, H, dX = p.W.double(), p.H.double(), p.dXXT.double()
     E = W - Q.double()
-    G = E @ H + W @ dX
+    G = E @ H + REQUANT_COMPENSATION * (W @ dX)  # the solve applies the fixed compensation
     L = requant_objective(p.W, Q, p.H, p.dXXT)
     d = Q.shape[1]
     eps_row = (eps * L.clamp_min(1e-12) / d).unsqueeze(1)

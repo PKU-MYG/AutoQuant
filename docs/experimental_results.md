@@ -2,6 +2,8 @@
 
 Supplement to the README's [Experimental Results](../README.md#experimental-results). It lists every run of the study, the complete tables behind the README's summaries, the historical and causal controls, the efficiency measurements, the correctness evidence with the test-suite results, and how to reproduce each number.
 
+**Update (17 December 2026): fixed compensation 0.5.** The release now compensates a fixed 0.5 of the mismatch, the β = 0.5 setting of [section 4](#4-beta-sweep), as an implementation constant (`auto_quant.config.REQUANT_COMPENSATION`) that no option changes. The tables are unchanged records of the study: "release" and "beta-free" in them denote the coefficient-free build that was measured (commit `62391ea`; the later commits up to `203ebe7` change tests and documentation only), and the β = 0.5 rows are measured runs of the current objective, made with the research patch. The large models were not re-run with the fixed-compensation code. [Section 8](#8-numerical-correctness) records its parity with the research build, [section 9](#9-test-suite) its test suite.
+
 All tables in sections 3 to 7 are the output of
 
 ```bash
@@ -19,6 +21,7 @@ Contents: [1. Questions and verdicts](#1-questions-and-verdicts) · [2. Setup](#
 | Can the compensation coefficient β be removed? | Yes, at a small cost. At the default margin 0.2 the beta-free build is 0.0099 (Qwen3.5-35B-A3B) and 0.0086 PPL (Llama-3.1-8B-Instruct) above the best of β ∈ {0, 0.25, 0.5, 1}; simultaneous 95% intervals against β = 0.25 and 0.5 include zero. It is clearly better than β = 0. Equivalence to a tuned β is not established. |
 | Is beta-free the same as β = 1? | For the research family on the release code, yes by construction (the patch is inactive at β = 1) and in fact (bit-identical checkpoints in all four model × margin cells). The historical β = 1 is a different objective (paired targets at residual writers, and block-wide statistics unless the staged schedule was chosen). |
 | Can the acceptance margin be removed as well (0.0 instead of 0.2)? | Not without a cost. Strict descent accepted more updates and took longer in every case, lowered the calibration objective in every case, and did not lower test perplexity measurably in any case; for the beta-free build on Llama-3.1-8B-Instruct it raised test NLL (+0.00396 [+0.00236, +0.00556]). |
+| Which coefficient does the release use now? | A fixed 0.5 since 17 December 2026, not configurable: the lowest tested β in three of the four rows of section 4 and below the beta-free build in all four (beta-free − β = 0.5: +0.0049 and +0.0086 PPL at margin 0.2, intervals including zero; +0.0182 and +0.0342 at margin 0.0, intervals excluding zero). A shared setting with competitive measured perplexity, not an optimum: β = 0.25 was 0.0050 PPL lower on Qwen3.5-35B-A3B at margin 0.2, the validation split chose 0.25 in two of the four model and margin settings, and on the debugging model Qwen3-0.6B at margin 0.0 the beta-free build was 0.0439 PPL lower. |
 | Does the mismatch correction itself help? | Yes on the release: the beta-free objective beats β = 0 (no correction) on both models at both margins; in the historical controls, full correction on block-wide statistics (`B`) was far worse than RTN (Qwen3.5-35B-A3B 105.75 against RTN 7.67; Llama-3.1-8B-Instruct 30.91 against RTN 8.91); the earlier linear-attention collection order (`G`) raised Qwen3.5-35B-A3B to 27.10; with staged statistics, paired targets at every non-routed linear (`D`) were worse than no correction (`C`) on Qwen3.5-35B-A3B and better on Llama-3.1-8B-Instruct (section 6). |
 
 ## 2. Setup
@@ -374,10 +377,18 @@ The claims of the README's [3.7](../README.md#37-numerical-correctness-and-repro
 | Llama-3.1-8B-Instruct, staged β = 0: `ead2e6b` (`C`) against `62391ea` + β patch (`beta0-m02`) | identical SHA-256 (`13c8f375c98d…`) |
 | Command-line resume smoke test (Qwen3-0.6B, 64 calibration windows, `--disk-layerwise`) | a run killed after block 10 and continued with `--resume-from` wrote the uninterrupted run's checkpoint (same SHA-256 over all tensors, `1c98e557c5b9…`); a resume with margin 0.0 into the margin-0.2 directory was refused as a different run and changed nothing; the exported checkpoint reloads with `transformers` and gives finite logits |
 
+**Fixed compensation 0.5 against the research build (17 December 2026).** 32 deterministic toy runs (RTN / GPTQ / GPTAQ + ReQuant; dense, sparse-MoE and reversed Qwen3.5-style registration; margins 0.2 and 0.0; `paired` and `none`; float32 and bfloat16; several group sizes; all with `--requant-strategy parallel_greedy`), each in its own process on the CPU: `203ebe7` with `research_beta_sweep.patch` applied and `AQ_RESEARCH_BETA=0.5`, against the fixed-compensation code with the variable unset.
+
+- Integer codes, stored weights, grids, logits and per-solve decisions (768 greedy solves, 74,627 accepted moves, 70,067 changed weights; steps, start and end loss of every solve) identical in all 32 runs. Only the run records differ: the 24 paired runs now report `compensation: 0.5`, and their description says `compensation=0.5 (fixed)`; the 8 `mismatch: none` runs record `compensation: null` and an unchanged description. The refusals of the removed options are identical.
+- Against the coefficient-free code (`203ebe7`): the 8 `mismatch: none` runs compute bit-identical results (192 solves, 18,080 accepted moves), the 24 paired runs differ in codes, stored weights, logits and decisions, as the changed objective requires.
+- `tests/test_requant_fixed_compensation.py` checks, for residual-sum and paired targets, `cyclic` and `parallel_greedy`, single and shape-batched solves and margins 0.2 and 0.0, that the solver's loss is `(2/n) ||W D + 0.5 (T − W D) − Q D||^2` recomputed from the samples; that the coefficient enters exactly once (a solve at 0.5 equals a solve at 1 fed statistics scaled by hand, bit for bit); that H-only solves do not read it; and that a paired solve refuses to run while `AQ_RESEARCH_BETA` is set.
+
 
 ## 9. Test suite
 
 Full suite on the CPU (`CUDA_VISIBLE_DEVICES` empty) at the head `64fb53f`, Python 3.10.20, PyTorch 2.9.1, Transformers 5.8.1: **1,365 passed, 35 skipped, 16 failed**. The same 16 tests fail on the base `ead2e6b` in the same environment; none of them runs ReQuant's Phase 2.
+
+The fixed-compensation code (17 December 2026), same environment: **1,398 passed, 35 skipped, 16 failed**, the same 16 tests as in the table below (the Q/K-refinement test again with teacher mass `1.0000000298023224`).
 
 | Failing test | Cause |
 | --- | --- |
@@ -391,7 +402,7 @@ Full suite on the CPU (`CUDA_VISIBLE_DEVICES` empty) at the head `64fb53f`, Pyth
 
 ## 10. Reproduction
 
-1. Quantize with the command of [2.2](#22-command) (release build), or with the research patch and `AQ_RESEARCH_BETA` (β sweep).
+1. Quantize with the command of [2.2](#22-command) on the coefficient-free code (`62391ea`; the later commits up to `203ebe7` change tests and documentation only), with the research patch and `AQ_RESEARCH_BETA` for the β sweep. The current code computes the β = 0.5 runs directly and refuses to run a paired solve while `AQ_RESEARCH_BETA` is set; apply the patch to `203ebe7` or earlier, not to it.
 2. Score each checkpoint window by window with the repository's evaluator functions (`eval.data.get_test_encoding`, `eval.layerwise.get_hidden_states`, `eval.ppl.ppl_from_hidden`): every complete non-overlapping 2,048-token window of the WikiText-2 raw test split, next-token cross-entropy of float32 logits summed in float64 per window. For each split the measurement file also records the evaluator's own perplexity of the same windows (`evaluator_ppl`); it agrees with the window sums to within 6.1e-05 relative (188 split scores).
 3. Recompute every table and draw the figures from the measurement file:
 

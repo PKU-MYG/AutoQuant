@@ -19,6 +19,12 @@ target      loss       best move   0.2 cutoff       eps 0.2  eps 0
 ``(1, 0)``   1          -1          -0.0015625       accept   accept
 ==========  =========  ==========  ===============  =======  =======
 
+The targets ``T`` above are what the solve fits: Phase-2 compensates a fixed
+``REQUANT_COMPENSATION`` (0.5) of the mismatch, ``T = W D + 0.5 (T_ref - W D)``
+for the reference target ``T_ref`` its statistics are collected from. Each
+problem is therefore given ``T_ref = W D + (T - W D) / 0.5``; every value
+involved is a power-of-two fraction, so the table holds exactly.
+
 Every decision is checked against the loss recomputed in float64 from the
 weights as they are stored (BF16), for each way a solve can receive its
 target (an explicit residual target, a paired reference input) and each solver
@@ -34,7 +40,7 @@ import torch
 
 import auto_quant.calibration.driver as driver
 import auto_quant.kernels.requant as requant_kernel
-from auto_quant.config import ReQuantHParams, resolve_requant_policy
+from auto_quant.config import REQUANT_COMPENSATION, ReQuantHParams, resolve_requant_policy
 from auto_quant.kernels.hessian import accumulate_hessian_, accumulate_target_
 from auto_quant.kernels.requant import (
     ReQuantConfig,
@@ -62,28 +68,37 @@ def _features():
     return D
 
 
+def _reference(T, W):
+    """The reference target whose compensated target is ``T``: ``W D + (T - W D) / c``."""
+    base = _features() @ W.t()
+    return base + (T - base) / REQUANT_COMPENSATION
+
+
 def _problem(names, form):
     """One output row per target name: ``(W, H, dXXT, cross, energy, T)``.
 
-    ``form="residual"``: the target is given explicitly (a residual-stream
-    writer). ``form="paired"``: it is ``W X`` for reference inputs ``X`` chosen
-    so that ``W X`` is the same target (only possible one row at a time, the
-    rows share ``X``).
+    ``T`` is the compensated target the solve fits; its statistics are collected
+    from ``_reference(T, W)``. ``form="residual"``: that reference target is
+    given explicitly (a residual-stream writer). ``form="paired"``: it is
+    ``W X`` for reference inputs ``X`` chosen so that ``W X`` is the same
+    target (only possible one row at a time, the rows share ``X``).
     """
     D = _features()
     T = torch.tensor([TARGETS[name] for name in names], dtype=torch.float32).t().contiguous()  # [tokens, rows]
     W = torch.zeros(len(names), D_IN)
     W[:, 0] = W0
+    reference = _reference(T, W)
+    assert torch.equal(D @ W.t() + REQUANT_COMPENSATION * (reference - D @ W.t()), T)  # exact
     H = torch.zeros(D_IN, D_IN)
     energy = torch.zeros(len(names))
     if form == "residual":
         cross = torch.zeros(len(names), D_IN)
-        n = accumulate_target_(H, cross, energy, 0, D, T, W)
+        n = accumulate_target_(H, cross, energy, 0, D, reference, W)
         dXXT = None
     else:
         assert len(names) == 1
         X = torch.zeros(2, D_IN)
-        X[:, 0] = T[:, 0] / W0
+        X[:, 0] = reference[:, 0] / W0
         dXXT, cross = torch.zeros(D_IN, D_IN), None
         n = accumulate_hessian_(H, 0, D.unsqueeze(0), dXXT=dXXT, fp_inp=X.t(), row_energy=[(energy, W)])
     assert n == 2
@@ -139,10 +154,11 @@ def test_the_table_above_is_arithmetic():
 def test_one_row_decision(form, name, eps):
     W, H, dXXT, cross, energy, T = _problem([name], form)
     Q, codes, scale, zero = _grid(1)
-    # The statistics reproduce the loss of the start weights exactly.
+    # The statistics, compensated, reproduce the loss of the start weights exactly.
     e = W - Q
     c = cross if cross is not None else W @ dXXT
-    assert float((e @ H * e).sum() + 2.0 * (e * c).sum() + energy.sum()) == BY_HAND[name][0]
+    k = REQUANT_COMPENSATION
+    assert float((e @ H * e).sum() + 2.0 * k * (e * c).sum() + k * k * energy.sum()) == BY_HAND[name][0]
     with solver_tally() as tally:
         refined, new_codes, _ = requant_from_config(
             W, Q.clone(), codes.clone(), scale, zero, H, dXXT, -8, 7, _config(eps),
@@ -210,12 +226,13 @@ def test_strict_descent_keeps_the_budget_and_stops_when_nothing_improves():
     d, rows, tokens = 24, 6, 40
     D = torch.randn(tokens, d)
     W = torch.randn(rows, d) * 0.5
-    T = D @ W.t() + 0.3 * torch.randn(tokens, rows)
+    T = D @ W.t() + 0.3 * torch.randn(tokens, rows)  # the compensated target the solve fits
+    reference = D @ W.t() + (T - D @ W.t()) / REQUANT_COMPENSATION
     scale = torch.full((rows, d), 0.25)
     codes = torch.clamp(torch.round(W / scale), -8, 7)
     Q = codes * scale
     H, cross, energy = torch.zeros(d, d), torch.zeros(rows, d), torch.zeros(rows)
-    accumulate_target_(H, cross, energy, 0, D, T, W)
+    accumulate_target_(H, cross, energy, 0, D, reference, W)
 
     def loss(weights):
         return (2.0 / tokens) * (T.double() - D.double() @ weights.double().t()).pow(2).sum(0)

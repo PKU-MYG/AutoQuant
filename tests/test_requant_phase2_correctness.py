@@ -12,14 +12,14 @@ Convention (``n`` aligned tokens, ``W`` original weight, ``Q`` decoded codes,
 ``X`` full-precision inputs, ``U`` quantized-stream inputs)::
 
     H = (2/n) U U^T                  C = (2/n) (X - U) U^T
-    paired:  G = (W - Q) H + W C     L(Q) = (2/n) |W X - Q U|^2
+    paired:  G = (W - Q) H + c W C   L(Q) = (2/n) |W U + c (W X - W U) - Q U|^2
     H-only:  G = (W - Q) H           L(Q) = (2/n) |W U - Q U|^2
     dL = d^2 H[j, j] - 2 d G[i, j]   for Q[i, j] <- Q[i, j] + d
 
-Every accepted move lowers ``L`` for fixed statistics, up to rounding. There
-is no coefficient: a solve that is given ``C`` scores the paired target
-``W X`` (the full reference-output loss, without an anchor), a solve without
-it the shared-input target ``W U``.
+``c = REQUANT_COMPENSATION`` (0.5) is fixed, not configurable. Every accepted
+move lowers ``L`` for fixed statistics, up to rounding. A solve that is given
+``C`` (as collected; it applies ``c`` itself) scores the compensated paired
+target, a solve without it the shared-input target ``W U``.
 """
 from __future__ import annotations
 
@@ -35,7 +35,12 @@ import torch.multiprocessing as mp
 import test_requant_mismatch_policy as t
 from auto_quant.algorithms.quantization.act import ActQuantizer, ActQuantWrapper
 from auto_quant.calibration import driver
-from auto_quant.config import AutoQuantConfigurationError, ExperimentConfig, resolve_requant_policy
+from auto_quant.config import (
+    REQUANT_COMPENSATION,
+    AutoQuantConfigurationError,
+    ExperimentConfig,
+    resolve_requant_policy,
+)
 from auto_quant.kernels import requant as kernel
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.quant_primitives import WeightQuantizer
@@ -49,7 +54,7 @@ from auto_quant.kernels.requant import (
 )
 from auto_quant.modeling.resume_checkpoints import MANIFEST_NAME
 
-#: ``False``: no paired statistic (H-only, target ``W U``); ``True``: paired target ``W X``.
+#: ``False``: no paired statistic (H-only, target ``W U``); ``True``: paired target ``W U + c (W X - W U)``.
 PAIRED = (False, True)
 STRATEGIES = ("cyclic", "parallel_greedy")
 ALGORITHMS = ("rtn", "gptq", "gptaq")
@@ -59,10 +64,10 @@ CPU = torch.device("cpu")
 # -- 1. statistics with a zero quantized-stream channel ---------------------------------
 
 
-def _loss(W, Q, X, U, paired):
+def _loss(W, Q, X, U, paired, compensation=REQUANT_COMPENSATION):
     """``L(Q)`` per output row from the data itself, float64. ``X`` / ``U``: ``[tokens, d]``."""
     W, Q, X, U = (v.double() for v in (W, Q, X, U))
-    target = (X if paired else U) @ W.T
+    target = ((U + compensation * (X - U)) if paired else U) @ W.T
     return 2.0 * ((target - U @ Q.T) ** 2).mean(dim=0)
 
 
@@ -94,7 +99,7 @@ def test_candidate_scores_equal_direct_loss_differences_with_a_zero_channel(pair
     Q = (codes - zero) * scale
     H = (2.0 / n) * U.T @ U
     C = (2.0 / n) * (X - U).T @ U
-    G = (W - Q) @ H + (W @ C if paired else 0.0)
+    G = (W - Q) @ H + (REQUANT_COMPENSATION * (W @ C) if paired else 0.0)
     assert bool((H.diagonal() == 0).sum() == 2) and bool(C[1].abs().sum() > 0)  # row of C survives
     base = _loss(W, Q, X, U, paired)
     worst = 0.0
@@ -254,9 +259,15 @@ def test_a4_counterexample_is_the_reported_one():
     assert torch.allclose(U[0, 0], torch.tensor([0.927, 0.0]), atol=1e-6)
     Xf, Uf = X.reshape(-1, 2), U.reshape(-1, 2)
     one, two = torch.tensor([[1.0, 7.0]]), torch.tensor([[2.0, 7.0]])
-    # The move 1 -> 2 of the first code that the masked teacher used to take.
-    assert float(_loss(W, one, Xf, Uf, True)) == pytest.approx(0.249218, abs=2e-6)
-    assert float(_loss(W, two, Xf, Uf, True)) == pytest.approx(0.658952, abs=2e-6)
+    # The move 1 -> 2 of the first code that the masked teacher used to take, as reported
+    # (coefficients 0.25 and 1), and at the fixed compensation 0.5: it raises the loss at each.
+    assert float(_loss(W, one, Xf, Uf, True, 0.25)) == pytest.approx(0.367949, abs=2e-6)
+    assert float(_loss(W, two, Xf, Uf, True, 0.25)) == pytest.approx(0.496162, abs=2e-6)
+    assert float(_loss(W, one, Xf, Uf, True, 1.0)) == pytest.approx(0.249218, abs=2e-6)
+    assert float(_loss(W, two, Xf, Uf, True, 1.0)) == pytest.approx(0.658952, abs=2e-6)
+    assert REQUANT_COMPENSATION == 0.5
+    assert float(_loss(W, one, Xf, Uf, True)) == pytest.approx(0.325810, abs=2e-6)
+    assert float(_loss(W, two, Xf, Uf, True)) == pytest.approx(0.547864, abs=2e-6)
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -822,7 +833,8 @@ def _as_release_before_the_statistics_fix(out, version):
 def test_equivalent_h_only_configurations_resume_each_other(t_source, tmp_path, algorithm, first, second):
     """Two spellings of one H-only computation: one effective fingerprint, either resumes the other.
 
-    (``mismatch=none`` is the only H-only selector; there is no coefficient whose zero means the same.)
+    (``mismatch=none`` is the only H-only selector; there is no configurable coefficient whose zero
+    means the same.)
     """
     reference, src = t_source
     a, b = t._toy_config(algorithm, a_bits=4, **first), t._toy_config(algorithm, a_bits=4, **second)
@@ -893,7 +905,8 @@ def test_statistics_fix_refusal_concerns_refining_identities_only(t_source, monk
     assert plain["phase2_statistics"] is None
     assert driver._pre_fix_resume_problem({k: v for k, v in plain.items() if k != "phase2_statistics"}, plain) is None
     current = driver._checkpoint_run_identity(reference, t._toy_config(algorithm, a_bits=4), None, t.T, 1)
-    assert current["version"] == 7 and current["phase2_statistics"] == driver._PHASE2_STATISTICS_REVISION
+    assert current["version"] == driver._RUN_IDENTITY_VERSION == 8
+    assert current["phase2_statistics"] == driver._PHASE2_STATISTICS_REVISION
     before = {k: v for k, v in current.items() if k != "phase2_statistics"}
     message = driver._pre_fix_resume_problem(before, current)
     assert "zero on every calibration token" in message and "routed experts" in message

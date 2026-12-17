@@ -4,13 +4,14 @@ Convention (``n`` aligned tokens, ``w`` one original weight row, ``q`` its
 decoded codes, ``X`` full-precision inputs, ``U`` quantized-stream inputs)::
 
     H = (2/n) U U^T                  C = (2/n) (X - U) U^T
-    L(q) = (2/n) |w X - q U|^2 = S(q) + K          (paired: the solve is given C)
-    S(q) = e H e^T + 2 e (w C)^T,  e = w - q
-    K    = (2/n) |w (X - U)|^2 = row_energy        (independent of q)
-    dL   = d^2 H[j, j] - 2 d G[j]     for q[j] <- q[j] + d,  G = e H + w C
+    L(q) = (2/n) |w U + c w (X - U) - q U|^2 = S(q) + K     (paired: the solve is given C)
+    S(q) = e H e^T + 2 c e (w C)^T,  e = w - q
+    K    = c^2 (2/n) |w (X - U)|^2 = c^2 row_energy        (independent of q)
+    dL   = d^2 H[j, j] - 2 d G[j]     for q[j] <- q[j] + d,  G = e H + c w C
 
-Without ``C`` the solve is H-only: the target is ``w U``, ``L = S = e H e^T``
-and ``K = 0``. There is no coefficient between the two.
+``c = REQUANT_COMPENSATION`` (0.5) is fixed; the statistics and ``row_energy``
+are passed as collected and the solve applies ``c`` and ``c^2``. Without ``C``
+the solve is H-only: the target is ``w U``, ``L = S = e H e^T`` and ``K = 0``.
 
 1. Stored weights. A float32 solve of a bfloat16 / float16 linear has to score
    the move that is written: ``d = stored(z_new) - stored(z_old)`` with
@@ -38,6 +39,7 @@ from auto_quant import RTNConfig
 from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 from auto_quant.calibration import driver
 from auto_quant.config import (
+    REQUANT_COMPENSATION,
     AutoQuantConfigurationError,
     ExperimentConfig,
     ReQuantHParams,
@@ -68,9 +70,10 @@ def _stored(x, dtype):
 
 
 def _loss(W, Q, X, U, paired=True):
-    """``L`` per output row from the samples, float64 (H-only target ``W U`` without ``paired``)."""
+    """``L`` per output row from the samples, float64: target ``(U + c (X - U)) W^T`` (``W U`` H-only)."""
     W, Q, X, U = (v.double() for v in (W, Q, X, U))
-    return 2.0 * (((X if paired else U) @ W.T - U @ Q.T) ** 2).mean(dim=0)
+    target = U + REQUANT_COMPENSATION * (X - U) if paired else U
+    return 2.0 * ((target @ W.T - U @ Q.T) ** 2).mean(dim=0)
 
 
 def _stats(X, U, dtype=torch.float32):
@@ -80,7 +83,10 @@ def _stats(X, U, dtype=torch.float32):
 
 
 def _energy(W, X, U):
-    """``(2/n) sum_t [W (X_t - U_t)]^2`` per output row, float64."""
+    """``(2/n) sum_t [W (X_t - U_t)]^2`` per output row, float64: the row energy as collected.
+
+    The row constant of the compensated loss is ``REQUANT_COMPENSATION ** 2`` times this.
+    """
     return 2.0 * (((X.double() - U.double()) @ W.double().T) ** 2).mean(dim=0)
 
 
@@ -250,7 +256,7 @@ def _reference_descent(p, eps, *, store, threshold, sweeps=4, radius=2, anchor=0
 
     Q = torch.stack([decode(Z[:, j], j) for j in range(d)], dim=1)
     Q_start = Q.clone()
-    K = _energy(W, X, U)
+    K = REQUANT_COMPENSATION ** 2 * _energy(W, X, U)  # the code-independent part of ``_loss``
 
     def scored(q):
         return _loss(W, q, X, U) + anchor * (q - Q_start).pow(2).sum(dim=1)
@@ -512,8 +518,10 @@ def test_gptq_family_wrapper_refines_the_weights_it_stores(dtype, phase1, strate
 # -- 2. the relative margin -------------------------------------------------------------
 
 # The reported cases were stated at the removed coefficient 0.25 with reference inputs
-# ``[3.04, 0]``, ``[3.4, 0]`` and ``[3.4, 4]``. Their targets ``U + 0.25 (X - U)`` are given
-# here as the reference inputs themselves, so every loss, gain, ``S`` and ``K`` is the reported one.
+# ``[3.04, 0]``, ``[3.4, 0]`` and ``[3.4, 4]``. Their targets ``U + 0.25 (X - U)`` are listed
+# here; each solve is given the reference inputs ``U + (X - U) / REQUANT_COMPENSATION``
+# (``_reference_inputs``), whose compensated target is the listed one, so every loss, gain,
+# ``S`` and ``K`` is the reported one.
 SCALAR_CASES = {
     # X, loss at code 1, loss at code 2, surrogate accepts, exact accepts
     "gain-0.02": ([1.51, 0.0], 0.2601, 0.2401, True, False),
@@ -522,8 +530,14 @@ SCALAR_CASES = {
 }
 
 
+def _reference_inputs(target):
+    """``[2, 1]`` reference inputs whose compensated target (``U = [1, 0]``) is ``target``."""
+    U = torch.tensor([1.0, 0.0]).view(-1, 1)
+    return U + (torch.tensor(target).view(-1, 1) - U) / REQUANT_COMPENSATION
+
+
 def _scalar(X, threshold, strategy, *, eps=0.2, batched=0):
-    X, U = torch.tensor(X).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)
+    X, U = _reference_inputs(X), torch.tensor([1.0, 0.0]).view(-1, 1)
     p = SimpleNamespace(W=torch.ones(1, 1), X=X, U=U, scale=torch.ones(1, 1), zero=torch.zeros(1, 1),
                         codes=torch.ones(1, 1), lo=-8, hi=7)
     Q, Z, _ = _solve(p, None, strategy, True, eps, threshold=threshold, batched=batched)
@@ -531,18 +545,19 @@ def _scalar(X, threshold, strategy, *, eps=0.2, batched=0):
 
 
 def test_scalar_cases_are_the_reported_ones():
-    """``W = Q = 1``, ``U = [1, 0]``, unit grid, paired target ``W X``, ``eps = 0.2``."""
+    """``W = Q = 1``, ``U = [1, 0]``, unit grid, compensated paired target, ``eps = 0.2``."""
     for X, at_one, at_two, _, _ in SCALAR_CASES.values():
-        X, U = torch.tensor(X).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)
+        X, U = _reference_inputs(X), torch.tensor([1.0, 0.0]).view(-1, 1)
         one = float(_loss(torch.ones(1, 1), torch.ones(1, 1), X, U))
         two = float(_loss(torch.ones(1, 1), 2 * torch.ones(1, 1), X, U))
         assert one == pytest.approx(at_one, abs=1e-6) and two == pytest.approx(at_two, abs=1e-6)
         # At the start ``e = 0``: the tracked surrogate is 0 and the whole loss is the row constant.
-        assert float(_energy(torch.ones(1, 1), X, U)) == pytest.approx(at_one, abs=1e-6)
+        K = REQUANT_COMPENSATION ** 2 * float(_energy(torch.ones(1, 1), X, U))
+        assert K == pytest.approx(at_one, abs=1e-6)
     # Moving 1 -> 2 gains 0.02000; the full margin is 0.2 * 0.2601 = 0.05202.
     assert 0.2601 - 0.2401 == pytest.approx(0.02) and 0.2 * 0.2601 == pytest.approx(0.05202)
     # Two streams with identical H and C but different losses: H and C cannot hold K.
-    a, b = (_stats(torch.tensor(v).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)) for v in ([1.6, 0.0], [1.6, 1.0]))
+    a, b = (_stats(_reference_inputs(v), torch.tensor([1.0, 0.0]).view(-1, 1)) for v in ([1.6, 0.0], [1.6, 1.0]))
     assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
 
 
@@ -559,16 +574,17 @@ def test_surrogate_and_exact_margins_on_the_scalar_cases(case, strategy, batched
 
 
 def test_tracked_surrogate_plus_row_constant_is_the_sample_loss():
-    """``S + row_energy = L`` (no factor on the constant) and ``S`` alone can be negative."""
+    """``S + c^2 row_energy = L`` (the solve applies ``c^2``) and ``S`` alone can be negative."""
     negative = 0
     for seed in range(6):
         p = _problem(torch.float32, seed=seed, mismatch=0.6)
         H, C = _stats(p.X, p.U, torch.float64)
         Q = ((p.codes - p.zero) * p.scale).double()
         S = requant_objective(p.W.double(), Q, H, C)
-        K = _energy(p.W, p.X, p.U)
+        energy = _energy(p.W, p.X, p.U)  # as collected
+        K = REQUANT_COMPENSATION ** 2 * energy
         assert torch.allclose(S + K, _loss(p.W, Q, p.X, p.U), rtol=1e-10, atol=1e-12)
-        assert torch.allclose(requant_objective(p.W.double(), Q, H, C, row_energy=K), S + K, rtol=1e-12, atol=0)
+        assert torch.allclose(requant_objective(p.W.double(), Q, H, C, row_energy=energy), S + K, rtol=1e-12, atol=0)
         assert bool((K >= 0).all())
         negative += int((S < 0).sum())
         # Without the statistic the objective is the H-only loss and has no constant.
@@ -644,6 +660,7 @@ def _shared_group(threshold, *, phase1="gptq", act_order=False, strategy="cyclic
     weights = [layer.weight.data.clone() for layer in layers]
     X = torch.randn(4, tokens // 4, d, generator=g)
     U = X + 0.5 * torch.randn(4, tokens // 4, d, generator=g)
+    X = U + (X - U) / REQUANT_COMPENSATION  # reference inputs whose compensated target is the draw's X
     solvers = [GPTQReQuant(layer, use_dxxt=True, use_phase1_dxxt=phase1 == "gptaq", use_phase2_dxxt=True)
                for layer in layers]
     for solver in solvers:
@@ -713,7 +730,7 @@ def _rtn_layer(X, threshold, strategy, *, eps=0.2, paired=True, forward_batch_si
     grid.find_params(torch.full((1, 1), 7.0))  # unit grid
     assert float(grid.scale.flatten()[0]) == 1.0
     linear.weight.data = W.clone()
-    X = torch.tensor(X).view(2, 1, 1)
+    X = _reference_inputs(X).view(2, 1, 1)
     U = torch.tensor([1.0, 0.0]).view(2, 1, 1)
     refs = [X[i:i + forward_batch_size].reshape(-1, 1).T.contiguous() for i in range(0, 2, forward_batch_size)]
     seen = []
@@ -743,7 +760,7 @@ def test_rtn_refinement_applies_the_margin_of_its_threshold(case, strategy, forw
     assert weight == (2.0 if surrogate_moves else 1.0) and seen == [("surrogate", None)]
     weight, seen = _rtn_layer(X, "exact", strategy, forward_batch_size=forward_batch_size)
     assert weight == (2.0 if exact_moves else 1.0)
-    want = float(_energy(torch.ones(1, 1), torch.tensor(X).view(-1, 1), torch.tensor([1.0, 0.0]).view(-1, 1)))
+    want = float(_energy(torch.ones(1, 1), _reference_inputs(X), torch.tensor([1.0, 0.0]).view(-1, 1)))  # collected
     assert seen[0][0] == "exact" and float(seen[0][1]) == pytest.approx(want, rel=1e-6)
     # A zero margin takes the improving move under both rules; ``exact`` still collects the row
     # constant (the complete row loss is reported at any margin), ``surrogate`` never does.

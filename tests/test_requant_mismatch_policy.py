@@ -4,19 +4,21 @@ Convention (``n`` calibration tokens, ``U`` quantized-stream inputs after any
 activation fake-quant, ``X`` full-precision inputs, both ``[features, n]``)::
 
     H = (2/n) U U^T                C = dXXT = (2/n) (X - U) U^T
-    paired:  G = (W - Q) H + W C      L(Q) = (2/n) || W X - Q U ||_F^2
+    paired:  G = (W - Q) H + c W C    L(Q) = (2/n) || W U + c (W X - W U) - Q U ||_F^2
     H-only:  G = (W - Q) H            L(Q) = (2/n) || W U - Q U ||_F^2
 
-There is no compensation coefficient: a solve that is given the statistic
-``C`` uses it at full strength (``requant.mismatch=paired``: dense linears and
-the shared expert); a solve without it is H-only (``mismatch=none``, routed
-experts). GPTAQ's Phase-1 ``alpha`` never enters Phase-2.
+The compensation ``c = REQUANT_COMPENSATION`` (0.5) is a fixed implementation
+constant, not an option: a solve that is given the statistic ``C`` (as
+collected; the solve applies ``c``) fits the compensated target
+(``requant.mismatch=paired``: dense linears and the shared expert); a solve
+without it is H-only (``mismatch=none``, routed experts). GPTAQ's Phase-1
+``alpha`` never enters Phase-2.
 
 What Phase-2 guarantees: every accepted move lowers the objective it scores
 (plus the anchor when one is set). The paired objective without an anchor is
-the full reference-output loss; an H-only move can lower its own loss and
-raise that one (see
-``test_paired_descent_scores_the_full_reference_loss_and_h_only_does_not``).
+the compensated reference-output loss, not the full one; an H-only move can
+lower its own loss and raise the paired one (see
+``test_paired_descent_scores_the_compensated_reference_loss_and_h_only_does_not``).
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ from auto_quant.algorithms.transforms.rotation.config import RotationConfig
 from auto_quant.calibration import driver
 from auto_quant import config as config_module
 from auto_quant.config import (
+    REQUANT_COMPENSATION,
     AutoQuantConfigurationError,
     ExperimentConfig,
     ReQuantHParams,
@@ -59,7 +62,7 @@ from auto_quant.modeling.resume_checkpoints import MANIFEST_NAME
 from test_disk_layerwise_resume import N_LAYERS, _context, _streamed
 from test_hybrid_requant import _build
 
-#: The two Phase-2 objectives: against the paired reference output, or H-only.
+#: The two Phase-2 objectives: against the compensated paired reference output, or H-only.
 OBJECTIVES = pytest.mark.parametrize("paired", (False, True), ids=("h_only", "paired"))
 T = 4
 
@@ -80,10 +83,10 @@ def _stats(U, X):
     return (2.0 / n) * U @ U.T, (2.0 / n) * (X - U) @ U.T
 
 
-def _loss(W, Q, U, X, *, paired):
-    """Per-output-row loss against ``W X`` (paired) or ``W U`` (H-only), from the data (float64)."""
+def _loss(W, Q, U, X, *, paired, compensation=REQUANT_COMPENSATION):
+    """Per-output-row loss against ``W U + c (W X - W U)`` (paired) or ``W U`` (H-only), from the data (float64)."""
     W, Q, U, X = (t.double() for t in (W, Q, U, X))
-    residual = W @ (X if paired else U) - Q @ U
+    residual = W @ ((U + compensation * (X - U)) if paired else U) - Q @ U
     return (2.0 / U.shape[1]) * residual.pow(2).sum(dim=1)
 
 
@@ -123,14 +126,15 @@ def _direct_descent(W, codes, scale, U, X, *, paired, K, sweeps, eps, lo, hi):
     No Hessian, no gradient: every candidate is scored by evaluating the loss
     on the data before and after the move. The acceptance rule is the
     kernel's surrogate one (``gain < -eps * L_row / d`` with the running row
-    statistic, which omits the code-independent ``|W (X - U)|^2`` of the
-    paired target and is clamped).
+    statistic, which omits the code-independent ``|c W (X - U)|^2`` of the
+    compensated paired target and is clamped).
     """
     codes = codes.clone()
     rows, d = W.shape
     n = U.shape[1]
-    target = W @ (X if paired else U)
-    constant = (2.0 / n) * (W @ (X - U)).pow(2).sum(dim=1) if paired else torch.zeros(rows, dtype=W.dtype)
+    c = REQUANT_COMPENSATION
+    target = W @ ((U + c * (X - U)) if paired else U)
+    constant = (2.0 / n) * (c * (W @ (X - U))).pow(2).sum(dim=1) if paired else torch.zeros(rows, dtype=W.dtype)
     row_loss = lambda r: (2.0 / n) * (target[r] - (codes[r] * scale[r]) @ U).pow(2).sum()  # noqa: E731
     L_row = torch.stack([row_loss(r) for r in range(rows)]) - constant
     L_row.clamp_(min=1e-12)
@@ -207,20 +211,21 @@ def test_no_statistic_is_h_only_and_identical_streams_add_nothing(strategy):
 
 
 @pytest.mark.parametrize("strategy", ("cyclic", "parallel_greedy"))
-def test_paired_descent_scores_the_full_reference_loss_and_h_only_does_not(strategy):
-    """Unit grid, ``w = 1``, ``X = 2``, ``U = 1``, code ``q = 2``.
+def test_paired_descent_scores_the_compensated_reference_loss_and_h_only_does_not(strategy):
+    """Unit grid, ``w = 1``, ``X = 3``, ``U = 1``, code ``q = 2``.
 
-    H-only scores ``2 (1 - q)^2`` and the paired objective the full
-    reference-output loss ``2 (2 - q)^2``: the H-only move to ``q = 1``
-    lowers its own loss (2 -> 0) and raises the full reference-output loss
-    (0 -> 2), while the paired solve keeps the optimal code. Nothing in a move
-    depends on GPTAQ's ``alpha``: Phase-2 sees codes, ``W``, ``H`` and ``C``.
+    H-only scores ``2 (1 - q)^2`` and the paired objective the compensated
+    reference-output loss ``2 (2 - q)^2`` (target ``1 + 0.5 (3 - 1) = 2``): the
+    H-only move to ``q = 1`` lowers its own loss (2 -> 0) and raises the paired
+    loss (0 -> 2) and the full reference-output loss (2 -> 8), while the paired
+    solve keeps the optimal code. Nothing in a move depends on GPTAQ's
+    ``alpha``: Phase-2 sees codes, ``W``, ``H`` and ``C``.
     """
     W = torch.tensor([[1.0]], dtype=torch.float64)
     U = torch.tensor([[1.0]], dtype=torch.float64)
-    X = torch.tensor([[2.0]], dtype=torch.float64)
+    X = torch.tensor([[3.0]], dtype=torch.float64)
     H, C = _stats(U, X)
-    assert H.item() == 2.0 and C.item() == 2.0
+    assert H.item() == 2.0 and C.item() == 4.0 and REQUANT_COMPENSATION == 0.5
     scale, zero = torch.ones_like(W), torch.zeros_like(W)
     start = torch.tensor([[2.0]], dtype=torch.float64)
 
@@ -236,8 +241,10 @@ def test_paired_descent_scores_the_full_reference_loss_and_h_only_does_not(strat
     assert _loss(W, start, U, X, paired=False).item() == pytest.approx(2.0)
     assert _loss(W, Q, U, X, paired=False).item() == 0.0  # the scored objective falls
     assert _loss(W, start, U, X, paired=True).item() == 0.0
-    assert _loss(W, Q, U, X, paired=True).item() == pytest.approx(2.0)  # the full reference loss rises
-    # The paired solve scores the full reference output: the optimal code stays.
+    assert _loss(W, Q, U, X, paired=True).item() == pytest.approx(2.0)  # the paired loss rises
+    assert _loss(W, start, U, X, paired=True, compensation=1.0).item() == pytest.approx(2.0)
+    assert _loss(W, Q, U, X, paired=True, compensation=1.0).item() == pytest.approx(8.0)  # and the full one
+    # The paired solve scores the compensated reference output: the optimal code stays.
     assert solve(C).item() == 2.0
     assert not hasattr(ReQuantConfig(num_sweeps=1), "alpha")
     assert not hasattr(ReQuantConfig(num_sweeps=1), "beta")
@@ -304,7 +311,7 @@ def _wrapper_job(alpha, *, phase1, phase2=True, act_order=False, seed=8):
 @OBJECTIVES
 @pytest.mark.parametrize("act_order", (False, True))
 def test_phase2_descends_the_objective_it_scores_for_any_alpha(alpha, paired, act_order):
-    """After GPTAQ Phase-1 at any ``alpha``, Phase-2 lowers its loss: the full reference one when paired."""
+    """After GPTAQ Phase-1 at any ``alpha``, Phase-2 lowers its loss: the compensated reference one when paired."""
     run = _wrapper_job(alpha, phase1=True, phase2=paired, act_order=act_order)
     job = run.job
     H, C = _stats(run.U, run.X)
@@ -387,8 +394,9 @@ def _orthogonal_inputs(d, n, seed):
 def _boundary_fixture(name="proj", gamma=1.0, seed=11, wrap_act_quant=False):
     """One linear whose reference inputs are ``X = (1 + gamma) U``.
 
-    With decoupled coordinates the paired optimum on the grid is
-    ``clamp(round((1 + gamma) w / s))`` per weight, so the paired target
+    With decoupled coordinates the paired target is ``(1 + c gamma) w U``
+    (``c = REQUANT_COMPENSATION``) and its optimum on the grid
+    ``clamp(round((1 + c gamma) w / s))`` per weight, so the paired target
     crosses rounding boundaries by construction and the H-only optimum is RTN.
     """
     d, out, n = 6, 4, 48
@@ -416,7 +424,7 @@ def _boundary_fixture(name="proj", gamma=1.0, seed=11, wrap_act_quant=False):
 
 def _predicted(fx):
     """The paired optimum on the grid (the H-only one is ``fx.rtn``)."""
-    codes = torch.clamp(torch.round((1.0 + fx.gamma) * fx.original / fx.scale), -8, 7)
+    codes = torch.clamp(torch.round((1.0 + REQUANT_COMPENSATION * fx.gamma) * fx.original / fx.scale), -8, 7)
     return codes * fx.scale
 
 
@@ -866,8 +874,8 @@ def test_explicit_overrides_round_trip_through_yaml_and_cli(tmp_path):
     [
         # (paired, calibration act-quant, computes what the path did before the switch existed).
         # Only the H-only GPTQ / GPTAQ refinement with the calibration policy of its
-        # path has an earlier equivalent: the paired objective has no coefficient
-        # any more and RTN + ReQuant always collects by dependency stage.
+        # path has an earlier equivalent: the paired objective's coefficient is no
+        # option any more and RTN + ReQuant always collects by dependency stage.
         ("rtn", 16, {}, (True, False, False)),
         ("rtn", 4, {}, (True, True, False)),
         ("rtn", 16, {"mismatch": "none"}, (False, False, False)),

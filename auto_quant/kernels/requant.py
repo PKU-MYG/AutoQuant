@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.config import REQUANT_COMPENSATION
 from auto_quant.utils import distributed
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import (
@@ -102,6 +103,29 @@ REQUANT_STRATEGIES = ("cyclic", "parallel_greedy")
 #: a fraction of (:class:`ReQuantConfig`).
 REQUANT_THRESHOLDS = ("surrogate", "exact")
 
+# ``REQUANT_COMPENSATION`` (:mod:`auto_quant.config`) enters every paired solve
+# exactly once, where the solve reads its statistics: :func:`_cross_statistic`
+# (single-matrix solves), the two batched solves (``W dXXT`` in place) and
+# :func:`_row_loss_constant` (its square).
+
+#: Variable of the beta-study research patch
+#: (``docs/assets/experiments/research_beta_sweep.patch``), which scaled these
+#: statistics in the coefficient-free build. On top of this build it would
+#: scale them a second time, so a solve refuses to run while it is set.
+RESEARCH_BETA_ENV = "AQ_RESEARCH_BETA"
+
+
+def phase2_compensation() -> float:
+    """:data:`REQUANT_COMPENSATION`, refused while the research patch's variable is set."""
+    if os.environ.get(RESEARCH_BETA_ENV) is not None:
+        raise RuntimeError(
+            f"{RESEARCH_BETA_ENV}={os.environ[RESEARCH_BETA_ENV]!r} is set. It belongs to the beta-study "
+            "research patch for the coefficient-free build; this build already compensates a fixed "
+            f"{REQUANT_COMPENSATION:g} of the mismatch, which the patch would scale a second time. "
+            f"Unset {RESEARCH_BETA_ENV}."
+        )
+    return REQUANT_COMPENSATION
+
 
 def normalize_requant_threshold(threshold: Any) -> str:
     """Validate a ReQuant threshold mode (``str`` or ``StrEnum``) and return it as ``str``."""
@@ -138,16 +162,19 @@ class ReQuantConfig:
         L = k |T - q D|^2 = S + K,   S = e H e^T + 2 e c^T,   K = k |T - w D|^2 >= 0,
 
     with ``H = k D D^T`` and the cross statistic ``c = k (T - w D) D^T``
-    (plus ``lambda_anchor |Q - Q_start|^2``). A solve gets ``c`` in one of
-    three forms, none of which carries a coefficient:
+    (plus ``lambda_anchor |Q - Q_start|^2``). ``T`` here is the compensated
+    target ``w D + REQUANT_COMPENSATION (T_ref - w D)`` of a reference target
+    ``T_ref`` (:data:`REQUANT_COMPENSATION`). A solve gets the statistic of
+    ``T_ref`` in one of three forms and scales it itself:
 
     * nothing: ``T = w D`` (shared inputs, ``c = 0``, ``K = 0``);
-    * ``dXXT = k (X - D) D^T``: the paired target ``T = w X`` of a projection
-      inside a branch (``c = w dXXT``);
-    * ``cross``: ``c`` itself, for a projection whose output is added to the
-      residual stream; its ``T`` is the reference residual sum minus what the
-      quantized stream already carries (see
-      :mod:`auto_quant.calibration.residual_targets`).
+    * ``dXXT = k (X - D) D^T``: the paired target ``T_ref = w X`` of a
+      projection inside a branch (``c = REQUANT_COMPENSATION * w dXXT``);
+    * ``cross``: ``k (T_ref - w D) D^T``, for a projection whose output is
+      added to the residual stream; its ``T_ref`` is the reference residual
+      sum minus what the quantized stream already carries (see
+      :mod:`auto_quant.calibration.residual_targets`), and
+      ``c = REQUANT_COMPENSATION * cross``.
 
     ``K`` does not depend on ``q``: it shifts no gain and no minimiser, only
     the size of a *relative* margin. ``threshold`` selects the loss that
@@ -190,7 +217,10 @@ class ReQuantConfig:
 def _row_loss_constant(
     cfg: ReQuantConfig, row_energy: Optional[torch.Tensor], paired: bool, like: torch.Tensor
 ) -> Optional[torch.Tensor]:
-    """``K = row_energy`` shaped like the tracked row loss, or ``None`` when unused.
+    """``K = REQUANT_COMPENSATION**2 * row_energy`` shaped like the tracked row loss, or ``None``.
+
+    ``row_energy`` is the collected ``(2/n) |T - W D|^2`` of the reference
+    target; the solve's constant is that of the compensated target.
 
     Only ``threshold="exact"`` with a nonzero margin and a paired term reads
     it; requesting that without the statistic raises instead of silently
@@ -208,6 +238,9 @@ def _row_loss_constant(
             "threshold='surrogate'."
         )
     energy = row_energy.to(device=like.device, dtype=like.dtype)
+    compensation = phase2_compensation()
+    # |c (T - W D)|^2 = c^2 |T - W D|^2; a new tensor, the statistic is shared.
+    energy = energy * (compensation * compensation)
     if tuple(energy.shape) != tuple(like.shape):
         raise ValueError(
             f"row_energy is shaped {tuple(energy.shape)}; expected one value per output row "
@@ -281,7 +314,11 @@ def solver_tally():
 def _cross_statistic(
     W_orig: torch.Tensor, dXXT: Optional[torch.Tensor], cross: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
-    """``c = W_orig @ dXXT (+ cross)`` on ``W_orig``'s device and dtype, or ``None`` without either."""
+    """``c = REQUANT_COMPENSATION * (W_orig @ dXXT (+ cross))`` on ``W_orig``'s device and dtype.
+
+    ``None`` without either statistic. The result is a new tensor; the inputs
+    are not modified.
+    """
     out = None
     if dXXT is not None:
         # dXXT stores (X_fp - X_q) @ X_q.T, so this is the -wB term of the
@@ -290,6 +327,8 @@ def _cross_statistic(
     if cross is not None:
         cross = cross.to(device=W_orig.device, dtype=W_orig.dtype)
         out = cross.clone() if out is None else out.add_(cross)
+    if out is not None:
+        out = out.mul_(phase2_compensation())  # the compensated target's statistic
     return out
 
 
@@ -810,6 +849,11 @@ def requant_from_config(
         ``(2/n) sum_t (T_t - W_orig D_t)^2`` (for ``dXXT``:
         ``(2/n) sum_t [W_orig (X_t - U_t)]^2``); read only by
         ``cfg.threshold="exact"`` (:class:`ReQuantConfig`).
+
+    ``dXXT``, ``cross`` and ``row_energy`` are passed as collected for the
+    reference target; the solve fits the compensated target and scales them
+    itself (cross statistic by :data:`REQUANT_COMPENSATION`, row constant by
+    its square). Callers must not scale them.
     """
     if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
         return Q, W_int, 0
@@ -1016,6 +1060,7 @@ def requant_from_config_batched(
         WB = torch.empty_like(E)
         for b in range(B):
             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
+        WB.mul_(phase2_compensation())  # the compensated target's statistic
         G.add_(WB)
         L_row.add_(2.0 * (E * WB).sum(dim=2))
         del WB
@@ -1149,21 +1194,25 @@ def requant_objective(
     """Per-row objective both ReQuant strategies descend, in float64.
 
     ``L = e^T H e + 2 e.c + K + lambda |Q - Q_anchor|^2`` with ``e = W_orig - Q``,
-    ``c = W_orig dXXT + cross`` and the per-row constant ``K = row_energy``
-    (0 when not given). Tensors are ``[..., out, in]``; ``H`` / ``dXXT`` are
-    ``[..., in, in]``, ``cross`` is ``[..., out, in]``. For checks and
-    benchmarks, not for the solve.
+    ``c = REQUANT_COMPENSATION (W_orig dXXT + cross)`` and the per-row constant
+    ``K = REQUANT_COMPENSATION**2 row_energy`` (0 when not given): the statistics
+    are passed as collected for the reference target and compensated here as in
+    the solves (:data:`REQUANT_COMPENSATION`). Tensors are ``[..., out, in]``;
+    ``H`` / ``dXXT`` are ``[..., in, in]``, ``cross`` is ``[..., out, in]``. For
+    checks and benchmarks, not for the solve.
     """
     dev = W_orig.device if W_orig.device.type != "mps" else torch.device("cpu")
     W = W_orig.to(device=dev, dtype=torch.float64)
     E = W - Q.to(device=dev, dtype=torch.float64)
     L = ((E @ H.to(device=dev, dtype=torch.float64)) * E).sum(dim=-1)
+    if dXXT is not None or cross is not None or row_energy is not None:
+        c = phase2_compensation()
     if dXXT is not None:
-        L = L + 2.0 * (E * (W @ dXXT.to(device=dev, dtype=torch.float64))).sum(dim=-1)
+        L = L + 2.0 * c * (E * (W @ dXXT.to(device=dev, dtype=torch.float64))).sum(dim=-1)
     if cross is not None:
-        L = L + 2.0 * (E * cross.to(device=dev, dtype=torch.float64)).sum(dim=-1)
+        L = L + 2.0 * c * (E * cross.to(device=dev, dtype=torch.float64)).sum(dim=-1)
     if row_energy is not None:
-        L = L + row_energy.to(device=dev, dtype=torch.float64)
+        L = L + (c * c) * row_energy.to(device=dev, dtype=torch.float64)
     if Q_anchor is not None and lambda_anchor > 0:
         dQ = Q.to(device=dev, dtype=torch.float64) - Q_anchor.to(device=dev, dtype=torch.float64)
         L = L + lambda_anchor * dQ.pow(2).sum(dim=-1)
@@ -1515,6 +1564,7 @@ def _requant_parallel_greedy_batched(
         WB = torch.empty_like(E)
         for b in range(B):
             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
+        WB.mul_(phase2_compensation())  # the compensated target's statistic
         G.add_(WB)
         L_row.add_(2.0 * (E * WB).sum(dim=2))
         del WB

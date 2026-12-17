@@ -20,8 +20,10 @@ shared-expert down  ``V * g_hat`` per token    ``y - r_hat - Z_hat``
 (``V`` the shared expert's down-projection input, ``g_hat`` its scalar sigmoid
 gate, ``Z_hat`` the weighted routed sum before the gated shared output is
 added in place; a bias is subtracted where the model adds it.) Minimising
-``|Q D - T|^2`` then minimises the error of the stored residual sum itself;
-no skip is subtracted twice and no coefficient is involved.
+``|Q D - T|^2`` would minimise the error of the stored residual sum itself;
+no skip is subtracted twice. The statistics collected here describe that full
+target; the solve compensates a fixed part of it and fits
+``W D + REQUANT_COMPENSATION (T - W D)`` (:mod:`auto_quant.config`).
 
 Nothing here assumes the table: a site is used only after one forward of the
 block confirmed the identity ``end = start + gate * output (+ parallel)`` on
