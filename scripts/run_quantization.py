@@ -407,9 +407,10 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-precision",
-        choices=("default", "high"),
+        choices=("default", "high", "mixed"),
         default="default",
-        help="Experimental. 'high': float64 Phase-2 statistics and solves.",
+        help="Experimental. 'high': float64 Phase-2 statistics and solves. 'mixed': float32 "
+        "per-batch products accumulated in float64, float64 solves.",
     )
     parser.add_argument(
         "--requant-threshold",

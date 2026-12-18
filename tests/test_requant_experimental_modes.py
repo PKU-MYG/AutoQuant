@@ -747,3 +747,60 @@ def test_drop_mismatch_control_without_weights_is_the_shared_input_run(reference
         assert torch.equal(a, b), name
         moved += int((a != c).sum())
     assert moved > 1000
+
+
+# --------------------------------------------------------------------------
+#  Mixed precision: float32 products accumulated in float64
+# --------------------------------------------------------------------------
+def test_mixed_precision_statistics_accumulate_float32_products_in_float64():
+    from auto_quant.kernels.hessian import accumulate_hessian_, accumulate_target_, product_dtype
+
+    g = torch.Generator().manual_seed(11)
+    tokens, d_in, d_out = 200, 9, 4
+    D = torch.randn(tokens, d_in, generator=g)
+    T = torch.randn(tokens, d_out, generator=g)
+    W = torch.randn(d_out, d_in, generator=g)
+
+    def collect(dtype, product):
+        H = torch.zeros(d_in, d_in, dtype=dtype)
+        C = torch.zeros(d_out, d_in, dtype=dtype)
+        K = torch.zeros(d_out, dtype=dtype)
+        n = 0
+        with product_dtype(product):
+            for sl in (slice(0, 70), slice(70, 200)):
+                n = accumulate_target_(H, C, K, n, D[sl], T[sl], W)
+        return H, C, K
+
+    exact = collect(torch.float64, None)
+    mixed = collect(torch.float64, torch.float32)
+    plain = collect(torch.float32, None)
+    assert all(t.dtype == torch.float64 for t in mixed)
+    for a, b, c in zip(mixed, exact, plain):
+        assert torch.allclose(a, b, rtol=1e-5, atol=1e-6)
+        # Not the float64 products, and not merely the float32 accumulators widened.
+        assert not torch.equal(a, b) and not torch.equal(a.float(), c) or a.numel() <= d_out
+    # The switch is scoped: afterwards float64 accumulators get float64 products again.
+    again = collect(torch.float64, None)
+    assert all(torch.equal(a, b) for a, b in zip(again, exact))
+    # Hessian accumulator: same contract.
+    H64 = torch.zeros(d_in, d_in, dtype=torch.float64)
+    with product_dtype(torch.float32):
+        accumulate_hessian_(H64, 0, D.t().unsqueeze(0).transpose(1, 2))
+    assert H64.dtype == torch.float64
+    assert torch.allclose(H64, (2.0 / tokens) * D.double().t() @ D.double(), rtol=1e-5, atol=1e-6)
+
+
+def test_mixed_precision_run_end_to_end(monkeypatch):
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone
+    from test_rtn_calibration_schedule import MODELS, STEPS, _assert_on_grid, _config, recorded_run
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", "stream")
+    original, batches = MODELS["native-dense"](), calibration_batches(steps=STEPS)
+    model = clone(original)
+    with recorded_run(model) as record:
+        quantizers = driver.run_rtn(model, _config(precision="mixed"), batches, device="cpu", seqlen=STEPS)
+    _assert_on_grid(model, quantizers, 4)
+    assert all(stats["H"].dtype == torch.float64 for stats in record.jobs.values())
+    import auto_quant.kernels.hessian as hessian
+    assert hessian._PRODUCT_DTYPE is None  # the switch did not leak out of the run

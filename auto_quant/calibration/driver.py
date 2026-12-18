@@ -641,7 +641,7 @@ def _fasterquant(
             requant_threshold=str(getattr(rq, "threshold", "surrogate")),
             requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
             requant_solve_dtype=(
-                "float64" if str(getattr(rq, "precision", "default")) == "high" else "float32"
+                "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
             ),
         )
     elif isinstance(wrapper, GPTAQ):
@@ -3114,8 +3114,15 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_threshold=str(getattr(rq, "threshold", "exact")),
         requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
         requant_token_weight=str(getattr(rq, "token_weight", "none")),
-        requant_solve_dtype="float64" if str(getattr(rq, "precision", "default")) == "high" else "float32",
-        requant_stats_dtype="float64" if str(getattr(rq, "precision", "default")) == "high" else "float32",
+        requant_solve_dtype=(
+            "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
+        ),
+        requant_stats_dtype=(
+            "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
+        ),
+        requant_stats_product_dtype=(
+            "float32" if str(getattr(rq, "precision", "default")) == "mixed" else None
+        ),
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )

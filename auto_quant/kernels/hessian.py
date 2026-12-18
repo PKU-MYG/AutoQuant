@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import logging
 import math
@@ -98,6 +99,24 @@ def hessian_storage_device(cols: int, dev: torch.device) -> torch.device:
     return dev
 
 
+#: Experimental (``requant.precision=mixed``): dtype of the per-batch products
+#: when it differs from the accumulators' (float32 products summed in float64).
+#: ``None``: products in the accumulator's dtype, as always.
+_PRODUCT_DTYPE: torch.dtype | None = None
+
+
+@contextlib.contextmanager
+def product_dtype(dtype: torch.dtype | None):
+    """Run the statistics products of the enclosed collection in ``dtype`` (``None``: unchanged)."""
+    global _PRODUCT_DTYPE
+    previous = _PRODUCT_DTYPE
+    _PRODUCT_DTYPE = dtype
+    try:
+        yield
+    finally:
+        _PRODUCT_DTYPE = previous
+
+
 def accumulate_hessian_(
     H: torch.Tensor,
     n_acc: int,
@@ -168,13 +187,13 @@ def accumulate_hessian_(
         acc.mul_(factor)
     n_acc += tmp
     hdev = H.device
-    work = H.dtype  # float32 unless the caller asked for float64 statistics
+    work = _PRODUCT_DTYPE or H.dtype  # float32 unless the caller asked for float64 statistics
     inp = math.sqrt(2 / n_acc) * (inp.float() if work == torch.float32 else inp.to(work)).to(hdev)
     root = None
     if token_weight is not None:
         root = token_weight.reshape(1, -1).to(device=hdev, dtype=work).sqrt()
         inp = inp * root
-    H.add_(inp.matmul(inp.t()))
+    H.add_(inp.matmul(inp.t()).to(H.dtype))
     if dXXT is not None and fp_inp is not None:
         if dXXT.device != hdev:
             raise ValueError(
@@ -184,7 +203,7 @@ def accumulate_hessian_(
         if root is not None:
             fp_row = fp_row * root
         delta = fp_row * math.sqrt(2 / n_acc) - inp
-        dXXT.add_(delta.matmul(inp.t()))
+        dXXT.add_(delta.matmul(inp.t()).to(dXXT.dtype))
         for acc, weight in row_energy or ():
             _accumulate_row_energy_(acc, weight, delta)
     elif row_energy:
@@ -258,7 +277,7 @@ def accumulate_target_(
     energy.mul_(factor)
     n_acc += tmp
     hdev = H.device
-    work = H.dtype  # float32 unless the caller asked for float64 statistics
+    work = _PRODUCT_DTYPE or H.dtype  # float32 unless the caller asked for float64 statistics
     scale = math.sqrt(2 / n_acc)
     feat = feat.to(device=hdev, dtype=work) * scale
     residual = target.to(device=hdev, dtype=work) * scale
@@ -268,7 +287,7 @@ def accumulate_target_(
         root = token_weight.reshape(-1, 1).to(device=hdev, dtype=work).sqrt()
         feat = feat * root
         residual = residual * root
-    H.add_(feat.t().matmul(feat))
+    H.add_(feat.t().matmul(feat).to(H.dtype))
     residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=work).t()))
     if radial is not None:
         if tuple(radial.shape) != tuple(residual.shape):
@@ -277,7 +296,7 @@ def accumulate_target_(
             )
         unit = radial.to(device=hdev, dtype=work)
         residual.sub_(unit * (unit * residual).sum(dim=1, keepdim=True))
-    cross.add_(residual.t().matmul(feat))
+    cross.add_(residual.t().matmul(feat).to(cross.dtype))
     if hdev.type == "mps":  # MPS has no float64
         energy.add_(residual.square_().sum(dim=0))
     else:

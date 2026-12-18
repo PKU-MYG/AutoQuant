@@ -34,6 +34,7 @@ from auto_quant.kernels.hessian import (
     hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
+    product_dtype as hessian_product_dtype,
 )
 from auto_quant.kernels.quant_primitives import (
     act_order_group_index,
@@ -3137,6 +3138,9 @@ def requant_layer(
     stats_dtype = (
         torch.float64 if str(getattr(args, "requant_stats_dtype", "float32")) == "float64" else torch.float32
     )
+    stats_product_dtype = (
+        torch.float32 if str(getattr(args, "requant_stats_product_dtype", None)) == "float32" else None
+    )
     # The per-row target energy completes the row loss: the margin reads it
     # (unless it is zero) and the reported losses always do. A compensation
     # bound reads it whatever the margin rule.
@@ -3304,6 +3308,8 @@ def requant_layer(
                     f"{len(state['fp_cache'])} full-precision input batches for "
                     f"{n_forwards} quantized calibration forwards; the streams are not paired."
                 )
+    stats_products = contextlib.ExitStack()
+    stats_products.enter_context(hessian_product_dtype(stats_product_dtype))
     try:
         for start in range(0, len(sample_indices), forward_batch_size):
             indices = sample_indices[start : start + forward_batch_size]
@@ -3340,6 +3346,7 @@ def requant_layer(
             if weights_only:
                 token_weight_source.advance()
     finally:
+        stats_products.close()
         for h in handles:
             h.remove()
     for state in group_states:

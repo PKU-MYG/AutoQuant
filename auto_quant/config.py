@@ -183,6 +183,11 @@ class ReQuantPrecision(StrEnum):
     high = "high"
     """float64 products, accumulators and solves."""
 
+    mixed = "mixed"
+    """float32 per-batch products accumulated in float64, float64 solves: the
+    accumulation and the solver arithmetic at double precision for the cost of
+    the default (a float64 product costs a consumer GPU ~35x a float32 one)."""
+
 
 #: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
 #: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``
