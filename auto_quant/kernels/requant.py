@@ -46,6 +46,28 @@ from auto_quant.modeling.block_replay import resize_batch_context
 
 logger = logging.getLogger("auto_quant")
 
+def _parse_drop_mismatch_at(text: str) -> List[Tuple[int, bool, str]]:
+    """``"16:mlp.down_proj,17+:self_attn.o_proj"`` -> ``[(16, False, name), (17, True, name)]``."""
+    entries = []
+    for item in text.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        layer, sep, name = item.partition(":")
+        onward = layer.endswith("+")
+        if not sep or not name or not layer.rstrip("+").isdigit():
+            raise ValueError(f"AQ_EXP_DROP_MISMATCH_AT: expected 'layer:name' or 'layer+:name', got {item!r}")
+        entries.append((int(layer.rstrip("+")), onward, name))
+    return entries
+
+
+def _drops_mismatch(entries: List[Tuple[int, bool, str]], layer_idx: int, name: str) -> bool:
+    return any(
+        name == wanted and (layer_idx >= layer if onward else layer_idx == layer)
+        for layer, onward, wanted in entries
+    )
+
+
 def _ablation_arm() -> str:
     """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'UR', 'S-U', 'S-UR')."""
     import os
@@ -3154,6 +3176,11 @@ def requant_layer(
     # Research control: collect as configured, then solve against the shared
     # inputs only (the weighted shared-input control of the token weights).
     drop_mismatch = os.environ.get("AQ_EXP_DROP_MISMATCH", "").strip() == "1"
+    # Diagnostic, not a method: the listed solves ("layer:name", zero-based
+    # layer, comma separated; "N+:name" from layer N on) score against the
+    # shared inputs only, every other solve as configured. Used to attribute a
+    # model-level effect to individual solves.
+    drop_at = _parse_drop_mismatch_at(os.environ.get("AQ_EXP_DROP_MISMATCH_AT", ""))
     nsamples = inps.shape[0]
     sample_indices = range(nsamples) if input_indices is None else input_indices
 
@@ -3515,7 +3542,12 @@ def requant_layer(
                     cross=state["cross"] if site is not None else None,
                 )
             )
-            if drop_mismatch:
+            if drop_mismatch or _drops_mismatch(drop_at, layer_idx, name):
+                if not drop_mismatch and (jobs[-1].dXXT is not None or jobs[-1].cross is not None):
+                    logger.info(
+                        "layer %d: diagnostic AQ_EXP_DROP_MISMATCH_AT solves %s against the shared inputs only",
+                        layer_idx, name,
+                    )
                 jobs[-1].dXXT = jobs[-1].cross = jobs[-1].row_energy = None
 
     # ReQuant auto = all owned same-shape jobs (cap=None); GPTQ path keeps min(8).

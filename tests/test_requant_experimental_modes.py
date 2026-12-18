@@ -918,3 +918,171 @@ def test_symmetric_token_weights_need_a_residual_target(monkeypatch):
     """Paired-only writers (AQ_ABLATION_ARM=U) have no residual mismatch to read: refused."""
     with pytest.raises(ValueError, match="symmetric token weights need a residual-target solve"):
         _token_weight_run("rmsnorm_sym", "stream", monkeypatch, arm="U")
+
+
+# --------------------------------------------------------------------------
+#  Token weights on the GPTQ / GPTAQ path (residual-target arm)
+# --------------------------------------------------------------------------
+def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR", original=None):
+    """Run GPTQ / GPTAQ + ReQuant on the toy decoder and record every Phase-2 job.
+
+    Job tensors come back in the linear's own column order (a job of an
+    ``act_order`` solve stores them permuted).
+    """
+    from unittest.mock import patch
+
+    import auto_quant.calibration.driver as driver
+    from auto_quant import GPTAQConfig, GPTQConfig
+    from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+    from auto_quant.config import ReQuantHParams
+    from _dependency_models import calibration_batches, clone
+    from test_rtn_calibration_schedule import MODELS, STEPS, _named_linears
+
+    monkeypatch.setenv("AQ_ABLATION_ARM", arm)
+    original = MODELS["native-dense"]() if original is None else original
+    batches = calibration_batches(windows=7, steps=STEPS)
+    model = clone(original)
+    names = _named_linears(model)
+    jobs = {}
+    real = driver._execute_requant_jobs
+
+    def execute(job_list, **kwargs):
+        for job in job_list:
+            inv = None if job.invperm is None else job.invperm.cpu()
+
+            def cols(tensor, square=False):
+                if tensor is None:
+                    return None
+                tensor = tensor.detach().double().cpu()
+                if inv is not None:
+                    tensor = tensor[:, inv]
+                    if square:
+                        tensor = tensor[inv]
+                return tensor.clone()
+
+            jobs[names[driver.unwrap_weight_module(job.mod)]] = {
+                "H": cols(job.H_orig, square=True), "dXXT": cols(job.dXXT, square=True), "cross": cols(job.cross),
+                "energy": None if job.row_energy is None else job.row_energy.detach().double().cpu().clone(),
+                "codes": cols(job.W_int),
+            }
+        return real(job_list, **kwargs)
+
+    config_cls = GPTAQConfig if algorithm == "gptaq" else GPTQConfig
+    config = config_cls(
+        bits=3, sym=True, group_size=-1, act_order=act_order, clip_scale_search=False, use_requant=True,
+        requant=ReQuantHParams(
+            num_sweeps=4, num_candidates=2, strategy="parallel_greedy", threshold="exact", mismatch="paired",
+            min_gain_eps=0.2, lambda_anchor=0.0, token_weight=mode,
+        ),
+        rotation=RotationConfig(enabled=False),
+    )
+    with patch.object(driver, "_execute_requant_jobs", execute):
+        driver.run_gptq_family(model, config, batches, device="cpu", seqlen=STEPS)
+    return original, model, batches, jobs
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+@pytest.mark.parametrize("mode", ["rmsnorm", "rmsnorm_sym", "rmsnorm_sym_radial"])
+@pytest.mark.parametrize("act_order", [False, True])
+def test_token_weights_on_the_gptq_family_path(algorithm, mode, act_order, monkeypatch):
+    """Residual-target arm of GPTQ / GPTAQ: Phase-2 of a residual writer solves the weighted problem.
+
+    Checked against an independent float64 replay of the committed model. The
+    other linears keep their unweighted statistics, and Phase-1 of the first
+    writer returns the codes of the unweighted run (its statistics are not
+    touched by the weights).
+    """
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, jobs = _gptq_family_run(algorithm, mode, monkeypatch, act_order=act_order)
+    _same, _plain_model, _batches, plain = _gptq_family_run(
+        algorithm, "none", monkeypatch, act_order=act_order, original=original
+    )
+    student = linear_inputs(model, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(jobs)
+    for key, stats in jobs.items():
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        if key not in sites:
+            assert stats["cross"] is None, key
+            assert relative_error(stats["H"], closed_form(D)[0]) < EXACT, key
+            continue
+        kind = sites[key]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        ref_end = t_states[key[0]][end]
+        M = ref_end - s_states[key[0]][start] - D @ W.t()
+        if "_sym" in mode:
+            omega = _expected_sym_weights(original, batches, key[0], kind, mode, ref_end - M)[0]
+        else:
+            omega = _expected_weights(original, batches, key[0], kind, mode)
+        if mode.endswith("_radial"):
+            unit = ref_end.float()
+            unit = (unit / unit.norm(dim=1, keepdim=True)).double()
+            M = M - unit * (unit * M).sum(1, keepdim=True)
+        assert stats["dXXT"] is None, key
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0)) < EXACT, key
+        assert relative_error(stats["H"], closed_form(D)[0]) > 10 * EXACT, key
+    first = min(key for key, kind in sites.items() if kind == "attention")
+    assert first[0] == 0
+    assert torch.equal(jobs[first]["codes"], plain[first]["codes"]), "Phase-1 must not see the token weights"
+    assert relative_error(jobs[first]["H"], plain[first]["H"]) > 10 * EXACT
+
+
+def test_gptq_family_token_weights_need_a_residual_target_arm(monkeypatch):
+    """Native GPTQ arm (paired statistics shared with Phase-1): token weights are refused."""
+    from auto_quant.exceptions import AutoQuantConfigurationError
+
+    with pytest.raises(AutoQuantConfigurationError, match="residual-target"):
+        _gptq_family_run("gptq", "rmsnorm_sym", monkeypatch, arm="")
+
+
+# --------------------------------------------------------------------------
+#  Diagnostic: selected solves against the shared inputs only
+# --------------------------------------------------------------------------
+def test_drop_mismatch_at_selects_single_solves(monkeypatch):
+    """AQ_EXP_DROP_MISMATCH_AT: only the listed solves lose their mismatch statistics."""
+    import auto_quant.calibration.driver as driver
+    from auto_quant.kernels.requant import _drops_mismatch, _parse_drop_mismatch_at
+    from _dependency_models import calibration_batches, clone
+    from _residual_models import expected_sites
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config, recorded_run
+
+    entries = _parse_drop_mismatch_at("1:mlp.down_proj, 3+:self_attn.o_proj")
+    assert entries == [(1, False, "mlp.down_proj"), (3, True, "self_attn.o_proj")]
+    assert _drops_mismatch(entries, 1, "mlp.down_proj") and not _drops_mismatch(entries, 2, "mlp.down_proj")
+    assert _drops_mismatch(entries, 5, "self_attn.o_proj") and not _drops_mismatch(entries, 2, "self_attn.o_proj")
+    assert _parse_drop_mismatch_at("") == []
+    with pytest.raises(ValueError, match="AQ_EXP_DROP_MISMATCH_AT"):
+        _parse_drop_mismatch_at("mlp.down_proj")
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", "stream")
+    original, batches = MODELS["native-dense"](), calibration_batches(windows=7, steps=STEPS)
+    sites = {(layer, name) for layer, names in expected_sites(original).items() for name in names}
+    chosen = (1, "mlp.down_proj")
+    assert chosen in sites
+    seen = {}
+    for label, value in (("plain", ""), ("dropped", "1:mlp.down_proj")):
+        monkeypatch.setenv("AQ_EXP_DROP_MISMATCH_AT", value)
+        model = clone(original)
+        with recorded_run(model) as record:
+            driver.run_rtn(model, _config(), batches, device="cpu", seqlen=STEPS)
+        seen[label] = record.jobs
+    assert set(seen["plain"]) == set(seen["dropped"])
+    for key, stats in seen["dropped"].items():
+        plain = seen["plain"][key]
+        if key == chosen:
+            assert stats["cross"] is None and stats["dXXT"] is None and stats["energy"] is None
+            assert plain["cross"] is not None
+        elif key[0] < chosen[0] or (key[0] == chosen[0] and key not in sites):
+            # Solved before the chosen one (or in its block, upstream of it): identical statistics.
+            for name in ("H", "cross", "dXXT", "energy"):
+                assert (stats[name] is None) == (plain[name] is None), (key, name)
+                if stats[name] is not None and key[0] < chosen[0]:
+                    assert torch.equal(stats[name], plain[name]), (key, name)
