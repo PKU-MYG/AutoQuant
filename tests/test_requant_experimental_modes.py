@@ -910,14 +910,56 @@ def test_symmetric_token_weights_bound_a_token_massive_in_one_stream_only():
             assert int(weighted.argmax()) == 7, mode
         # Both families bound the token that is massive in the reference.
         assert float(weighted[11]) <= 4.0 * b * (1 + 1e-5), mode
-    with pytest.raises(ValueError, match="need a residual-target solve"):
+    with pytest.raises(ValueError, match="need the projection's input"):
         obj.token_weights(site, "rmsnorm_sym")
 
 
-def test_symmetric_token_weights_need_a_residual_target(monkeypatch):
-    """Paired-only writers (AQ_ABLATION_ARM=U) have no residual mismatch to read: refused."""
-    with pytest.raises(ValueError, match="symmetric token weights need a residual-target solve"):
-        _token_weight_run("rmsnorm_sym", "stream", monkeypatch, arm="U")
+@pytest.mark.parametrize("mode", ["rmsnorm_sym", "rms_sym"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_symmetric_token_weights_on_paired_only_writers(mode, reference_mode, monkeypatch):
+    """AQ_ABLATION_ARM=U: the writers keep their paired statistics, weighted by both streams' energies.
+
+    The weights are those a residual-target solve of the same projection
+    would use (reference end state against ``start_hat + W D``), rebuilt here
+    from independent hooks and a float64 replay of the committed model.
+    """
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(mode, reference_mode, monkeypatch, arm="U")
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states = residual_states(model, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites
+    differs = 0
+    for key, stats in record.jobs.items():
+        U, X, W = student[key], teacher[key], weights[key]
+        n = U.shape[0]
+        assert stats["cross"] is None and stats["dXXT"] is not None, key
+        if key not in sites:
+            H, C, _energy = closed_form(U, X, W)
+            assert relative_error(stats["H"], H) < EXACT, key
+            assert relative_error(stats["dXXT"], C) < EXACT, key
+            continue
+        kind = sites[key]
+        start = "h" if kind == "attention" else "r"
+        student_end = s_states[key[0]][start] + U @ W.t()
+        omega, ref_energy, both = _expected_sym_weights(original, batches, key[0], kind, mode, student_end)
+        differs += int((both > ref_energy * (1 + 1e-9)).sum())
+        assert relative_error(stats["H"], (2.0 / n) * (U * omega[:, None]).t() @ U) < EXACT, key
+        assert relative_error(stats["dXXT"], (2.0 / n) * ((X - U) * omega[:, None]).t() @ U) < EXACT, key
+        delta = (X - U) @ W.t()
+        assert relative_error(stats["energy"], (2.0 / n) * (delta.square() * omega[:, None]).sum(0)) < EXACT, key
+        assert relative_error(stats["H"], closed_form(U)[0]) > 10 * EXACT, key
+    assert differs > 0, "the quantized stream must carry the larger energy at some token"
+
+
+def test_radial_projection_still_needs_a_residual_target_with_symmetric_weights(monkeypatch):
+    """Paired-only writers have no residual mismatch to project."""
+    with pytest.raises(ValueError, match="radial projection needs a residual-target solve"):
+        _token_weight_run("rmsnorm_sym_radial", "stream", monkeypatch, arm="U")
 
 
 # --------------------------------------------------------------------------
@@ -1035,12 +1077,60 @@ def test_token_weights_on_the_gptq_family_path(algorithm, mode, act_order, monke
     assert relative_error(jobs[first]["H"], plain[first]["H"]) > 10 * EXACT
 
 
-def test_gptq_family_token_weights_need_a_residual_target_arm(monkeypatch):
-    """Native GPTQ arm (paired statistics shared with Phase-1): token weights are refused."""
+@pytest.mark.parametrize("mode", ["rmsnorm", "rmsnorm_sym_radial"])
+def test_gptq_family_reference_only_weights_need_a_residual_target_arm(mode, monkeypatch):
+    """Native GPTQ arm: only the symmetric weights (no projection) reach the paired-only writers."""
     from auto_quant.exceptions import AutoQuantConfigurationError
 
     with pytest.raises(AutoQuantConfigurationError, match="residual-target"):
-        _gptq_family_run("gptq", "rmsnorm_sym", monkeypatch, arm="")
+        _gptq_family_run("gptq", mode, monkeypatch, arm="")
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+@pytest.mark.parametrize("arm", ["", "U"])
+@pytest.mark.parametrize("act_order", [False, True])
+def test_symmetric_token_weights_on_paired_only_gptq_family_writers(algorithm, arm, act_order, monkeypatch):
+    """Paired-only GPTQ / GPTAQ: a writer's Phase-2 scores its paired output, symmetrically weighted.
+
+    ``cross = (2/n) sum_t w_t [W (x_t - d_t)] d_t^T`` with the weights a
+    residual-target solve would use; every other linear keeps its unweighted
+    paired statistics and Phase-1 of the first writer its codes.
+    """
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    mode = "rmsnorm_sym"
+    original, model, batches, jobs = _gptq_family_run(algorithm, mode, monkeypatch, act_order=act_order, arm=arm)
+    _same, _plain_model, _batches, plain = _gptq_family_run(
+        algorithm, "none", monkeypatch, act_order=act_order, arm=arm, original=original
+    )
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states = residual_states(model, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(jobs)
+    for key, stats in jobs.items():
+        U, X, W = student[key], teacher[key], weights[key]
+        n = U.shape[0]
+        if key not in sites:
+            H, C, _energy = closed_form(U, X, W)
+            assert stats["cross"] is None and stats["dXXT"] is not None, key
+            assert relative_error(stats["H"], H) < EXACT, key
+            assert relative_error(stats["dXXT"], C) < EXACT, key
+            continue
+        kind = sites[key]
+        start = "h" if kind == "attention" else "r"
+        omega = _expected_sym_weights(original, batches, key[0], kind, mode, s_states[key[0]][start] + U @ W.t())[0]
+        M = (X - U) @ W.t()
+        assert stats["dXXT"] is None, key
+        assert relative_error(stats["H"], (2.0 / n) * (U * omega[:, None]).t() @ U) < EXACT, key
+        assert relative_error(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ U) < EXACT, key
+        assert relative_error(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0)) < EXACT, key
+        # The unweighted run scores the same paired output through dXXT.
+        assert plain[key]["cross"] is None and plain[key]["dXXT"] is not None, key
+    first = min(key for key, kind in sites.items() if kind == "attention")
+    assert torch.equal(jobs[first]["codes"], plain[first]["codes"]), "Phase-1 must not see the token weights"
 
 
 # --------------------------------------------------------------------------

@@ -412,9 +412,12 @@ class ResidualTargets:
         two streams' energies, ``max(r_t^2, rhat_t^2)``: ``rhat_t`` is the
         quantized stream's value of the same residual sum under the original
         weight, ``reference end - (T_t - W D_t)``, i.e. the state the mismatch
-        of the solve is measured from. They need the solve's ``feat``,
-        ``target`` and original ``weight`` (a residual-target solve), and are
-        again a function of the token alone: ``b`` stays the reference median.
+        of the solve is measured from. They need ``feat``, ``target`` (the
+        residual-sum target of :meth:`target`) and the original ``weight``,
+        and are again a function of the token alone: ``b`` stays the
+        reference median. A writer scored against its paired output is
+        weighted the same way (its residual-sum target is then read for the
+        weights only).
         """
         base = self.weight_base(mode)
         if base is None:
@@ -429,8 +432,9 @@ class ResidualTargets:
         if self.symmetric(mode):
             if feat is None or target is None or weight is None:
                 raise ValueError(
-                    f"{site.name}: the symmetric token weights ({mode}) need a residual-target solve "
-                    "(the quantized stream's residual sum is read from its mismatch)."
+                    f"{site.name}: the symmetric token weights ({mode}) need the projection's input, "
+                    "residual-sum target and original weight (the quantized stream's residual sum is "
+                    "read from its mismatch)."
                 )
             feat = feat.reshape(-1, feat.shape[-1]).float()
             mismatch = target.reshape(-1, target.shape[-1]).float() - feat @ weight.detach().to(

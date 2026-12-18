@@ -2976,6 +2976,16 @@ class _GroupStatsHook:
             # Each FP entry has exactly one consumer: release it once read.
             fp_cache[cache_pos] = None
             st["cache_pos"] = cache_pos + 1
+        if st.get("deferred_weight") is not None:
+            # Symmetric token weights read the quantized stream's end state,
+            # known only when this forward has ended: fold then.
+            if "pending_paired" in st:
+                raise RuntimeError(
+                    f"requant_layer layers.{self.layer_idx}.{st['names'][0]}: called twice in one "
+                    "statistics forward; its token weights are defined for one call per forward."
+                )
+            st["pending_paired"] = (inp[0].detach(), fp_x)
+            return
         token_weight = st["token_weight"]() if st.get("token_weight") is not None else None
         if requant_diag.capture_layer() or requant_diag.token_dir():
             pairs = st.get("row_energy") or ()
@@ -3030,6 +3040,40 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
     state["n_acc"] = accumulate_target_(
         state["H"], state["cross"], state["site_energy"], state["n_acc"], feat, target, state["weight"],
         **extra,
+    )
+
+
+def _fold_weighted_paired_batch(state: dict, source, mode: str, layer_idx: int) -> None:
+    """Fold a statistics forward into the paired statistics of a symmetric-weighted writer.
+
+    The writer is scored against its paired output (``W X``), not against the
+    residual sum; its tokens are weighted by the two streams' energies of the
+    residual sum it writes into, exactly as a residual-target solve of the
+    same projection would weight them.
+    """
+    if "pending_paired" not in state:
+        raise RuntimeError(
+            f"requant_layer layers.{layer_idx}.{state['names'][0]}: the statistics forward did "
+            "not run this projection, so its token weights have no input."
+        )
+    feat, fp_x = state.pop("pending_paired")
+    site = state["deferred_weight"]
+    site_feat, target = source.target(site, feat)
+    token_weight = source.token_weights(site, mode, feat=site_feat, target=target, weight=state["weight"])
+    if requant_diag.capture_layer() or requant_diag.token_dir():
+        pairs = state.get("row_energy") or ()
+        requant_diag.statistics_batch(
+            state["names"][0], feat=feat, fp_feat=None if fp_x is None else fp_x.t(),
+            weight=pairs[0][1] if pairs else None, token_weight=token_weight,
+        )
+    state["n_acc"] = accumulate_hessian_(
+        state["H"],
+        state["n_acc"],
+        feat,
+        dXXT=state["dXXT"] if state["use_dxxt"] else None,
+        fp_inp=fp_x,
+        row_energy=state.get("row_energy") or None,
+        token_weight=token_weight,
     )
 
 
@@ -3272,14 +3316,26 @@ def requant_layer(
                 f"layer {layer_idx} {names[0]}: the radial projection needs a residual-target solve "
                 "(this writer is scored against its paired output here)."
             )
+        state["deferred_weight"] = None
         if (
             weight_site is not None and site is None
+            and token_weight_source.weight_base(token_weight_mode) is not None
             and token_weight_source.symmetric(token_weight_mode)
         ):
-            raise ValueError(
-                f"layer {layer_idx} {names[0]}: the symmetric token weights need a residual-target "
-                "solve (this writer is scored against its paired output here)."
-            )
+            # Scored against its paired output, weighted by both streams'
+            # energies: the quantized stream's end state under the original
+            # weight is read once each statistics forward has ended.
+            q_key = f"model.layers.{layer_idx}.{names[0]}"
+            W_fp = fp_weights.get(q_key, fp_weights.get(names[0], None))
+            if W_fp is None:
+                for h in handles:
+                    h.remove()
+                raise RuntimeError(
+                    f"requant_layer layers.{layer_idx}.{names[0]}: symmetric token weights need the "
+                    "original weight on every rank, but it was not kept on this rank."
+                )
+            state["weight"] = W_fp
+            state["deferred_weight"] = weight_site
         if site is not None:
             # (2/n) (T - W D) D^T and its per-row energy, with the original
             # weight: every rank accumulates its shard, so every rank needs it.
@@ -3333,6 +3389,11 @@ def requant_layer(
     )
     if weights_only:
         token_weight_source.rewind()
+    deferred = [
+        state for state in group_states if state is not None and state.get("deferred_weight") is not None
+    ]
+    # The object whose hooks record the quantized stream's residual states.
+    recorder = residual if sited else token_weight_source if deferred else None
     if before_batch is None:
         # Complete caches are checked before any statistics forward: one entry
         # per forward, no more and no fewer.
@@ -3359,7 +3420,7 @@ def requant_layer(
                     before_batch(indices)
                 finally:
                     gate["on"] = True
-            with residual.student() if sited else contextlib.nullcontext():
+            with recorder.student() if recorder is not None else contextlib.nullcontext():
                 if forward_batch is not None:
                     forward_batch(indices)
                 else:
@@ -3381,6 +3442,8 @@ def requant_layer(
                     if state is not None and state["site"] is not None:
                         _fold_site_batch(state, residual, layer_idx)
                 residual.advance()
+            for state in deferred:
+                _fold_weighted_paired_batch(state, token_weight_source, token_weight_mode, layer_idx)
             if weights_only:
                 token_weight_source.advance()
     finally:

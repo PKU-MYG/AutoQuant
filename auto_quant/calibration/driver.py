@@ -2456,11 +2456,20 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             )
     arm = _ablation_arm()
     res_obj = getattr(block, "_ablation_residual", None)
+    paired_site = _weighted_paired_sites(policy, arm)
     res_site = (
         res_obj.site_for(names)
-        if (res_obj is not None and policy.use_requant and not routed_expert and arm in ("UR", "R"))
+        if (
+            res_obj is not None and policy.use_requant and not routed_expert
+            and (arm in ("UR", "R") or paired_site)
+        )
         else None
     )
+    if paired_site and res_site is not None and (res_site.gated or res_site.parallel):
+        raise AutoQuantConfigurationError(
+            f"layer {block.index} {names[0]}: symmetric token weights of a paired-only GPTQ / GPTAQ "
+            "solve are implemented for ungated residual writers only (experimental)."
+        )
     if arm == "R" and policy.use_requant and res_site is None:
         for w in wrappers.values():
             if hasattr(w, "use_phase2_dxxt"):
@@ -2479,7 +2488,15 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             if policy.token_weight != "none":
                 # The weighted problem's own H, kept for Phase-2 (Phase-1 statistics unchanged).
                 w_obj.residual_H = H_unused
-            fp_x_list = list(block.fp_cache.fp_cache[first_name]) if (arm == "R" and block.fp_cache is not None) else None
+            fp_x_list = (
+                list(block.fp_cache.fp_cache[first_name])
+                if ((arm == "R" or paired_site) and block.fp_cache is not None) else None
+            )
+            if paired_site and fp_x_list is None:
+                raise RuntimeError(
+                    f"layer {block.index} {first_name}: the paired output of a weighted writer needs "
+                    "its full-precision inputs, but none were captured."
+                )
             res_obj.rewind()
             pending_box = {}
             def _cap_in(_m, inp):
@@ -2520,6 +2537,12 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             res_obj.radial_direction(res_site)
                             if policy.token_weight != "none" and res_obj.projects(policy.token_weight) else None
                         )
+                        if paired_site:
+                            # Scored against the paired output W X; the residual-sum
+                            # target above was read for the token weights only.
+                            W_f = W_orig_ref.to(device=feat.device, dtype=torch.float32)
+                            x_f_2d = fp_x_list[b_idx].t().to(device=feat.device, dtype=torch.float32)
+                            target = (x_f_2d @ W_f.t()).reshape_as(target).to(target.dtype)
                         if requant_diag.capture_layer() or requant_diag.token_dir():
                             ref_end, student_start = res_obj.states(res_site)
                             requant_diag.statistics_batch(
@@ -2672,12 +2695,35 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         _free_group_wrappers(wrappers, empty_cache=False)
 
 
+def _weighted_paired_sites(policy, arm: str) -> bool:
+    """Paired-only arm with symmetric token weights (experimental).
+
+    The residual writers keep their paired objective (``W X``); their Phase-2
+    statistics are collected by the residual-site pass with that paired
+    output as the target and the tokens weighted by both streams' energies.
+    Phase-1 statistics are untouched.
+    """
+    mode = str(getattr(policy, "token_weight", "none"))
+    return (
+        arm in ("", "U")
+        and bool(getattr(policy, "use_requant", False))
+        and bool(getattr(policy, "use_phase2_dxxt", False))
+        and mode != "none"
+        and ResidualTargets.weight_base(mode) is not None
+        and ResidualTargets.symmetric(mode)
+        and not ResidualTargets.projects(mode)
+    )
+
+
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
     requant_diag.set_layer(block.index)
     timer = block.timer
     arm = _ablation_arm()
-    use_res = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("UR", "R", "S-UR"))
+    use_res = bool(
+        policy.use_requant and policy.use_phase2_dxxt
+        and (arm in ("UR", "R", "S-UR") or _weighted_paired_sites(policy, arm))
+    )
     stale_p2 = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"))
     residual = None
     fp_weights_stale = None
@@ -2933,11 +2979,16 @@ def _run_gptq_family(
             "requant.precision=high is implemented for RTN + ReQuant only (the GPTQ family "
             "shares its Phase-1 statistics with Phase-2)."
         )
-    if policy.token_weight != "none" and _ablation_arm() not in ("UR", "R"):
+    if (
+        policy.token_weight != "none"
+        and _ablation_arm() not in ("UR", "R")
+        and not _weighted_paired_sites(policy, _ablation_arm())
+    ):
         raise AutoQuantConfigurationError(
             "requant.token_weight with GPTQ / GPTAQ is implemented for the residual-target "
-            "solves (AQ_ABLATION_ARM=UR or R): the paired-output statistics of the other "
-            "linears are shared with Phase-1 and stay unweighted."
+            "solves (AQ_ABLATION_ARM=UR or R) and, with the symmetric weights, for the residual "
+            "writers of the paired-only arm: the paired-output statistics of the other linears "
+            "are shared with Phase-1 and stay unweighted."
         )
     if session.dpc.is_main:
         logger.info(
