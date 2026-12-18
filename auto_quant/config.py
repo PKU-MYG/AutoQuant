@@ -245,11 +245,16 @@ class ReQuantReferenceScope(StrEnum):
     quantized input plus the incoming stream error, every other projection
     against shared inputs."""
 
+    stream_and_readers = "stream_and_readers"
+    """(a) + (c): residual writers as in ``writers_stream``, every other
+    projection against its paired input."""
+
 
 #: ``requant.reference_scope`` as the research arm that implements it.
 REFERENCE_SCOPE_ARM = {
     ReQuantReferenceScope.writers.value: "W",
     ReQuantReferenceScope.writers_stream.value: "R",
+    ReQuantReferenceScope.stream_and_readers.value: "RP",
 }
 
 

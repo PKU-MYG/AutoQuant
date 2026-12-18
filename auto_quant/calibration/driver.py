@@ -2463,7 +2463,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         res_obj.site_for(names)
         if (
             res_obj is not None and policy.use_requant and not routed_expert
-            and (arm in ("UR", "R", "W") or paired_site)
+            and (arm in ("UR", "R", "W", "RP") or paired_site)
         )
         else None
     )
@@ -2492,7 +2492,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                 w_obj.residual_H = H_unused
             fp_x_list = (
                 list(block.fp_cache.fp_cache[first_name])
-                if ((arm == "R" or paired_site) and block.fp_cache is not None) else None
+                if ((arm in ("R", "RP") or paired_site) and block.fp_cache is not None) else None
             )
             if paired_site and fp_x_list is None:
                 raise RuntimeError(
@@ -2523,7 +2523,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                         with res_obj.student():
                             _run_block(block.layer, batch, extra_args, kwargs, block.dev)
                         feat, target = res_obj.target(res_site, pending_box.pop("in"))
-                        if arm == "R":
+                        if arm in ("R", "RP"):
                             W_f = W_orig_ref.to(device=feat.device, dtype=torch.float32)
                             feat_2d = feat.reshape(-1, W_f.shape[1]).float()
                             x_f_2d = fp_x_list[b_idx].t().to(device=feat.device, dtype=torch.float32)
@@ -2724,7 +2724,7 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
     arm = _ablation_arm()
     use_res = bool(
         policy.use_requant and policy.use_phase2_dxxt
-        and (arm in ("UR", "R", "W", "S-UR") or _weighted_paired_sites(policy, arm))
+        and (arm in ("UR", "R", "W", "RP", "S-UR") or _weighted_paired_sites(policy, arm))
     )
     stale_p2 = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"))
     residual = None
@@ -2995,12 +2995,12 @@ def _run_gptq_family(
         )
     if (
         policy.token_weight != "none"
-        and _ablation_arm() not in ("UR", "R", "W")
+        and _ablation_arm() not in ("UR", "R", "W", "RP")
         and not _weighted_paired_sites(policy, _ablation_arm())
     ):
         raise AutoQuantConfigurationError(
             "requant.token_weight with GPTQ / GPTAQ is implemented for the residual-target "
-            "solves (AQ_ABLATION_ARM=UR, R or W) and, with the symmetric or mismatch weights, for the residual "
+            "solves (AQ_ABLATION_ARM=UR, R, W or RP) and, with the symmetric or mismatch weights, for the residual "
             "writers of the paired-only arm: the paired-output statistics of the other linears "
             "are shared with Phase-1 and stay unweighted."
         )
@@ -3482,7 +3482,9 @@ def _refine_rtn_block_by_stage(
         if streamed:
             groups = [
                 names for names in stage
-                if tuple(names) in paired and (arm == "R" or residual is None or residual.site_for(names) is None)
+                if tuple(names) in paired and (
+                    arm in ("R", "RP") or residual is None or residual.site_for(names) is None
+                )
             ]
             if groups or sited or weighted:
                 reference = _StreamedReference(

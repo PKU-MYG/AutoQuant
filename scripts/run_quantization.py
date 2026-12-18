@@ -413,13 +413,14 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-reference-scope",
-        choices=("default", "writers", "writers_stream"),
+        choices=("default", "writers", "writers_stream", "stream_and_readers"),
         default="default",
         help="Experimental. Which Phase-2 solves read the reference stream. 'writers_stream': a "
         "residual-stream writer is solved against its own output on the quantized input plus the "
         "incoming stream error, every other projection against shared inputs (no paired-input "
         "term anywhere). 'writers': the writers keep the full reference residual sum, every other "
-        "projection is shared-input. Needs --requant-mismatch paired.",
+        "projection is shared-input. 'stream_and_readers': the writers as in 'writers_stream', "
+        "every other projection against its paired input. Needs --requant-mismatch paired.",
     )
     parser.add_argument(
         "--requant-precision",

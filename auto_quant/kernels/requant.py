@@ -72,7 +72,7 @@ def _drops_mismatch(entries: List[Tuple[int, bool, str]], layer_idx: int, name: 
 def reference_scope_arm(scope: str):
     """Run a calibration with ``requant.reference_scope`` in force.
 
-    The scope is implemented by the research arms ``R`` and ``W``; the arm is
+    The scope is implemented by the research arms ``R``, ``W`` and ``RP``; the arm is
     put into ``AQ_ABLATION_ARM`` for the duration of the run, so every site
     (and every worker process) reads one value. A different arm already in
     the environment is a configuration error.
@@ -103,15 +103,17 @@ def reference_scope_arm(scope: str):
 
 
 def _ablation_arm() -> str:
-    """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'W', 'UR', 'S-U', 'S-UR').
+    """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'W', 'RP', 'UR', 'S-U', 'S-UR').
 
     ``R`` and ``W`` solve every projection that is not a residual writer
     against shared inputs. The writers get the incoming stream error only
-    (``R``) or the full residual-sum target (``W``, as in ``UR``).
+    (``R``) or the full residual-sum target (``W``, as in ``UR``). ``RP``
+    gives the writers the incoming stream error only and leaves every other
+    projection its paired-input objective.
     """
     import os
     val = os.environ.get("AQ_ABLATION_ARM", "").strip().upper()
-    if val not in ("", "U", "R", "W", "UR", "S-U", "S-UR"):
+    if val not in ("", "U", "R", "W", "RP", "UR", "S-U", "S-UR"):
         raise ValueError(f"Unsupported AQ_ABLATION_ARM={val!r}")
     return val
 
@@ -3306,6 +3308,9 @@ def requant_layer(
                 skip_only_fp_cache = fp_cache
             fp_cache = None
         elif routed or site is not None:
+            if arm == "RP" and site is not None and not routed:
+                # The writer's own paired term is taken out of its residual target.
+                skip_only_fp_cache = fp_cache
             fp_cache = None
         use_dxxt = fp_cache is not None
         if (

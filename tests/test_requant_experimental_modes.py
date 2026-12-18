@@ -590,6 +590,72 @@ def test_shared_input_readers_with_a_writer_target(arm, mode, reference_mode, mo
     assert differ, "the two writer targets must differ somewhere on the toy model"
 
 
+@pytest.mark.parametrize("mode", ["none", "rmsnorm"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_stream_error_writers_with_paired_readers(mode, reference_mode, monkeypatch):
+    """AQ_ABLATION_ARM=RP: a writer sees the incoming stream error only, every other projection its paired input."""
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(mode, reference_mode, monkeypatch, arm="RP")
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(record.jobs) and set(sites) != set(record.jobs)
+    for key, stats in record.jobs.items():
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        if key not in sites:
+            H, C, _energy = closed_form(D, teacher[key], W)
+            assert stats["cross"] is None, key
+            assert relative_error(stats["H"], H) < EXACT, key
+            assert relative_error(stats["dXXT"], C) < EXACT, key
+            continue
+        kind = sites[key]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        M = t_states[key[0]][end] - s_states[key[0]][start] - teacher[key] @ W.t()
+        omega = (
+            torch.ones(n, dtype=torch.float64) if mode == "none"
+            else _expected_weights(original, batches, key[0], kind, mode)
+        )
+        own = D @ W.t()
+        assert stats["dXXT"] is None, key
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert _close(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ D, (2.0 / n) * own.t() @ D), key
+        assert _close(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0), (2.0 / n) * own.square().sum(0)), key
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+def test_stream_error_writers_with_paired_readers_on_the_gptq_family_path(algorithm, monkeypatch):
+    """GPTQ / GPTAQ with AQ_ABLATION_ARM=RP: Phase 2 of a reader is paired, a writer has the stream-error target."""
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, jobs = _gptq_family_run(algorithm, "none", monkeypatch, arm="RP")
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(jobs) and set(sites) != set(jobs)
+    for key, stats in jobs.items():
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        if key not in sites:
+            assert stats["cross"] is None, key
+            assert relative_error(stats["dXXT"], closed_form(D, teacher[key], W)[1]) < EXACT, key
+            continue
+        kind = sites[key]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        M = t_states[key[0]][end] - s_states[key[0]][start] - teacher[key] @ W.t()
+        scale = D @ W.t()
+        assert stats["dXXT"] is None, key
+        assert _close(stats["cross"], (2.0 / n) * M.t() @ D, (2.0 / n) * scale.t() @ D), key
+        assert _close(stats["energy"], (2.0 / n) * M.square().sum(0), (2.0 / n) * scale.square().sum(0)), key
+
+
 @pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
 @pytest.mark.parametrize("arm", ["R", "W"])
 def test_shared_input_readers_on_the_gptq_family_path(algorithm, arm, monkeypatch):
@@ -621,7 +687,7 @@ def test_shared_input_readers_on_the_gptq_family_path(algorithm, arm, monkeypatc
         assert _close(stats["energy"], (2.0 / n) * M.square().sum(0), (2.0 / n) * scale.square().sum(0)), key
 
 
-@pytest.mark.parametrize("scope,arm", [("writers_stream", "R"), ("writers", "W")])
+@pytest.mark.parametrize("scope,arm", [("writers_stream", "R"), ("writers", "W"), ("stream_and_readers", "RP")])
 @pytest.mark.parametrize("mode", ["none", "mismatch"])
 def test_reference_scope_is_the_research_arm(scope, arm, mode, monkeypatch):
     """``requant.reference_scope`` gives the statistics and codes of ``AQ_ABLATION_ARM`` and restores the environment."""
