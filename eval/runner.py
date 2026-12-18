@@ -316,8 +316,10 @@ def _check_vllm_targets(targets, qa: QAConfig) -> None:
 
     for path, ckpt, rotate_override in targets:
         _, ref = checkpoint_source(path)
-        qa_vllm.check_vllm_qa_support(ref, effective_checkpoint_config(ref, ckpt, rotate_override))
-        qa_vllm.plan_vllm_qa(qa, ref)
+        resolved = effective_checkpoint_config(ref, ckpt, rotate_override)
+        qa_vllm.check_vllm_qa_support(ref, resolved, qa)
+        planned, _workers = qa_vllm.plan_vllm_qa(qa, ref)
+        qa_vllm.plan_vllm_online_hadamard(ref, resolved, planned)
     qa_vllm.resolve_worker_python(qa)
 
 

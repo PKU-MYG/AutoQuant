@@ -1,0 +1,32 @@
+# W3 GPTQ with the original implementation's semantics and its own defaults
+# (IST-DASLab/gptq at 2d65066, llama.py): asymmetric per-row min/max ranges,
+# no activation order, no groups, all linears of a block solved from one pass.
+# `gptq_implementation: upstream` supplies every quant field left out here;
+# they are written out so the file reads as the resolved configuration.
+run_name: w3-gptq-upstream-reference-defaults
+pretrained_model: /path/to/model
+dataset_root: /path/to/datasets
+output_dir: outputs/w3-gptq-upstream-reference-defaults
+backend: standalone
+device_map: "0"
+eval_ppl: true
+eval_seqlen: 2048
+
+quant:
+  algorithm: gptq
+  gptq_implementation: upstream
+  bits: 3
+  sym: false
+  group_size: -1
+  block_size: 128
+  damp_percent: 0.01
+  act_order: false
+  static_groups: false
+  true_sequential: false
+  clip_scale_search: false
+  use_requant: false
+
+calibration:
+  dataset: wikitext2
+  nsamples: 128
+  seqlen: 2048

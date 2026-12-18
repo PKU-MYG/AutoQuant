@@ -229,6 +229,7 @@ python -m eval --quant-model outputs/qwen35-35b-rtn-rq-norotate --eval-mode qa \
 | `--qa-dp-mode replicas\|harness` | `replicas` (default): one worker process and engine per GPU group; `harness`: the adapter's own `data_parallel_size` (Ray) |
 | `--qa-dtype` | Engine dtype (default `bfloat16`, like the HF eval model) |
 | `--qa-gpu-memory-utilization`, `--qa-max-num-seqs`, `--qa-max-num-batched-tokens`, `--qa-enforce-eager` | Engine residency and concurrency |
+| `--qa-vllm-online-hadamard` | Apply a rotated checkpoint's online Hadamard (`rotation.online_compensation`) to its `down_proj` inputs inside the engine instead of refusing the checkpoint; needs `--qa-enforce-eager` and `--qa-tp-size 1` (see Compatibility) |
 | `--qa-vllm-arg KEY=VALUE` | Any other `vllm.LLM` argument (repeatable; JSON values) |
 | `--qa-vllm-env KEY=VALUE` | Extra worker environment (repeatable; overrides the defaults below) |
 | `--qa-vllm-python PATH` | Interpreter of the workers (default: `$AUTOQUANT_VLLM_PYTHON`, else the eval interpreter if it imports vLLM, else the `vllm` conda env's python; see below) |
@@ -282,7 +283,30 @@ sidecar, are refused before any phase starts, by the same rule as
 `--speed-backend vllm` (`eval.speed.needs_online_wrappers`); use `--qa-backend
 hf` (the default), which restores the wrappers.
 A rotation without online compensation is folded into the weights and is
-accepted, as is an explicit `--no-rotate`. A dense fake-quant checkpoint runs
+accepted, as is an explicit `--no-rotate`.
+
+*Online Hadamard (opt-in).* A QuaRot checkpoint written with
+`rotation.online_compensation: true` stores every `down_proj` as `Q(W Hᵀ)`, and
+the eval loader computes `Q(W Hᵀ) (H z)` for the SwiGLU output
+`z = SiLU(gate) * up`. With `--qa-vllm-online-hadamard` the vLLM backend does
+the same (`eval/vllm_online_hadamard.py`): the worker registers a vLLM
+quantization method that keeps every weight dense and transforms the input of
+exactly the linears the loader wraps, once, before the GEMM. The transform is
+the loader's own function (`online_hadamard`: `H = (factor ⊗ Sylvester) / √n`,
+float32 arithmetic, cast back to the activation dtype), so orientation matters
+and is right for widths whose factor is not symmetric (12288 = 12 x 1024). The
+linears are read back from the loader's restore code, the engine must report
+exactly those as transformed and every one of them must have transformed the
+same positive number of tokens during the tasks; otherwise the phase fails
+(`accuracy.online_hadamard` holds the plan and each replica's evidence). It
+needs `--qa-enforce-eager` and `--qa-tp-size 1`: a row-parallel `down_proj`
+holds a slice of each token's features on every rank and the transform mixes
+all of them, so sharded engines are refused; several GPUs run as replicas
+(`--qa-dp-size`). SpinQuant rotations and activation quantization stay
+refused. The weights are dense fake-quant values, not packed low-bit
+inference; `accuracy.runtime_format` says so.
+
+A dense fake-quant checkpoint runs
 as dense weights: `accuracy.runtime_format` states the actual weights and
 kernels and `low_bit_kernels` is true only when vLLM itself loaded a low-bit
 format (e.g. a GPTQ export). The checkpoint's file manifest is pinned when the
@@ -334,6 +358,16 @@ generations, replica distribution, coverage, counters, cleanup. Real vLLM on
 GPUs (parity in bf16, tensor parallelism, replicas, Ray data parallelism,
 throughput) is covered by `tests/test_eval_qa_vllm_gpu.py`, which has not been
 run on GPUs yet.
+
+The online Hadamard is validated on CPU at three levels: the transform against
+the loader's wrapper, bit for bit, and a rotated tiny model against its
+unrotated original (`tests/test_eval_vllm_online_hadamard.py`); the worker path
+through lm-eval with the test double, including a missing-transform control
+(`tests/test_eval_vllm_online_hadamard_harness.py`); and the method on vLLM's
+own `Qwen2MLP` layers, which Qwen3 uses, at width 12288
+(`tests/test_eval_vllm_online_hadamard_vllm.py`, run with vLLM 0.31.0). The
+engine itself is covered by `test_online_hadamard_is_applied_like_the_hf_loader`
+in `tests/test_eval_qa_vllm_gpu.py`.
 
 ## Inference speed (`--eval-mode speed`)
 

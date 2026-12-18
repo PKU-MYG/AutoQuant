@@ -1,0 +1,35 @@
+# W3 GPTQ with the original implementation's semantics (IST-DASLab/gptq at
+# 2d65066) on the grid papers usually report: symmetric ranges, groups of 128
+# input columns, activation order with static groups, true-sequential solving.
+# No range search: the reference fits plain min/max (mse=False), so this is the
+# profile to compare against the native quantizer with and without
+# clip_scale_search. Symmetric here is the reference's convention: unsigned
+# codes 0..7, zero point 4, scale = 2 * absmax / 7 for rows that hold negative
+# values.
+run_name: w3-gptq-upstream-sym-g128
+pretrained_model: /path/to/model
+dataset_root: /path/to/datasets
+output_dir: outputs/w3-gptq-upstream-sym-g128
+backend: standalone
+device_map: "0"
+eval_ppl: true
+eval_seqlen: 2048
+
+quant:
+  algorithm: gptq
+  gptq_implementation: upstream
+  bits: 3
+  sym: true
+  group_size: 128
+  block_size: 128
+  damp_percent: 0.01
+  act_order: true
+  static_groups: true
+  true_sequential: true
+  clip_scale_search: false
+  use_requant: false
+
+calibration:
+  dataset: wikitext2
+  nsamples: 128
+  seqlen: 2048

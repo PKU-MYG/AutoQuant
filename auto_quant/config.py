@@ -19,6 +19,10 @@ __all__ = [
     "StrEnum",
     "BaseConfig",
     "Algorithm",
+    "GPTQImplementation",
+    "UPSTREAM_GPTQ_DEFAULTS",
+    "is_upstream_gptq",
+    "describe_resolved_quant",
     "ReQuantStrategy",
     "ReQuantMismatch",
     "ReQuantThreshold",
@@ -65,6 +69,41 @@ class Algorithm(StrEnum):
 
     requant = "requant"
     """RTN+ReQuant selector; the CLI normalizes this to ``rtn`` + ``use_requant``."""
+
+
+class GPTQImplementation(StrEnum):
+    """Which implementation's semantics the weight quantizer and solver follow."""
+
+    native = "native"
+    """AutoQuant's own quantizer and solver (the default; unchanged behaviour)."""
+
+    upstream = "upstream"
+    """The original GPTQ implementation (IST-DASLab/gptq at
+    2d65066eeb06a5c9ff5184d8cebdf33662c67faf): its unsigned grid with a zero
+    point, its range fit without any search, its sequence-normalized Hessian,
+    its solver without fallbacks, and its flags with their defaults. See
+    :mod:`auto_quant.kernels.gptq_upstream`."""
+
+
+#: ``quant`` fields a mapping that selects ``gptq_implementation: upstream`` leaves out
+#: are set to: the argparse defaults of the reference's ``llama.py`` and the
+#: fixed arguments of its ``Quantizer.configure`` call (``mse=False``).
+UPSTREAM_GPTQ_DEFAULTS: dict[str, Any] = {
+    "sym": False,
+    "group_size": -1,
+    "block_size": 128,
+    "damp_percent": 0.01,
+    "act_order": False,
+    "static_groups": False,
+    "true_sequential": False,
+    "clip_scale_search": False,
+}
+
+
+def is_upstream_gptq(config: Any) -> bool:
+    """Whether ``config`` selects the original GPTQ implementation's semantics."""
+    selected = _enum_value(getattr(config, "gptq_implementation", GPTQImplementation.native.value))
+    return str(selected) == GPTQImplementation.upstream.value
 
 
 class ReQuantStrategy(StrEnum):
@@ -704,6 +743,23 @@ def check_quant_config_supported(config: Any) -> None:
             "quant.a_groupsize must be -1 (one activation range per token) or a positive "
             f"feature-group size; got {a_groupsize!r}."
         )
+    implementation = str(_enum_value(getattr(config, "gptq_implementation", GPTQImplementation.native.value)))
+    if implementation not in (GPTQImplementation.native.value, GPTQImplementation.upstream.value):
+        raise AutoQuantConfigurationError(
+            f"quant.gptq_implementation must be 'native' or 'upstream'; got {implementation!r}."
+        )
+    true_sequential = getattr(config, "true_sequential", True)
+    if not isinstance(true_sequential, bool):
+        raise AutoQuantConfigurationError(
+            f"quant.true_sequential must be true or false; got {true_sequential!r}."
+        )
+    if implementation == GPTQImplementation.native.value and not true_sequential:
+        raise AutoQuantConfigurationError(
+            "quant.true_sequential=false needs quant.gptq_implementation: upstream. The native schedule "
+            "always calibrates a stage on the outputs of the quantized stages before it."
+        )
+    if implementation == GPTQImplementation.upstream.value:
+        _check_upstream_gptq(config)
     if str(_enum_value(getattr(config, "algorithm", "rtn"))) in (Algorithm.gptq.value, Algorithm.gptaq.value):
         damp = getattr(config, "damp_percent", 0.01)
         if isinstance(damp, bool) or not isinstance(damp, (int, float)) or not 0.0 < float(damp) < 1.0:
@@ -715,6 +771,153 @@ def check_quant_config_supported(config: Any) -> None:
             raise AutoQuantConfigurationError(
                 f"quant.block_size must be a positive integer; got {block_size!r}."
             )
+
+
+def _check_upstream_gptq(config: Any) -> None:
+    """Refuse what the original GPTQ implementation does not define (``gptq_implementation: upstream``)."""
+    algorithm = str(_enum_value(getattr(config, "algorithm", "rtn")))
+    if algorithm not in (Algorithm.rtn.value, Algorithm.gptq.value):
+        raise AutoQuantConfigurationError(
+            f"quant.gptq_implementation: upstream supports algorithm rtn or gptq; got {algorithm!r}. "
+            "GPTAQ and ReQuant are not part of the reference implementation."
+        )
+    if bool(getattr(config, "use_requant", False)):
+        raise AutoQuantConfigurationError(
+            "quant.gptq_implementation: upstream does not run ReQuant: the mode reproduces the reference "
+            "initializer, without any post-quantization refinement. Set use_requant: false."
+        )
+    if bool(getattr(config, "clip_scale_search", False)):
+        raise AutoQuantConfigurationError(
+            "quant.gptq_implementation: upstream does not use quant.clip_scale_search: the reference's "
+            "LLaMA path fits plain min/max ranges (mse=False), and AutoQuant's clip grid is a "
+            "different quantizer. Set clip_scale_search: false (a mapping that names "
+            "gptq_implementation: upstream does so by default), or use gptq_implementation: native."
+        )
+    bits = getattr(config, "bits", 4)
+    if isinstance(bits, bool) or not isinstance(bits, int) or not 1 <= bits < 16:
+        raise AutoQuantConfigurationError(
+            f"quant.gptq_implementation: upstream needs 1 <= quant.bits < 16; got {bits!r}."
+        )
+    a_bits = getattr(config, "a_bits", 16)
+    if isinstance(a_bits, bool) or not isinstance(a_bits, int) or a_bits < 16:
+        raise AutoQuantConfigurationError(
+            "quant.gptq_implementation: upstream quantizes weights only (the reference has no "
+            f"activation quantization); got quant.a_bits={a_bits!r}. Set a_bits: 16."
+        )
+    for name in ("sym", "act_order", "static_groups"):
+        if not isinstance(getattr(config, name, False), bool):
+            raise AutoQuantConfigurationError(
+                f"quant.{name} must be true or false; got {getattr(config, name)!r}."
+            )
+    group_size = getattr(config, "group_size", -1)
+    if bool(getattr(config, "static_groups", False)) and (group_size is None or group_size <= 0):
+        raise AutoQuantConfigurationError(
+            "quant.static_groups=true needs a positive quant.group_size (the reference would "
+            "divide by its groupsize of -1)."
+        )
+
+
+def describe_resolved_quant(config: Any) -> dict[str, Any]:
+    """The quantizer, solver and preprocessing a ``quant`` config resolves to.
+
+    Plain values for logs and run summaries: what is actually computed, with
+    the couplings and fixed choices of each mode spelled out (for example the
+    native rule that act-order forces static groups when weights are grouped).
+    """
+    upstream = is_upstream_gptq(config)
+    algorithm = str(_enum_value(getattr(config, "algorithm", "rtn")))
+    bits = int(getattr(config, "bits", 4))
+    sym = bool(getattr(config, "sym", True))
+    group_size = getattr(config, "group_size", -1)
+    group_size = -1 if group_size is None or group_size <= 0 else int(group_size)
+    act_order = bool(getattr(config, "act_order", False))
+    static = bool(getattr(config, "static_groups", False))
+    if upstream:
+        quantizer = {
+            "implementation": "gptq_upstream (IST-DASLab/gptq 2d65066)",
+            "bits": bits,
+            "codes": f"unsigned 0..{2**bits - 1} with zero point",
+            "range": (
+                "symmetric about zero for rows with negative values, zero point "
+                f"{2 ** (bits - 1)}, scale = 2*absmax/{2**bits - 1}"
+                if sym
+                else "asymmetric min/max, zero point round(-min/scale)"
+            ),
+            "sym": sym,
+            "range_includes_zero": True,
+            "zero_width_range": "[-1, 1]",
+            "range_search": "none (mse=False)",
+            "fit_dtype": "float32",
+            "rounding": "round half to even, clamp to the code range",
+            "group_size": group_size,
+        }
+    else:
+        maxq = 2 ** (bits - 1) - 1 if sym else 2**bits - 1
+        clip = bool(getattr(config, "clip_scale_search", False))
+        quantizer = {
+            "implementation": "native",
+            "bits": bits,
+            "codes": f"signed {-(maxq + 1)}..{maxq}, no zero point" if sym else f"unsigned 0..{maxq} with zero point",
+            "range": f"scale = absmax/{maxq}" if sym else "asymmetric min/max",
+            "sym": sym,
+            "range_includes_zero": "per-channel fits only (group-wise RTN fits use the group's min/max)",
+            "range_search": (
+                "clip grid: 25 shrink steps per bound down to 0.52 (grid=50, maxshrink=0.5), "
+                "error |q-x|^2.4" if clip else "none"
+            ),
+            "fit_dtype": "weight dtype for RTN, float32 inside the GPTQ solve",
+            "rounding": "round half to even, clamp to the code range",
+            "group_size": group_size,
+        }
+    resolved: dict[str, Any] = {
+        "gptq_implementation": GPTQImplementation.upstream.value if upstream else GPTQImplementation.native.value,
+        "quantizer": quantizer,
+    }
+    if algorithm in (Algorithm.gptq.value, Algorithm.gptaq.value):
+        native_static = static or (act_order and group_size != -1)
+        resolved["solver"] = {
+            "algorithm": algorithm,
+            "block_size": int(getattr(config, "block_size", 128)),
+            "damp_percent": float(getattr(config, "damp_percent", 0.01)),
+            "act_order": act_order,
+            "static_groups": static if upstream else native_static,
+            "static_groups_note": (
+                "independent of act_order" if upstream
+                else "forced on by act_order when group_size > 0"
+            ),
+            "true_sequential": bool(getattr(config, "true_sequential", True)) if upstream else True,
+            "hessian": (
+                "(2/n_sequences) sum x x^T, float32" if upstream else "(2/n_tokens) sum x x^T, float32"
+            ),
+            "dead_columns": "unit Hessian diagonal, weight column zeroed",
+            "empty_hessian": "error" if upstream else "identity (rounds to nearest)",
+            "failed_factorization": "error" if upstream else "damping raised by 0.0015 and retried",
+            "refinement": "none" if upstream else ("ReQuant" if bool(getattr(config, "use_requant", False)) else "none"),
+        }
+        if algorithm == Algorithm.gptaq.value:
+            resolved["solver"]["alpha"] = float(getattr(config, "alpha", 0.25))
+    else:
+        resolved["solver"] = {
+            "algorithm": algorithm,
+            "refinement": "none" if upstream else ("ReQuant" if bool(getattr(config, "use_requant", False)) else "none"),
+        }
+    rotation = getattr(config, "rotation", None)
+    enabled = bool(getattr(rotation, "enabled", False))
+    preprocessing: dict[str, Any] = {"rotation": enabled}
+    if enabled:
+        online = bool(getattr(rotation, "online_compensation", False))
+        preprocessing.update(
+            mode=str(_enum_value(getattr(rotation, "mode", "quarot"))),
+            rotation_seed=int(getattr(rotation, "seed", 0)),
+            fuse_layer_norms=bool(getattr(rotation, "fuse_layer_norms", True)),
+            residual_rotation_r1=bool(getattr(rotation, "rotate_embeddings", True)),
+            headwise_r2_on_v_and_o=bool(getattr(rotation, "rotate_attention", True)),
+            down_proj_input_transform=online and bool(getattr(rotation, "rotate_mlp", True)),
+            down_proj_runtime_transform="online Hadamard wrapper" if online else "none",
+            tie_gating=bool(getattr(rotation, "tie_gating", True)),
+        )
+    resolved["preprocessing"] = preprocessing
+    return resolved
 
 
 def resolve_requant_policy(config: Any) -> ReQuantPolicy:
@@ -811,6 +1014,28 @@ class QuantConfig(BaseConfig):
     static_groups: bool = False
     """Precompute group quant params before the GPTQ loop."""
 
+    gptq_implementation: str = GPTQImplementation.native.value
+    """``native`` (default) or ``upstream`` (CLI ``--gptq-implementation``).
+
+    ``upstream`` runs RTN / GPTQ with the semantics of the original GPTQ
+    implementation (see :class:`GPTQImplementation`). A mapping that names it (a YAML
+    ``quant`` section, ``QuantConfig.new(gptq_implementation=...)``) gets that
+    implementation's defaults for the fields it leaves out
+    (:data:`UPSTREAM_GPTQ_DEFAULTS`: asymmetric ranges, no groups, no
+    activation order, dynamic groups, one statistics pass per block); name
+    ``sym: true`` etc. to change them. ``act_order``, ``static_groups`` and
+    ``true_sequential`` are independent there, as in the reference. Refinements
+    (ReQuant, GPTAQ) and ``clip_scale_search`` are refused in this mode.
+    """
+
+    true_sequential: bool = True
+    """Solve a block one dependency stage at a time (Q/K/V, O, gate/up, down),
+    re-running the block after each stage, so every stage is calibrated on the
+    outputs of the quantized stages before it. This is the only native
+    schedule. ``false`` (``gptq_implementation: upstream`` only, the reference's
+    default) collects the statistics of every linear of a block in one pass,
+    before any of them is quantized."""
+
     alpha: float = 0.25
     """GPTAQ Phase-1 correction strength (``algorithm: gptaq`` only; CLI ``--alpha``).
     ``0`` makes Phase-1 plain GPTQ. Phase 1 only."""
@@ -850,6 +1075,12 @@ class QuantConfig(BaseConfig):
         ``use_requant: false`` is refused (:func:`resolve_requant_selector`).
         """
         merged = super()._merge(overrides)
+        if "gptq_implementation" in overrides and is_upstream_gptq(merged):
+            # The mapping selects the reference's semantics: what it leaves out
+            # follows the reference, not AutoQuant's defaults.
+            for name, value in UPSTREAM_GPTQ_DEFAULTS.items():
+                if name not in overrides:
+                    setattr(merged, name, value)
         if str(_enum_value(merged.algorithm)) == Algorithm.requant.value and (
             "algorithm" in overrides or "use_requant" in overrides
         ):

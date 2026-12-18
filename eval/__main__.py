@@ -218,6 +218,10 @@ def _parse_args(argv: list[str] | None = None):
     q.add_argument("--qa-max-num-seqs", type=int, default=None)
     q.add_argument("--qa-max-num-batched-tokens", type=int, default=None)
     q.add_argument("--qa-enforce-eager", action="store_true", help="vllm: no CUDA graphs")
+    q.add_argument("--qa-vllm-online-hadamard", action="store_true",
+                   help="vllm: apply the online Hadamard of a rotated checkpoint (rotation.online_compensation) "
+                   "to its down_proj inputs inside the engine, as the hf loader does; without it such a "
+                   "checkpoint is refused. Needs --qa-enforce-eager and --qa-tp-size 1")
     q.add_argument("--qa-vllm-arg", action="append", default=None, metavar="KEY=VALUE",
                    help="vllm: extra engine argument (repeatable; VALUE parsed as JSON when possible)")
     q.add_argument("--qa-vllm-env", action="append", default=None, metavar="KEY=VALUE",
@@ -320,6 +324,7 @@ def build_qa_config(args):
         max_num_seqs=args.qa_max_num_seqs,
         max_num_batched_tokens=args.qa_max_num_batched_tokens,
         enforce_eager=args.qa_enforce_eager,
+        online_hadamard=args.qa_vllm_online_hadamard,
         engine_args=_key_values(args.qa_vllm_arg, json_values=True),
         python=args.qa_vllm_python,
         env=_key_values(args.qa_vllm_env, json_values=False),
