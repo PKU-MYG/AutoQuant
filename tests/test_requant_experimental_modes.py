@@ -420,7 +420,8 @@ def test_policy_and_identity_record_only_active_controls():
 
     seen = {_config_fingerprint(base)}
     for kw in (dict(compensation_bound="local"), dict(token_weight="rmsnorm"), dict(token_weight="rms"),
-               dict(precision="high"), dict(threshold="local"), dict(threshold="reducible")):
+               dict(token_weight="rmsnorm_sym"), dict(token_weight="mismatch"), dict(token_weight="radial"),
+               dict(precision="high"), dict(precision="mixed"), dict(threshold="local"), dict(threshold="reducible")):
         cfg = _quant_config(**kw)
         fp = _config_fingerprint(cfg)
         assert fp not in seen, kw
@@ -1284,3 +1285,40 @@ def test_mismatch_token_weights_on_the_gptq_family_path(algorithm, arm, monkeypa
         assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
         assert relative_error(stats["cross"], (2.0 / n) * (scored * omega[:, None]).t() @ D) < EXACT, key
         assert relative_error(stats["energy"], (2.0 / n) * (scored.square() * omega[:, None]).sum(0)) < EXACT, key
+
+
+def test_calibration_wide_median_is_the_same_on_every_rank():
+    """``finish_end_energy(gather)``: every rank gets the median of the union, whatever its shard."""
+    from auto_quant.calibration.residual_targets import ResidualSite, ResidualTargets
+
+    g = torch.Generator().manual_seed(11)
+    states = torch.randn(40, 6, generator=g) * torch.logspace(-1, 2, 40)[:, None]
+    shards = [states[:3], states[3:3], states[3:29], states[29:]]            # unequal, one empty
+    energies = [ResidualTargets._token_energy(shard) for shard in shards]
+    expected = float(torch.cat(energies).double().median())
+
+    def rank(index):
+        obj = ResidualTargets.__new__(ResidualTargets)
+        obj.sites = {"o": ResidualSite(name="o", kind="attention", start="h", end="r")}
+        obj.median_energy, obj._energy = {}, {}
+        if shards[index].shape[0]:
+            obj._teacher = [{"r": shards[index]}]
+            obj.observe_end_energy()
+        return obj
+
+    medians = []
+    for index in range(len(shards)):
+        obj = rank(index)
+        local = torch.cat(obj._energy["r"]) if obj._energy else torch.empty(0)
+        assert local.numel() == shards[index].shape[0]
+        medians.append(obj.finish_end_energy(gather=lambda mine: [e for e in energies])["r"])
+    assert medians == [expected] * len(shards)
+    local_medians = {float(e.double().median()) for e in energies if e.numel()}
+    assert len(local_medians) == 3 and expected not in local_medians - {expected} and len(local_medians - {expected}) >= 2
+    # a different order of the same tokens gives the same value
+    shuffled = rank(2)
+    assert shuffled.finish_end_energy(gather=lambda mine: [e.flip(0) for e in reversed(energies)])["r"] == expected
+    # no observation at all is an error, not a silent default
+    empty = rank(1)
+    with pytest.raises(RuntimeError, match="no reference token was observed"):
+        empty.finish_end_energy()
