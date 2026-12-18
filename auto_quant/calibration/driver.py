@@ -2514,6 +2514,10 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             res_obj.token_weights(res_site, policy.token_weight)
                             if policy.token_weight != "none" else None
                         )
+                        radial = (
+                            res_obj.radial_direction(res_site)
+                            if policy.token_weight != "none" and res_obj.projects(policy.token_weight) else None
+                        )
                         if requant_diag.capture_layer() or requant_diag.token_dir():
                             ref_end, student_start = res_obj.states(res_site)
                             requant_diag.statistics_batch(
@@ -2524,6 +2528,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             H_unused, w_obj.residual_cross, w_obj.residual_energy,
                             w_obj.residual_n_acc, feat, target, W_orig_ref,
                             **({} if token_weight is None else {"token_weight": token_weight}),
+                            **({} if radial is None else {"radial": radial}),
                         )
                         res_obj.advance()
                         b_idx += 1
@@ -2708,7 +2713,10 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
                     session.plan.inps_device,
                     residual=residual,
                 )
-                if residual is not None and residual.sites and policy.token_weight != "none":
+                if (
+                    residual is not None and residual.sites and policy.token_weight != "none"
+                    and residual.weight_base(policy.token_weight) is not None
+                ):
                     # Calibration-wide medians of the kept reference end states.
                     residual.observe_kept_end_energy()
                     medians = residual.finish_end_energy(gather=dp.all_gather_objects)
@@ -3344,7 +3352,7 @@ def _refine_rtn_block_by_stage(
             )
     if weight_source is not None and not weight_source.sites:
         weight_source = None
-    if weight_source is not None:
+    if weight_source is not None and weight_source.weight_base(policy.token_weight) is not None:
         # Calibration-wide median of every reference end state, before any
         # weighted statistic: one reference pass that only records (stream),
         # or the batches kept by the cached reference pass.
@@ -3360,7 +3368,6 @@ def _refine_rtn_block_by_stage(
         else:
             weight_source.observe_kept_end_energy()
         medians = weight_source.finish_end_energy(gather=dp.all_gather_objects)
-        times["token_weight_medians"] = medians
         if dpc.is_main:
             logger.info(
                 "layer %d: token weights %s, calibration-wide median stream energy %s",

@@ -397,11 +397,13 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-token-weight",
-        choices=("none", "rmsnorm", "rms"),
+        choices=("none", "rmsnorm", "rms", "radial", "rmsnorm_radial", "rms_radial"),
         default="none",
         help="Experimental. Token weights of the Phase-2 statistics of residual-stream writers: "
         "'rmsnorm' b / (b + r_t^2), 'rms' b / r_t^2, r_t^2 the mean square of the reference "
-        "residual sum at the token and b its calibration-wide median.",
+        "residual sum at the token and b its calibration-wide median. 'radial' (alone or as a "
+        "suffix) removes from the mismatch of a residual-target solve its component along the "
+        "reference residual sum, which the next RMSNorm divides away.",
     )
     parser.add_argument(
         "--requant-precision",

@@ -626,3 +626,99 @@ def test_experimental_runs_stay_on_the_grid_and_descend(requant, monkeypatch):
     assert tally.moves > 0 and tally.loss_end <= tally.loss_start
     if requant.get("precision") == "high":
         assert all(stats["H"].dtype == torch.float64 for stats in record.jobs.values())
+
+
+# --------------------------------------------------------------------------
+#  Radial projection of the residual-target mismatch
+# --------------------------------------------------------------------------
+def test_radial_projection_statistics_match_brute_force():
+    """cross / energy are those of the target W D + P (T - W D); H is untouched."""
+    from auto_quant.kernels.hessian import accumulate_target_
+
+    g = torch.Generator().manual_seed(5)
+    tokens, d_in, d_out = 96, 7, 5
+    D = torch.randn(tokens, d_in, generator=g, dtype=torch.float64)
+    T = torch.randn(tokens, d_out, generator=g, dtype=torch.float64)
+    W = torch.randn(d_out, d_in, generator=g, dtype=torch.float64)
+    unit = torch.randn(tokens, d_out, generator=g, dtype=torch.float64)
+    unit = unit / unit.norm(dim=1, keepdim=True)
+    omega = torch.rand(tokens, generator=g, dtype=torch.float64) + 0.1
+    for weights in (None, omega):
+        H = torch.zeros(d_in, d_in, dtype=torch.float64)
+        C = torch.zeros(d_out, d_in, dtype=torch.float64)
+        K = torch.zeros(d_out, dtype=torch.float64)
+        n = 0
+        for sl in (slice(0, 40), slice(40, 96)):
+            extra = {} if weights is None else {"token_weight": weights[sl]}
+            n = accumulate_target_(H, C, K, n, D[sl], T[sl], W, radial=unit[sl], **extra)
+        w = torch.ones(tokens, dtype=torch.float64) if weights is None else weights
+        M = T - D @ W.t()
+        M = M - unit * (unit * M).sum(1, keepdim=True)
+        k = 2.0 / tokens
+        assert torch.allclose(H, k * (D * w[:, None]).t() @ D, rtol=1e-12, atol=1e-12)
+        assert torch.allclose(C, k * (M * w[:, None]).t() @ D, rtol=1e-12, atol=1e-12)
+        assert torch.allclose(K, k * (M.square() * w[:, None]).sum(0), rtol=1e-12, atol=1e-12)
+        # The projected mismatch has no component along the direction, token by token.
+        assert float((M * unit).sum(1).abs().max()) < 1e-12
+
+
+def test_radial_projection_removes_a_pure_rescaling_of_the_reference():
+    """A target that differs from W D by a multiple of the direction leaves no mismatch."""
+    from auto_quant.kernels.hessian import accumulate_target_
+
+    g = torch.Generator().manual_seed(6)
+    tokens, d_in, d_out = 64, 6, 4
+    D = torch.randn(tokens, d_in, generator=g, dtype=torch.float64)
+    W = torch.randn(d_out, d_in, generator=g, dtype=torch.float64)
+    end = torch.randn(tokens, d_out, generator=g, dtype=torch.float64)
+    unit = end / end.norm(dim=1, keepdim=True)
+    alpha = torch.randn(tokens, 1, generator=g, dtype=torch.float64)
+    T = D @ W.t() + alpha * end
+    H = torch.zeros(d_in, d_in, dtype=torch.float64)
+    C = torch.zeros(d_out, d_in, dtype=torch.float64)
+    K = torch.zeros(d_out, dtype=torch.float64)
+    accumulate_target_(H, C, K, 0, D, T, W, radial=unit)
+    assert float(C.abs().max()) < 1e-10 and float(K.abs().max()) < 1e-10
+    plain_K = torch.zeros(d_out, dtype=torch.float64)
+    accumulate_target_(torch.zeros_like(H), torch.zeros_like(C), plain_K, 0, D, T, W)
+    assert float(plain_K.sum()) > 1.0
+
+
+@pytest.mark.parametrize("mode", ["radial", "rms_radial", "rmsnorm_radial"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_radial_modes_in_the_driver(mode, reference_mode, monkeypatch):
+    """Residual writers: projected (and weighted) mismatch; H weighted only by the weight part."""
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(mode, reference_mode, monkeypatch)
+    student = linear_inputs(model, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites
+    for key, kind in sites.items():
+        stats = record.jobs[key]
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        ref_end = t_states[key[0]][end]
+        base = mode[: -len("_radial")] if mode.endswith("_radial") else None
+        omega = torch.ones(n, dtype=torch.float64) if base is None else _expected_weights(
+            original, batches, key[0], kind, base)
+        unit = ref_end.float()
+        unit = (unit / unit.norm(dim=1, keepdim=True)).double()
+        M = ref_end - s_states[key[0]][start] - D @ W.t()
+        plain_cross = (2.0 / n) * (M * omega[:, None]).t() @ D
+        M = M - unit * (unit * M).sum(1, keepdim=True)
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0)) < EXACT, key
+        assert relative_error(stats["cross"], plain_cross) > 10 * EXACT, key  # the projection did act
+
+
+def test_radial_projection_needs_a_residual_target(monkeypatch):
+    """Paired-only writers (AQ_ABLATION_ARM=U) cannot be projected: refused, not ignored."""
+    with pytest.raises(ValueError, match="radial projection needs a residual-target solve"):
+        _token_weight_run("rms_radial", "stream", monkeypatch, arm="U")

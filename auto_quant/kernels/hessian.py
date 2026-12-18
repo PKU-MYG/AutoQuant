@@ -206,8 +206,15 @@ def accumulate_target_(
     target: torch.Tensor,
     weight: torch.Tensor,
     token_weight: torch.Tensor | None = None,
+    radial: torch.Tensor | None = None,
 ) -> int:
     """Fold one batch of an explicit-target least-squares problem into its statistics.
+
+    ``radial`` (``[tokens, out]`` unit vectors, experimental): the mismatch
+    ``T_t - W D_t`` loses its component along ``radial_t`` before it enters
+    ``cross`` and ``energy``, i.e. the statistics are those of the target
+    ``W D_t + P_t (T_t - W D_t)`` with ``P_t = I - radial_t radial_t^T``.
+    ``H`` is unchanged by it.
 
     ``token_weight`` (``[tokens]``, experimental): the statistics of the
     weighted problem ``sum_t omega_t |T_t - Q D_t|^2`` (features and residuals
@@ -263,6 +270,13 @@ def accumulate_target_(
         residual = residual * root
     H.add_(feat.t().matmul(feat))
     residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=work).t()))
+    if radial is not None:
+        if tuple(radial.shape) != tuple(residual.shape):
+            raise ValueError(
+                f"radial directions {tuple(radial.shape)} do not match the targets {tuple(residual.shape)}."
+            )
+        unit = radial.to(device=hdev, dtype=work)
+        residual.sub_(unit * (unit * residual).sum(dim=1, keepdim=True))
     cross.add_(residual.t().matmul(feat))
     if hdev.type == "mps":  # MPS has no float64
         energy.add_(residual.square_().sum(dim=0))

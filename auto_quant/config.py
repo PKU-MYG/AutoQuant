@@ -157,6 +157,22 @@ class ReQuantTokenWeight(StrEnum):
     """``omega_t = b / r_t^2``: the first-order error after the next RMSNorm for
     every token (``b`` only fixes the scale, which no decision reads)."""
 
+    radial = "radial"
+    """No weight; the mismatch of a residual-target solve loses its component
+    along the reference residual sum of its token. A weightless RMSNorm maps
+    ``r + a r`` to the same output as ``r``, so to first order that component
+    never reaches the next normalised reader, and compensating it spends
+    codes on nothing."""
+
+    rmsnorm_radial = "rmsnorm_radial"
+    """``rmsnorm`` weights and the ``radial`` projection."""
+
+    rms_radial = "rms_radial"
+    """``rms`` weights and the ``radial`` projection: with compensation 1 the
+    objective is then an upper bound of the first-order error after the next
+    RMSNorm, ``|P_t (Q D_t - T_t)|^2 / r_t^2`` (``P_t`` removes the direction of
+    the reference sum), tight when the projection's own error is not radial."""
+
 
 class ReQuantPrecision(StrEnum):
     """Experimental arithmetic of the Phase-2 statistics and solves."""

@@ -2989,15 +2989,21 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         tgt_2d = target.reshape(-1, W_f.shape[0]).float()
         target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
     token_weight = state["token_weight"]() if state.get("token_weight") is not None else None
+    radial = state["radial"]() if state.get("radial") is not None else None
     if requant_diag.capture_layer() or requant_diag.token_dir():
         ref_end, student_start = residual.states(state["site"])
         requant_diag.statistics_batch(
             state["names"][0], feat=feat, target=target, weight=state["weight"],
             ref_end=ref_end, student_start=student_start, token_weight=token_weight,
         )
+    extra = {}
+    if token_weight is not None:
+        extra["token_weight"] = token_weight
+    if radial is not None:
+        extra["radial"] = radial
     state["n_acc"] = accumulate_target_(
         state["H"], state["cross"], state["site_energy"], state["n_acc"], feat, target, state["weight"],
-        **({} if token_weight is None else {"token_weight": token_weight}),
+        **extra,
     )
 
 
@@ -3214,9 +3220,24 @@ def requant_layer(
             "skip_only_fp_cache": skip_only_fp_cache,
             "token_weight": (
                 functools.partial(token_weight_source.token_weights, weight_site, token_weight_mode)
-                if weight_site is not None else None
+                if weight_site is not None and token_weight_source.weight_base(token_weight_mode) is not None
+                else None
+            ),
+            # The radial projection acts on an explicit residual target only.
+            "radial": (
+                functools.partial(token_weight_source.radial_direction, weight_site)
+                if weight_site is not None and site is not None
+                and token_weight_source.projects(token_weight_mode) else None
             ),
         }
+        if (
+            weight_site is not None and site is None
+            and token_weight_source.projects(token_weight_mode)
+        ):
+            raise ValueError(
+                f"layer {layer_idx} {names[0]}: the radial projection needs a residual-target solve "
+                "(this writer is scored against its paired output here)."
+            )
         if site is not None:
             # (2/n) (T - W D) D^T and its per-row energy, with the original
             # weight: every rank accumulates its shard, so every rank needs it.

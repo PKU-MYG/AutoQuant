@@ -400,21 +400,46 @@ class ResidualTargets:
         ``b / r_t^2``. The weights depend on the reference stream only, never
         on the batch a token happens to share.
         """
+        base = self.weight_base(mode)
+        if base is None:
+            return None
         if site.end not in self.median_energy:
             raise RuntimeError(
                 f"{site.name}: the calibration-wide median of {site.end!r} was not computed "
                 "(finish_end_energy) before its token weights were requested."
             )
+        energy = self._token_energy(self._reference_end(site))
+        median = self.median_energy[site.end]
+        if base == "rmsnorm":
+            return median / (median + energy)
+        return median / energy.clamp_min(1e-30)
+
+    @staticmethod
+    def weight_base(mode: str) -> Optional[str]:
+        """``rmsnorm`` / ``rms`` (the weight of ``mode``) or ``None`` (``radial``: no weight)."""
+        base = mode[: -len("_radial")] if mode.endswith("_radial") else mode
+        if base == "radial":
+            return None
+        if base not in ("rmsnorm", "rms"):
+            raise ValueError(f"unknown token weight mode {mode!r}")
+        return base
+
+    @staticmethod
+    def projects(mode: str) -> bool:
+        """Whether ``mode`` removes the radial component of a residual-target mismatch."""
+        return mode == "radial" or mode.endswith("_radial")
+
+    def _reference_end(self, site: ResidualSite) -> torch.Tensor:
         index = self._cursor if self.keep else 0
         if index >= len(self._teacher):
             raise RuntimeError("no reference batch is paired with this statistics forward")
-        energy = self._token_energy(self._teacher[index][site.end])
-        median = self.median_energy[site.end]
-        if mode == "rmsnorm":
-            return median / (median + energy)
-        if mode == "rms":
-            return median / energy.clamp_min(1e-30)
-        raise ValueError(f"unknown token weight mode {mode!r}")
+        return self._teacher[index][site.end]
+
+    def radial_direction(self, site: ResidualSite) -> torch.Tensor:
+        """Unit vectors along the reference residual sum ``site`` writes into (``[tokens, d]``, float32)."""
+        end = self._reference_end(site).float()
+        end = end.reshape(-1, end.shape[-1])
+        return end / end.norm(dim=-1, keepdim=True).clamp_min(1e-30)
 
     def states(self, site: ResidualSite):
         """``(reference end state, quantized start state)`` of ``site`` for the last student forward."""
