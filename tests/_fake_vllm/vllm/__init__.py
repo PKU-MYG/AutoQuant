@@ -10,6 +10,14 @@ kernels, scheduling or speed.
 ``AUTOQUANT_FAKE_VLLM_BOOM`` (a token id) makes ``generate`` raise for any
 prompt containing it; ``AUTOQUANT_FAKE_VLLM_LOG`` (a directory) receives one
 JSON line per ``LLM`` construction with its arguments and the process id.
+
+``quantization=<a registered method>`` builds that method's config from
+``hf_overrides["quantization_config_dict_json"]`` and runs the model's
+projections through it as vLLM's Llama / Qwen models do: the row-parallel
+``o_proj`` and ``down_proj`` compute through their method, and the fused
+``qkv_proj`` and ``gate_up_proj`` are declared to the config under those names
+(the transformers model keeps computing them, unfused). An unknown method name
+is an error, as in vLLM.
 """
 
 from __future__ import annotations
@@ -41,6 +49,30 @@ class Logprob:
         self.rank = rank
 
 
+def _install_quantization(model, method: str, hf_overrides: dict) -> None:
+    """Route the decoder's projections through the registered quantization method ``method``."""
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
+    from vllm.model_executor.layers.quantization import get_quantization_config
+
+    config = get_quantization_config(method).from_config_dict_json(hf_overrides["quantization_config_dict_json"])
+    config.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"],
+                                     "gate_up_proj": ["gate_proj", "up_proj"]}
+    hidden = model.config.hidden_size
+    for index, block in enumerate(model.model.layers):
+        prefix = f"model.layers.{index}"
+        attn, mlp = block.self_attn, block.mlp
+        QKVParallelLinear(hidden, attn.q_proj.out_features + attn.k_proj.out_features + attn.v_proj.out_features,
+                          quant_config=config, prefix=f"{prefix}.self_attn.qkv_proj")
+        attn.o_proj = RowParallelLinear(attn.o_proj.in_features, hidden, weight=attn.o_proj.weight,
+                                        bias=attn.o_proj.bias, quant_config=config,
+                                        prefix=f"{prefix}.self_attn.o_proj")
+        MergedColumnParallelLinear(hidden, 2 * mlp.gate_proj.out_features, quant_config=config,
+                                   prefix=f"{prefix}.mlp.gate_up_proj")
+        mlp.down_proj = RowParallelLinear(mlp.down_proj.in_features, hidden, weight=mlp.down_proj.weight,
+                                          bias=mlp.down_proj.bias, quant_config=config,
+                                          prefix=f"{prefix}.mlp.down_proj")
+
+
 class LLM:
     def __init__(self, model, tokenizer=None, dtype="auto", max_model_len=None, max_num_seqs=None, seed=0,
                  tensor_parallel_size=1, **kwargs):
@@ -51,6 +83,8 @@ class LLM:
                        "float16": torch.float16}[str(dtype)]
         self._torch = torch
         self._model = AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype).eval()
+        if kwargs.get("quantization"):
+            _install_quantization(self._model, kwargs["quantization"], kwargs.get("hf_overrides") or {})
         self._tokenizer = AutoTokenizer.from_pretrained(tokenizer or model)
         self._eos = self._model.config.eos_token_id
         boom = os.environ.get("AUTOQUANT_FAKE_VLLM_BOOM")

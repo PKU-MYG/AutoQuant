@@ -81,7 +81,7 @@ _REQUEST_METHODS = ("loglikelihood", "loglikelihood_rolling", "generate_until")
 _SEED_ARGS = ("random_seed", "numpy_random_seed", "torch_random_seed", "fewshot_random_seed")
 _VLLM_ONLY = (
     "gpus", "num_gpus", "tp_size", "dp_size", "dp_mode", "dtype", "gpu_memory_utilization",
-    "max_num_seqs", "max_num_batched_tokens", "enforce_eager", "engine_args", "python", "env",
+    "max_num_seqs", "max_num_batched_tokens", "enforce_eager", "online_hadamard", "engine_args", "python", "env",
     "revision", "device_type", "timeout_s",
 )
 
@@ -182,6 +182,9 @@ class QAConfig:
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     enforce_eager: bool = False
+    #: Apply a checkpoint's online Hadamard (``down_proj``) inside the engine instead of refusing
+    #: the checkpoint (:mod:`eval.vllm_online_hadamard`); needs ``enforce_eager`` and ``tp_size`` 1.
+    online_hadamard: bool = False
     #: Extra ``vllm.LLM`` engine arguments (passed through the adapter's keyword arguments).
     engine_args: dict = field(default_factory=dict)
     #: Interpreter of the worker processes (``None``: ``$AUTOQUANT_VLLM_PYTHON``, else this one
