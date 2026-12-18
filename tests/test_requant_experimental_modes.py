@@ -1203,7 +1203,7 @@ def test_radial_projection_still_needs_a_residual_target_with_symmetric_weights(
 #  Token weights on the GPTQ / GPTAQ path (residual-target arm)
 # --------------------------------------------------------------------------
 def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR", original=None,
-                     reference_scope="default"):
+                     reference_scope="default", reader_weight="none"):
     """Run GPTQ / GPTAQ + ReQuant on the toy decoder and record every Phase-2 job.
 
     Job tensors come back in the linear's own column order (a job of an
@@ -1253,6 +1253,7 @@ def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR",
         requant=ReQuantHParams(
             num_sweeps=4, num_candidates=2, strategy="parallel_greedy", threshold="exact", mismatch="paired",
             min_gain_eps=0.2, lambda_anchor=0.0, token_weight=mode, reference_scope=reference_scope,
+            reader_weight=reader_weight,
         ),
         rotation=RotationConfig(enabled=False),
     )
@@ -1537,6 +1538,7 @@ def test_calibration_wide_median_is_the_same_on_every_rank():
     def rank(index):
         obj = ResidualTargets.__new__(ResidualTargets)
         obj.sites = {"o": ResidualSite(name="o", kind="attention", start="h", end="r")}
+        obj.inputs = False
         obj.median_energy, obj._energy = {}, {}
         if shards[index].shape[0]:
             obj._teacher = [{"r": shards[index]}]
@@ -1559,3 +1561,320 @@ def test_calibration_wide_median_is_the_same_on_every_rank():
     empty = rank(1)
     with pytest.raises(RuntimeError, match="no reference token was observed"):
         empty.finish_end_energy()
+    # with the branch inputs kept (reader weights) the state a site starts from gets its median too
+    both = rank(2)
+    both.inputs = True
+    both._teacher = [{"h": 2.0 * shards[2], "r": shards[2]}]
+    both._energy = {}
+    both.observe_end_energy()
+    medians = both.finish_end_energy()
+    assert set(medians) == {"h", "r"}
+    assert medians["h"] == float(ResidualTargets._token_energy(2.0 * shards[2]).double().median())
+
+
+# --------------------------------------------------------------------------
+#  Reader weights: token weights of the paired input-side statistics
+# --------------------------------------------------------------------------
+def _reader_states(original):
+    """``{(layer, name): "h" | "r"}``: input-side projections of a branch that has a residual site."""
+    from _residual_models import expected_sites
+    from auto_quant.modeling.dependency import projection_site
+    from test_rtn_calibration_schedule import _named_linears
+
+    start = {"attention": "h", "mlp": "r", "shared_expert": "r"}
+    out = {}
+    for layer, sites in expected_sites(original).items():
+        branches = {projection_site(name).branch: start[kind] for name, kind in sites.items()}
+        for index, name in _named_linears(original).values():
+            reader = projection_site(name)
+            if index == layer and reader.role == "in" and reader.branch in branches:
+                out[(layer, name)] = branches[reader.branch]
+    return out
+
+
+def _expected_reader_weights(original, model, batches, layer, state):
+    """``b / (b + ms(s - s_hat))`` from independent hooks on the original and the committed model."""
+    from _residual_models import residual_states
+
+    reference = residual_states(original, batches)[layer][state]
+    student = residual_states(model, batches)[layer][state]
+    median = reference.float().square().mean(dim=1).double().median()
+    return median / (median + (reference.float() - student.float()).square().mean(dim=1).double())
+
+
+@pytest.mark.parametrize("arm", ["", "U", "RP"])
+@pytest.mark.parametrize("writer_mode", ["none", "mismatch"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_reader_weights_in_the_rtn_driver(arm, writer_mode, reference_mode, monkeypatch):
+    """Paired input-side projections solve the weighted problem; writers keep their own statistics."""
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import expected_sites
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(
+        writer_mode, reference_mode, monkeypatch, arm=arm, bits=3, reader_weight="mismatch",
+    )
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    readers = _reader_states(original)
+    assert set(readers.values()) == {"h", "r"} and set(readers) <= set(record.jobs)
+    uneven = set()
+    for key, state in readers.items():
+        stats = record.jobs[key]
+        D, X, W = student[key], teacher[key], weights[key]
+        n = D.shape[0]
+        omega = _expected_reader_weights(original, model, batches, key[0], state)
+        assert stats["cross"] is None and stats["dXXT"] is not None, key
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
+        paired = (X - D) @ W.t()
+        assert relative_error(stats["energy"], (2.0 / n) * (paired.square() * omega[:, None]).sum(0)) < EXACT, key
+        if key[0] == 0 and state == "h":
+            assert torch.equal(omega, torch.ones_like(omega)), "both streams share the first block's input"
+        elif float(omega.max() / omega.min()) > 1.01:
+            uneven.add(state)
+            assert relative_error(stats["H"], (2.0 / n) * D.t() @ D) > 10 * EXACT, key
+    assert uneven == {"h", "r"}, "the toy streams must differ unevenly at both branch inputs"
+    if writer_mode == "none":
+        # The residual writers are not weighted by the readers' option.
+        for layer, names in expected_sites(original).items():
+            for name in names:
+                D = student[(layer, name)]
+                assert relative_error(record.jobs[(layer, name)]["H"], (2.0 / D.shape[0]) * D.t() @ D) < EXACT
+
+
+def test_reader_weights_need_a_verified_site_of_the_branch(monkeypatch):
+    """A branch whose output projection is no verified residual site keeps unweighted paired statistics."""
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from auto_quant.modeling.dependency import projection_site
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(
+        "none", "stream", monkeypatch, kind="scaled-dense", bits=3, reader_weight="mismatch",
+    )
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    readers = _reader_states(original)
+    assert readers and set(readers.values()) == {"r"}, "the scaled attention output is no residual site"
+    plain = 0
+    for key, stats in record.jobs.items():
+        if projection_site(key[1]).role != "in":
+            continue
+        D, X, W = student[key], teacher[key], weights[key]
+        n = D.shape[0]
+        if key in readers:
+            omega = _expected_reader_weights(original, model, batches, key[0], readers[key])
+            assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+            assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
+        else:
+            H, C, energy = closed_form(D, X, W)
+            assert relative_error(stats["H"], H) < EXACT, key
+            assert relative_error(stats["dXXT"], C) < EXACT, key
+            assert relative_error(stats["energy"], energy) < EXACT, key
+            plain += 1
+    assert plain
+
+
+def test_reader_weights_do_not_depend_on_the_batch_size(monkeypatch):
+    """Calibration-wide reader weights: batches of 1 and of 4 windows collect the same statistics."""
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone, relative_error
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config, recorded_run
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", "stream")
+    original = MODELS["native-dense"]()
+    seen = []
+    for batch in (1, 4):
+        model = clone(original)
+        with recorded_run(model) as record:
+            driver.run_rtn(
+                model,
+                _config(bits=3, reader_weight="mismatch", token_weight="mismatch", num_sweeps=1, min_gain_eps=1e9),
+                calibration_batches(windows=8, steps=STEPS, batch=batch), device="cpu", seqlen=STEPS,
+            )
+        seen.append(record.jobs)
+    assert set(seen[0]) == set(seen[1])
+    for key in seen[0]:
+        for name in ("H", "cross", "dXXT", "energy"):
+            a, b = seen[0][key][name], seen[1][key][name]
+            assert (a is None) == (b is None)
+            if a is not None:
+                assert relative_error(a, b) < 1e-4, (key, name)
+
+
+def test_reader_weight_is_recorded_and_refused_where_it_weights_nothing():
+    from auto_quant.calibration.driver import (
+        _config_fingerprint,
+        _effective_config_fingerprint,
+        _requant_objective_identity,
+    )
+    from auto_quant.config import resolve_requant_policy
+    from auto_quant.exceptions import AutoQuantConfigurationError
+
+    base, explicit = _quant_config(), _quant_config(reader_weight="none")
+    assert _config_fingerprint(base) == _config_fingerprint(explicit)
+    assert _effective_config_fingerprint(base) == _effective_config_fingerprint(explicit)
+    on = _quant_config(reader_weight="mismatch")
+    both = _quant_config(reader_weight="mismatch", token_weight="mismatch")
+    writers = _quant_config(token_weight="mismatch")
+    assert len({_config_fingerprint(cfg) for cfg in (base, on, both, writers)}) == 4
+    assert len({_effective_config_fingerprint(cfg) for cfg in (base, on, both, writers)}) == 4
+    assert _requant_objective_identity(on)["experimental"] == {"reader_weight": "mismatch"}
+    assert _requant_objective_identity(both)["experimental"] == {
+        "token_weight": "mismatch", "reader_weight": "mismatch",
+    }
+    assert resolve_requant_policy(on).effective_reader_weight == "mismatch"
+    for kw in (dict(mismatch="none"), dict(reference_scope="writers"), dict(reference_scope="writers_stream")):
+        with pytest.raises(AutoQuantConfigurationError, match="reader_weight"):
+            resolve_requant_policy(_quant_config(reader_weight="mismatch", **kw))
+    scoped = resolve_requant_policy(_quant_config(reader_weight="mismatch", reference_scope="stream_and_readers"))
+    assert scoped.experimental() == {"reference_scope": "stream_and_readers", "reader_weight": "mismatch"}
+
+
+def test_reader_weights_restore_the_response_shared_with_relocated_tokens():
+    """Closed form of the paired optimum, ``W (I + gamma dXXT H^-1)``, with ``W = I``.
+
+    Tokens that are massive in the quantized stream only share their input
+    direction with the tokens that are massive in both streams; their
+    reference inputs are ordinary. Unweighted, they bend the response to that
+    direction; with the stream-mismatch weights the consistent tokens get
+    their paired target back and ordinary tokens lose nothing.
+    """
+    from auto_quant.calibration.residual_targets import ResidualTargets
+
+    g = torch.Generator().manual_seed(5)
+    d, n_ord, n_both, n_moved = 12, 600, 24, 24
+
+    def ordinary(n):
+        return torch.randn(n, d, generator=g, dtype=torch.float64)
+
+    massive = torch.zeros(d, dtype=torch.float64)
+    massive[0] = 60.0
+    reference = torch.cat([ordinary(n_ord), massive + ordinary(n_both), ordinary(n_moved)])
+    student = torch.cat([
+        reference[:n_ord] + 0.1 * ordinary(n_ord),      # the same state up to noise
+        1.02 * massive + ordinary(n_both),              # massive in both streams
+        massive + ordinary(n_moved),                    # massive in the quantized stream only
+    ])
+
+    def normed(state):
+        return state / state.square().mean(dim=1, keepdim=True).sqrt()
+
+    x, u = normed(reference), normed(student)
+    energy = ResidualTargets._token_energy
+    median = energy(reference).double().median()
+    omega = median / (median + energy(reference - student).double())
+    assert float(omega[:n_ord].min()) > 0.9 and float(omega[-n_moved:].max()) < 1e-2
+
+    def optimum(weight):
+        H = torch.zeros(d, d, dtype=torch.float64)
+        C = torch.zeros(d, d, dtype=torch.float64)
+        accumulate_hessian_(H, 0, u, dXXT=C, fp_inp=x.t(), **({} if weight is None else {"token_weight": weight}))
+        return torch.eye(d, dtype=torch.float64) + GAMMA * C @ torch.linalg.inv(H)
+
+    def loss(Q, rows):
+        target = (1.0 - GAMMA) * u[rows] + GAMMA * x[rows]
+        return float((u[rows] @ Q.t() - target).square().sum() / x[rows].square().sum())
+
+    plain, weighted = optimum(None), optimum(omega)
+    both, ordinary_rows = slice(n_ord, n_ord + n_both), slice(0, n_ord)
+    assert loss(weighted, both) < 0.2 * loss(plain, both)          # measured 0.08
+    assert loss(weighted, ordinary_rows) < 1.02 * loss(plain, ordinary_rows)
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+@pytest.mark.parametrize("arm", ["", "UR", "RP"])
+@pytest.mark.parametrize("act_order", [False, True])
+def test_reader_weights_on_the_gptq_family_path(algorithm, arm, act_order, monkeypatch):
+    """Phase-2 of a paired input-side projection solves the weighted problem; the writers keep theirs."""
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, jobs = _gptq_family_run(
+        algorithm, "none", monkeypatch, act_order=act_order, arm=arm, reader_weight="mismatch",
+    )
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    readers = _reader_states(original)
+    assert set(readers.values()) == {"h", "r"} and set(readers) <= set(jobs)
+    uneven = set()
+    for key, state in readers.items():
+        stats = jobs[key]
+        D, X, W = student[key], teacher[key], weights[key]
+        n = D.shape[0]
+        omega = _expected_reader_weights(original, model, batches, key[0], state)
+        assert stats["cross"] is None and stats["dXXT"] is not None, key
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
+        paired = (X - D) @ W.t()
+        assert relative_error(stats["energy"], (2.0 / n) * (paired.square() * omega[:, None]).sum(0)) < EXACT, key
+        if float(omega.max() / omega.min()) > 1.01:
+            uneven.add(state)
+            assert relative_error(stats["H"], closed_form(D)[0]) > 10 * EXACT, key
+    assert uneven == {"h", "r"}, "the toy streams must differ unevenly at both branch inputs"
+    if arm == "":
+        # Paired-only writers are not weighted by the readers' option.
+        for layer, names in expected_sites(original).items():
+            for name in names:
+                key = (layer, name)
+                H, C, _energy = closed_form(student[key], teacher[key], weights[key])
+                assert relative_error(jobs[key]["H"], H) < EXACT, key
+                assert relative_error(jobs[key]["dXXT"], C) < EXACT, key
+
+
+@pytest.mark.parametrize("phase1", [False, True])
+@pytest.mark.parametrize("act_order", [False, True])
+def test_phase2_weights_leave_the_phase1_statistics_and_codes_alone(phase1, act_order):
+    """One wrapper, the same batches with and without Phase-2 token weights.
+
+    ``H`` / ``dXXT`` and the Phase-1 codes are equal bit for bit (GPTQ and
+    GPTAQ Phase-1); the Phase-2 job holds the token-weighted statistics.
+    """
+    from auto_quant.kernels.quant_primitives import WeightQuantizer
+    from auto_quant.kernels.requant import GPTQReQuant
+
+    g = torch.Generator().manual_seed(21)
+    cols, rows, tokens, batch = 12, 6, 160, 40
+    U = torch.randn(tokens, cols, generator=g)
+    X = U + 0.3 * torch.randn(tokens, cols, generator=g)
+    omega = torch.rand(tokens, generator=g) * 0.9 + 0.05
+
+    def run(weighted):
+        torch.manual_seed(3)
+        layer = torch.nn.Linear(cols, rows, bias=False)
+        wrapper = GPTQReQuant(layer, use_dxxt=True, use_phase1_dxxt=phase1, use_phase2_dxxt=True)
+        wrapper.quantizer = WeightQuantizer()
+        wrapper.quantizer.configure(3, perchannel=True, sym=True, clip_scale_search=False)
+        wrapper.track_row_energy([wrapper])
+        cursor = {"at": 0}
+        if weighted:
+            wrapper.enable_phase2_weights(lambda: omega[cursor["at"]:cursor["at"] + batch])
+        for start in range(0, tokens, batch):
+            cursor["at"] = start
+            wrapper.fp_inp = [X[start:start + batch].t().contiguous()]
+            wrapper.add_batch(U[start:start + batch].reshape(1, batch, cols), None)
+        raw = wrapper.H.clone(), wrapper.dXXT.clone()
+        wrapper.fasterquant(
+            actorder=act_order, alpha=0.25, requant_sweeps=4, requant_candidates=2,
+            requant_min_gain_eps=0.2, defer_requant=True, linear_name="proj", requant_threshold="exact",
+        )
+        return raw, wrapper._pending_requant, layer.weight.data.clone()
+
+    (H0, C0), plain, codes0 = run(False)
+    (H1, C1), weighted, codes1 = run(True)
+    assert torch.equal(H0, H1) and torch.equal(C0, C1)
+    assert torch.equal(codes0, codes1) and torch.equal(plain.W_int, weighted.W_int)
+    back = weighted.invperm if act_order else torch.arange(cols)
+    Ud, Xd, w = U.double(), X.double(), omega.double()[:, None]
+    W = weighted.W_orig[:, back].double()
+    scale = 2.0 / tokens
+    assert torch.allclose(weighted.H_orig[back][:, back].double(), scale * (Ud * w).t() @ Ud, rtol=1e-4, atol=1e-5)
+    assert torch.allclose(
+        weighted.dXXT[back][:, back].double(), scale * ((Xd - Ud) * w).t() @ Ud, rtol=1e-4, atol=1e-5,
+    )
+    assert torch.allclose(
+        weighted.row_energy.double(), scale * (((Xd - Ud) @ W.t()).square() * w).sum(0), rtol=1e-4, atol=1e-6,
+    )
+    assert torch.allclose(plain.H_orig[back][:, back].double(), scale * Ud.t() @ Ud, rtol=1e-4, atol=1e-5)
+    assert not torch.allclose(weighted.H_orig, plain.H_orig, rtol=1e-3, atol=1e-6)

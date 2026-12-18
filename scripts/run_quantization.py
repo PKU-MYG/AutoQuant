@@ -423,6 +423,16 @@ def get_args() -> argparse.Namespace:
         "every other projection against its paired input. Needs --requant-mismatch paired.",
     )
     parser.add_argument(
+        "--requant-reader-weight",
+        choices=("none", "mismatch"),
+        default="none",
+        help="Experimental. Token weights of the paired-input statistics of the projections that "
+        "read the residual stream (attention q/k/v, MLP gate/up): 'mismatch' is b / (b + m_t^2), "
+        "m_t^2 the mean square of the difference of the two streams' states at the branch input "
+        "and b the calibration-wide median token energy of the reference state there. Needs "
+        "--requant-mismatch paired.",
+    )
+    parser.add_argument(
         "--requant-precision",
         choices=("default", "high", "mixed"),
         default="default",
@@ -675,6 +685,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
         "requant_reference_scope": str(getattr(e.quant.requant, "reference_scope", "default")),
+        "requant_reader_weight": str(getattr(e.quant.requant, "reader_weight", "none")),
         "requant_lambda_anchor": e.quant.requant.lambda_anchor,
         "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
@@ -788,6 +799,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "token_weight": getattr(args, "requant_token_weight", "none"),
             "precision": getattr(args, "requant_precision", "default"),
             "reference_scope": getattr(args, "requant_reference_scope", "default"),
+            "reader_weight": getattr(args, "requant_reader_weight", "none"),
             "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
             "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),

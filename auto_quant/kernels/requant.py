@@ -2530,6 +2530,29 @@ class GPTQReQuant:
         #: token weights): Phase-2 scores against it, Phase-1 keeps ``H``.
         self.residual_H: Optional[torch.Tensor] = None
         self.residual_n_acc: int = 0
+        #: Experimental reader weights (:meth:`enable_phase2_weights`): the
+        #: token-weighted paired statistics Phase-2 scores against. Phase-1
+        #: keeps ``H`` / ``dXXT``.
+        self.phase2_weight: Optional[Callable[[], torch.Tensor]] = None
+        self.phase2_H: Optional[torch.Tensor] = None
+        self.phase2_dXXT: Optional[torch.Tensor] = None
+        self.phase2_nsamples: int = 0
+
+    def enable_phase2_weights(self, weights: Callable[[], torch.Tensor]) -> None:
+        """Collect Phase-2's paired statistics token weighted, next to the Phase-1 ones.
+
+        ``weights()`` returns the weights of the tokens of the statistics
+        forward that is running (``[tokens]``). The weighted ``H`` / ``dXXT``
+        and the group's row energies (which only Phase-2 reads) are the
+        statistics of one weighted least-squares problem; ``H`` / ``dXXT``
+        stay, bit for bit, what Phase-1 collects without the option.
+        """
+        if not (self.use_dxxt and self.use_phase2_dxxt) or self.H is None:
+            raise ValueError("Phase-2 token weights need this wrapper to collect the paired statistic for Phase-2")
+        self.phase2_weight = weights
+        self.phase2_H = torch.zeros_like(self.H)
+        self.phase2_dXXT = torch.zeros_like(self.H)
+        self.phase2_nsamples = 0
 
     def track_row_energy(self, members: Sequence["GPTQReQuant"]) -> None:
         """Accumulate the row energy of every linear of this wrapper's group.
@@ -2553,17 +2576,31 @@ class GPTQReQuant:
         fp_inp = self.fp_inp.pop(0) if self.use_dxxt and self.fp_inp else None
         self.batches += 1
         self.paired_batches += fp_inp is not None
+        energy = (
+            [(acc, layer.weight.data) for acc, layer in self._energy_members]
+            if self._energy_members and fp_inp is not None else None
+        )
+        # Reader weights: Phase-2's statistics (and the row energies, which
+        # only Phase-2 reads) are folded once more, token weighted.
+        weighted = self.phase2_weight is not None and fp_inp is not None
         self.nsamples = accumulate_hessian_(
             self.H,
             self.nsamples,
             inp,
             dXXT=self.dXXT if self.use_dxxt else None,
             fp_inp=fp_inp,
-            row_energy=(
-                [(acc, layer.weight.data) for acc, layer in self._energy_members]
-                if self._energy_members and fp_inp is not None else None
-            ),
+            row_energy=None if weighted else energy,
         )
+        if weighted:
+            self.phase2_nsamples = accumulate_hessian_(
+                self.phase2_H,
+                self.phase2_nsamples,
+                inp,
+                dXXT=self.phase2_dXXT,
+                fp_inp=fp_inp,
+                row_energy=energy,
+                token_weight=self.phase2_weight(),
+            )
 
     def fasterquant(
         self,
@@ -2640,6 +2677,12 @@ class GPTQReQuant:
                 # The weighted least-squares problem of the residual target:
                 # its own H (Phase-1 above used the unweighted statistics).
                 H_undamped = _phase2_statistics(self.residual_H.to(H_raw.device))[0]
+            if self.phase2_H is not None and self.use_phase2_dxxt:
+                # Reader weights: the weighted paired problem's own statistics
+                # (Phase-1 above used the unweighted ones).
+                H_undamped, dXXT_p2 = _phase2_statistics(
+                    self.phase2_H.to(H_raw.device), self.phase2_dXXT.to(H_raw.device)
+                )
 
         invperm = None
         if actorder:
@@ -2946,6 +2989,9 @@ class GPTQReQuant:
         self.fp_inp = []
         self.row_energy = None
         self._energy_members = []
+        self.phase2_weight = None
+        self.phase2_H = None
+        self.phase2_dXXT = None
 
     def free(self, *, empty_cache: bool = False):
         # Drop refs by default; optional empty_cache for explicit stage boundaries.
@@ -3175,7 +3221,10 @@ def requant_layer(
     end states weight the tokens of every projection that writes the residual
     stream (its sites), whether that projection is scored against the
     residual sum or against its paired output. It is ``residual`` itself when
-    both are given.
+    both are given. With ``args.requant_reader_weight`` other than ``none``
+    the same object weights the paired statistics of the input-side
+    projections of a branch that has a site, by the two streams' states at
+    the branch input (``ResidualTargets.input_weights``).
 
     Used for AWQ / RTN where H is not accumulated at quant time. ``fp_weights``
     must contain the original full-precision weights keyed by either
@@ -3256,8 +3305,16 @@ def requant_layer(
     # bound reads it whatever the margin rule.
     exact_threshold = threshold != "surrogate" or compensation_bound != "none"
     token_weight_mode = str(getattr(args, "requant_token_weight", "none"))
+    reader_weight_mode = str(getattr(args, "requant_reader_weight", "none"))
+    if reader_weight_mode not in ("none", "mismatch"):
+        raise ValueError(f"unknown reader weight mode {reader_weight_mode!r}")
+    # One object holds both streams' residual states of the block: its sites
+    # weight the residual writers (token_weight), the states those sites start
+    # from weight the paired input-side projections (reader_weight).
+    reader_source = token_weight_source if reader_weight_mode != "none" else None
     if token_weight_mode == "none":
         token_weight_source = None
+    stream_source = token_weight_source if token_weight_source is not None else reader_source
     # Research control: collect as configured, then solve against the shared
     # inputs only (the weighted shared-input control of the token weights).
     drop_mismatch = os.environ.get("AQ_EXP_DROP_MISMATCH", "").strip() == "1"
@@ -3352,6 +3409,16 @@ def requant_layer(
                 and token_weight_source.projects(token_weight_mode) else None
             ),
         }
+        # Paired input-side projections of a branch with a verified site: the
+        # weights are known when the hook fires (the block exposed the state
+        # the branch reads before any of its projections ran).
+        state["reader_weight"] = (
+            reader_source.input_state(names)
+            if reader_source is not None and use_dxxt and site is None and weight_site is None and not routed
+            else None
+        )
+        if state["reader_weight"] is not None:
+            state["token_weight"] = functools.partial(reader_source.input_weights, state["reader_weight"])
         if (
             weight_site is not None and site is None
             and token_weight_source.projects(token_weight_mode)
@@ -3426,18 +3493,28 @@ def requant_layer(
         residual.rewind()
     # A weights-only source (its sites are scored against paired outputs
     # here) is stepped through the reference batches like ``residual``.
+    reader_weighted = any(
+        state is not None and state.get("reader_weight") is not None for state in group_states
+    )
+    if reader_weighted and sited and reader_source is not residual:
+        for h in handles:
+            h.remove()
+        raise RuntimeError(
+            f"requant_layer layers.{layer_idx}: the reader weights and the residual targets of one "
+            "collection pass must come from the same ResidualTargets object."
+        )
     weights_only = (
-        token_weight_source is not None
-        and not (sited and token_weight_source is residual)
+        stream_source is not None
+        and not (sited and stream_source is residual)
         and any(state is not None and state.get("token_weight") is not None for state in group_states)
     )
     if weights_only:
-        token_weight_source.rewind()
+        stream_source.rewind()
     deferred = [
         state for state in group_states if state is not None and state.get("deferred_weight") is not None
     ]
     # The object whose hooks record the quantized stream's residual states.
-    recorder = residual if sited else token_weight_source if deferred else None
+    recorder = residual if sited else stream_source if deferred or reader_weighted else None
     if before_batch is None:
         # Complete caches are checked before any statistics forward: one entry
         # per forward, no more and no fewer.
@@ -3489,7 +3566,7 @@ def requant_layer(
             for state in deferred:
                 _fold_weighted_paired_batch(state, token_weight_source, token_weight_mode, layer_idx)
             if weights_only:
-                token_weight_source.advance()
+                stream_source.advance()
     finally:
         stats_products.close()
         for h in handles:

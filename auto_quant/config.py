@@ -258,6 +258,36 @@ REFERENCE_SCOPE_ARM = {
 }
 
 
+class ReQuantReaderWeight(StrEnum):
+    """Experimental: token weights of the paired-input statistics of a branch's input projections.
+
+    The paired-input objective of a projection that reads the residual stream
+    (attention ``q/k/v`` / ``in_proj_*``, MLP ``gate/up``) regresses the
+    reference pre-activation on the quantized input. That corrects for a
+    *perturbed* input: it presumes the two streams hold the same token state
+    up to noise. A token whose state differs between the streams by about a
+    typical token's whole energy (a massive activation one stream wrote at a
+    position where the other did not) is not such a pair. It still enters
+    ``H``, ``dXXT`` and the row energy like every other token, and the
+    regression then answers the direction it shares with consistent tokens
+    (the tokens that are massive in both streams) with a mixture of both.
+    """
+
+    none = "none"
+    """Every token counts alike (the default objective)."""
+
+    mismatch = "mismatch"
+    """``omega_t = b / (b + m_t^2)``: ``m_t^2`` the mean square of the difference
+    of the two streams' states at the branch input (the block input for an
+    attention branch, the stored attention sum for an MLP branch) and ``b`` the
+    calibration-wide median token energy of the reference state there. The
+    weight of ``token_weight=mismatch`` (one Cauchy reweighting step with the
+    median token energy as scale), read where the branch reads instead of
+    where it writes. ``H``, ``dXXT`` and the row energy of the paired
+    statistics are weighted alike; residual writers, shared-input and routed
+    solves are untouched, and so are the Phase-1 statistics of GPTQ / GPTAQ."""
+
+
 #: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
 #: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``
 #: the inputs the stored weight multiplies, ``W`` the original weight and ``T`` a solve's
@@ -608,6 +638,9 @@ class ReQuantHParams(BaseConfig):
     reference_scope: ReQuantReferenceScope = ReQuantReferenceScope.default
     """Experimental (:class:`ReQuantReferenceScope`); ``default`` is the path's own objective."""
 
+    reader_weight: ReQuantReaderWeight = ReQuantReaderWeight.none
+    """Experimental (:class:`ReQuantReaderWeight`); ``none`` is the default objective."""
+
     early_stop_consecutive_cols: int = 0
     """Stop after this many consecutive no-improvement columns (0 disables; cyclic only)."""
 
@@ -666,6 +699,12 @@ class ReQuantPolicy:
     token_weight: str = ReQuantTokenWeight.none.value
     precision: str = ReQuantPrecision.default.value
     reference_scope: str = ReQuantReferenceScope.default.value
+    reader_weight: str = ReQuantReaderWeight.none.value
+
+    @property
+    def effective_reader_weight(self) -> str:
+        """Token weights of the paired input-side statistics; ``none`` when nothing is paired."""
+        return self.reader_weight if self.enabled and self.paired else ReQuantReaderWeight.none.value
 
     @property
     def effective_threshold(self) -> str:
@@ -698,6 +737,8 @@ class ReQuantPolicy:
             out["precision"] = self.precision
         if self.enabled and self.paired and self.reference_scope != ReQuantReferenceScope.default.value:
             out["reference_scope"] = self.reference_scope
+        if self.effective_reader_weight != ReQuantReaderWeight.none.value:
+            out["reader_weight"] = self.reader_weight
         return out
 
     @property
@@ -959,6 +1000,21 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     token_weight = choice("token_weight", ReQuantTokenWeight)
     precision = choice("precision", ReQuantPrecision)
     reference_scope = choice("reference_scope", ReQuantReferenceScope)
+    reader_weight = choice("reader_weight", ReQuantReaderWeight)
+    if enabled and reader_weight != ReQuantReaderWeight.none.value:
+        if mismatch != ReQuantMismatch.paired.value:
+            raise AutoQuantConfigurationError(
+                "requant.reader_weight weights the paired-input statistics, which "
+                "requant.mismatch=none does not collect. Use mismatch=paired."
+            )
+        if reference_scope in (
+            ReQuantReferenceScope.writers.value, ReQuantReferenceScope.writers_stream.value
+        ):
+            raise AutoQuantConfigurationError(
+                f"requant.reader_weight has nothing to weight under requant.reference_scope="
+                f"{reference_scope}: every projection that reads the residual stream is solved "
+                "against shared inputs there."
+            )
     strategy = str(getattr(getattr(rq, "strategy", "cyclic"), "value", getattr(rq, "strategy", "cyclic")))
     if enabled and strategy != ReQuantStrategy.parallel_greedy.value and (
         threshold in (ReQuantThreshold.local.value, ReQuantThreshold.reducible.value)
@@ -989,6 +1045,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         token_weight=token_weight,
         precision=precision,
         reference_scope=reference_scope,
+        reader_weight=reader_weight,
     )
 
 

@@ -150,6 +150,10 @@ class ResidualTargets:
     (cached reference: one reference pass over the shard up front) holds all
     of them on ``store_device`` and :meth:`rewind` restarts the pairing for
     each new collection pass.
+
+    ``inputs=True`` (experimental reader weights) also keeps, per reference
+    batch, the state every site's output is added to: the state the branch
+    reads (:meth:`input_state`, :meth:`input_weights`).
     """
 
     def __init__(
@@ -161,12 +165,14 @@ class ResidualTargets:
         *,
         keep: bool = False,
         store_device=None,
+        inputs: bool = False,
     ):
         self.layer = layer
         self.linears = linears
         self.sites: dict = find_residual_sites(analyzer, layer, [_strip(n) for n in names])
         self.keep = keep
         self.store_device = store_device
+        self.inputs = bool(inputs)
         self.dropped: dict = {}
         self._role: Optional[str] = None
         self._now: dict = {}
@@ -265,7 +271,7 @@ class ResidualTargets:
         with self._recording("teacher"):
             yield
         entry = {}
-        for key in sorted({site.end for site in self.sites.values()}):
+        for key in self._kept_states():
             if key not in self._now:
                 raise RuntimeError(f"reference forward did not expose the residual state {key!r}")
             value = self._now[key]
@@ -282,6 +288,13 @@ class ResidualTargets:
         with self._recording("student"):
             yield
         self._student, self._now = self._now, {}
+
+    def _kept_states(self) -> list:
+        """Reference states a recorded batch holds: every site's end and, with ``inputs``, its start."""
+        keys = {site.end for site in self.sites.values()}
+        if self.inputs:
+            keys |= {site.start for site in self.sites.values()}
+        return sorted(keys)
 
     def rewind(self) -> None:
         """Pair the next student forward with the first kept reference batch again."""
@@ -380,7 +393,7 @@ class ResidualTargets:
         its shard. The lower median of the sorted sample is used: it does not
         depend on the order the tokens were seen in.
         """
-        for key in sorted({site.end for site in self.sites.values()}):
+        for key in self._kept_states():
             parts = self._energy.get(key, [])
             values = torch.cat(parts) if parts else torch.empty(0)
             if gather is not None:
@@ -456,6 +469,55 @@ class ResidualTargets:
         if base in ("rmsnorm", "mismatch"):
             return median / (median + energy)
         return median / energy.clamp_min(1e-30)
+
+    def input_state(self, names: Sequence[str]) -> Optional[str]:
+        """Residual state the linears ``names`` read through their branch's norm, or ``None``.
+
+        Defined for the input-side projections (attention ``q/k/v`` /
+        ``in_proj_*``, MLP ``gate/up``) of a branch whose output projection is
+        a verified site: they read the state that site's output is added to
+        (``site.start``). A writer, a routed expert, a projection the declared
+        structure does not know and a branch whose site failed the probe have
+        none; their statistics stay unweighted.
+        """
+        readers = [projection_site(_strip(name)) for name in names]
+        if not readers or any(reader.role != "in" for reader in readers):
+            return None
+        branches = {reader.branch for reader in readers}
+        if len(branches) != 1:
+            return None
+        branch = next(iter(branches))
+        for name, site in self.sites.items():
+            if projection_site(name).branch == branch:
+                return site.start
+        return None
+
+    def input_weights(self, key: str) -> torch.Tensor:
+        """Weights ``omega_t`` of the tokens of the running statistics forward for readers of ``key``.
+
+        ``omega_t = b / (b + m_t^2)`` (``[tokens]``): ``m_t^2`` the mean square
+        of the difference between the reference state ``key`` and the
+        quantized stream's (recorded by this forward before any projection of
+        the branch read it), ``b`` the calibration-wide median token energy of
+        the reference state. The weight of ``mode="mismatch"`` in
+        :meth:`token_weights`, measured at the branch input: a function of the
+        token alone, ``1`` where the two streams agree (the first block's
+        input), and no token's weighted stream difference exceeds ``b``.
+        """
+        if key not in self.median_energy:
+            raise RuntimeError(
+                f"the calibration-wide median of {key!r} was not computed (finish_end_energy) "
+                "before its reader weights were requested."
+            )
+        if self._role != "student" or key not in self._now:
+            raise RuntimeError(
+                f"reader weights of {key!r} are defined inside a recorded statistics forward, "
+                "after the block exposed that state."
+            )
+        student = self._now[key]
+        gap = self._reference(key, student).float() - student.float()
+        median = self.median_energy[key]
+        return median / (median + self._token_energy(gap))
 
     @staticmethod
     def symmetric(mode: str) -> bool:

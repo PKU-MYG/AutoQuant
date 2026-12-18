@@ -992,7 +992,7 @@ def _effective_config_fingerprint(config) -> str:
         if policy.effective_threshold == "surrogate":
             # Any rule without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
-        for key in ("compensation_bound", "token_weight", "precision", "reference_scope"):
+        for key in ("compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight"):
             # Experimental controls: canonical where they change nothing.
             if key in policy.experimental():
                 requant[key] = policy.experimental()[key]
@@ -1031,7 +1031,7 @@ def _fingerprint_payload(config) -> dict:
         # Experimental controls, added after checkpoints existed: at their
         # defaults the fingerprint is what it was.
         for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
-                             ("reference_scope", "default")):
+                             ("reference_scope", "default"), ("reader_weight", "none")):
             if str(_plain(requant.get(key, default))) == default:
                 requant.pop(key, None)
     if isinstance(requant, dict) and str((requant.get("qk") or {}).get("mode", "independent")) == "independent":
@@ -2027,6 +2027,8 @@ class _GPTQPolicy:
     exact_threshold: bool = False
     #: Experimental token weights of the residual-target solves (``none``: off).
     token_weight: str = "none"
+    #: Experimental token weights of Phase-2's paired input-side statistics (``none``: off).
+    reader_weight: str = "none"
 
 
 def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, names, *, routed_expert: bool):
@@ -2234,7 +2236,12 @@ class _StatisticsPass:
                     "AUTOQUANT_GPTQ_SHARE_HESSIAN=0."
                 )
 
-    def run(self, layer, activations, input_indices, ctx, layer_idx, dev) -> None:
+    def run(self, layer, activations, input_indices, ctx, layer_idx, dev, *, recorder=None) -> None:
+        """``recorder`` (a ``ResidualTargets`` with kept reference batches): every statistics
+        forward is recorded as a quantized-stream forward and paired with the next reference
+        batch, so hooks may read both streams' residual states (reader weights)."""
+        if recorder is not None:
+            recorder.rewind()
         for indices in _iter_index_batches(input_indices, ctx.batch_size):
             self._calls = dict.fromkeys(self._calls, 0)
             self._member_calls.clear()
@@ -2246,7 +2253,8 @@ class _StatisticsPass:
             witness = self._witness if not self._probed else None
             try:
                 with witness if witness is not None else nullcontext():
-                    _run_block(layer, batch, extra_args, kwargs, dev)
+                    with recorder.student() if recorder is not None else nullcontext():
+                        _run_block(layer, batch, extra_args, kwargs, dev)
             except _StopStatistics:
                 self.early_stopped += 1
             else:
@@ -2254,6 +2262,8 @@ class _StatisticsPass:
                     self._check_complete_forward()
                 if witness is not None:
                     witness.check(self._where)
+            if recorder is not None:
+                recorder.advance()
             del batch
             if not self._probed:
                 self._probed = True
@@ -2284,7 +2294,9 @@ def _order_witness(block: _Block, collected: Sequence[str]) -> ForwardOrderWitne
     )
 
 
-def _collect_statistics(session: _Session, block: _Block, group_states, *, early_stop: bool) -> None:
+def _collect_statistics(
+    session: _Session, block: _Block, group_states, *, early_stop: bool, recorder=None,
+) -> None:
     """Run the statistics forwards of one solve step over this rank's shard."""
     collected = [name for names, _wrappers, _shared, _dxxt in group_states for name in names]
     with _removing_hooks([]) as handles:
@@ -2292,7 +2304,10 @@ def _collect_statistics(session: _Session, block: _Block, group_states, *, early
             block.linears, group_states, early_stop=early_stop, handles=handles,
             witness=_order_witness(block, collected), where=f"layer {block.index}: ",
         )
-        stats.run(block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev)
+        stats.run(
+            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev,
+            recorder=recorder,
+        )
     block.timer.forwards += stats.forwards
     block.timer.early_stopped += stats.early_stopped
 
@@ -2306,6 +2321,10 @@ def _share_first_statistics(names, wrappers) -> None:
         wrappers[name].global_samples = getattr(wrappers[first], "global_samples", None)
         if hasattr(wrappers[name], "dXXT"):
             wrappers[name].dXXT = getattr(wrappers[first], "dXXT", None)
+        if getattr(wrappers[first], "phase2_H", None) is not None:
+            # Reader weights: the group's token-weighted Phase-2 statistics.
+            wrappers[name].phase2_H = wrappers[first].phase2_H
+            wrappers[name].phase2_dXXT = wrappers[first].phase2_dXXT
 
 
 def _merge_row_energy(dpc, wrapper, dev) -> None:
@@ -2333,6 +2352,11 @@ def _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, dev) -> No
             wrappers[first].nsamples,
             device=dev,
         )
+        if getattr(wrappers[first], "phase2_H", None) is not None:
+            dpc.merge_hessian_(
+                wrappers[first].phase2_H, wrappers[first].phase2_dXXT, wrappers[first].phase2_nsamples,
+                device=dev,
+            )
         _share_first_statistics(names, wrappers)
     else:
         for name in names:
@@ -2476,6 +2500,17 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         for w in wrappers.values():
             if hasattr(w, "use_phase2_dxxt"):
                 w.use_phase2_dxxt = False
+    reader_state = None
+    if (
+        policy.reader_weight != "none" and res_obj is not None and res_site is None
+        and policy.use_requant and policy.use_phase2_dxxt and collect_dxxt
+        and not routed_expert and arm not in ("R", "W")
+    ):
+        # Paired input-side projections of a branch with a verified site:
+        # Phase-2 gets its own token-weighted statistics, Phase-1 is untouched.
+        reader_state = res_obj.input_state(names)
+    if reader_state is not None:
+        wrappers[names[0]].enable_phase2_weights(functools.partial(res_obj.input_weights, reader_state))
     with timer.stage("stats"):
         if res_site is not None:
             first_name = names[0]
@@ -2571,6 +2606,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                     block,
                     [(names, wrappers, shared, collect_dxxt)],
                     early_stop=policy.early_stop and not routed_expert,
+                    recorder=res_obj if reader_state is not None else None,
                 )
     _check_paired_statistics(block, [(names, wrappers, shared, collect_dxxt)])
     with timer.stage("merge"):
@@ -2724,9 +2760,16 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
     arm = _ablation_arm()
     use_res = bool(
         policy.use_requant and policy.use_phase2_dxxt
-        and (arm in ("UR", "R", "W", "RP", "S-UR") or _weighted_paired_sites(policy, arm))
+        and (
+            arm in ("UR", "R", "W", "RP", "S-UR") or _weighted_paired_sites(policy, arm)
+            or policy.reader_weight != "none"
+        )
     )
     stale_p2 = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"))
+    if stale_p2 and policy.reader_weight != "none":
+        raise AutoQuantConfigurationError(
+            "requant.reader_weight is not implemented for the stale-statistics research arms (S-U, S-UR)."
+        )
     residual = None
     fp_weights_stale = None
     if stale_p2:
@@ -2738,6 +2781,7 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             session.analyzer, block.layer, block.linears,
             [n for g in block.groups for n in g],
             keep=True, store_device=session.plan.inps_device,
+            inputs=policy.reader_weight != "none",
         )
     if policy.needs_fp:
         with timer.stage("fp"):
@@ -2763,17 +2807,20 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
                     session.plan.inps_device,
                     residual=residual,
                 )
-                if (
-                    residual is not None and residual.sites and policy.token_weight != "none"
-                    and residual.weight_base(policy.token_weight) is not None
+                if residual is not None and residual.sites and (
+                    policy.reader_weight != "none"
+                    or (policy.token_weight != "none" and residual.weight_base(policy.token_weight) is not None)
                 ):
-                    # Calibration-wide medians of the kept reference end states.
+                    # Calibration-wide medians of the kept reference states.
                     residual.observe_kept_end_energy()
                     medians = residual.finish_end_energy(gather=dp.all_gather_objects)
                     if session.dpc.is_main:
                         logger.info(
                             "layer %d: token weights %s, calibration-wide median stream energy %s",
-                            block.index, policy.token_weight, {k: round(v, 6) for k, v in medians.items()},
+                            block.index,
+                            policy.token_weight if policy.reader_weight == "none"
+                            else f"{policy.token_weight} (readers: {policy.reader_weight})",
+                            {k: round(v, 6) for k, v in medians.items()},
                         )
             finally:
                 if bits_config is not None:
@@ -2987,7 +3034,13 @@ def _run_gptq_family(
         joint_qk=joint_qk,
         exact_threshold=rq_policy.row_constant,
         token_weight=rq_policy.effective_token_weight,
+        reader_weight=rq_policy.effective_reader_weight,
     )
+    if policy.reader_weight != "none" and joint_qk is not None:
+        raise AutoQuantConfigurationError(
+            "requant.reader_weight is not implemented together with joint Q/K refinement "
+            "(the joint solver collects its own, unweighted statistics)."
+        )
     if rq_policy.enabled and rq_policy.precision != "default":
         raise AutoQuantConfigurationError(
             "requant.precision=high is implemented for RTN + ReQuant only (the GPTQ family "
@@ -3182,6 +3235,7 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_threshold=str(getattr(rq, "threshold", "exact")),
         requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
         requant_token_weight=str(getattr(rq, "token_weight", "none")),
+        requant_reader_weight=str(getattr(rq, "reader_weight", "none")),
         requant_solve_dtype=(
             "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
         ),
@@ -3214,6 +3268,8 @@ class _RTNPolicy:
     rq_args: SimpleNamespace | None
     #: Experimental token weights of the residual-stream writers (``none``: off).
     token_weight: str = "none"
+    #: Experimental token weights of the paired input-side statistics (``none``: off).
+    reader_weight: str = "none"
 
 
 def _rtn_reference_mode(expert_parallel: bool) -> str:
@@ -3427,7 +3483,11 @@ def _refine_rtn_block_by_stage(
             )
     if weight_source is not None and not weight_source.sites:
         weight_source = None
-    if weight_source is not None and weight_source.weight_base(policy.token_weight) is not None:
+    reader_weighted = policy.reader_weight != "none"
+    if weight_source is not None and (
+        reader_weighted
+        or (policy.token_weight != "none" and weight_source.weight_base(policy.token_weight) is not None)
+    ):
         # Calibration-wide median of every reference end state, before any
         # weighted statistic: one reference pass that only records (stream),
         # or the batches kept by the cached reference pass.
@@ -3446,7 +3506,10 @@ def _refine_rtn_block_by_stage(
         if dpc.is_main:
             logger.info(
                 "layer %d: token weights %s, calibration-wide median stream energy %s",
-                i, policy.token_weight, {k: round(v, 6) for k, v in medians.items()},
+                i,
+                policy.token_weight if not reader_weighted
+                else f"{policy.token_weight} (readers: {policy.reader_weight})",
+                {k: round(v, 6) for k, v in medians.items()},
             )
     sites = residual.sites if residual is not None else {}
     stages = _rtn_stages(block, config, last=[name for name, site in sites.items() if site.parallel])
@@ -3476,7 +3539,9 @@ def _refine_rtn_block_by_stage(
 
         sited = residual is not None and any(residual.site_for(names) is not None for names in stage)
         weighted = weight_source is not None and any(
-            weight_source.site_for(names) is not None for names in stage
+            (policy.token_weight != "none" and weight_source.site_for(names) is not None)
+            or (reader_weighted and weight_source.input_state(names) is not None)
+            for names in stage
         )
         reference, fp_inputs = None, cached
         if streamed:
@@ -3560,10 +3625,13 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                 full, i, config, dpc, session.ep_solve, keep_paired=policy.paired,
             )
             arm = _ablation_arm()
-            if policy.paired and (arm not in ("U", "S-U") or policy.token_weight != "none"):
+            if policy.paired and (
+                arm not in ("U", "S-U") or policy.token_weight != "none" or policy.reader_weight != "none"
+            ):
                 residual = ResidualTargets(
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
                     keep=policy.reference == "cache", store_device=session.plan.inps_device,
+                    inputs=policy.reader_weight != "none",
                 )
             if policy.reference == "cache":
                 # Before RTN: the block still holds its original weights.
@@ -3633,7 +3701,9 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                 block.objectives.update(
                     _refine_rtn_block_by_stage(
                         session, policy, block, fp_weights, times, targets,
-                        weight_source=residual if policy.token_weight != "none" else None,
+                        weight_source=(
+                            residual if policy.token_weight != "none" or policy.reader_weight != "none" else None
+                        ),
                     )
                 )
             times["requant"] = time.time() - _t
@@ -3703,6 +3773,7 @@ def _run_rtn(
         group_size=_group_size(config),
         rq_args=_requant_args(config, solve_intra_parallel) if use_requant else None,
         token_weight=rq_policy.effective_token_weight,
+        reader_weight=rq_policy.effective_reader_weight,
     )
     if policy.token_weight != "none" and not policy.paired:
         raise AutoQuantConfigurationError(
