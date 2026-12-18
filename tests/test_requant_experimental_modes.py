@@ -722,3 +722,28 @@ def test_radial_projection_needs_a_residual_target(monkeypatch):
     """Paired-only writers (AQ_ABLATION_ARM=U) cannot be projected: refused, not ignored."""
     with pytest.raises(ValueError, match="radial projection needs a residual-target solve"):
         _token_weight_run("rms_radial", "stream", monkeypatch, arm="U")
+
+
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_drop_mismatch_control_without_weights_is_the_shared_input_run(reference_mode, monkeypatch):
+    """Paired collection with every mismatch statistic dropped == ``mismatch=none``, bit for bit.
+
+    This is what makes ``AQ_EXP_DROP_MISMATCH=1`` + token weights a matched
+    control: the only difference to the shared-input run is the weighting.
+    """
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
+    original, batches = MODELS["native-dense"](), calibration_batches(steps=STEPS)
+    shared, control = clone(original), clone(original)
+    driver.run_rtn(shared, _config(mismatch="none"), batches, device="cpu", seqlen=STEPS)
+    monkeypatch.setenv("AQ_EXP_DROP_MISMATCH", "1")
+    driver.run_rtn(control, _config(mismatch="paired"), batches, device="cpu", seqlen=STEPS)
+    moved = 0
+    for (name, a), (_, b), (_, c) in zip(shared.named_parameters(), control.named_parameters(),
+                                         original.named_parameters()):
+        assert torch.equal(a, b), name
+        moved += int((a != c).sum())
+    assert moved > 1000
