@@ -44,6 +44,15 @@ from auto_quant.modeling.block_replay import resize_batch_context
 
 logger = logging.getLogger("auto_quant")
 
+def _ablation_arm() -> str:
+    """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'UR', 'S-U', 'S-UR')."""
+    import os
+    val = os.environ.get("AQ_ABLATION_ARM", "").strip().upper()
+    if val not in ("", "U", "R", "UR", "S-U", "S-UR"):
+        raise ValueError(f"Unsupported AQ_ABLATION_ARM={val!r}")
+    return val
+
+
 
 #  FPInputsCache: store full-precision sub-layer inputs for dXXT
 
@@ -2180,6 +2189,9 @@ class GPTQReQuant:
         #: On the wrapper that collects a group's statistics: the group's
         #: ``(row_energy, linear)`` pairs it accumulates (see ``track_row_energy``).
         self._energy_members: List[Tuple[torch.Tensor, nn.Module]] = []
+        self.residual_cross: Optional[torch.Tensor] = None
+        self.residual_energy: Optional[torch.Tensor] = None
+        self.residual_n_acc: int = 0
 
     def track_row_energy(self, members: Sequence["GPTQReQuant"]) -> None:
         """Accumulate the row energy of every linear of this wrapper's group.
@@ -2299,6 +2311,8 @@ class GPTQReQuant:
                 H_undamped = H_undamped[perm][:, perm]
                 if dXXT_p2 is not None:
                     dXXT_p2 = dXXT_p1 if shared_dxxt else dXXT_p2[perm][:, perm]
+                if self.residual_cross is not None:
+                    self.residual_cross = self.residual_cross[:, perm]
             invperm = torch.argsort(perm)
         del H_raw, dXXT_raw
 
@@ -2451,6 +2465,13 @@ class GPTQReQuant:
             )
             if dXXT_saved is not None:
                 del dXXT_saved
+            cross_refine = (
+                self.residual_cross.detach().to("cpu").contiguous()
+                if self.residual_cross is not None else None
+            )
+            if cross_refine is not None:
+                dXXT_refine = None
+                use_phase2_dxxt = False
             rq_cfg = ReQuantConfig(
                 num_sweeps=requant_sweeps,
                 num_candidates=requant_candidates,
@@ -2461,10 +2482,13 @@ class GPTQReQuant:
                 threshold=requant_threshold,
             )
             # Per output row, so the column order of the solve does not matter.
-            row_energy = (
-                self.row_energy.detach().to("cpu")
-                if use_phase2_dxxt and self.row_energy is not None else None
-            )
+            if cross_refine is not None and self.residual_energy is not None:
+                row_energy = self.residual_energy.detach().to("cpu").contiguous()
+            else:
+                row_energy = (
+                    self.row_energy.detach().to("cpu")
+                    if use_phase2_dxxt and self.row_energy is not None else None
+                )
             job_invperm = invperm.detach().cpu() if actorder else None
             if defer_requant:
                 # Park Phase-2 workspaces on CPU until shape-batched execute.
@@ -2484,6 +2508,7 @@ class GPTQReQuant:
                     weight_dtype=self.layer.weight.data.dtype,
                     invperm=job_invperm,
                     row_energy=row_energy,
+                    cross=cross_refine,
                 )
                 # Publish Phase-1 weights for EP sync; Phase-2 overwrites later.
                 if actorder:
@@ -2512,6 +2537,7 @@ class GPTQReQuant:
                     min_int, max_int, rq_cfg,
                     weight_dtype=self.layer.weight.data.dtype,
                     row_energy=row_energy,
+                    cross=cross_refine,
                 )
                 logging.debug("Phase-2 requant done: %d updates", n_improved)
                 if actorder:
@@ -2618,15 +2644,18 @@ class _GroupStatsHook:
             return
         st = self.state
         if st.get("site") is not None:
-            # A residual-stream writer: its target needs states the block
-            # computes after this linear (the stored sum, a gate), so the
-            # batch is folded once the forward is over (_fold_site_batch).
             if "pending" in st:
                 raise RuntimeError(
                     f"requant_layer layers.{self.layer_idx}.{st['names'][0]}: called twice in one "
                     "statistics forward; its residual target is defined for one call per forward."
                 )
             st["pending"] = inp[0].detach()
+            if st.get("skip_only_fp_cache") is not None:
+                fp_cache = st["skip_only_fp_cache"]
+                pos = st["cache_pos"]
+                st["pending_fp_x"] = fp_cache[pos]
+                fp_cache[pos] = None
+                st["cache_pos"] = pos + 1
             return
         fp_x = None
         if st["use_dxxt"]:
@@ -2659,6 +2688,13 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
             "not run this projection, so its residual target has no input."
         )
     feat, target = residual.target(state["site"], state.pop("pending"))
+    if state.get("skip_only_fp_cache") is not None:
+        fp_x = state.pop("pending_fp_x")
+        W_f = state["weight"].to(device=feat.device, dtype=torch.float32)
+        feat_2d = feat.reshape(-1, W_f.shape[1]).float()
+        x_f_2d = fp_x.t().to(device=feat.device, dtype=torch.float32)
+        tgt_2d = target.reshape(-1, W_f.shape[0]).float()
+        target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
     state["n_acc"] = accumulate_target_(
         state["H"], state["cross"], state["site_energy"], state["n_acc"], feat, target, state["weight"]
     )
@@ -2814,11 +2850,18 @@ def requant_layer(
         site = None if routed or residual is None else residual.site_for(names)
         if site is not None and f"model.layers.{layer_idx}.{names[0]}" not in quantizers:
             site = None
-        if routed or site is not None:
+        arm = _ablation_arm()
+        skip_only_fp_cache = None
+        if arm == "R":
+            if site is not None and not routed:
+                skip_only_fp_cache = fp_cache
+            fp_cache = None
+        elif routed or site is not None:
             fp_cache = None
         use_dxxt = fp_cache is not None
         if (
             require_paired
+            and arm != "R"
             and not routed
             and site is None
             and not use_dxxt
@@ -2842,6 +2885,7 @@ def requant_layer(
             "fp_cache": fp_cache,
             "routed": routed,
             "site": site,
+            "skip_only_fp_cache": skip_only_fp_cache,
         }
         if site is not None:
             # (2/n) (T - W D) D^T and its per-row energy, with the original

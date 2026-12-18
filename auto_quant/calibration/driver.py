@@ -42,6 +42,8 @@ from auto_quant.calibration.qk_phase2 import (
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets
+from auto_quant.kernels.hessian import accumulate_target_
+from auto_quant.kernels.requant import _ablation_arm
 from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
@@ -1696,13 +1698,15 @@ def _count_objectives(block: _Block, jobs, *, paired: bool, owned_groups=()) -> 
             getattr(wrapper, "requant_skipped", None) == "unobserved" for wrapper in wrappers.values()
         )
     for job in jobs:
-        if job.dXXT is not None:
+        if getattr(job, "cross", None) is not None:
+            key = "residual"
+        elif job.dXXT is not None:
             key = "paired"
         elif _is_routed_expert_group([job.name]):
             key = "h_only_routed"
         else:
             key = "h_only"
-            if paired:
+            if paired and _ablation_arm() != "R":
                 raise RuntimeError(
                     f"layer {block.index} {job.name}: requant.mismatch=paired, but its Phase-2 "
                     "job has no paired-input statistic. Refusing to fall back to H-only silently."
@@ -2423,14 +2427,78 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                 len(session.local_rows),
                 session.inps.shape[1],
             )
+    arm = _ablation_arm()
+    res_obj = getattr(block, "_ablation_residual", None)
+    res_site = (
+        res_obj.site_for(names)
+        if (res_obj is not None and policy.use_requant and not routed_expert and arm in ("UR", "R"))
+        else None
+    )
+    if arm == "R" and policy.use_requant and res_site is None:
+        for w in wrappers.values():
+            if hasattr(w, "use_phase2_dxxt"):
+                w.use_phase2_dxxt = False
     with timer.stage("stats"):
-        with joint.capture_student() if joint is not None else nullcontext():
-            _collect_statistics(
-                session,
-                block,
-                [(names, wrappers, shared, collect_dxxt)],
-                early_stop=policy.early_stop and not routed_expert,
-            )
+        if res_site is not None:
+            first_name = names[0]
+            w_obj = wrappers[first_name]
+            mod_inner = unwrap_weight_module(block.linears[first_name])
+            W_orig_ref = mod_inner.weight.data.detach().clone()
+            hdev = w_obj.H.device
+            w_obj.residual_cross = torch.zeros(W_orig_ref.shape[0], W_orig_ref.shape[1], device=hdev)
+            w_obj.residual_energy = torch.zeros(W_orig_ref.shape[0], device=hdev)
+            w_obj.residual_n_acc = 0
+            H_unused = torch.zeros_like(w_obj.H)
+            fp_x_list = list(block.fp_cache.fp_cache[first_name]) if (arm == "R" and block.fp_cache is not None) else None
+            res_obj.rewind()
+            pending_box = {}
+            def _cap_in(_m, inp):
+                pending_box["in"] = inp[0].detach()
+            h_res = mod_inner.register_forward_pre_hook(_cap_in)
+            try:
+                with _removing_hooks([]) as handles:
+                    stats_pass = _StatisticsPass(
+                        block.linears, [(names, wrappers, shared, collect_dxxt)],
+                        early_stop=False, handles=handles,
+                        witness=_order_witness(block, list(names)), where=f"layer {block.index}: ",
+                    )
+                    b_idx = 0
+                    for indices in _iter_index_batches(session.local_rows, session.ctx.batch_size):
+                        stats_pass._calls = dict.fromkeys(stats_pass._calls, 0)
+                        stats_pass._member_calls.clear()
+                        stats_pass._rounds.clear()
+                        stats_pass._stopped = False
+                        extra_args, kwargs = session.ctx.resized(block.index, len(indices))
+                        batch = _bank_batch(session.inps, _bank_rows(indices), block.dev)
+                        stats_pass.forwards += 1
+                        with res_obj.student():
+                            _run_block(block.layer, batch, extra_args, kwargs, block.dev)
+                        feat, target = res_obj.target(res_site, pending_box.pop("in"))
+                        if arm == "R":
+                            W_f = W_orig_ref.to(device=feat.device, dtype=torch.float32)
+                            feat_2d = feat.reshape(-1, W_f.shape[1]).float()
+                            x_f_2d = fp_x_list[b_idx].t().to(device=feat.device, dtype=torch.float32)
+                            tgt_2d = target.reshape(-1, W_f.shape[0]).float()
+                            target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
+                        w_obj.residual_n_acc = accumulate_target_(
+                            H_unused, w_obj.residual_cross, w_obj.residual_energy,
+                            w_obj.residual_n_acc, feat, target, W_orig_ref,
+                        )
+                        res_obj.advance()
+                        b_idx += 1
+                        del batch
+                    block.timer.forwards += stats_pass.forwards
+            finally:
+                h_res.remove()
+                del H_unused
+        else:
+            with joint.capture_student() if joint is not None else nullcontext():
+                _collect_statistics(
+                    session,
+                    block,
+                    [(names, wrappers, shared, collect_dxxt)],
+                    early_stop=policy.early_stop and not routed_expert,
+                )
     _check_paired_statistics(block, [(names, wrappers, shared, collect_dxxt)])
     with timer.stage("merge"):
         _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, block.dev)
@@ -2559,14 +2627,26 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
     timer = block.timer
+    arm = _ablation_arm()
+    use_res = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("UR", "R", "S-UR"))
+    stale_p2 = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"))
+    residual = None
+    fp_weights_stale = None
+    if stale_p2:
+        fp_weights_stale = _clone_requant_fp_weights(
+            block.linears, block.index, session.config, session.dpc, session.ep_solve, keep_paired=True,
+        )
+    if use_res:
+        residual = ResidualTargets(
+            session.analyzer, block.layer, block.linears,
+            [n for g in block.groups for n in g],
+            keep=True, store_device=session.plan.inps_device,
+        )
     if policy.needs_fp:
-        # Cache names come from the filtered groups the wrappers consume. The
-        # reference stream is never activation-quantized.
         with timer.stage("fp"):
             bits_config = disable_act_quant(block.layer) if policy.use_requant else None
             groups = block.groups
             if not policy.collect_dxxt:
-                # Only the joint Q/K solver reads FP inputs: cache its groups alone.
                 finder = find_qk_pair
                 groups = [
                     names for names in groups
@@ -2584,24 +2664,75 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
                     block.index,
                     block.dev,
                     session.plan.inps_device,
+                    residual=residual,
                 )
             finally:
                 if bits_config is not None:
                     enable_act_quant(block.layer, bits_config)
-    # ``block.groups`` is in dependency order (see ``ModelAnalyzer.
-    # get_sequential_groups``): every step collects its statistics after the
-    # steps that feed it have written back and synchronized their weights.
-    for kind, groups in _partition_sequential_groups(block.groups):
-        if kind == "serial":
-            _solve_serial_group(session, policy, block, groups[0])
-        else:
-            _solve_expert_stage(session, policy, block, groups)
-        block.finalized.update(name for names in groups for name in names)
+    if residual is not None and residual.sites:
+        first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
+        if first is not None:
+            residual.probe(
+                lambda: _forward_bank_batch(block.layer, session.inps, first, session.ctx, block.index, block.dev),
+                label=f"layer {block.index}: ",
+            )
+    block._ablation_residual = residual
+
+    if stale_p2:
+        from dataclasses import replace as _dc_replace
+        from types import SimpleNamespace as _SNS
+        p1_policy = _dc_replace(policy, use_requant=False, use_phase2_dxxt=False, collect_dxxt=policy.use_phase1_dxxt)
+        fp_cache_for_p2 = (
+            {k: list(v) for k, v in block.fp_cache.fp_cache.items()}
+            if block.fp_cache is not None else None
+        )
+        for kind, groups in _partition_sequential_groups(block.groups):
+            if kind == "serial":
+                _solve_serial_group(session, p1_policy, block, groups[0])
+            else:
+                _solve_expert_stage(session, p1_policy, block, groups)
+            block.finalized.update(name for names in groups for name in names)
+        rq = session.config.requant
+        rq_args = _SNS(
+            requant_sweeps=rq.num_sweeps,
+            requant_candidates=rq.num_candidates,
+            requant_min_gain_eps=rq.min_gain_eps,
+            requant_threshold=str(getattr(rq, "threshold", "exact")),
+            requant_strategy=str(getattr(rq, "strategy", "cyclic")),
+            requant_lambda_anchor=rq.lambda_anchor,
+            requant_early_stop_consecutive_cols=rq.early_stop_consecutive_cols,
+        )
+        with timer.stage("requant"):
+            requant_layer(
+                block.layer, block.linears, block.groups, block.index,
+                session.quantizers, fp_weights_stale,
+                session.inps, None, None, None, rq_args, block.dev,
+                forward_batch=lambda indices: _forward_bank_batch(
+                    block.layer, session.inps, indices, session.ctx, block.index, block.dev
+                ),
+                input_indices=session.local_rows,
+                group=session.dpc.group,
+                fp_inputs_cache=fp_cache_for_p2,
+                expert_parallel_solve=session.ep_solve,
+                forward_batch_size=session.ctx.batch_size,
+                context_batch_size=session.ctx.batch_size,
+                require_paired=True,
+                residual=residual,
+            )
+    else:
+        for kind, groups in _partition_sequential_groups(block.groups):
+            if kind == "serial":
+                _solve_serial_group(session, policy, block, groups[0])
+            else:
+                _solve_expert_stage(session, policy, block, groups)
+            block.finalized.update(name for names in groups for name in names)
+    if residual is not None:
+        residual.close()
+        block._ablation_residual = None
     with timer.stage("update"):
         _forward_calibration_batches(
             block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
         )
-
 
 @torch.no_grad()
 def run_gptq_family(
@@ -3132,8 +3263,11 @@ def _refine_rtn_block_by_stage(
                 lambda: _forward_bank_batch(layer, session.inps, first, session.ctx, i, dev),
                 label=f"layer {i}: ",
             )
+    arm = _ablation_arm()
     sites = residual.sites if residual is not None else {}
     stages = _rtn_stages(block, config, last=[name for name, site in sites.items() if site.parallel])
+    if arm in ("S-U", "S-UR"):
+        stages = [[g for st in stages for g in st]]
     cached = block.fp_cache.fp_cache if block.fp_cache is not None else None
     streamed = policy.reference == "stream"
     paired = {tuple(names) for names in _reference_groups(block, config)} if streamed else set()
@@ -3142,7 +3276,7 @@ def _refine_rtn_block_by_stage(
     objectives = dict.fromkeys(_OBJECTIVES, 0)
     for k, stage in enumerate(stages):
         collected = [name for names in stage for name in names]
-        witness = _order_witness(block, collected)
+        witness = None if arm in ("S-U", "S-UR") else _order_witness(block, collected)
         probed = []
 
         def statistics_forward(indices, witness=witness, probed=probed) -> None:
@@ -3161,7 +3295,7 @@ def _refine_rtn_block_by_stage(
         if streamed:
             groups = [
                 names for names in stage
-                if tuple(names) in paired and (residual is None or residual.site_for(names) is None)
+                if tuple(names) in paired and (arm == "R" or residual is None or residual.site_for(names) is None)
             ]
             if groups or sited:
                 reference = _StreamedReference(
@@ -3234,7 +3368,8 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
             fp_weights = _clone_requant_fp_weights(
                 full, i, config, dpc, session.ep_solve, keep_paired=policy.paired,
             )
-            if policy.paired:
+            arm = _ablation_arm()
+            if policy.paired and arm not in ("U", "S-U"):
                 residual = ResidualTargets(
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
                     keep=policy.reference == "cache", store_device=session.plan.inps_device,
