@@ -194,6 +194,16 @@ class ReQuantTokenWeight(StrEnum):
     rms_sym_radial = "rms_sym_radial"
     """``rms_sym`` weights and the ``radial`` projection."""
 
+    mismatch = "mismatch"
+    """``omega_t = b / (b + m_t^2)`` with ``m_t^2`` the mean square of the
+    residual-sum mismatch of the token (reference sum minus the quantized
+    stream's sum under the original weight) and ``b`` the median token energy
+    of the reference sum: one Cauchy reweighting step with scale ``b``. A
+    token keeps its weight unless its two streams differ by about a typical
+    token's whole energy; no token's weighted mismatch energy exceeds ``b``.
+    Unlike the ``*_sym`` weights, a token that is massive in both streams and
+    agrees keeps its full weight."""
+
 
 class ReQuantPrecision(StrEnum):
     """Experimental arithmetic of the Phase-2 statistics and solves."""

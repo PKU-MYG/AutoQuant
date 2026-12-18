@@ -418,6 +418,13 @@ class ResidualTargets:
         reference median. A writer scored against its paired output is
         weighted the same way (its residual-sum target is then read for the
         weights only).
+
+        ``mode="mismatch"`` gives ``b / (b + m_t^2)`` with ``m_t^2`` the mean
+        square of that mismatch itself (reference sum minus the quantized
+        stream's sum under the original weight): the weights of one Cauchy
+        reweighting step whose scale is the median token energy. A token keeps
+        its weight unless its two streams differ by about a typical token's
+        whole energy, and no token's weighted mismatch energy exceeds ``b``.
         """
         base = self.weight_base(mode)
         if base is None:
@@ -429,10 +436,10 @@ class ResidualTargets:
             )
         end = self._reference_end(site)
         energy = self._token_energy(end)
-        if self.symmetric(mode):
+        if self.reads_student(mode):
             if feat is None or target is None or weight is None:
                 raise ValueError(
-                    f"{site.name}: the symmetric token weights ({mode}) need the projection's input, "
+                    f"{site.name}: the token weights ({mode}) need the projection's input, "
                     "residual-sum target and original weight (the quantized stream's residual sum is "
                     "read from its mismatch)."
                 )
@@ -440,10 +447,13 @@ class ResidualTargets:
             mismatch = target.reshape(-1, target.shape[-1]).float() - feat @ weight.detach().to(
                 device=feat.device, dtype=torch.float32
             ).t()
-            student_end = end.reshape(-1, end.shape[-1]).to(mismatch.device).float() - mismatch
-            energy = torch.maximum(energy.to(mismatch.device), self._token_energy(student_end))
+            if base == "mismatch":
+                energy = self._token_energy(mismatch)
+            else:
+                student_end = end.reshape(-1, end.shape[-1]).to(mismatch.device).float() - mismatch
+                energy = torch.maximum(energy.to(mismatch.device), self._token_energy(student_end))
         median = self.median_energy[site.end]
-        if base == "rmsnorm":
+        if base in ("rmsnorm", "mismatch"):
             return median / (median + energy)
         return median / energy.clamp_min(1e-30)
 
@@ -454,14 +464,19 @@ class ResidualTargets:
         return base.endswith("_sym")
 
     @staticmethod
+    def reads_student(mode: str) -> bool:
+        """Whether the weights of ``mode`` need the quantized stream's state (``*_sym``, ``mismatch``)."""
+        return ResidualTargets.symmetric(mode) or mode == "mismatch"
+
+    @staticmethod
     def weight_base(mode: str) -> Optional[str]:
-        """``rmsnorm`` / ``rms`` (the weight of ``mode``) or ``None`` (``radial``: no weight)."""
+        """``rmsnorm`` / ``rms`` / ``mismatch`` (the weight of ``mode``) or ``None`` (``radial``: no weight)."""
         base = mode[: -len("_radial")] if mode.endswith("_radial") else mode
         if base == "radial":
             return None
         if base.endswith("_sym"):
             base = base[: -len("_sym")]
-        if base not in ("rmsnorm", "rms"):
+        if base not in ("rmsnorm", "rms", "mismatch") or (base == "mismatch" and mode != "mismatch"):
             raise ValueError(f"unknown token weight mode {mode!r}")
         return base
 

@@ -2467,7 +2467,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
     )
     if paired_site and res_site is not None and (res_site.gated or res_site.parallel):
         raise AutoQuantConfigurationError(
-            f"layer {block.index} {names[0]}: symmetric token weights of a paired-only GPTQ / GPTAQ "
+            f"layer {block.index} {names[0]}: two-stream token weights of a paired-only GPTQ / GPTAQ "
             "solve are implemented for ungated residual writers only (experimental)."
         )
     if arm == "R" and policy.use_requant and res_site is None:
@@ -2696,7 +2696,7 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
 
 
 def _weighted_paired_sites(policy, arm: str) -> bool:
-    """Paired-only arm with symmetric token weights (experimental).
+    """Paired-only arm with token weights that read both streams (``*_sym``, ``mismatch``; experimental).
 
     The residual writers keep their paired objective (``W X``); their Phase-2
     statistics are collected by the residual-site pass with that paired
@@ -2710,7 +2710,7 @@ def _weighted_paired_sites(policy, arm: str) -> bool:
         and bool(getattr(policy, "use_phase2_dxxt", False))
         and mode != "none"
         and ResidualTargets.weight_base(mode) is not None
-        and ResidualTargets.symmetric(mode)
+        and ResidualTargets.reads_student(mode)
         and not ResidualTargets.projects(mode)
     )
 
@@ -2986,7 +2986,7 @@ def _run_gptq_family(
     ):
         raise AutoQuantConfigurationError(
             "requant.token_weight with GPTQ / GPTAQ is implemented for the residual-target "
-            "solves (AQ_ABLATION_ARM=UR or R) and, with the symmetric weights, for the residual "
+            "solves (AQ_ABLATION_ARM=UR or R) and, with the symmetric or mismatch weights, for the residual "
             "writers of the paired-only arm: the paired-output statistics of the other linears "
             "are shared with Phase-1 and stay unweighted."
         )

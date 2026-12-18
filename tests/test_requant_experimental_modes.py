@@ -1176,3 +1176,111 @@ def test_drop_mismatch_at_selects_single_solves(monkeypatch):
                 assert (stats[name] is None) == (plain[name] is None), (key, name)
                 if stats[name] is not None and key[0] < chosen[0]:
                     assert torch.equal(stats[name], plain[name]), (key, name)
+
+
+# --------------------------------------------------------------------------
+#  Mismatch (Cauchy) token weights
+# --------------------------------------------------------------------------
+def test_mismatch_token_weights_bound_flipped_tokens_and_keep_consistent_ones():
+    """``b / (b + m_t^2)``: a flipped token is bounded, a consistent massive token keeps its weight."""
+    from auto_quant.calibration.residual_targets import ResidualSite, ResidualTargets
+
+    g = torch.Generator().manual_seed(5)
+    tokens, d_in, d_out = 64, 10, 8
+    feat = torch.randn(tokens, d_in, generator=g)
+    W = torch.randn(d_out, d_in, generator=g) / d_in ** 0.5
+    start = torch.randn(tokens, d_out, generator=g)
+    ref_end = start + feat @ W.t() + 0.05 * torch.randn(tokens, d_out, generator=g)
+    massive = 300.0 * torch.ones(d_out)
+    start[7] += massive                      # massive in the quantized stream only
+    ref_end[11] += massive                   # massive in the reference only
+    start[20] += massive
+    ref_end[20] += massive                   # massive in both streams, in agreement
+    target = ref_end - start
+    obj = ResidualTargets.__new__(ResidualTargets)
+    site = ResidualSite(name="o", kind="attention", start="h", end="r")
+    obj.keep, obj._cursor, obj._teacher = False, 0, [{"r": ref_end}]
+    b = float(ref_end.square().mean(1).median())
+    obj.median_energy = {"r": b}
+    mismatch = (target - feat @ W.t()).square().mean(1)
+    omega = obj.token_weights(site, "mismatch", feat=feat, target=target, weight=W)
+    assert torch.allclose(omega.double(), b / (b + mismatch.double()), rtol=1e-5)
+    assert float((omega * mismatch).max()) < b
+    assert float(omega[7]) < 1e-3 and float(omega[11]) < 1e-3
+    assert float(omega[20]) > 0.9                                  # consistent massive token: kept
+    sym = obj.token_weights(site, "rmsnorm_sym", feat=feat, target=target, weight=W)
+    assert float(sym[20]) < 1e-3                                   # the symmetric weights drop it
+    assert ResidualTargets.reads_student("mismatch") and not ResidualTargets.symmetric("mismatch")
+    assert ResidualTargets.weight_base("mismatch") == "mismatch" and not ResidualTargets.projects("mismatch")
+    with pytest.raises(ValueError, match="unknown token weight mode"):
+        ResidualTargets.weight_base("mismatch_radial")
+    with pytest.raises(ValueError, match="need the projection's input"):
+        obj.token_weights(site, "mismatch")
+
+
+def _expected_mismatch_weights(original, batches, layer, kind, mismatch):
+    from _residual_models import residual_states
+
+    end = residual_states(original, batches)[layer]["r" if kind == "attention" else "y"]
+    median = end.float().square().mean(dim=1).double().median()
+    return median / (median + mismatch.float().square().mean(dim=1).double())
+
+
+@pytest.mark.parametrize("arm", ["", "U"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_mismatch_token_weights_in_the_rtn_driver(arm, reference_mode, monkeypatch):
+    """Residual-target (native) and paired-only (U) writers under the mismatch weights."""
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run("mismatch", reference_mode, monkeypatch, arm=arm)
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites
+    for key, kind in sites.items():
+        stats = record.jobs[key]
+        D, X, W = student[key], teacher[key], weights[key]
+        n = D.shape[0]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        M = t_states[key[0]][end] - s_states[key[0]][start] - D @ W.t()
+        omega = _expected_mismatch_weights(original, batches, key[0], kind, M)
+        assert float(omega.max() / omega.min()) > 1.01
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        if arm == "U":
+            assert stats["cross"] is None
+            assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
+            paired = (X - D) @ W.t()
+            assert relative_error(stats["energy"], (2.0 / n) * (paired.square() * omega[:, None]).sum(0)) < EXACT
+        else:
+            assert relative_error(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ D) < EXACT, key
+            assert relative_error(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0)) < EXACT, key
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+@pytest.mark.parametrize("arm", ["UR", ""])
+def test_mismatch_token_weights_on_the_gptq_family_path(algorithm, arm, monkeypatch):
+    """GPTQ / GPTAQ: residual-target (UR) and paired-only (native) writers under the mismatch weights."""
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, jobs = _gptq_family_run(algorithm, "mismatch", monkeypatch, act_order=True, arm=arm)
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(jobs)
+    for key, kind in sites.items():
+        stats = jobs[key]
+        D, X, W = student[key], teacher[key], weights[key]
+        n = D.shape[0]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        M = t_states[key[0]][end] - s_states[key[0]][start] - D @ W.t()
+        omega = _expected_mismatch_weights(original, batches, key[0], kind, M)
+        scored = M if arm == "UR" else (X - D) @ W.t()
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["cross"], (2.0 / n) * (scored * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["energy"], (2.0 / n) * (scored.square() * omega[:, None]).sum(0)) < EXACT, key

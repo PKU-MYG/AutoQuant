@@ -3320,10 +3320,10 @@ def requant_layer(
         if (
             weight_site is not None and site is None
             and token_weight_source.weight_base(token_weight_mode) is not None
-            and token_weight_source.symmetric(token_weight_mode)
+            and token_weight_source.reads_student(token_weight_mode)
         ):
             # Scored against its paired output, weighted by both streams'
-            # energies: the quantized stream's end state under the original
+            # states: the quantized stream's end state under the original
             # weight is read once each statistics forward has ended.
             q_key = f"model.layers.{layer_idx}.{names[0]}"
             W_fp = fp_weights.get(q_key, fp_weights.get(names[0], None))
@@ -3331,7 +3331,7 @@ def requant_layer(
                 for h in handles:
                     h.remove()
                 raise RuntimeError(
-                    f"requant_layer layers.{layer_idx}.{names[0]}: symmetric token weights need the "
+                    f"requant_layer layers.{layer_idx}.{names[0]}: these token weights need the "
                     "original weight on every rank, but it was not kept on this rank."
                 )
             state["weight"] = W_fp

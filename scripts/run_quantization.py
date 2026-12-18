@@ -399,7 +399,7 @@ def get_args() -> argparse.Namespace:
         "--requant-token-weight",
         choices=(
             "none", "rmsnorm", "rms", "radial", "rmsnorm_radial", "rms_radial",
-            "rmsnorm_sym", "rms_sym", "rmsnorm_sym_radial", "rms_sym_radial",
+            "rmsnorm_sym", "rms_sym", "rmsnorm_sym_radial", "rms_sym_radial", "mismatch",
         ),
         default="none",
         help="Experimental. Token weights of the Phase-2 statistics of residual-stream writers: "
@@ -408,7 +408,8 @@ def get_args() -> argparse.Namespace:
         "suffix) removes from the mismatch of a residual-target solve its component along the "
         "reference residual sum, which the next RMSNorm divides away. The '*_sym' weights use "
         "max(r_t^2, rhat_t^2), rhat_t the quantized stream's value of the same sum under the "
-        "original weight (residual-target solves only).",
+        "original weight. 'mismatch' is b / (b + m_t^2), m_t^2 the mean square of the residual-sum "
+        "mismatch of the token (one Cauchy reweighting step with scale b).",
     )
     parser.add_argument(
         "--requant-precision",
