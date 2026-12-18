@@ -220,6 +220,39 @@ class ReQuantPrecision(StrEnum):
     the default (a float64 product costs a consumer GPU ~35x a float32 one)."""
 
 
+class ReQuantReferenceScope(StrEnum):
+    """Experimental: which Phase-2 solves read the reference stream.
+
+    The reference-stream objective has three terms: (a) the incoming stream
+    error at a residual-stream writer, (b) the writer's own paired input and
+    (c) the paired input of every other projection. (b) and (c) are
+    regressions on a noisy regressor: least squares answers the noise of the
+    quantized input with a smaller coefficient, so the projection responds
+    less to the token's own signal. (a) is a regression on the input the
+    writer actually has and does not shrink.
+    """
+
+    default = "default"
+    """The path's own objective: (a) + (b) at the residual writers of an RTN run,
+    (c) elsewhere; the paired input everywhere in a GPTQ / GPTAQ run."""
+
+    writers = "writers"
+    """(a) + (b): residual writers are solved against the reference residual sum,
+    every other projection against shared inputs."""
+
+    writers_stream = "writers_stream"
+    """(a) only: residual writers are solved against their own output on the
+    quantized input plus the incoming stream error, every other projection
+    against shared inputs."""
+
+
+#: ``requant.reference_scope`` as the research arm that implements it.
+REFERENCE_SCOPE_ARM = {
+    ReQuantReferenceScope.writers.value: "W",
+    ReQuantReferenceScope.writers_stream.value: "R",
+}
+
+
 #: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
 #: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``
 #: the inputs the stored weight multiplies, ``W`` the original weight and ``T`` a solve's
@@ -567,6 +600,9 @@ class ReQuantHParams(BaseConfig):
     precision: ReQuantPrecision = ReQuantPrecision.default
     """Experimental (:class:`ReQuantPrecision`); ``default`` is float32."""
 
+    reference_scope: ReQuantReferenceScope = ReQuantReferenceScope.default
+    """Experimental (:class:`ReQuantReferenceScope`); ``default`` is the path's own objective."""
+
     early_stop_consecutive_cols: int = 0
     """Stop after this many consecutive no-improvement columns (0 disables; cyclic only)."""
 
@@ -624,6 +660,7 @@ class ReQuantPolicy:
     compensation_bound: str = ReQuantCompensationBound.none.value
     token_weight: str = ReQuantTokenWeight.none.value
     precision: str = ReQuantPrecision.default.value
+    reference_scope: str = ReQuantReferenceScope.default.value
 
     @property
     def effective_threshold(self) -> str:
@@ -654,6 +691,8 @@ class ReQuantPolicy:
             out["token_weight"] = self.token_weight
         if self.enabled and self.precision != ReQuantPrecision.default.value:
             out["precision"] = self.precision
+        if self.enabled and self.paired and self.reference_scope != ReQuantReferenceScope.default.value:
+            out["reference_scope"] = self.reference_scope
         return out
 
     @property
@@ -914,6 +953,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     compensation_bound = choice("compensation_bound", ReQuantCompensationBound)
     token_weight = choice("token_weight", ReQuantTokenWeight)
     precision = choice("precision", ReQuantPrecision)
+    reference_scope = choice("reference_scope", ReQuantReferenceScope)
     strategy = str(getattr(getattr(rq, "strategy", "cyclic"), "value", getattr(rq, "strategy", "cyclic")))
     if enabled and strategy != ReQuantStrategy.parallel_greedy.value and (
         threshold in (ReQuantThreshold.local.value, ReQuantThreshold.reducible.value)
@@ -943,6 +983,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         compensation_bound=compensation_bound,
         token_weight=token_weight,
         precision=precision,
+        reference_scope=reference_scope,
     )
 
 

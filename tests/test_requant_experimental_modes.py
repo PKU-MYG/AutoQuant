@@ -411,7 +411,8 @@ def test_policy_and_identity_record_only_active_controls():
     from auto_quant.config import resolve_requant_policy
 
     base = _quant_config()
-    explicit = _quant_config(compensation_bound="none", token_weight="none", precision="default")
+    explicit = _quant_config(compensation_bound="none", token_weight="none", precision="default",
+                             reference_scope="default")
     assert _config_fingerprint(base) == _config_fingerprint(explicit)
     assert _effective_config_fingerprint(base) == _effective_config_fingerprint(explicit)
     identity = _requant_objective_identity(base)
@@ -421,7 +422,8 @@ def test_policy_and_identity_record_only_active_controls():
     seen = {_config_fingerprint(base)}
     for kw in (dict(compensation_bound="local"), dict(token_weight="rmsnorm"), dict(token_weight="rms"),
                dict(token_weight="rmsnorm_sym"), dict(token_weight="mismatch"), dict(token_weight="radial"),
-               dict(precision="high"), dict(precision="mixed"), dict(threshold="local"), dict(threshold="reducible")):
+               dict(precision="high"), dict(precision="mixed"), dict(threshold="local"), dict(threshold="reducible"),
+               dict(reference_scope="writers"), dict(reference_scope="writers_stream")):
         cfg = _quant_config(**kw)
         fp = _config_fingerprint(cfg)
         assert fp not in seen, kw
@@ -433,6 +435,11 @@ def test_policy_and_identity_record_only_active_controls():
         else:
             assert ident["experimental"] == {key: value}
         assert resolve_requant_policy(cfg).row_constant
+
+    # A scope without a paired linear changes nothing and is not recorded.
+    no_pair = _quant_config(mismatch="none", reference_scope="writers_stream")
+    assert resolve_requant_policy(no_pair).experimental() == {}
+    assert _effective_config_fingerprint(no_pair) == _effective_config_fingerprint(_quant_config(mismatch="none"))
 
     # A bound without a paired linear changes nothing and is not recorded.
     h_only = _quant_config(mismatch="none", compensation_bound="local")
@@ -454,7 +461,7 @@ def test_experimental_controls_need_parallel_greedy():
 # --------------------------------------------------------------------------
 #  Token weights in the calibration driver (RTN + ReQuant)
 # --------------------------------------------------------------------------
-def _token_weight_run(mode, reference_mode, monkeypatch, *, arm="", kind="native-dense", **requant):
+def _token_weight_run(mode, reference_mode, monkeypatch, *, arm="", kind="native-dense", original=None, **requant):
     import auto_quant.calibration.driver as driver
     from _dependency_models import calibration_batches, clone
     from test_rtn_calibration_schedule import MODELS, STEPS, _config, recorded_run
@@ -462,7 +469,8 @@ def _token_weight_run(mode, reference_mode, monkeypatch, *, arm="", kind="native
     monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
     if arm:
         monkeypatch.setenv("AQ_ABLATION_ARM", arm)
-    original, batches = MODELS[kind](), calibration_batches(windows=7, steps=STEPS)
+    original = MODELS[kind]() if original is None else original
+    batches = calibration_batches(windows=7, steps=STEPS)
     model = clone(original)
     with recorded_run(model) as record:
         driver.run_rtn(model, _config(token_weight=mode, **requant), batches, device="cpu", seqlen=STEPS)
@@ -611,6 +619,65 @@ def test_shared_input_readers_on_the_gptq_family_path(algorithm, arm, monkeypatc
         scale = D @ W.t()
         assert _close(stats["cross"], (2.0 / n) * M.t() @ D, (2.0 / n) * scale.t() @ D), key
         assert _close(stats["energy"], (2.0 / n) * M.square().sum(0), (2.0 / n) * scale.square().sum(0)), key
+
+
+@pytest.mark.parametrize("scope,arm", [("writers_stream", "R"), ("writers", "W")])
+@pytest.mark.parametrize("mode", ["none", "mismatch"])
+def test_reference_scope_is_the_research_arm(scope, arm, mode, monkeypatch):
+    """``requant.reference_scope`` gives the statistics and codes of ``AQ_ABLATION_ARM`` and restores the environment."""
+    import os
+
+    _orig, by_arm_model, _batches, by_arm = _token_weight_run(mode, "stream", monkeypatch, arm=arm)
+    monkeypatch.delenv("AQ_ABLATION_ARM", raising=False)
+    _orig2, by_scope_model, _batches2, by_scope = _token_weight_run(
+        mode, "stream", monkeypatch, arm="", original=_orig, reference_scope=scope
+    )
+    assert "AQ_ABLATION_ARM" not in os.environ
+    assert set(by_arm.jobs) == set(by_scope.jobs)
+    for key, stats in by_arm.jobs.items():
+        other = by_scope.jobs[key]
+        for field in ("H", "dXXT", "cross", "energy"):
+            a, b = stats[field], other[field]
+            assert (a is None) == (b is None), (key, field)
+            if a is not None:
+                assert torch.equal(a, b), (key, field)
+    for (name, a), (_name, b) in zip(by_arm_model.named_parameters(), by_scope_model.named_parameters()):
+        assert torch.equal(a, b), name
+
+
+def test_reference_scope_refuses_another_arm(monkeypatch):
+    from auto_quant.exceptions import AutoQuantConfigurationError
+    from auto_quant.kernels.requant import reference_scope_arm
+
+    monkeypatch.setenv("AQ_ABLATION_ARM", "U")
+    with pytest.raises(AutoQuantConfigurationError, match="reference_scope"):
+        with reference_scope_arm("writers_stream"):
+            pass
+    monkeypatch.setenv("AQ_ABLATION_ARM", "R")
+    with reference_scope_arm("writers_stream"):
+        pass
+    import os
+
+    assert os.environ["AQ_ABLATION_ARM"] == "R"
+    with reference_scope_arm("default"):
+        assert os.environ["AQ_ABLATION_ARM"] == "R"
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+def test_reference_scope_on_the_gptq_family_path(algorithm, monkeypatch):
+    """GPTQ / GPTAQ with ``reference_scope=writers_stream``: the statistics of arm R, Phase 1 untouched."""
+    original, _model, _batches, by_arm = _gptq_family_run(algorithm, "none", monkeypatch, arm="R")
+    monkeypatch.delenv("AQ_ABLATION_ARM", raising=False)
+    _o, _m, _b, by_scope = _gptq_family_run(
+        algorithm, "none", monkeypatch, arm="", original=original, reference_scope="writers_stream"
+    )
+    assert set(by_arm) == set(by_scope)
+    for key, stats in by_arm.items():
+        for field in ("H", "dXXT", "cross", "energy", "codes"):
+            a, b = stats[field], by_scope[key][field]
+            assert (a is None) == (b is None), (key, field)
+            if a is not None:
+                assert torch.equal(a, b), (key, field)
 
 
 def test_unknown_ablation_arm_is_refused(monkeypatch):
@@ -1069,7 +1136,8 @@ def test_radial_projection_still_needs_a_residual_target_with_symmetric_weights(
 # --------------------------------------------------------------------------
 #  Token weights on the GPTQ / GPTAQ path (residual-target arm)
 # --------------------------------------------------------------------------
-def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR", original=None):
+def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR", original=None,
+                     reference_scope="default"):
     """Run GPTQ / GPTAQ + ReQuant on the toy decoder and record every Phase-2 job.
 
     Job tensors come back in the linear's own column order (a job of an
@@ -1118,7 +1186,7 @@ def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR",
         bits=3, sym=True, group_size=-1, act_order=act_order, clip_scale_search=False, use_requant=True,
         requant=ReQuantHParams(
             num_sweeps=4, num_candidates=2, strategy="parallel_greedy", threshold="exact", mismatch="paired",
-            min_gain_eps=0.2, lambda_anchor=0.0, token_weight=mode,
+            min_gain_eps=0.2, lambda_anchor=0.0, token_weight=mode, reference_scope=reference_scope,
         ),
         rotation=RotationConfig(enabled=False),
     )

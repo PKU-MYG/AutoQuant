@@ -412,6 +412,16 @@ def get_args() -> argparse.Namespace:
         "mismatch of the token (one Cauchy reweighting step with scale b).",
     )
     parser.add_argument(
+        "--requant-reference-scope",
+        choices=("default", "writers", "writers_stream"),
+        default="default",
+        help="Experimental. Which Phase-2 solves read the reference stream. 'writers_stream': a "
+        "residual-stream writer is solved against its own output on the quantized input plus the "
+        "incoming stream error, every other projection against shared inputs (no paired-input "
+        "term anywhere). 'writers': the writers keep the full reference residual sum, every other "
+        "projection is shared-input. Needs --requant-mismatch paired.",
+    )
+    parser.add_argument(
         "--requant-precision",
         choices=("default", "high", "mixed"),
         default="default",
@@ -663,6 +673,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
         "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
+        "requant_reference_scope": str(getattr(e.quant.requant, "reference_scope", "default")),
         "requant_lambda_anchor": e.quant.requant.lambda_anchor,
         "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
@@ -775,6 +786,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
             "token_weight": getattr(args, "requant_token_weight", "none"),
             "precision": getattr(args, "requant_precision", "default"),
+            "reference_scope": getattr(args, "requant_reference_scope", "default"),
             "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
             "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),

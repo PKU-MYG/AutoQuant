@@ -8,6 +8,7 @@ per-block math architecture-generic (dense + MoE).
 from __future__ import annotations
 
 import dataclasses
+import functools
 import hashlib
 import json
 import logging
@@ -43,7 +44,7 @@ from auto_quant.calibration.qk_phase2 import (
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets
 from auto_quant.kernels.hessian import accumulate_target_
-from auto_quant.kernels.requant import _ablation_arm
+from auto_quant.kernels.requant import _ablation_arm, reference_scope_arm
 from auto_quant.kernels import requant_diag
 from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
@@ -991,7 +992,7 @@ def _effective_config_fingerprint(config) -> str:
         if policy.effective_threshold == "surrogate":
             # Any rule without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
-        for key in ("compensation_bound", "token_weight", "precision"):
+        for key in ("compensation_bound", "token_weight", "precision", "reference_scope"):
             # Experimental controls: canonical where they change nothing.
             if key in policy.experimental():
                 requant[key] = policy.experimental()[key]
@@ -1029,7 +1030,8 @@ def _fingerprint_payload(config) -> dict:
     if isinstance(requant, dict):
         # Experimental controls, added after checkpoints existed: at their
         # defaults the fingerprint is what it was.
-        for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default")):
+        for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
+                             ("reference_scope", "default")):
             if str(_plain(requant.get(key, default))) == default:
                 requant.pop(key, None)
     if isinstance(requant, dict) and str((requant.get("qk") or {}).get("mode", "independent")) == "independent":
@@ -2842,6 +2844,18 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
         )
 
 @torch.no_grad()
+def _in_reference_scope(run):
+    """Entry-point decorator: ``requant.reference_scope`` holds for the whole calibration."""
+
+    @functools.wraps(run)
+    def wrapper(model, config, *args, **kwargs):
+        with reference_scope_arm(resolve_requant_policy(config).reference_scope):
+            return run(model, config, *args, **kwargs)
+
+    return wrapper
+
+
+@_in_reference_scope
 def run_gptq_family(
     model,
     config,
@@ -3082,6 +3096,7 @@ def _run_gptq_family(
 
 
 @torch.no_grad()
+@_in_reference_scope
 def run_rtn(
     model,
     config,

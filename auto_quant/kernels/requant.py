@@ -68,6 +68,40 @@ def _drops_mismatch(entries: List[Tuple[int, bool, str]], layer_idx: int, name: 
     )
 
 
+@contextlib.contextmanager
+def reference_scope_arm(scope: str):
+    """Run a calibration with ``requant.reference_scope`` in force.
+
+    The scope is implemented by the research arms ``R`` and ``W``; the arm is
+    put into ``AQ_ABLATION_ARM`` for the duration of the run, so every site
+    (and every worker process) reads one value. A different arm already in
+    the environment is a configuration error.
+    """
+    import os
+
+    from auto_quant.config import REFERENCE_SCOPE_ARM
+    from auto_quant.exceptions import AutoQuantConfigurationError
+
+    arm = REFERENCE_SCOPE_ARM.get(str(getattr(scope, "value", scope)), "")
+    if not arm:
+        yield
+        return
+    previous = os.environ.get("AQ_ABLATION_ARM")
+    if previous is not None and previous.strip().upper() not in ("", arm):
+        raise AutoQuantConfigurationError(
+            f"requant.reference_scope={scope!s} is the research arm {arm}; AQ_ABLATION_ARM={previous!r} "
+            "asks for another one. Unset the variable or the option."
+        )
+    os.environ["AQ_ABLATION_ARM"] = arm
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("AQ_ABLATION_ARM", None)
+        else:
+            os.environ["AQ_ABLATION_ARM"] = previous
+
+
 def _ablation_arm() -> str:
     """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'W', 'UR', 'S-U', 'S-UR').
 
