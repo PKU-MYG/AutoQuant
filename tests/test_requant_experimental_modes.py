@@ -448,3 +448,181 @@ def test_experimental_controls_need_parallel_greedy():
     )
     with pytest.raises(AutoQuantConfigurationError, match="parallel_greedy"):
         resolve_requant_policy(cfg)
+
+
+# --------------------------------------------------------------------------
+#  Token weights in the calibration driver (RTN + ReQuant)
+# --------------------------------------------------------------------------
+def _token_weight_run(mode, reference_mode, monkeypatch, *, arm="", kind="native-dense", **requant):
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config, recorded_run
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
+    if arm:
+        monkeypatch.setenv("AQ_ABLATION_ARM", arm)
+    original, batches = MODELS[kind](), calibration_batches(windows=7, steps=STEPS)
+    model = clone(original)
+    with recorded_run(model) as record:
+        driver.run_rtn(model, _config(token_weight=mode, **requant), batches, device="cpu", seqlen=STEPS)
+    return original, model, batches, record
+
+
+def _expected_weights(original, batches, layer, kind, mode):
+    from _residual_models import residual_states
+
+    end = residual_states(original, batches)[layer]["r" if kind == "attention" else "y"]
+    energy = end.float().square().mean(dim=1).double()
+    median = energy.median()  # the lower median of the whole calibration set
+    return median / (median + energy) if mode == "rmsnorm" else median / energy
+
+
+@pytest.mark.parametrize("mode", ["rmsnorm", "rms"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_token_weighted_statistics_of_residual_writers(mode, reference_mode, monkeypatch):
+    """Residual writers solve the weighted problem; every other linear keeps its statistics.
+
+    The weights are rebuilt from independent hooks on the original model
+    (calibration-wide median, not a batch median: the last batch is uneven)
+    and the statistics from a replay of the committed model, in float64.
+    """
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(mode, reference_mode, monkeypatch)
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(record.jobs)
+    for key, stats in record.jobs.items():
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        if key in sites:
+            kind = sites[key]
+            omega = _expected_weights(original, batches, key[0], kind, mode)
+            assert float(omega.max() / omega.min()) > 1.05, "the toy stream must have unequal token norms"
+            end, start = ("r", "h") if kind == "attention" else ("y", "r")
+            M = t_states[key[0]][end] - s_states[key[0]][start] - D @ W.t()
+            H = (2.0 / n) * (D * omega[:, None]).t() @ D
+            cross = (2.0 / n) * (M * omega[:, None]).t() @ D
+            energy = (2.0 / n) * (M.square() * omega[:, None]).sum(0)
+            assert relative_error(stats["H"], H) < EXACT, key
+            assert relative_error(stats["cross"], cross) < EXACT, key
+            assert relative_error(stats["energy"], energy) < EXACT, key
+            # ... and not the unweighted problem.
+            assert relative_error(stats["H"], (2.0 / n) * D.t() @ D) > 10 * EXACT, key
+        else:
+            H, C, energy = closed_form(D, teacher[key], W)
+            assert relative_error(stats["H"], H) < EXACT, key
+            assert relative_error(stats["dXXT"], C) < EXACT, key
+
+
+def test_token_weights_do_not_depend_on_the_batch_size(monkeypatch):
+    """Calibration-wide weights: batches of 1 and of 4 windows collect the same statistics."""
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone, relative_error
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config, recorded_run
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", "stream")
+    original = MODELS["native-dense"]()
+    seen = []
+    for batch in (1, 4):
+        model = clone(original)
+        with recorded_run(model) as record:
+            driver.run_rtn(model, _config(token_weight="rmsnorm", num_sweeps=1, min_gain_eps=1e9),
+                           calibration_batches(windows=8, steps=STEPS, batch=batch), device="cpu", seqlen=STEPS)
+        seen.append(record.jobs)
+    assert set(seen[0]) == set(seen[1])
+    for key in seen[0]:
+        if key[0] != 0:
+            continue  # layer 0: both runs read identical inputs (no move is accepted, eps is huge)
+        for name in ("H", "cross", "dXXT", "energy"):
+            a, b = seen[0][key][name], seen[1][key][name]
+            assert (a is None) == (b is None)
+            if a is not None:
+                assert relative_error(a, b) < 1e-5, (key, name)
+
+
+def test_paired_only_arm_weights_the_writers_through_their_paired_statistics(monkeypatch):
+    """AQ_ABLATION_ARM=U: no residual target, yet o_proj / down_proj are token weighted."""
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import expected_sites
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run("rmsnorm", "stream", monkeypatch, arm="U")
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    for key, kind in sites.items():
+        stats = record.jobs[key]
+        assert stats["cross"] is None and stats["dXXT"] is not None
+        omega = _expected_weights(original, batches, key[0], kind, "rmsnorm")
+        U, X, n = student[key], teacher[key], student[key].shape[0]
+        assert relative_error(stats["H"], (2.0 / n) * (U * omega[:, None]).t() @ U) < EXACT, key
+        assert relative_error(stats["dXXT"], (2.0 / n) * ((X - U) * omega[:, None]).t() @ U) < EXACT, key
+        delta = (X - U) @ weights[key].t()
+        assert relative_error(stats["energy"], (2.0 / n) * (delta.square() * omega[:, None]).sum(0)) < EXACT, key
+
+
+def test_drop_mismatch_control_solves_shared_input_problems(monkeypatch):
+    """AQ_EXP_DROP_MISMATCH=1: statistics as configured, every solve H-only (weighted control)."""
+    monkeypatch.setenv("AQ_EXP_DROP_MISMATCH", "1")
+    original, model, batches, record = _token_weight_run("rmsnorm", "stream", monkeypatch)
+    assert record.jobs
+    for key, stats in record.jobs.items():
+        assert stats["dXXT"] is None and stats["cross"] is None and stats["energy"] is None, key
+
+
+def test_token_weights_need_the_reference_stream():
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches
+    from auto_quant.exceptions import AutoQuantConfigurationError
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config
+
+    with pytest.raises(AutoQuantConfigurationError, match="reference stream"):
+        driver.run_rtn(MODELS["native-dense"](), _config(token_weight="rmsnorm", mismatch="none"),
+                       calibration_batches(steps=STEPS), device="cpu", seqlen=STEPS)
+
+
+def test_default_run_is_unchanged_by_the_experimental_plumbing(monkeypatch):
+    """Explicit defaults give the weights of a plain run, bit for bit, in both reference modes."""
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone
+    from test_rtn_calibration_schedule import MODELS, STEPS, _config
+
+    for reference_mode in ("stream", "cache"):
+        monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference_mode)
+        original, batches = MODELS["native-dense"](), calibration_batches(steps=STEPS)
+        plain, explicit = clone(original), clone(original)
+        driver.run_rtn(plain, _config(), batches, device="cpu", seqlen=STEPS)
+        driver.run_rtn(explicit, _config(token_weight="none", compensation_bound="none", precision="default"),
+                       batches, device="cpu", seqlen=STEPS)
+        for (name, a), (_, b) in zip(plain.named_parameters(), explicit.named_parameters()):
+            assert torch.equal(a, b), name
+
+
+@pytest.mark.parametrize("requant", [
+    dict(compensation_bound="local"),
+    dict(threshold="reducible"),
+    dict(threshold="local"),
+    dict(precision="high"),
+    dict(token_weight="rmsnorm", compensation_bound="local"),
+])
+def test_experimental_runs_stay_on_the_grid_and_descend(requant, monkeypatch):
+    """End to end on a toy decoder: codes on their grid, every solve lowers its objective."""
+    import auto_quant.calibration.driver as driver
+    from _dependency_models import calibration_batches, clone
+    from test_rtn_calibration_schedule import MODELS, STEPS, _assert_on_grid, _config, recorded_run
+    from auto_quant.kernels.requant import solver_tally
+
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", "stream")
+    original, batches = MODELS["native-dense"](), calibration_batches(steps=STEPS)
+    model = clone(original)
+    with solver_tally() as tally, recorded_run(model) as record:
+        quantizers = driver.run_rtn(model, _config(**requant), batches, device="cpu", seqlen=STEPS)
+    _assert_on_grid(model, quantizers, 4)
+    assert tally.moves > 0 and tally.loss_end <= tally.loss_start
+    if requant.get("precision") == "high":
+        assert all(stats["H"].dtype == torch.float64 for stats in record.jobs.values())

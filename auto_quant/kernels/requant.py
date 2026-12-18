@@ -2462,6 +2462,9 @@ class GPTQReQuant:
         self._energy_members: List[Tuple[torch.Tensor, nn.Module]] = []
         self.residual_cross: Optional[torch.Tensor] = None
         self.residual_energy: Optional[torch.Tensor] = None
+        #: Token-weighted ``H`` of the residual-target statistics (experimental
+        #: token weights): Phase-2 scores against it, Phase-1 keeps ``H``.
+        self.residual_H: Optional[torch.Tensor] = None
         self.residual_n_acc: int = 0
 
     def track_row_energy(self, members: Sequence["GPTQReQuant"]) -> None:
@@ -2569,6 +2572,10 @@ class GPTQReQuant:
             H_undamped, dXXT_p2 = _phase2_statistics(
                 H_raw, dXXT_raw if self.use_phase2_dxxt else None
             )
+            if self.residual_H is not None and self.residual_cross is not None:
+                # The weighted least-squares problem of the residual target:
+                # its own H (Phase-1 above used the unweighted statistics).
+                H_undamped = _phase2_statistics(self.residual_H.to(H_raw.device))[0]
 
         invperm = None
         if actorder:
@@ -3042,8 +3049,16 @@ def requant_layer(
     before_batch: Optional[Callable[[Sequence[int]], None]] = None,
     forward_batch: Optional[Callable[[Sequence[int]], None]] = None,
     residual: Optional[Any] = None,
+    token_weight_source: Optional[Any] = None,
 ):
     """Collect H/dXXT on a quantised block and run ``requant_from_config``.
+
+    ``token_weight_source`` (experimental, with ``args.requant_token_weight``
+    other than ``none``): a ``ResidualTargets`` of this block whose reference
+    end states weight the tokens of every projection that writes the residual
+    stream (its sites), whether that projection is scored against the
+    residual sum or against its paired output. It is ``residual`` itself when
+    both are given.
 
     Used for AWQ / RTN where H is not accumulated at quant time. ``fp_weights``
     must contain the original full-precision weights keyed by either
@@ -3120,6 +3135,12 @@ def requant_layer(
     # (unless it is zero) and the reported losses always do. A compensation
     # bound reads it whatever the margin rule.
     exact_threshold = threshold != "surrogate" or compensation_bound != "none"
+    token_weight_mode = str(getattr(args, "requant_token_weight", "none"))
+    if token_weight_mode == "none":
+        token_weight_source = None
+    # Research control: collect as configured, then solve against the shared
+    # inputs only (the weighted shared-input control of the token weights).
+    drop_mismatch = os.environ.get("AQ_EXP_DROP_MISMATCH", "").strip() == "1"
     nsamples = inps.shape[0]
     sample_indices = range(nsamples) if input_indices is None else input_indices
 
@@ -3150,6 +3171,11 @@ def requant_layer(
         site = None if routed or residual is None else residual.site_for(names)
         if site is not None and f"model.layers.{layer_idx}.{names[0]}" not in quantizers:
             site = None
+        weight_site = None
+        if token_weight_source is not None and not routed:
+            weight_site = token_weight_source.site_for(names)
+            if weight_site is not None and f"model.layers.{layer_idx}.{names[0]}" not in quantizers:
+                weight_site = None
         arm = _ablation_arm()
         skip_only_fp_cache = None
         if arm == "R":
@@ -3186,6 +3212,10 @@ def requant_layer(
             "routed": routed,
             "site": site,
             "skip_only_fp_cache": skip_only_fp_cache,
+            "token_weight": (
+                functools.partial(token_weight_source.token_weights, weight_site, token_weight_mode)
+                if weight_site is not None else None
+            ),
         }
         if site is not None:
             # (2/n) (T - W D) D^T and its per-row energy, with the original
@@ -3231,6 +3261,15 @@ def requant_layer(
     sited = any(state is not None and state["site"] is not None for state in group_states)
     if sited:
         residual.rewind()
+    # A weights-only source (its sites are scored against paired outputs
+    # here) is stepped through the reference batches like ``residual``.
+    weights_only = (
+        token_weight_source is not None
+        and not (sited and token_weight_source is residual)
+        and any(state is not None and state.get("token_weight") is not None for state in group_states)
+    )
+    if weights_only:
+        token_weight_source.rewind()
     if before_batch is None:
         # Complete caches are checked before any statistics forward: one entry
         # per forward, no more and no fewer.
@@ -3277,6 +3316,8 @@ def requant_layer(
                     if state is not None and state["site"] is not None:
                         _fold_site_batch(state, residual, layer_idx)
                 residual.advance()
+            if weights_only:
+                token_weight_source.advance()
     finally:
         for h in handles:
             h.remove()
@@ -3435,6 +3476,8 @@ def requant_layer(
                     cross=state["cross"] if site is not None else None,
                 )
             )
+            if drop_mismatch:
+                jobs[-1].dXXT = jobs[-1].cross = jobs[-1].row_energy = None
 
     # ReQuant auto = all owned same-shape jobs (cap=None); GPTQ path keeps min(8).
     batch_width = distributed.resolve_solve_intra_parallel(

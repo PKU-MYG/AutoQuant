@@ -177,6 +177,11 @@ class ResidualTargets:
         self._mlp = analyzer._mlp(layer)
         self._wrapped = False
         self._norm = None
+        #: Calibration-wide median of the per-token mean square of each
+        #: reference end state (experimental token weights; see
+        #: :meth:`token_weights`). Empty until :meth:`finish_end_energy`.
+        self.median_energy: dict = {}
+        self._energy: dict = {}
         if self.sites:
             self._norm = analyzer.get_layernorms(layer)[1]
             self._attach()
@@ -347,6 +352,69 @@ class ResidualTargets:
             bias = bias.detach().float().to(target.device)
             target = target - (bias if gate is None else gate * bias)
         return feat, target
+
+    # -- experimental token weights ------------------------------------
+    @staticmethod
+    def _token_energy(state: torch.Tensor) -> torch.Tensor:
+        """Mean square over the features of every token of a residual state (``[tokens]``)."""
+        return state.float().square().mean(dim=-1).reshape(-1)
+
+    def observe_end_energy(self) -> None:
+        """Add the reference end states of the last reference forward to the median's sample."""
+        if not self._teacher:
+            raise RuntimeError("no reference forward was recorded")
+        for key, value in self._teacher[-1].items():
+            self._energy.setdefault(key, []).append(self._token_energy(value).cpu())
+
+    def observe_kept_end_energy(self) -> None:
+        """As :meth:`observe_end_energy` for every kept reference batch (``keep=True``)."""
+        for entry in self._teacher:
+            for key, value in entry.items():
+                self._energy.setdefault(key, []).append(self._token_energy(value).cpu())
+
+    def finish_end_energy(self, gather: Optional[Callable] = None) -> dict:
+        """Set :attr:`median_energy` from everything observed (on every rank, with ``gather``).
+
+        ``gather(tensor)`` returns the tensors of all ranks; the median is
+        taken over their union, so every rank gets the same value whatever
+        its shard. The lower median of the sorted sample is used: it does not
+        depend on the order the tokens were seen in.
+        """
+        for key in sorted({site.end for site in self.sites.values()}):
+            parts = self._energy.get(key, [])
+            values = torch.cat(parts) if parts else torch.empty(0)
+            if gather is not None:
+                values = torch.cat([torch.as_tensor(part).reshape(-1) for part in gather(values)])
+            if values.numel() == 0:
+                raise RuntimeError(f"no reference token was observed for the residual state {key!r}")
+            self.median_energy[key] = float(values.double().median())
+        self._energy = {}
+        return dict(self.median_energy)
+
+    def token_weights(self, site: ResidualSite, mode: str) -> torch.Tensor:
+        """Weights ``omega_t`` of the tokens of the current reference batch for ``site`` (``[tokens]``).
+
+        ``r_t^2`` is the mean square of the reference residual sum the site's
+        projection writes into (``site.end``) and ``b`` its calibration-wide
+        median: ``mode="rmsnorm"`` gives ``b / (b + r_t^2)``, ``mode="rms"``
+        ``b / r_t^2``. The weights depend on the reference stream only, never
+        on the batch a token happens to share.
+        """
+        if site.end not in self.median_energy:
+            raise RuntimeError(
+                f"{site.name}: the calibration-wide median of {site.end!r} was not computed "
+                "(finish_end_energy) before its token weights were requested."
+            )
+        index = self._cursor if self.keep else 0
+        if index >= len(self._teacher):
+            raise RuntimeError("no reference batch is paired with this statistics forward")
+        energy = self._token_energy(self._teacher[index][site.end])
+        median = self.median_energy[site.end]
+        if mode == "rmsnorm":
+            return median / (median + energy)
+        if mode == "rms":
+            return median / energy.clamp_min(1e-30)
+        raise ValueError(f"unknown token weight mode {mode!r}")
 
     def states(self, site: ResidualSite):
         """``(reference end state, quantized start state)`` of ``site`` for the last student forward."""
