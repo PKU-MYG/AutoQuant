@@ -44,6 +44,7 @@ from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets
 from auto_quant.kernels.hessian import accumulate_target_
 from auto_quant.kernels.requant import _ablation_arm
+from auto_quant.kernels import requant_diag
 from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
@@ -637,6 +638,10 @@ def _fasterquant(
             linear_name=linear_name,
             requant_strategy=str(getattr(rq, "strategy", "cyclic")),
             requant_threshold=str(getattr(rq, "threshold", "surrogate")),
+            requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
+            requant_solve_dtype=(
+                "float64" if str(getattr(rq, "precision", "default")) == "high" else "float32"
+            ),
         )
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
@@ -982,9 +987,15 @@ def _effective_config_fingerprint(config) -> str:
     if isinstance(requant, dict):
         requant["mismatch"] = "paired" if policy.paired else "none"
         requant["calib_act_quant"] = policy.calib_act_quant
-        if not policy.exact_threshold:
-            # ``exact`` without a paired linear computes what ``surrogate`` does.
+        if policy.effective_threshold == "surrogate":
+            # Any rule without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
+        for key in ("compensation_bound", "token_weight", "precision"):
+            # Experimental controls: canonical where they change nothing.
+            if key in policy.experimental():
+                requant[key] = policy.experimental()[key]
+            else:
+                requant.pop(key, None)
     if policy.algorithm != "gptaq":
         payload.pop("alpha", None)
     blob = json.dumps(payload, sort_keys=True, default=str)
@@ -1014,6 +1025,12 @@ def _fingerprint_payload(config) -> dict:
     if isinstance(requant, dict) and str(_plain(requant.get("threshold", "surrogate"))) == "surrogate":
         # Same: ``surrogate`` is the rule every earlier checkpoint was written with.
         requant.pop("threshold", None)
+    if isinstance(requant, dict):
+        # Experimental controls, added after checkpoints existed: at their
+        # defaults the fingerprint is what it was.
+        for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default")):
+            if str(_plain(requant.get(key, default))) == default:
+                requant.pop(key, None)
     if isinstance(requant, dict) and str((requant.get("qk") or {}).get("mode", "independent")) == "independent":
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
@@ -1074,7 +1091,12 @@ def _requant_objective_identity(config) -> dict | None:
         "calib_act_quant": policy.calib_act_quant,
         # The margin rule, recorded only where it differs from the historical
         # one, so identities of ``surrogate`` runs are what they were.
-        **({"threshold": "exact"} if policy.exact_threshold else {}),
+        **(
+            {"threshold": policy.effective_threshold}
+            if policy.effective_threshold != "surrogate" else {}
+        ),
+        # Experimental controls, recorded only where one is on.
+        **({"experimental": policy.experimental()} if policy.experimental() else {}),
     }
 
 
@@ -1123,6 +1145,8 @@ def _describe_objective(objective: dict | None) -> str:
         text += ", alpha=%g" % objective["alpha"]
     if objective.get("threshold", "surrogate") != "surrogate":
         text += ", threshold=%s" % objective["threshold"]
+    for key, value in (objective.get("experimental") or {}).items():
+        text += ", experimental %s=%s" % (key, value)
     return text + ", a_bits=%s, calibration act-quant=%s" % (
         objective.get("a_bits"), "on" if objective.get("calib_act_quant") else "off"
     )
@@ -2626,6 +2650,7 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
 
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
+    requant_diag.set_layer(block.index)
     timer = block.timer
     arm = _ablation_arm()
     use_res = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("UR", "R", "S-UR"))
@@ -2864,7 +2889,7 @@ def _run_gptq_family(
         share_plain_hessian=_env_flag("AUTOQUANT_GPTQ_SHARE_HESSIAN", True),
         early_stop=_env_flag("AUTOQUANT_STATS_EARLY_STOP", True),
         joint_qk=joint_qk,
-        exact_threshold=rq_policy.exact_threshold,
+        exact_threshold=rq_policy.row_constant,
     )
     if session.dpc.is_main:
         logger.info(
@@ -3041,6 +3066,10 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
         requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         requant_threshold=str(getattr(rq, "threshold", "exact")),
+        requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
+        requant_token_weight=str(getattr(rq, "token_weight", "none")),
+        requant_solve_dtype="float64" if str(getattr(rq, "precision", "default")) == "high" else "float32",
+        requant_stats_dtype="float64" if str(getattr(rq, "precision", "default")) == "high" else "float32",
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )
@@ -3354,6 +3383,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
     instead). Without it no reference forward runs and no FP bank exists.
     Returns the stage timings.
     """
+    requant_diag.set_layer(block.index)
     config, dpc, quantizers = session.config, session.dpc, session.quantizers
     i, layer, full, dev = block.index, block.layer, block.linears, block.dev
     times = dict.fromkeys(("fp", "rtn", "rtn_sync", "requant", "ref_fwd", "inps"), 0.0)

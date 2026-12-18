@@ -348,6 +348,11 @@ class ResidualTargets:
             target = target - (bias if gate is None else gate * bias)
         return feat, target
 
+    def states(self, site: ResidualSite):
+        """``(reference end state, quantized start state)`` of ``site`` for the last student forward."""
+        start = self._student[site.start]
+        return self._reference(site.end, start), start
+
     def _module(self, site: ResidualSite) -> nn.Module:
         module = self.linears.get(site.name)
         if module is None:

@@ -113,6 +113,60 @@ class ReQuantThreshold(StrEnum):
     statistics (no extra ``in x in`` matrix). Equal to ``surrogate`` when
     ``min_gain_eps = 0`` and on H-only linears (``K = 0``)."""
 
+    local = "local"
+    """Experimental control (``parallel_greedy``). ``loss = max(E0, 1e-12)`` on a
+    linear with a reference target, ``E0 = e0 H e0^T`` the local quantization
+    error the row starts from: a fixed margin that reads neither the cross
+    statistic nor ``K``. H-only linears keep the tracked rule."""
+
+    reducible = "reducible"
+    """Experimental control (``parallel_greedy``). ``loss = max(S + R, 1e-12)``
+    with ``R = c (H + delta I)^-1 c^T`` and ``delta = damp_percent-style 0.01 *
+    mean(diag H)``: the row loss above its ridge-regularised lower bound, i.e.
+    without the part ``K - R`` no weight can remove. Equal to ``exact`` on
+    H-only linears."""
+
+
+class ReQuantCompensationBound(StrEnum):
+    """Experimental per-row bound on the mismatch a paired solve compensates."""
+
+    none = "none"
+    """Default: every row fits ``W D + REQUANT_COMPENSATION (T - W D)``."""
+
+    local = "local"
+    """Row ``i`` fits ``W D + a_i REQUANT_COMPENSATION (T - W D)`` with
+    ``a_i = min(1, sqrt(E0_i / K_i))`` (``1`` where ``K_i = 0``), frozen for
+    the solve: its compensated mismatch energy never exceeds its local
+    quantization error ``E0_i``. ``H`` is unchanged."""
+
+
+class ReQuantTokenWeight(StrEnum):
+    """Experimental token weights of the Phase-2 statistics of residual-stream writers."""
+
+    none = "none"
+    """Default: every calibration token counts the same."""
+
+    rmsnorm = "rmsnorm"
+    """``omega_t = b / (b + r_t^2)`` with ``r_t^2`` the mean square of the
+    reference residual sum the projection writes into at token ``t`` and ``b``
+    its calibration-wide median: tokens whose stream norm is far above the
+    median count like their error after the next RMSNorm, the others as
+    before."""
+
+    rms = "rms"
+    """``omega_t = b / r_t^2``: the first-order error after the next RMSNorm for
+    every token (``b`` only fixes the scale, which no decision reads)."""
+
+
+class ReQuantPrecision(StrEnum):
+    """Experimental arithmetic of the Phase-2 statistics and solves."""
+
+    default = "default"
+    """float32 products and accumulators (float64 row energies), float32 solves."""
+
+    high = "high"
+    """float64 products, accumulators and solves."""
+
 
 #: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
 #: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``
@@ -449,7 +503,17 @@ class ReQuantHParams(BaseConfig):
     (default; the complete row loss ``(2/n) |T - q D|^2``) or ``surrogate`` (the
     historical rule, which leaves the move-independent part of that loss out).
     The objective and its minimisers are the same; only which improving moves
-    count as too small differs."""
+    count as too small differs. ``local`` and ``reducible`` are experimental
+    controls."""
+
+    compensation_bound: ReQuantCompensationBound = ReQuantCompensationBound.none
+    """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""
+
+    token_weight: ReQuantTokenWeight = ReQuantTokenWeight.none
+    """Experimental (:class:`ReQuantTokenWeight`); ``none`` is the default objective."""
+
+    precision: ReQuantPrecision = ReQuantPrecision.default
+    """Experimental (:class:`ReQuantPrecision`); ``default`` is float32."""
 
     early_stop_consecutive_cols: int = 0
     """Stop after this many consecutive no-improvement columns (0 disables; cyclic only)."""
@@ -501,9 +565,44 @@ class ReQuantPolicy:
     """The quantized calibration stream is activation fake-quantized."""
 
     threshold: str = ReQuantThreshold.exact.value
-    """Requested ``requant.threshold``: ``exact`` or ``surrogate``."""
+    """Requested ``requant.threshold``: ``exact``, ``surrogate``, ``local`` or ``reducible``."""
 
     min_gain_eps: float = 0.2
+
+    compensation_bound: str = ReQuantCompensationBound.none.value
+    token_weight: str = ReQuantTokenWeight.none.value
+    precision: str = ReQuantPrecision.default.value
+
+    @property
+    def effective_threshold(self) -> str:
+        """The margin rule paired linears use; ``surrogate`` when none is paired."""
+        if not (self.enabled and self.paired):
+            return ReQuantThreshold.surrogate.value
+        return self.threshold
+
+    @property
+    def row_constant(self) -> bool:
+        """Paired linears collect their per-row mismatch energy with the statistics."""
+        return self.enabled and self.paired and (
+            self.threshold != ReQuantThreshold.surrogate.value
+            or self.compensation_bound != ReQuantCompensationBound.none.value
+        )
+
+    @property
+    def effective_token_weight(self) -> str:
+        """Token weights of the residual-stream writers; ``none`` when nothing is refined."""
+        return self.token_weight if self.enabled else ReQuantTokenWeight.none.value
+
+    def experimental(self) -> dict:
+        """The experimental controls that are on (empty: the default computation)."""
+        out = {}
+        if self.enabled and self.paired and self.compensation_bound != ReQuantCompensationBound.none.value:
+            out["compensation_bound"] = self.compensation_bound
+        if self.effective_token_weight != ReQuantTokenWeight.none.value:
+            out["token_weight"] = self.token_weight
+        if self.enabled and self.precision != ReQuantPrecision.default.value:
+            out["precision"] = self.precision
+        return out
 
     @property
     def staged_rtn(self) -> bool:
@@ -588,8 +687,9 @@ class ReQuantPolicy:
             "a_bits": self.a_bits,
             "calib_act_quant": self.calib_act_quant,
             "min_gain_eps": self.min_gain_eps,
-            "threshold": "exact" if self.exact_threshold else "surrogate",
+            "threshold": self.effective_threshold,
             "requested_threshold": self.threshold,
+            "experimental": self.experimental(),
             # When the quantized-stream statistics of a projection are collected
             # relative to the projections that feed it.
             "calibration_order": "dependency" if self.algorithm != "rtn" or self.enabled else None,
@@ -621,7 +721,9 @@ class ReQuantPolicy:
         if self.exact_threshold:
             parts.append("threshold=exact (margin relative to the complete row loss)")
         elif self.enabled and self.paired:
-            parts.append("threshold=surrogate")
+            parts.append(f"threshold={self.threshold}")
+        for key, value in self.experimental().items():
+            parts.append(f"experimental {key}={value}")
         if self.enabled:
             parts.append(f"min_gain_eps={self.min_gain_eps:g}")
         if not self.enabled:
@@ -739,11 +841,37 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
             raise removed_requant_option_error(removed, f"requant.{removed}={getattr(rq, removed)!r}")
     raw_threshold = getattr(rq, "threshold", ReQuantThreshold.exact)
     threshold = str(raw_threshold.value if isinstance(raw_threshold, Enum) else raw_threshold).strip().lower()
-    if raw_threshold is None or threshold not in (
-        ReQuantThreshold.surrogate.value, ReQuantThreshold.exact.value
+    if raw_threshold is None or threshold not in tuple(item.value for item in ReQuantThreshold):
+        raise AutoQuantConfigurationError(
+            "requant.threshold must be one of "
+            f"{tuple(item.value for item in ReQuantThreshold)}; got {raw_threshold!r}"
+        )
+
+    def choice(field_name, enum):
+        raw_value = getattr(rq, field_name, None)
+        if raw_value is None:
+            return next(iter(enum)).value
+        text = str(raw_value.value if isinstance(raw_value, Enum) else raw_value).strip().lower()
+        if text not in tuple(item.value for item in enum):
+            raise AutoQuantConfigurationError(
+                f"requant.{field_name} must be one of {tuple(item.value for item in enum)}; "
+                f"got {raw_value!r}"
+            )
+        return text
+
+    compensation_bound = choice("compensation_bound", ReQuantCompensationBound)
+    token_weight = choice("token_weight", ReQuantTokenWeight)
+    precision = choice("precision", ReQuantPrecision)
+    strategy = str(getattr(getattr(rq, "strategy", "cyclic"), "value", getattr(rq, "strategy", "cyclic")))
+    if enabled and strategy != ReQuantStrategy.parallel_greedy.value and (
+        threshold in (ReQuantThreshold.local.value, ReQuantThreshold.reducible.value)
+        or compensation_bound != ReQuantCompensationBound.none.value
+        or precision != ReQuantPrecision.default.value
     ):
         raise AutoQuantConfigurationError(
-            f"requant.threshold must be the string 'surrogate' or 'exact'; got {raw_threshold!r}"
+            "the experimental ReQuant controls (threshold local / reducible, compensation_bound, "
+            "precision) need requant.strategy=parallel_greedy; got strategy="
+            f"{strategy!r}."
         )
     a_bits = int(getattr(config, "a_bits", 16))
     requested_calib = parse_calib_act_quant(getattr(rq, "calib_act_quant", None))
@@ -760,6 +888,9 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
         threshold=threshold,
         min_gain_eps=float(getattr(rq, "min_gain_eps", 0.2)),
+        compensation_bound=compensation_bound,
+        token_weight=token_weight,
+        precision=precision,
     )
 
 

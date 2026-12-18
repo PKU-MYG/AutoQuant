@@ -1,0 +1,450 @@
+"""Experimental ReQuant controls: compensation bound, margin rules, token weights, precision.
+
+Every solve here is deterministic (fixed seeds, CPU, float32 statistics) and is
+checked against sample-level float64 losses computed from the tokens
+themselves, never against the solver's own bookkeeping alone.
+"""
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from auto_quant.config import REQUANT_COMPENSATION
+from auto_quant.kernels.hessian import accumulate_hessian_, accumulate_target_
+from auto_quant.kernels.requant import (
+    ReQuantConfig,
+    compensation_bound_factor,
+    requant_from_config,
+    requant_from_config_batched,
+    ridge_reducible_loss,
+    solver_tally,
+)
+
+GAMMA = REQUANT_COMPENSATION
+
+
+def _problem(seed: int, *, out=6, cols=16, tokens=400, mismatch=1.0, heavy=0, bits=3):
+    """A small paired problem: weights, RTN codes, tokens and both statistic forms.
+
+    ``heavy`` tokens get a mismatch 100x larger than the rest (a concentrated,
+    mostly unfittable mismatch, as massive activations produce).
+    """
+    g = torch.Generator().manual_seed(seed)
+    W = torch.randn(out, cols, generator=g)
+    D = torch.randn(tokens, cols, generator=g)
+    M = mismatch * 0.3 * torch.randn(tokens, out, generator=g)
+    if heavy:
+        M[:heavy] *= 100.0
+    T = D @ W.t() + M  # reference target of the linear's output
+    maxq = 2 ** (bits - 1) - 1
+    scale = (W.abs().amax(dim=1, keepdim=True) / maxq).expand_as(W).contiguous()
+    W_int = torch.clamp(torch.round(W / scale), -(maxq + 1), maxq)
+    Q = W_int * scale
+    H = torch.zeros(cols, cols)
+    cross = torch.zeros(out, cols)
+    energy = torch.zeros(out)
+    n = 0
+    for start in range(0, tokens, 100):  # several batches, like a calibration pass
+        n = accumulate_target_(H, cross, energy, n, D[start : start + 100], T[start : start + 100], W)
+    return dict(W=W, D=D, T=T, M=M, Q=Q, W_int=W_int, scale=scale, zero=torch.zeros_like(W),
+                H=H, cross=cross, energy=energy, maxq=maxq, n=tokens)
+
+
+def _direct_loss(p, Q, comp=None):
+    """``(2/n) sum_t (T_c,t - Q D_t)^2`` per row in float64, ``T_c = W D + comp * M``."""
+    comp = torch.full((p["W"].shape[0],), GAMMA, dtype=torch.float64) if comp is None else comp.double()
+    D, W, M = p["D"].double(), p["W"].double(), p["M"].double()
+    target = D @ W.t() + M * comp.unsqueeze(0)
+    resid = target - D @ Q.double().t()
+    return (2.0 / p["n"]) * resid.square().sum(dim=0)
+
+
+def _solve(p, **cfg_kwargs):
+    cfg = ReQuantConfig(num_sweeps=4, num_candidates=2, strategy="parallel_greedy", quiet=True,
+                        **{"min_gain_eps": 0.2, "threshold": "exact", **cfg_kwargs})
+    Q, W_int = p["Q"].clone(), p["W_int"].clone()
+    with solver_tally() as tally:
+        Q, W_int, n = requant_from_config(
+            p["W"], Q, W_int, p["scale"], p["zero"], p["H"], None, -(p["maxq"] + 1), p["maxq"], cfg,
+            row_energy=p["energy"], cross=p["cross"],
+        )
+    return Q, W_int, n, tally
+
+
+# --------------------------------------------------------------------------
+#  Statistics
+# --------------------------------------------------------------------------
+def test_target_statistics_match_sample_level_loss():
+    p = _problem(0)
+    for Q in (p["Q"], p["W"] + 0.1):
+        e = (p["W"] - Q).double()
+        stat = (e @ p["H"].double() * e).sum(1) + 2 * GAMMA * (e * p["cross"].double()).sum(1) \
+            + GAMMA ** 2 * p["energy"].double()
+        assert torch.allclose(stat, _direct_loss(p, Q), rtol=1e-4, atol=1e-6)
+
+
+def test_token_weights_give_the_weighted_least_squares_statistics():
+    p = _problem(1, tokens=300)
+    g = torch.Generator().manual_seed(7)
+    omega = torch.rand(300, generator=g) + 0.05
+    H = torch.zeros(16, 16)
+    cross = torch.zeros(6, 16)
+    energy = torch.zeros(6)
+    n = 0
+    for start in range(0, 300, 100):
+        sl = slice(start, start + 100)
+        n = accumulate_target_(H, cross, energy, n, p["D"][sl], p["T"][sl], p["W"], token_weight=omega[sl])
+    D, W, M, w = p["D"].double(), p["W"].double(), p["M"].double(), omega.double()
+    k = 2.0 / 300
+    assert n == 300
+    assert torch.allclose(H.double(), k * (D * w[:, None]).t() @ D, rtol=1e-4, atol=1e-5)
+    assert torch.allclose(cross.double(), k * (M * w[:, None]).t() @ D, rtol=1e-4, atol=1e-5)
+    assert torch.allclose(energy.double(), k * (M.square() * w[:, None]).sum(0), rtol=1e-4, atol=1e-6)
+
+    # Unit weights are the unweighted statistics, bit for bit.
+    H1, c1, e1 = torch.zeros(16, 16), torch.zeros(6, 16), torch.zeros(6)
+    accumulate_target_(H1, c1, e1, 0, p["D"], p["T"], p["W"], token_weight=torch.ones(300))
+    H0, c0, e0 = torch.zeros(16, 16), torch.zeros(6, 16), torch.zeros(6)
+    accumulate_target_(H0, c0, e0, 0, p["D"], p["T"], p["W"])
+    assert torch.equal(H1, H0) and torch.equal(c1, c0) and torch.equal(e1, e0)
+
+
+def test_token_weights_in_paired_statistics():
+    g = torch.Generator().manual_seed(3)
+    W = torch.randn(5, 8, generator=g)
+    X_q = torch.randn(1, 60, 8, generator=g)
+    X_fp = X_q + 0.2 * torch.randn(1, 60, 8, generator=g)
+    omega = torch.rand(60, generator=g) + 0.1
+    H, dXXT, acc = torch.zeros(8, 8), torch.zeros(8, 8), torch.zeros(5)
+    n = accumulate_hessian_(H, 0, X_q, dXXT=dXXT, fp_inp=X_fp[0].t(), row_energy=[(acc, W)], token_weight=omega)
+    k = 2.0 / 60
+    xq, xf, w = X_q[0].double(), X_fp[0].double(), omega.double()
+    assert n == 60
+    assert torch.allclose(H.double(), k * (xq * w[:, None]).t() @ xq, rtol=1e-4, atol=1e-5)
+    assert torch.allclose(dXXT.double(), k * ((xf - xq) * w[:, None]).t() @ xq, rtol=1e-4, atol=1e-5)
+    delta = (xf - xq) @ W.double().t()
+    assert torch.allclose(acc.double(), k * (delta.square() * w[:, None]).sum(0), rtol=1e-4, atol=1e-6)
+    with pytest.raises(ValueError):
+        accumulate_hessian_(torch.zeros(8, 8), 0, X_q, token_weight=torch.ones(59))
+
+
+def test_float64_statistics_follow_the_accumulator_dtype():
+    p = _problem(2)
+    H = torch.zeros(16, 16, dtype=torch.float64)
+    cross = torch.zeros(6, 16, dtype=torch.float64)
+    energy = torch.zeros(6, dtype=torch.float64)
+    accumulate_target_(H, cross, energy, 0, p["D"], p["T"], p["W"])
+    D, M = p["D"].double(), p["M"].double()
+    assert H.dtype == torch.float64
+    assert torch.allclose(H, (2.0 / p["n"]) * D.t() @ D, rtol=1e-12, atol=1e-12)
+    # The float64 residual of float32 operands: T - W D is formed in double.
+    resid = p["T"].double() - D @ p["W"].double().t()
+    assert torch.allclose(cross, (2.0 / p["n"]) * resid.t() @ D, rtol=1e-10, atol=1e-10)
+    assert torch.allclose(resid, M, atol=1e-5)
+
+
+# --------------------------------------------------------------------------
+#  Compensation bound (mode A)
+# --------------------------------------------------------------------------
+def test_bound_factor_and_edge_cases():
+    local = torch.tensor([4.0, 1.0, 0.0, 2.0, -1e-9, 3.0])
+    K = torch.tensor([1.0, 4.0, 5.0, 0.0, 2.0, 3.0])
+    a = compensation_bound_factor(local, K)
+    assert torch.allclose(a, torch.tensor([1.0, 0.5, 0.0, 1.0, 0.0, 1.0]))
+    assert bool((a * a * K <= local.clamp_min(0) + 1e-7).all())  # a^2 K <= E0
+    with pytest.raises(ValueError):
+        compensation_bound_factor(torch.tensor([float("nan")]), torch.tensor([1.0]))
+    with pytest.raises(ValueError):
+        compensation_bound_factor(torch.tensor([1.0]), torch.tensor([float("inf")]))
+
+
+def test_bound_is_the_solve_of_the_scaled_target():
+    """The bounded solve equals the baseline solve on c -> a c, K -> a^2 K (the target W D + a g M)."""
+    p = _problem(4, heavy=3)
+    e0 = (p["W"] - p["Q"]).double()
+    E0 = (e0 @ p["H"].double() * e0).sum(1)
+    K = GAMMA ** 2 * p["energy"].double()
+    a = torch.where(K > 0, (E0 / K).sqrt(), torch.ones_like(K)).clamp(max=1.0)
+    assert bool((a < 1).any()), "the heavy tokens must trigger the bound"
+
+    Q_b, Z_b, n_b, tally_b = _solve(p, compensation_bound="local")
+
+    scaled = dict(p)
+    scaled["cross"] = (p["cross"].double() * a[:, None]).float()
+    scaled["energy"] = (p["energy"].double() * a * a).float()
+    Q_s, Z_s, n_s, _ = _solve(scaled)
+    assert torch.equal(Z_b, Z_s) and torch.equal(Q_b, Q_s) and n_b == n_s
+
+    # Complete square: the bounded objective is the sample-level loss against
+    # W D + a g M, nonnegative, and the tally's change is the direct change.
+    before = _direct_loss(p, p["Q"], comp=GAMMA * a)
+    after = _direct_loss(p, Q_b, comp=GAMMA * a)
+    assert bool((after >= 0).all()) and bool((after <= before + 1e-9).all())
+    assert math.isclose(tally_b.loss_start, float(before.sum()), rel_tol=1e-4)
+    assert math.isclose(tally_b.loss_end, float(after.sum()), rel_tol=1e-4)
+    # a^2 K <= E0 and therefore L(e0) <= 4 E0.
+    assert bool((a * a * K <= E0 * (1 + 1e-9)).all())
+    assert bool((before <= 4 * E0 * (1 + 1e-6) + 1e-12).all())
+
+
+def test_bound_leaves_rows_within_the_bound_untouched():
+    """Rows with K <= E0 (a = 1) follow exactly the baseline trajectory."""
+    p = _problem(5, mismatch=0.05)
+    p_heavy = _problem(5, mismatch=0.05)
+    # Inflate the mismatch of the last two rows only.
+    p_heavy["cross"] = p["cross"].clone()
+    p_heavy["energy"] = p["energy"].clone()
+    p_heavy["cross"][-2:] *= 400.0
+    p_heavy["energy"][-2:] *= 160000.0
+    e0 = (p["W"] - p["Q"]).double()
+    E0 = (e0 @ p["H"].double() * e0).sum(1)
+    K = GAMMA ** 2 * p_heavy["energy"].double()
+    inside = K <= E0
+    assert bool(inside[:-2].all()) and not bool(inside[-2:].any())
+    Q_base, Z_base, _, _ = _solve(p_heavy)
+    Q_bound, Z_bound, _, _ = _solve(p_heavy, compensation_bound="local")
+    assert torch.equal(Z_base[inside], Z_bound[inside])
+    assert not torch.equal(Z_base[~inside], Z_bound[~inside])
+
+
+def test_bound_needs_the_row_energy():
+    p = _problem(6)
+    cfg = ReQuantConfig(num_sweeps=2, strategy="parallel_greedy", threshold="surrogate",
+                        compensation_bound="local", min_gain_eps=0.2)
+    with pytest.raises(ValueError, match="row_energy"):
+        requant_from_config(p["W"], p["Q"].clone(), p["W_int"].clone(), p["scale"], p["zero"], p["H"],
+                            None, -4, 3, cfg, cross=p["cross"])
+
+
+def test_h_only_solves_ignore_every_experimental_control():
+    p = _problem(7)
+
+    def run(**kw):
+        cfg = ReQuantConfig(num_sweeps=4, strategy="parallel_greedy", min_gain_eps=0.2, quiet=True, **kw)
+        Q, Z = p["Q"].clone(), p["W_int"].clone()
+        requant_from_config(p["W"], Q, Z, p["scale"], p["zero"], p["H"], None, -4, 3, cfg)
+        return Z
+
+    base = run(threshold="exact")
+    for kw in (dict(threshold="surrogate"), dict(threshold="local"), dict(threshold="reducible"),
+               dict(threshold="exact", compensation_bound="local")):
+        assert torch.equal(run(**kw), base), kw
+
+
+# --------------------------------------------------------------------------
+#  Margin rules (mode C / D)
+# --------------------------------------------------------------------------
+def test_ridge_reducible_loss_matches_a_dense_solve():
+    p = _problem(8)
+    C = GAMMA * p["cross"]
+    R = ridge_reducible_loss(p["H"], C, 0.01)
+    Hd = p["H"].double()
+    Hd = Hd + 0.01 * Hd.diagonal().mean() * torch.eye(16, dtype=torch.float64)
+    ref = (C.double() @ torch.linalg.inv(Hd) * C.double()).sum(1)
+    assert torch.allclose(R, ref, rtol=1e-9, atol=1e-12)
+    assert ridge_reducible_loss(torch.zeros(4, 4), torch.ones(2, 4), 0.01).eq(0).all()
+    # -R is a lower bound of S(e) = e (H + delta I) e^T + 2 e c^T for every e.
+    g = torch.Generator().manual_seed(1)
+    for _ in range(20):
+        e = torch.randn(6, 16, generator=g, dtype=torch.float64)
+        S = (e @ Hd * e).sum(1) + 2 * (e * C.double()).sum(1)
+        assert bool((S >= -R - 1e-9).all())
+
+
+@pytest.mark.parametrize("threshold", ["exact", "surrogate", "local", "reducible"])
+@pytest.mark.parametrize("bound", ["none", "local"])
+def test_every_rule_descends_the_sample_level_loss(threshold, bound):
+    """Whatever the margin rule, accepted moves lower the direct loss the tally reports."""
+    p = _problem(9, heavy=4)
+    Q, Z, n, tally = _solve(p, threshold=threshold, compensation_bound=bound)
+    comp = None
+    if bound == "local":
+        e0 = (p["W"] - p["Q"]).double()
+        E0 = (e0 @ p["H"].double() * e0).sum(1)
+        K = GAMMA ** 2 * p["energy"].double()
+        comp = GAMMA * torch.where(K > 0, (E0 / K).sqrt(), torch.ones_like(K)).clamp(max=1.0)
+    before, after = _direct_loss(p, p["Q"], comp), _direct_loss(p, Q, comp)
+    assert bool((after <= before + 1e-7).all())
+    assert n > 0
+    # Codes stay on the grid and the weights are the decoded codes.
+    assert bool(((Z >= -4) & (Z <= 3)).all()) and torch.equal(Q, Z * p["scale"])
+    change = float((after - before).sum())
+    assert math.isclose(tally.loss_end - tally.loss_start, change, rel_tol=2e-3, abs_tol=1e-6)
+
+
+def test_margin_rules_order_as_their_references_do():
+    """With a concentrated mismatch the exact margin accepts least; strict descent accepts most."""
+    p = _problem(10, heavy=4)
+    moves = {name: _solve(p, threshold=name)[2] for name in ("exact", "surrogate", "local", "reducible")}
+    strict = _solve(p, threshold="exact", min_gain_eps=0.0)[2]
+    assert moves["exact"] <= moves["reducible"] <= strict
+    assert moves["exact"] <= moves["local"] <= strict
+    assert moves["exact"] < strict
+
+
+def test_local_margin_is_the_fixed_local_error():
+    """One step with threshold='local': a row moves iff its best gain beats eps * E0 / d."""
+    p = _problem(11, heavy=2)
+    eps, d = 0.2, 16
+    e0 = (p["W"] - p["Q"]).double()
+    E0 = (e0 @ p["H"].double() * e0).sum(1)
+    G = e0 @ p["H"].double() + GAMMA * p["cross"].double()
+    S, h = p["scale"].double(), p["H"].double().diagonal()
+    best = torch.full((6,), float("inf"), dtype=torch.float64)
+    for k in (-2, -1, 1, 2):
+        z = p["W_int"].double() + k
+        dq = k * S
+        gain = dq * (dq * h - 2 * G)
+        gain[(z < -4) | (z > 3)] = float("inf")
+        best = torch.minimum(best, gain.min(dim=1).values)
+    expect = best < -(eps * E0 / d)
+    cfg = ReQuantConfig(num_sweeps=4, strategy="parallel_greedy", threshold="local", min_gain_eps=eps, quiet=True)
+    from auto_quant.kernels.requant import _requant_parallel_greedy
+
+    Z = p["W_int"].clone()
+    _requant_parallel_greedy(p["W"], p["Q"].clone(), Z, p["scale"], p["zero"], p["H"], None, -4, 3, cfg,
+                             max_steps=1, row_energy=p["energy"], cross=p["cross"])
+    assert torch.equal((Z != p["W_int"]).any(dim=1), expect)
+
+
+# --------------------------------------------------------------------------
+#  Serial / batched / precision / strategy
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("kw", [
+    dict(threshold="exact"),
+    dict(threshold="exact", compensation_bound="local"),
+    dict(threshold="local"),
+    dict(threshold="reducible"),
+    dict(threshold="reducible", compensation_bound="local"),
+    dict(threshold="surrogate", compensation_bound="local"),
+])
+def test_batched_solve_matches_serial(kw):
+    g = torch.Generator().manual_seed(12)
+    out, cols, tokens, B = 5, 12, 300, 3
+    X_q = torch.randn(tokens, cols, generator=g)
+    X_fp = X_q + 0.3 * torch.randn(tokens, cols, generator=g)
+    X_fp[:3] += 30.0 * torch.randn(3, cols, generator=g)  # a few heavy tokens
+    Ws = [torch.randn(out, cols, generator=g) for _ in range(B)]
+    H, dXXT = torch.zeros(cols, cols), torch.zeros(cols, cols)
+    accs = [torch.zeros(out) for _ in range(B)]
+    accumulate_hessian_(H, 0, X_q.unsqueeze(0), dXXT=dXXT, fp_inp=X_fp.t(),
+                        row_energy=list(zip(accs, Ws)))
+    scales = [(W.abs().amax(dim=1, keepdim=True) / 3).expand_as(W).contiguous() for W in Ws]
+    ints = [torch.clamp(torch.round(W / s), -4, 3) for W, s in zip(Ws, scales)]
+    cfg = ReQuantConfig(num_sweeps=4, strategy="parallel_greedy", min_gain_eps=0.2, quiet=True, **kw)
+    serial = []
+    for W, s, z, acc in zip(Ws, scales, ints, accs):
+        Q, Z = (z * s).clone(), z.clone()
+        requant_from_config(W, Q, Z, s, torch.zeros_like(W), H, dXXT, -4, 3, cfg, row_energy=acc)
+        serial.append(Z)
+    Qb = torch.stack([z * s for z, s in zip(ints, scales)])
+    Zb = torch.stack(ints).clone()
+    requant_from_config_batched(
+        torch.stack(Ws), Qb, Zb, torch.stack(scales), torch.zeros(B, out, cols), H.unsqueeze(0), dXXT.unsqueeze(0),
+        -4, 3, cfg, h_index=torch.zeros(B, dtype=torch.long), dxxt_index=torch.zeros(B, dtype=torch.long),
+        row_energy=torch.stack(accs),
+    )
+    assert any(not torch.equal(Z, z) for Z, z in zip(serial, ints)), "the solve must move something"
+    for b in range(B):
+        assert torch.equal(Zb[b], serial[b]), (kw, b)
+
+
+def test_float64_solve_keeps_dtype_and_descends():
+    p = _problem(13, heavy=3)
+    Q32, Z32, _, _ = _solve(p)
+    Q64, Z64, n, _ = _solve(p, solve_dtype="float64")
+    assert Q64.dtype == torch.float32 and n > 0
+    assert torch.equal(Q64, Z64 * p["scale"])
+    assert bool((_direct_loss(p, Q64) <= _direct_loss(p, p["Q"]) + 1e-9).all())
+    # A well-conditioned toy problem: both precisions take the same decisions.
+    assert torch.equal(Z32, Z64)
+
+
+def test_stored_dtype_solve_with_experimental_controls():
+    """bfloat16 weights: the result is exactly representable and the solve still descends."""
+    p = _problem(14, heavy=3)
+    for kw in (dict(compensation_bound="local"), dict(threshold="reducible"), dict(solve_dtype="float64")):
+        cfg = ReQuantConfig(num_sweeps=4, strategy="parallel_greedy", min_gain_eps=0.2, threshold=kw.pop("threshold", "exact"),
+                            quiet=True, **kw)
+        Q, Z = p["Q"].clone(), p["W_int"].clone()
+        Q, Z, n = requant_from_config(p["W"], Q, Z, p["scale"], p["zero"], p["H"], None, -4, 3, cfg,
+                                      weight_dtype=torch.bfloat16, row_energy=p["energy"], cross=p["cross"])
+        assert n > 0
+        assert torch.equal(Q, Q.to(torch.bfloat16).to(torch.float32))
+        assert torch.equal(Q, (Z * p["scale"]).to(torch.bfloat16).to(torch.float32))
+
+
+def test_cyclic_refuses_experimental_controls():
+    p = _problem(15)
+    for kw in (dict(threshold="local"), dict(threshold="reducible"), dict(compensation_bound="local"),
+               dict(solve_dtype="float64")):
+        cfg = ReQuantConfig(num_sweeps=1, strategy="cyclic", **kw)
+        with pytest.raises(ValueError, match="parallel_greedy"):
+            requant_from_config(p["W"], p["Q"].clone(), p["W_int"].clone(), p["scale"], p["zero"], p["H"],
+                                None, -4, 3, cfg, row_energy=p["energy"], cross=p["cross"])
+    with pytest.raises(ValueError):
+        ReQuantConfig(num_sweeps=1, compensation_bound="nope")
+    with pytest.raises(ValueError):
+        ReQuantConfig(num_sweeps=1, threshold="nope")
+
+
+# --------------------------------------------------------------------------
+#  Configuration and run identity
+# --------------------------------------------------------------------------
+def _quant_config(**requant):
+    from auto_quant.config import QuantConfig
+
+    return QuantConfig().update_with(
+        algorithm="rtn", bits=3, use_requant=True,
+        requant={"strategy": "parallel_greedy", **requant},
+    )
+
+
+def test_policy_and_identity_record_only_active_controls():
+    from auto_quant.calibration.driver import (
+        _config_fingerprint,
+        _effective_config_fingerprint,
+        _requant_objective_identity,
+    )
+    from auto_quant.config import resolve_requant_policy
+
+    base = _quant_config()
+    explicit = _quant_config(compensation_bound="none", token_weight="none", precision="default")
+    assert _config_fingerprint(base) == _config_fingerprint(explicit)
+    assert _effective_config_fingerprint(base) == _effective_config_fingerprint(explicit)
+    identity = _requant_objective_identity(base)
+    assert "experimental" not in identity and identity["threshold"] == "exact"
+    assert resolve_requant_policy(base).experimental() == {}
+
+    seen = {_config_fingerprint(base)}
+    for kw in (dict(compensation_bound="local"), dict(token_weight="rmsnorm"), dict(token_weight="rms"),
+               dict(precision="high"), dict(threshold="local"), dict(threshold="reducible")):
+        cfg = _quant_config(**kw)
+        fp = _config_fingerprint(cfg)
+        assert fp not in seen, kw
+        seen.add(fp)
+        ident = _requant_objective_identity(cfg)
+        key, value = next(iter(kw.items()))
+        if key == "threshold":
+            assert ident["threshold"] == value
+        else:
+            assert ident["experimental"] == {key: value}
+        assert resolve_requant_policy(cfg).row_constant
+
+    # A bound without a paired linear changes nothing and is not recorded.
+    h_only = _quant_config(mismatch="none", compensation_bound="local")
+    assert resolve_requant_policy(h_only).experimental() == {}
+    assert _effective_config_fingerprint(h_only) == _effective_config_fingerprint(_quant_config(mismatch="none"))
+
+
+def test_experimental_controls_need_parallel_greedy():
+    from auto_quant.config import QuantConfig, resolve_requant_policy
+    from auto_quant.exceptions import AutoQuantConfigurationError
+
+    cfg = QuantConfig().update_with(
+        algorithm="rtn", use_requant=True, requant={"strategy": "cyclic", "compensation_bound": "local"}
+    )
+    with pytest.raises(AutoQuantConfigurationError, match="parallel_greedy"):
+        resolve_requant_policy(cfg)

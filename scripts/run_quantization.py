@@ -388,8 +388,30 @@ def get_args() -> argparse.Namespace:
         "of loss / in_features (see --requant-threshold). 0 accepts every strict decrease.",
     )
     parser.add_argument(
+        "--requant-compensation-bound",
+        choices=("none", "local"),
+        default="none",
+        help="Experimental. 'local': a paired row compensates a_i = min(1, sqrt(E0_i / K_i)) of "
+        "its mismatch (E0 its local quantization error, K its compensated mismatch energy), so "
+        "that energy never exceeds E0. Needs --requant-strategy parallel_greedy.",
+    )
+    parser.add_argument(
+        "--requant-token-weight",
+        choices=("none", "rmsnorm", "rms"),
+        default="none",
+        help="Experimental. Token weights of the Phase-2 statistics of residual-stream writers: "
+        "'rmsnorm' b / (b + r_t^2), 'rms' b / r_t^2, r_t^2 the mean square of the reference "
+        "residual sum at the token and b its calibration-wide median.",
+    )
+    parser.add_argument(
+        "--requant-precision",
+        choices=("default", "high"),
+        default="default",
+        help="Experimental. 'high': float64 Phase-2 statistics and solves.",
+    )
+    parser.add_argument(
         "--requant-threshold",
-        choices=("exact", "surrogate"),
+        choices=("exact", "surrogate", "local", "reducible"),
         default="exact",
         help="Loss --requant-min-gain-eps is relative to. 'exact' (default): the complete row "
         "loss (2/n)|T - q D|^2 (one extra value per output row is collected). 'surrogate' "
@@ -629,6 +651,9 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         ],
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
         "requant_threshold": str(getattr(e.quant.requant, "threshold", "exact")),
+        "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
+        "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
+        "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
         "requant_lambda_anchor": e.quant.requant.lambda_anchor,
         "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
@@ -738,6 +763,9 @@ def _experiment_from_args(args: argparse.Namespace):
             "calib_act_quant": _calib_act_quant_value(args),
             "min_gain_eps": args.requant_min_gain_eps,
             "threshold": getattr(args, "requant_threshold", "exact"),
+            "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
+            "token_weight": getattr(args, "requant_token_weight", "none"),
+            "precision": getattr(args, "requant_precision", "default"),
             "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
             "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),

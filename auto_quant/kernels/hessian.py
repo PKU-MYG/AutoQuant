@@ -106,8 +106,15 @@ def accumulate_hessian_(
     dXXT: torch.Tensor | None = None,
     fp_inp: torch.Tensor | None = None,
     row_energy=None,
+    token_weight: torch.Tensor | None = None,
 ) -> int:
     """Fold one batch of layer inputs into running ``H`` (and ``dXXT``) in place.
+
+    ``token_weight`` (``[tokens]``, experimental) weights every token's
+    contribution to all statistics of this call: inputs and paired inputs are
+    scaled by its square root, so ``H``, ``dXXT`` and the row energies are the
+    statistics of one weighted least-squares problem. The token count is
+    unchanged (a common factor moves no decision).
 
     ``H`` is the token-normalized ``2/n * sum(x x^T)`` shared by GPTQ, GPTAQ and
     ReQuant: counting tokens (``batch * seq``) makes batched and window-at-a-
@@ -129,14 +136,19 @@ def accumulate_hessian_(
     An empty batch (a routed expert that was called without a token) carries
     no evidence: the statistics and the count are returned unchanged.
 
-    Inputs are moved to the accumulator's device and float32 before the
-    products, so block computation on CUDA may accumulate into CPU storage
-    (``hessian_device=cpu`` or the size heuristic). Returns the new count.
+    Inputs are moved to the accumulator's device and dtype (float32 in every
+    default path) before the products, so block computation on CUDA may
+    accumulate into CPU storage (``hessian_device=cpu`` or the size
+    heuristic). Returns the new count.
     """
     if inp.dim() == 2:
         inp = inp.unsqueeze(0)
     tmp = inp.shape[0] * inp.shape[1]
     inp = inp.reshape(-1, inp.shape[-1]).t()
+    if token_weight is not None and token_weight.numel() != inp.shape[1]:
+        raise ValueError(
+            f"token_weight has {token_weight.numel()} entries for {inp.shape[1]} tokens."
+        )
     if dXXT is not None and fp_inp is not None and tuple(fp_inp.shape) != tuple(inp.shape):
         # Paired statistics need the same tokens on both sides; a count
         # mismatch (e.g. routed experts) must never be paired by position.
@@ -156,20 +168,30 @@ def accumulate_hessian_(
         acc.mul_(factor)
     n_acc += tmp
     hdev = H.device
-    inp = math.sqrt(2 / n_acc) * inp.float().to(hdev)
+    work = H.dtype  # float32 unless the caller asked for float64 statistics
+    inp = math.sqrt(2 / n_acc) * (inp.float() if work == torch.float32 else inp.to(work)).to(hdev)
+    root = None
+    if token_weight is not None:
+        root = token_weight.reshape(1, -1).to(device=hdev, dtype=work).sqrt()
+        inp = inp * root
     H.add_(inp.matmul(inp.t()))
     if dXXT is not None and fp_inp is not None:
         if dXXT.device != hdev:
             raise ValueError(
                 f"H ({hdev}) and dXXT ({dXXT.device}) must share a storage device."
             )
-        fp_row = fp_inp.to(device=hdev, dtype=torch.float32)
+        fp_row = fp_inp.to(device=hdev, dtype=work)
+        if root is not None:
+            fp_row = fp_row * root
         delta = fp_row * math.sqrt(2 / n_acc) - inp
         dXXT.add_(delta.matmul(inp.t()))
         for acc, weight in row_energy or ():
             _accumulate_row_energy_(acc, weight, delta)
     elif row_energy:
-        delta = fp_inp.to(device=hdev, dtype=torch.float32) * math.sqrt(2 / n_acc) - inp
+        fp_row = fp_inp.to(device=hdev, dtype=work)
+        if root is not None:
+            fp_row = fp_row * root
+        delta = fp_row * math.sqrt(2 / n_acc) - inp
         for acc, weight in row_energy:
             _accumulate_row_energy_(acc, weight, delta)
     return n_acc
@@ -183,8 +205,13 @@ def accumulate_target_(
     feat: torch.Tensor,
     target: torch.Tensor,
     weight: torch.Tensor,
+    token_weight: torch.Tensor | None = None,
 ) -> int:
     """Fold one batch of an explicit-target least-squares problem into its statistics.
+
+    ``token_weight`` (``[tokens]``, experimental): the statistics of the
+    weighted problem ``sum_t omega_t |T_t - Q D_t|^2`` (features and residuals
+    are scaled by ``sqrt(omega_t)``); the token count is unchanged.
 
     ``feat`` (``[tokens, in]``: the inputs ``D`` the stored weight multiplies)
     and ``target`` (``[tokens, out]``: ``T``, what the weight's output should
@@ -224,11 +251,18 @@ def accumulate_target_(
     energy.mul_(factor)
     n_acc += tmp
     hdev = H.device
+    work = H.dtype  # float32 unless the caller asked for float64 statistics
     scale = math.sqrt(2 / n_acc)
-    feat = feat.to(device=hdev, dtype=torch.float32) * scale
+    feat = feat.to(device=hdev, dtype=work) * scale
+    residual = target.to(device=hdev, dtype=work) * scale
+    if token_weight is not None:
+        if token_weight.numel() != tmp:
+            raise ValueError(f"token_weight has {token_weight.numel()} entries for {tmp} tokens.")
+        root = token_weight.reshape(-1, 1).to(device=hdev, dtype=work).sqrt()
+        feat = feat * root
+        residual = residual * root
     H.add_(feat.t().matmul(feat))
-    residual = target.to(device=hdev, dtype=torch.float32) * scale
-    residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=torch.float32).t()))
+    residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=work).t()))
     cross.add_(residual.t().matmul(feat))
     if hdev.type == "mps":  # MPS has no float64
         energy.add_(residual.square_().sum(dim=0))
@@ -249,7 +283,7 @@ def _accumulate_row_energy_(acc: torch.Tensor, weight: torch.Tensor, delta: torc
     products run in float32 on ``delta``'s device; the squares are summed in
     float64 so that long streams do not lose small rows.
     """
-    weight = weight.detach().to(device=delta.device, dtype=torch.float32)
+    weight = weight.detach().to(device=delta.device, dtype=delta.dtype)
     step = max(1, _ROW_ENERGY_CHUNK_ELEMENTS // max(1, weight.shape[0]))
     total = torch.zeros(weight.shape[0], dtype=torch.float64, device="cpu")
     wide = delta.device.type != "mps"  # MPS has no float64

@@ -24,6 +24,7 @@ import torch.nn as nn
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
 from auto_quant.config import REQUANT_COMPENSATION
 from auto_quant.utils import distributed
+from auto_quant.kernels import requant_diag
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import (
     accumulate_target_,
@@ -110,7 +111,14 @@ REQUANT_STRATEGIES = ("cyclic", "parallel_greedy")
 
 #: What the relative acceptance margin ``min_gain_eps * loss / in_features`` is
 #: a fraction of (:class:`ReQuantConfig`).
-REQUANT_THRESHOLDS = ("surrogate", "exact")
+REQUANT_THRESHOLDS = ("surrogate", "exact", "local", "reducible")
+
+#: Experimental per-row bounds on the compensated mismatch of a paired solve
+#: (:class:`ReQuantConfig`, ``compensation_bound``).
+REQUANT_COMPENSATION_BOUNDS = ("none", "local")
+
+#: Arithmetic of a solve: ``float32`` (the drivers' default) or ``float64``.
+REQUANT_SOLVE_DTYPES = ("float32", "float64")
 
 # ``REQUANT_COMPENSATION`` (:mod:`auto_quant.config`) enters every paired solve
 # exactly once, where the solve reads its statistics: :func:`_cross_statistic`
@@ -144,6 +152,13 @@ def normalize_requant_threshold(threshold: Any) -> str:
             f"unknown ReQuant threshold {threshold!r}; expected one of {REQUANT_THRESHOLDS}"
         )
     return value
+
+
+def _normalize_choice(what: str, value: Any, choices: Sequence[str]) -> str:
+    text = str(getattr(value, "value", value)).strip().lower()
+    if text not in choices:
+        raise ValueError(f"unknown ReQuant {what} {value!r}; expected one of {tuple(choices)}")
+    return text
 
 
 def normalize_requant_strategy(strategy: Any) -> str:
@@ -199,6 +214,36 @@ class ReQuantConfig:
     The two agree when ``min_gain_eps = 0`` (every strict decrease is
     accepted) and when there is no cross statistic (``K = 0``).
 
+    Two further rules are experimental controls (``parallel_greedy`` only).
+    Both leave the objective alone and equal ``surrogate`` / ``exact`` on a
+    solve without a cross statistic:
+
+    * ``"local"``: ``min_gain_eps * max(E0, 1e-12) / in_features`` with
+      ``E0 = e0 H e0^T`` the local quantization error the row starts from, a
+      fixed margin that reads neither the cross statistic nor ``K`` (rows
+      without a cross statistic keep the tracked rule).
+    * ``"reducible"``: ``min_gain_eps * max(S + R, 1e-12) / in_features`` with
+      ``R = c (H + delta I)^-1 c^T`` and ``delta = reducible_damp *
+      mean(diag H)``: ``-R`` is the ridge-regularised lower bound of ``S``, so
+      ``S + R = L - (K - R)`` is the part of the row loss a continuous weight
+      could still remove. ``K - R`` (what no weight removes) no longer sets
+      the margin.
+
+    ``compensation_bound`` (experimental) limits how much mismatch a row
+    compensates. ``"local"`` scales the row's compensated mismatch by
+
+        a = min(1, sqrt(E0 / K)),   a = 1 where K = 0,
+
+    frozen for the whole solve: ``c -> a c`` and ``K -> a^2 K``, which is the
+    statistic of the target ``w D + a REQUANT_COMPENSATION (T_ref - w D)``.
+    The row objective stays a complete square ``(2/n) |T_a - q D|^2 >= 0``,
+    ``H`` is unchanged, and the compensated energy never exceeds the local
+    quantization error (``a^2 K <= E0``, hence ``L(e0) <= 4 E0``). It needs
+    ``row_energy`` whatever the threshold.
+
+    ``solve_dtype="float64"`` (experimental) runs the solve's arithmetic in
+    double precision; the stored-dtype emulation is unchanged.
+
     ``strategy`` selects the descent order over the same objective:
 
     * ``"cyclic"`` (default): sweep the columns in order; ``num_sweeps`` passes.
@@ -217,10 +262,33 @@ class ReQuantConfig:
     """Suppress per-sweep INFO logs (used by shape-batched / bulk solves)."""
     strategy: str = "cyclic"
     threshold: str = "surrogate"
+    compensation_bound: str = "none"
+    reducible_damp: float = 0.01
+    solve_dtype: str = "float32"
 
     def __post_init__(self) -> None:
         self.strategy = normalize_requant_strategy(self.strategy)
         self.threshold = normalize_requant_threshold(self.threshold)
+        self.compensation_bound = _normalize_choice(
+            "compensation bound", self.compensation_bound, REQUANT_COMPENSATION_BOUNDS
+        )
+        self.solve_dtype = _normalize_choice("solve dtype", self.solve_dtype, REQUANT_SOLVE_DTYPES)
+        if not 0.0 < float(self.reducible_damp) < 1.0:
+            raise ValueError(f"reducible_damp must be in (0, 1); got {self.reducible_damp!r}")
+
+    @property
+    def experimental(self) -> bool:
+        """An experimental control is on (``parallel_greedy`` implements them; cyclic refuses)."""
+        return (
+            self.threshold in ("local", "reducible")
+            or self.compensation_bound != "none"
+            or self.solve_dtype != "float32"
+        )
+
+    @property
+    def reads_row_constant(self) -> bool:
+        """The solve needs ``row_energy`` of a paired linear (for its margin or its bound)."""
+        return self.threshold != "surrogate" or self.compensation_bound != "none"
 
 
 def _row_loss_constant(
@@ -231,20 +299,25 @@ def _row_loss_constant(
     ``row_energy`` is the collected ``(2/n) |T - W D|^2`` of the reference
     target; the solve's constant is that of the compensated target.
 
-    Only ``threshold="exact"`` with a nonzero margin and a paired term reads
-    it; requesting that without the statistic raises instead of silently
-    falling back to the surrogate margin.
+    ``threshold="surrogate"`` without a compensation bound never reads it.
+    ``threshold="exact"`` with a nonzero margin and a compensation bound need
+    it; requesting those without the statistic raises instead of silently
+    falling back. The other rules use it for the reported loss when it was
+    collected.
     """
-    if cfg.threshold != "exact" or not paired:
+    if not cfg.reads_row_constant or not paired:
         return None
     if row_energy is None:
-        if float(cfg.min_gain_eps) == 0.0:
-            return None  # no margin reads it; the reported loss then leaves the constant out
+        needed = cfg.compensation_bound != "none" or (
+            cfg.threshold == "exact" and float(cfg.min_gain_eps) != 0.0
+        )
+        if not needed:
+            return None  # nothing reads it; the reported loss then leaves the constant out
         raise ValueError(
-            "ReQuant threshold='exact' needs the per-row target energy "
-            "(2/n) sum_t (T_t - W D_t)^2 of this linear (row_energy); H and the cross "
-            "statistic do not determine it. Collect it with the statistics or use "
-            "threshold='surrogate'."
+            "ReQuant threshold='exact' (and every compensation bound) needs the per-row "
+            "target energy (2/n) sum_t (T_t - W D_t)^2 of this linear (row_energy); H and the "
+            "cross statistic do not determine it. Collect it with the statistics or use "
+            "threshold='surrogate' without a bound."
         )
     energy = row_energy.to(device=like.device, dtype=like.dtype)
     compensation = phase2_compensation()
@@ -256,6 +329,51 @@ def _row_loss_constant(
             f"{tuple(like.shape)}."
         )
     return energy
+
+
+def compensation_bound_factor(local: torch.Tensor, K_row: torch.Tensor) -> torch.Tensor:
+    """``a = min(1, sqrt(E0 / K))`` per row (``compensation_bound="local"``).
+
+    ``local`` is ``E0 = e0 H e0^T`` (clamped at 0: ``H`` is positive
+    semidefinite, a negative value is rounding) and ``K_row`` the compensated
+    row constant. ``K = 0`` (no mismatch on this row) gives ``a = 1``; ``E0 =
+    0`` with ``K > 0`` gives ``a = 0`` (a row that starts exactly on its
+    target compensates nothing). Non-finite inputs raise.
+    """
+    if not bool(torch.isfinite(local).all()) or not bool(torch.isfinite(K_row).all()):
+        raise ValueError("compensation bound: non-finite local error or row constant")
+    e0 = local.clamp_min(0)
+    k = K_row.clamp_min(0)
+    ratio = torch.where(k > 0, e0 / torch.where(k > 0, k, torch.ones_like(k)), torch.ones_like(k))
+    return ratio.sqrt_().clamp_(max=1.0)
+
+
+def ridge_reducible_loss(H: torch.Tensor, C: torch.Tensor, damp: float) -> torch.Tensor:
+    """``R_i = c_i (H + delta I)^-1 c_i^T`` per row of ``C`` (``[out, in]``), in float64.
+
+    ``delta = damp * mean(diag H)``, the damping convention of GPTQ. ``-R_i``
+    is the minimum over real ``e`` of ``e (H + delta I) e^T + 2 e c_i^T``:
+    what a continuous, ridge-regularised weight change could take off the
+    tracked row objective. An all-zero ``H`` (no input energy) gives 0.
+    Returns float64 on ``H``'s device.
+    """
+    wide = torch.float64 if H.device.type != "mps" else torch.float32
+    Hd = H.to(dtype=wide, copy=True)
+    mean_diag = Hd.diagonal().mean()
+    if float(mean_diag) <= 0.0:
+        return torch.zeros(C.shape[0], dtype=wide, device=H.device)
+    Hd.diagonal().add_(float(damp) * mean_diag)
+    factor = torch.linalg.cholesky(Hd)
+    del Hd
+    Cd = C.to(dtype=wide)
+    out = torch.empty(C.shape[0], dtype=wide, device=H.device)
+    # Row chunks bound the float64 right-hand sides ([in, chunk]).
+    step = max(1, (1 << 26) // max(1, C.shape[1]))
+    for start in range(0, C.shape[0], step):
+        rows = Cd[start : start + step]
+        sol = torch.cholesky_solve(rows.t().contiguous(), factor)
+        out[start : start + step] = (rows * sol.t()).sum(dim=1)
+    return out.clamp_min_(0)
 
 
 @dataclass
@@ -558,6 +676,15 @@ def _run_requant_job(
         _materialize_job_tensors(job, device)
     elif job.mod.weight is not None:
         _materialize_job_tensors(job, job.mod.weight.device)
+    requant_diag.set_label(job.name)
+    if requant_diag.capture_layer():
+        requant_diag.capture_solve(
+            job.name, kind="inputs", W_orig=job.W_orig, Q0=job.Q_w.to(job.weight_dtype),
+            W_int0=job.W_int.to(torch.int16), scale=job.scale, zero=job.zero, H=job.H_orig,
+            dXXT=job.dXXT, cross=job.cross, row_energy=job.row_energy,
+            min_int=job.min_int, max_int=job.max_int, invperm=job.invperm,
+            weight_dtype=str(job.weight_dtype),
+        )
     Q_new, _, n_upd = requant_from_config(
         job.W_orig,
         job.Q_w,
@@ -573,6 +700,11 @@ def _run_requant_job(
         row_energy=job.row_energy,
         cross=job.cross,
     )
+    if requant_diag.capture_layer():
+        requant_diag.capture_solve(
+            job.name, kind="result", Q1=Q_new.to(job.weight_dtype), W_int1=job.W_int.to(torch.int16),
+            updates=int(n_upd),
+        )
     if job.invperm is not None:
         Q_new = Q_new[:, job.invperm]
     job.mod.weight.data = Q_new.to(job.weight_dtype)
@@ -604,6 +736,9 @@ def _job_batch_key(job: _RequantJob, device: Optional[torch.device] = None) -> t
         cfg.strategy,
         stored_weight_dtype(job.weight_dtype, dtype),
         cfg.threshold,
+        cfg.compensation_bound,
+        float(cfg.reducible_damp),
+        cfg.solve_dtype,
         job.row_energy is not None,
         # A residual-target job owns its ``[out, in]`` cross statistic: it is
         # solved on its own (the batched solvers stack shared ``dXXT`` only).
@@ -785,7 +920,9 @@ def _execute_requant_jobs(
         max_chunk_bytes = _requant_chunk_bytes_from_env()
     # Probe with total job count only to decide serial vs batched.
     probe = distributed.resolve_solve_intra_parallel(workers, len(jobs), cap=None)
-    if probe <= 1 or len(jobs) <= 1:
+    if probe <= 1 or len(jobs) <= 1 or requant_diag.enabled() or requant_diag.capture_dir():
+        # Per-solve records and captures are per linear: solve one at a time
+        # (each row follows the same trajectory batched or not).
         return [_run_requant_job(job, device=device) for job in jobs]
 
     groups: Dict[tuple, List[Tuple[int, _RequantJob]]] = defaultdict(list)
@@ -818,6 +955,16 @@ def _execute_requant_jobs(
                 results[chunk_idxs[local_i]] = (name, n_upd)
 
     return results
+
+
+def _refuse_experimental_cyclic(cfg: ReQuantConfig) -> None:
+    if cfg.experimental:
+        raise ValueError(
+            "the experimental ReQuant controls (threshold 'local' / 'reducible', "
+            "compensation_bound, solve_dtype) are implemented for strategy='parallel_greedy' "
+            f"only; got strategy={cfg.strategy!r} with threshold={cfg.threshold!r}, "
+            f"compensation_bound={cfg.compensation_bound!r}, solve_dtype={cfg.solve_dtype!r}."
+        )
 
 
 def requant_from_config(
@@ -871,6 +1018,7 @@ def requant_from_config(
             W_orig, Q, W_int, Scale, W_zero, H_orig, dXXT, min_int, max_int, cfg,
             weight_dtype=weight_dtype, row_energy=row_energy, cross=cross,
         )
+    _refuse_experimental_cyclic(cfg)
 
     _, d = Q.shape
     dev, rdtype = Q.device, Q.dtype
@@ -1043,6 +1191,7 @@ def requant_from_config_batched(
             "requant_from_config_batched does not support early_stop_consecutive_cols; "
             "use per-linear requant_from_config instead."
         )
+    _refuse_experimental_cyclic(cfg)
 
     B, n, d = Q.shape
     dev, rdtype = Q.device, Q.dtype
@@ -1334,8 +1483,18 @@ def _parallel_greedy_rows(
     max_steps: Optional[int] = None,
     stats: Optional[dict] = None,
     store: Optional[torch.dtype] = None,
+    ref_row: Optional[torch.Tensor] = None,
+    ref_tracks: bool = False,
+    diag: Optional[Any] = None,
 ) -> Tuple[torch.Tensor, int]:
     """Row-parallel greedy descent on ``[R, in]`` rows.
+
+    ``ref_row`` (``[R]``, experimental thresholds) replaces ``L_row`` as what
+    the margin is a fraction of: a fixed value per row (``ref_tracks=False``,
+    ``threshold="local"``) or a second tracked quantity that takes every
+    accepted gain like ``L_row`` (``ref_tracks=True``, ``"reducible"``). It is
+    consumed as a workspace. ``diag`` (a
+    :class:`~auto_quant.kernels.requant_diag.SolveDiag`) only observes.
 
     ``Q`` / ``W_int`` are written in place at accepted moves. ``G`` (half
     gradient) and ``L_row`` (tracked row objective) are consumed as
@@ -1407,7 +1566,13 @@ def _parallel_greedy_rows(
             gain, col, step = _greedy_best_moves_stored(
                 G, S, den, lo, hi, *work, K=K, store=store, chunk_rows=max(1, chunk_rows // 2)
             )
-        accept = gain < -(min_gain_eps * (L_row / d))
+        if ref_row is None:
+            margin = min_gain_eps * (L_row / d)
+        else:
+            margin = min_gain_eps * (ref_row / d)
+        accept = gain < -margin
+        if diag is not None and steps == 0:
+            diag.first_step(gain, margin)
         moved = accept.nonzero().squeeze(1)
         n_moved = int(moved.numel())
         if n_moved == 0:
@@ -1423,6 +1588,8 @@ def _parallel_greedy_rows(
             local, g_rows = None, rows
         if tally is not None:
             loss_change += gain.sum(dtype=sum_dtype)
+        if diag is not None:
+            diag.add_gain(g_rows, gain)
 
         s_sel = Scale[g_rows, col]
         z = W_int[g_rows, col] + step.to(W_int.dtype)
@@ -1444,12 +1611,16 @@ def _parallel_greedy_rows(
             G[r, col] -= lam * dq
         lo[r, col], hi[r, col] = _greedy_move_bounds(z, min_int, max_int, K, bound_dtype)
         L_row[r] = (L_row[r] + gain).clamp_min_(1e-12)
+        if ref_row is not None and ref_tracks:
+            ref_row[r] = (ref_row[r] + gain).clamp_min_(1e-12)
         n_updates[g_rows] += 1
 
         if local is not None and n_moved <= _GREEDY_COMPACT_FRACTION * n_work:
             rows, G, S, den, lo, hi, L_row = (
                 t[local] for t in (rows, G, S, den, lo, hi, L_row)
             )
+            if ref_row is not None:
+                ref_row = ref_row[local]
             if h_base is not None:
                 h_base = h_base[local]
             compactions += 1
@@ -1468,6 +1639,58 @@ def _parallel_greedy_rows(
             tally.capped += 1
             tally.capped_rows += n_moved
     return n_updates, steps
+
+
+def _greedy_objective_setup(
+    cfg: ReQuantConfig,
+    E: torch.Tensor,
+    G: torch.Tensor,
+    L_row: torch.Tensor,
+    WB: Optional[torch.Tensor],
+    row_energy: Optional[torch.Tensor],
+    reducible,
+):
+    """Finish ``G`` / ``L_row`` of a greedy solve and build its margin reference.
+
+    On entry ``G = e H`` and ``L_row = e H e^T`` (the local quantization
+    error ``E0``), ``[..., out, in]`` / ``[..., out]``; ``WB`` is the
+    compensated cross statistic or ``None``. Applies the compensation bound
+    (scaling ``WB`` in place and the row constant with it), adds the cross
+    statistic and the row constant as the baseline solve does, and returns
+    ``(ref_row, ref_tracks, bound, K_row, K_unbounded)``; ``ref_row`` is
+    ``None`` for ``threshold`` ``surrogate`` / ``exact`` (the margin reads
+    ``L_row``). ``reducible(WB)`` returns ``c (H + delta I)^-1 c^T`` per row
+    (called only for ``threshold="reducible"`` with a cross statistic).
+
+    With every experimental control off this is exactly the baseline
+    arithmetic, in the baseline order.
+    """
+    local = None
+    if WB is not None and (cfg.threshold == "local" or cfg.compensation_bound != "none"):
+        local = L_row.clone()
+    K_row = _row_loss_constant(cfg, row_energy, WB is not None, L_row)
+    K_unbounded = bound = None
+    if WB is not None and cfg.compensation_bound == "local":
+        K_unbounded = K_row
+        bound = compensation_bound_factor(local, K_row)
+        WB.mul_(bound.unsqueeze(-1))
+        K_row = K_row * bound * bound
+    if WB is not None:
+        # G = e H + c and L_row = e H e^T + 2 e c^T (+ K) track the row loss
+        # (2/n) |T - q D|^2, so ``L_row += best_gain`` stays exact.
+        G.add_(WB)
+        L_row.add_(2.0 * (E * WB).sum(dim=-1))
+    ref_row, ref_tracks = None, False
+    if cfg.threshold == "local" and WB is not None:
+        ref_row = local.clamp_min(1e-12)
+    elif cfg.threshold == "reducible" and WB is not None:
+        # S + R: the tracked objective above its ridge-regularised lower bound.
+        ref_row = (L_row.to(torch.float64) + reducible(WB).to(L_row.device)).clamp_min_(1e-12).to(L_row.dtype)
+        ref_tracks = True
+    if K_row is not None and cfg.threshold != "surrogate":
+        L_row.add_(K_row)  # the margin of ``exact`` is a fraction of the complete row loss
+    L_row.clamp_min_(1e-12)
+    return ref_row, ref_tracks, bound, K_row, K_unbounded
 
 
 def _requant_parallel_greedy(
@@ -1490,8 +1713,14 @@ def _requant_parallel_greedy(
 ) -> Tuple[torch.Tensor, torch.Tensor, int]:
     """``strategy="parallel_greedy"`` form of :func:`requant_from_config` (same contract)."""
     _, d = Q.shape
-    dev, rdtype = Q.device, Q.dtype
-    store = stored_weight_dtype(weight_dtype, rdtype)
+    dev = Q.device
+    Q_out = Q
+    if cfg.solve_dtype == "float64" and Q.dtype != torch.float64:
+        # Experimental: the whole solve in double precision. ``Q`` holds
+        # stored-dtype values either way, so the copy back below is exact.
+        Q, Scale, W_zero = Q.double(), Scale.double(), W_zero.double()
+    rdtype = Q.dtype
+    store = stored_weight_dtype(weight_dtype, Q_out.dtype)
     if store is not None:
         Q.copy_(_as_stored(Q, store))
     if H_orig.device != dev or H_orig.dtype != rdtype:
@@ -1505,23 +1734,42 @@ def _requant_parallel_greedy(
     G = E @ H_orig
     L_row = (G * E).sum(dim=1)
     WB = _cross_statistic(W_orig, dXXT, cross)
-    if WB is not None:
-        G.add_(WB)
-        L_row.add_(2.0 * (E * WB).sum(dim=1))
-    K_row = _row_loss_constant(cfg, row_energy, WB is not None, L_row)
-    if K_row is not None:
-        L_row.add_(K_row)
-    L_row.clamp_min_(1e-12)
+    if not cfg.experimental and not requant_diag.enabled():
+        # The baseline solve, statement for statement.
+        if WB is not None:
+            G.add_(WB)
+            L_row.add_(2.0 * (E * WB).sum(dim=1))
+        K_row = _row_loss_constant(cfg, row_energy, WB is not None, L_row)
+        if K_row is not None and cfg.threshold != "surrogate":
+            L_row.add_(K_row)
+        L_row.clamp_min_(1e-12)
+        ref_row, ref_tracks, diag = None, False, None
+    else:
+        ref_row, ref_tracks, bound, K_row, K_unbounded = _greedy_objective_setup(
+            cfg, E, G, L_row, WB, row_energy,
+            lambda c: ridge_reducible_loss(H_orig, c, cfg.reducible_damp),
+        )
+        diag = requant_diag.begin_solve(
+            W_orig=W_orig, Q=Q, W_int=W_int, H=H_orig, C=WB, K=K_row, G=G, L_row=L_row,
+            cfg=cfg, bound=bound, K_unbounded=K_unbounded,
+        )
     del E, W_orig, dXXT, WB, cross
 
+    if stats is None and diag is not None:
+        stats = {}
     n_updates, steps = _parallel_greedy_rows(
         Q, W_int, Scale, W_zero, G, L_row, H_orig.unsqueeze(0), None, min_int, max_int, cfg,
         max_steps=max_steps, stats=stats, store=store,
+        ref_row=ref_row, ref_tracks=ref_tracks, diag=diag,
     )
+    if diag is not None:
+        diag.finish(Q, W_int, n_updates, steps, stats)
     total = int(n_updates.sum().item())
     if not cfg.quiet:
         logger.debug("  requant parallel_greedy: %d updates in %d steps", total, steps)
-    return Q, W_int, total
+    if Q is not Q_out:
+        Q_out.copy_(Q)
+    return Q_out, W_int, total
 
 
 def _requant_parallel_greedy_batched(
@@ -1550,8 +1798,12 @@ def _requant_parallel_greedy_batched(
     row follows the same trajectory as in a per-linear solve.
     """
     B, n, d = Q.shape
-    dev, rdtype = Q.device, Q.dtype
-    store = stored_weight_dtype(weight_dtype, rdtype)
+    dev = Q.device
+    Q_out = Q
+    if cfg.solve_dtype == "float64" and Q.dtype != torch.float64:
+        Q, Scale, W_zero = Q.double(), Scale.double(), W_zero.double()
+    rdtype = Q.dtype
+    store = stored_weight_dtype(weight_dtype, Q_out.dtype)
     if store is not None:
         Q.copy_(_as_stored(Q, store))
     if H_orig.device != dev or H_orig.dtype != rdtype:
@@ -1569,19 +1821,34 @@ def _requant_parallel_greedy_batched(
     for b in range(B):
         torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
     L_row = (G * E).sum(dim=2)
+    WB = None
     if dXXT is not None:
         WB = torch.empty_like(E)
         for b in range(B):
             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
         WB.mul_(phase2_compensation())  # the compensated target's statistic
-        G.add_(WB)
-        L_row.add_(2.0 * (E * WB).sum(dim=2))
-        del WB
-    K_row = _row_loss_constant(cfg, row_energy, dXXT is not None, L_row)
-    if K_row is not None:
-        L_row.add_(K_row)
-    L_row.clamp_min_(1e-12)
-    del E, W_orig, dXXT
+    ref_row, ref_tracks = None, False
+    if not cfg.experimental:
+        # The baseline solve, statement for statement.
+        if WB is not None:
+            G.add_(WB)
+            L_row.add_(2.0 * (E * WB).sum(dim=2))
+        K_row = _row_loss_constant(cfg, row_energy, dXXT is not None, L_row)
+        if K_row is not None and cfg.threshold != "surrogate":
+            L_row.add_(K_row)
+        L_row.clamp_min_(1e-12)
+    else:
+        def reducible(c):
+            return torch.stack([
+                ridge_reducible_loss(H_orig[h_of[b]], c[b], cfg.reducible_damp) for b in range(B)
+            ])
+
+        ref_row, ref_tracks, _bound, _K, _K0 = _greedy_objective_setup(
+            cfg, E, G, L_row, WB, row_energy, reducible
+        )
+        if ref_row is not None:
+            ref_row = ref_row.reshape(B * n).contiguous()
+    del E, W_orig, dXXT, WB
 
     if not Q.is_contiguous():
         Q = Q.contiguous()
@@ -1608,6 +1875,8 @@ def _requant_parallel_greedy_batched(
         max_steps=max_steps,
         stats=stats,
         store=store,
+        ref_row=ref_row,
+        ref_tracks=ref_tracks,
     )
     n_updates = n_rows.view(B, n).sum(dim=1)
     if not cfg.quiet:
@@ -1615,7 +1884,9 @@ def _requant_parallel_greedy_batched(
             "  requant parallel_greedy batched: %d updates across %d linears in %d steps",
             int(n_updates.sum().item()), B, steps,
         )
-    return Q, W_int, n_updates
+    if Q is not Q_out:
+        Q_out.copy_(Q)
+    return Q_out, W_int, n_updates
 
 
 def requant(
@@ -2245,6 +2516,8 @@ class GPTQReQuant:
         linear_name: str = "",
         requant_strategy: str = "cyclic",
         requant_threshold: str = "surrogate",
+        requant_compensation_bound: str = "none",
+        requant_solve_dtype: str = "float32",
         **extra_kwargs,
     ):
         if extra_kwargs:
@@ -2480,6 +2753,8 @@ class GPTQReQuant:
                 early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
                 strategy=requant_strategy,
                 threshold=requant_threshold,
+                compensation_bound=requant_compensation_bound,
+                solve_dtype=requant_solve_dtype,
             )
             # Per output row, so the column order of the solve does not matter.
             if cross_refine is not None and self.residual_energy is not None:
@@ -2532,6 +2807,7 @@ class GPTQReQuant:
                     requant_anchor_lambda, requant_min_gain_eps, eps_mean,
                     requant_early_stop_consecutive_cols, use_phase2_dxxt,
                 )
+                requant_diag.set_label(linear_name or "linear")
                 Q, W_int, n_improved = requant_from_config(
                     W_orig, Q, W_int, Scale, Zero, H_orig, dXXT_refine,
                     min_int, max_int, rq_cfg,
@@ -2670,6 +2946,15 @@ class _GroupStatsHook:
             # Each FP entry has exactly one consumer: release it once read.
             fp_cache[cache_pos] = None
             st["cache_pos"] = cache_pos + 1
+        token_weight = st["token_weight"]() if st.get("token_weight") is not None else None
+        if requant_diag.capture_layer() or requant_diag.token_dir():
+            pairs = st.get("row_energy") or ()
+            requant_diag.statistics_batch(
+                st["names"][0], feat=inp[0].detach(),
+                fp_feat=None if fp_x is None else fp_x.t(),
+                weight=pairs[0][1] if pairs else None,
+                token_weight=token_weight,
+            )
         st["n_acc"] = accumulate_hessian_(
             st["H"],
             st["n_acc"],
@@ -2677,6 +2962,7 @@ class _GroupStatsHook:
             dXXT=st["dXXT"] if st["use_dxxt"] else None,
             fp_inp=fp_x,
             row_energy=st.get("row_energy") or None,
+            **({} if token_weight is None else {"token_weight": token_weight}),
         )
 
 
@@ -2695,8 +2981,16 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         x_f_2d = fp_x.t().to(device=feat.device, dtype=torch.float32)
         tgt_2d = target.reshape(-1, W_f.shape[0]).float()
         target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
+    token_weight = state["token_weight"]() if state.get("token_weight") is not None else None
+    if requant_diag.capture_layer() or requant_diag.token_dir():
+        ref_end, student_start = residual.states(state["site"])
+        requant_diag.statistics_batch(
+            state["names"][0], feat=feat, target=target, weight=state["weight"],
+            ref_end=ref_end, student_start=student_start, token_weight=token_weight,
+        )
     state["n_acc"] = accumulate_target_(
-        state["H"], state["cross"], state["site_energy"], state["n_acc"], feat, target, state["weight"]
+        state["H"], state["cross"], state["site_energy"], state["n_acc"], feat, target, state["weight"],
+        **({} if token_weight is None else {"token_weight": token_weight}),
     )
 
 
@@ -2817,9 +3111,15 @@ def requant_layer(
     num_candidates = getattr(args, "requant_candidates", 2)
     min_gain_eps = getattr(args, "requant_min_gain_eps", 0.2)
     threshold = normalize_requant_threshold(getattr(args, "requant_threshold", "surrogate"))
+    compensation_bound = str(getattr(args, "requant_compensation_bound", "none"))
+    solve_dtype = str(getattr(args, "requant_solve_dtype", "float32"))
+    stats_dtype = (
+        torch.float64 if str(getattr(args, "requant_stats_dtype", "float32")) == "float64" else torch.float32
+    )
     # The per-row target energy completes the row loss: the margin reads it
-    # (unless it is zero) and the reported losses always do.
-    exact_threshold = threshold == "exact"
+    # (unless it is zero) and the reported losses always do. A compensation
+    # bound reads it whatever the margin rule.
+    exact_threshold = threshold != "surrogate" or compensation_bound != "none"
     nsamples = inps.shape[0]
     sample_indices = range(nsamples) if input_indices is None else input_indices
 
@@ -2877,8 +3177,8 @@ def requant_layer(
         hdev = hessian_storage_device(cols, torch.device(dev))
         state = {
             "names": names,
-            "H": torch.zeros(cols, cols, device=hdev),
-            "dXXT": torch.zeros(cols, cols, device=hdev) if use_dxxt else None,
+            "H": torch.zeros(cols, cols, device=hdev, dtype=stats_dtype),
+            "dXXT": torch.zeros(cols, cols, device=hdev, dtype=stats_dtype) if use_dxxt else None,
             "n_acc": 0,
             "cache_pos": 0,
             "use_dxxt": use_dxxt,
@@ -2900,8 +3200,8 @@ def requant_layer(
                     "the original weight on every rank, but it was not kept on this rank."
                 )
             state["weight"] = W_fp
-            state["cross"] = torch.zeros(W_fp.shape[0], cols, device=hdev)
-            state["site_energy"] = torch.zeros(W_fp.shape[0], device=hdev)
+            state["cross"] = torch.zeros(W_fp.shape[0], cols, device=hdev, dtype=stats_dtype)
+            state["site_energy"] = torch.zeros(W_fp.shape[0], device=hdev, dtype=stats_dtype)
         if exact_threshold and use_dxxt:
             # Per output row of every refined member: (2/n) sum_t [W (X_t - U_t)]^2
             # with the original weight. Every rank accumulates its shard (the
@@ -2920,7 +3220,7 @@ def requant_layer(
                         "the original weight of every paired linear on every rank to measure its "
                         "row loss, but it was not kept on this rank."
                     )
-                energy[name] = torch.zeros(W_fp.shape[0], device=hdev)
+                energy[name] = torch.zeros(W_fp.shape[0], device=hdev, dtype=stats_dtype)
                 pairs.append((energy[name], W_fp))
             state["energy"], state["row_energy"] = energy, pairs
         group_states.append(state)
@@ -3098,6 +3398,8 @@ def requant_layer(
                 quiet=False,
                 strategy=strategy,
                 threshold=threshold,
+                compensation_bound=compensation_bound,
+                solve_dtype=solve_dtype,
             )
             site = state["site"]
             objectives[
