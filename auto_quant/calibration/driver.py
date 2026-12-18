@@ -1731,7 +1731,7 @@ def _count_objectives(block: _Block, jobs, *, paired: bool, owned_groups=()) -> 
             key = "h_only_routed"
         else:
             key = "h_only"
-            if paired and _ablation_arm() != "R":
+            if paired and _ablation_arm() not in ("R", "W"):
                 raise RuntimeError(
                     f"layer {block.index} {job.name}: requant.mismatch=paired, but its Phase-2 "
                     "job has no paired-input statistic. Refusing to fall back to H-only silently."
@@ -2461,7 +2461,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         res_obj.site_for(names)
         if (
             res_obj is not None and policy.use_requant and not routed_expert
-            and (arm in ("UR", "R") or paired_site)
+            and (arm in ("UR", "R", "W") or paired_site)
         )
         else None
     )
@@ -2470,7 +2470,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             f"layer {block.index} {names[0]}: two-stream token weights of a paired-only GPTQ / GPTAQ "
             "solve are implemented for ungated residual writers only (experimental)."
         )
-    if arm == "R" and policy.use_requant and res_site is None:
+    if arm in ("R", "W") and policy.use_requant and res_site is None:
         for w in wrappers.values():
             if hasattr(w, "use_phase2_dxxt"):
                 w.use_phase2_dxxt = False
@@ -2722,7 +2722,7 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
     arm = _ablation_arm()
     use_res = bool(
         policy.use_requant and policy.use_phase2_dxxt
-        and (arm in ("UR", "R", "S-UR") or _weighted_paired_sites(policy, arm))
+        and (arm in ("UR", "R", "W", "S-UR") or _weighted_paired_sites(policy, arm))
     )
     stale_p2 = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"))
     residual = None
@@ -2981,12 +2981,12 @@ def _run_gptq_family(
         )
     if (
         policy.token_weight != "none"
-        and _ablation_arm() not in ("UR", "R")
+        and _ablation_arm() not in ("UR", "R", "W")
         and not _weighted_paired_sites(policy, _ablation_arm())
     ):
         raise AutoQuantConfigurationError(
             "requant.token_weight with GPTQ / GPTAQ is implemented for the residual-target "
-            "solves (AQ_ABLATION_ARM=UR or R) and, with the symmetric or mismatch weights, for the residual "
+            "solves (AQ_ABLATION_ARM=UR, R or W) and, with the symmetric or mismatch weights, for the residual "
             "writers of the paired-only arm: the paired-output statistics of the other linears "
             "are shared with Phase-1 and stay unweighted."
         )

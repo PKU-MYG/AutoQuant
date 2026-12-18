@@ -69,10 +69,15 @@ def _drops_mismatch(entries: List[Tuple[int, bool, str]], layer_idx: int, name: 
 
 
 def _ablation_arm() -> str:
-    """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'UR', 'S-U', 'S-UR')."""
+    """Research ablation arm override via AQ_ABLATION_ARM ('', 'U', 'R', 'W', 'UR', 'S-U', 'S-UR').
+
+    ``R`` and ``W`` solve every projection that is not a residual writer
+    against shared inputs. The writers get the incoming stream error only
+    (``R``) or the full residual-sum target (``W``, as in ``UR``).
+    """
     import os
     val = os.environ.get("AQ_ABLATION_ARM", "").strip().upper()
-    if val not in ("", "U", "R", "UR", "S-U", "S-UR"):
+    if val not in ("", "U", "R", "W", "UR", "S-U", "S-UR"):
         raise ValueError(f"Unsupported AQ_ABLATION_ARM={val!r}")
     return val
 
@@ -3262,8 +3267,8 @@ def requant_layer(
                 weight_site = None
         arm = _ablation_arm()
         skip_only_fp_cache = None
-        if arm == "R":
-            if site is not None and not routed:
+        if arm in ("R", "W"):
+            if arm == "R" and site is not None and not routed:
                 skip_only_fp_cache = fp_cache
             fp_cache = None
         elif routed or site is not None:
@@ -3271,7 +3276,7 @@ def requant_layer(
         use_dxxt = fp_cache is not None
         if (
             require_paired
-            and arm != "R"
+            and arm not in ("R", "W")
             and not routed
             and site is None
             and not use_dxxt

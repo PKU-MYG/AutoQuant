@@ -520,6 +520,109 @@ def test_token_weighted_statistics_of_residual_writers(mode, reference_mode, mon
             assert relative_error(stats["dXXT"], C) < EXACT, key
 
 
+def _close(got, expected, scale):
+    """``got`` equals ``expected`` to the test tolerance, or both vanish against the writer's own statistic.
+
+    The first writer of arm ``R`` has no incoming stream error: its expected
+    cross term is zero and the collected one is float32 rounding.
+    """
+    from test_rtn_calibration_schedule import EXACT
+
+    floor = 1e-3 * float(scale.double().norm())
+    return float((got.double() - expected.double()).norm()) <= EXACT * max(float(expected.double().norm()), floor)
+
+
+@pytest.mark.parametrize("arm", ["R", "W"])
+@pytest.mark.parametrize("mode", ["none", "rmsnorm"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_shared_input_readers_with_a_writer_target(arm, mode, reference_mode, monkeypatch):
+    """AQ_ABLATION_ARM=R / W: only the residual writers see the reference stream.
+
+    Every other projection is solved against shared inputs (no paired
+    statistic). A writer's mismatch is the incoming stream error (``R``:
+    reference start state minus student start state) or the full residual
+    mismatch (``W``: reference end state minus student start state minus the
+    writer's own output on the student input). Checked against an
+    independent float64 replay of the committed model, with and without token
+    weights.
+    """
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(mode, reference_mode, monkeypatch, arm=arm)
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(record.jobs) and set(sites) != set(record.jobs)
+    differ = 0
+    for key, stats in record.jobs.items():
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        if key not in sites:
+            assert stats["dXXT"] is None and stats["cross"] is None, key
+            assert relative_error(stats["H"], closed_form(D)[0]) < EXACT, key
+            continue
+        kind = sites[key]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        full = t_states[key[0]][end] - s_states[key[0]][start] - D @ W.t()
+        stream_only = t_states[key[0]][end] - s_states[key[0]][start] - teacher[key] @ W.t()
+        M = stream_only if arm == "R" else full
+        omega = (
+            torch.ones(n, dtype=torch.float64) if mode == "none"
+            else _expected_weights(original, batches, key[0], kind, mode)
+        )
+        assert stats["dXXT"] is None, key
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        own = D @ W.t()
+        assert _close(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ D, (2.0 / n) * own.t() @ D), key
+        assert _close(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0), (2.0 / n) * own.square().sum(0)), key
+        differ += relative_error((full * omega[:, None]).t() @ D, (stream_only * omega[:, None]).t() @ D) > 10 * EXACT
+    assert differ, "the two writer targets must differ somewhere on the toy model"
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+@pytest.mark.parametrize("arm", ["R", "W"])
+def test_shared_input_readers_on_the_gptq_family_path(algorithm, arm, monkeypatch):
+    """GPTQ / GPTAQ with AQ_ABLATION_ARM=R / W: Phase 2 of a reader is shared-input, a writer has its target."""
+    from _dependency_models import closed_form, linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, jobs = _gptq_family_run(algorithm, "none", monkeypatch, arm=arm)
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites and set(sites) <= set(jobs) and set(sites) != set(jobs)
+    for key, stats in jobs.items():
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        assert stats["dXXT"] is None, key
+        if key not in sites:
+            assert stats["cross"] is None, key
+            assert relative_error(stats["H"], closed_form(D)[0]) < EXACT, key
+            continue
+        kind = sites[key]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        own = (teacher[key] if arm == "R" else D) @ W.t()
+        M = t_states[key[0]][end] - s_states[key[0]][start] - own
+        scale = D @ W.t()
+        assert _close(stats["cross"], (2.0 / n) * M.t() @ D, (2.0 / n) * scale.t() @ D), key
+        assert _close(stats["energy"], (2.0 / n) * M.square().sum(0), (2.0 / n) * scale.square().sum(0)), key
+
+
+def test_unknown_ablation_arm_is_refused(monkeypatch):
+    from auto_quant.kernels.requant import _ablation_arm
+
+    monkeypatch.setenv("AQ_ABLATION_ARM", "w")
+    assert _ablation_arm() == "W"
+    monkeypatch.setenv("AQ_ABLATION_ARM", "X")
+    with pytest.raises(ValueError, match="AQ_ABLATION_ARM"):
+        _ablation_arm()
+
+
 def test_token_weights_do_not_depend_on_the_batch_size(monkeypatch):
     """Calibration-wide weights: batches of 1 and of 4 windows collect the same statistics."""
     import auto_quant.calibration.driver as driver
