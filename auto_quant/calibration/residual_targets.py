@@ -391,14 +391,30 @@ class ResidualTargets:
         self._energy = {}
         return dict(self.median_energy)
 
-    def token_weights(self, site: ResidualSite, mode: str) -> torch.Tensor:
+    def token_weights(
+        self,
+        site: ResidualSite,
+        mode: str,
+        *,
+        feat: Optional[torch.Tensor] = None,
+        target: Optional[torch.Tensor] = None,
+        weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Weights ``omega_t`` of the tokens of the current reference batch for ``site`` (``[tokens]``).
 
         ``r_t^2`` is the mean square of the reference residual sum the site's
         projection writes into (``site.end``) and ``b`` its calibration-wide
         median: ``mode="rmsnorm"`` gives ``b / (b + r_t^2)``, ``mode="rms"``
-        ``b / r_t^2``. The weights depend on the reference stream only, never
-        on the batch a token happens to share.
+        ``b / r_t^2``. These weights depend on the reference stream only,
+        never on the batch a token happens to share.
+
+        The symmetric modes (``*_sym``) replace ``r_t^2`` by the larger of the
+        two streams' energies, ``max(r_t^2, rhat_t^2)``: ``rhat_t`` is the
+        quantized stream's value of the same residual sum under the original
+        weight, ``reference end - (T_t - W D_t)``, i.e. the state the mismatch
+        of the solve is measured from. They need the solve's ``feat``,
+        ``target`` and original ``weight`` (a residual-target solve), and are
+        again a function of the token alone: ``b`` stays the reference median.
         """
         base = self.weight_base(mode)
         if base is None:
@@ -408,11 +424,30 @@ class ResidualTargets:
                 f"{site.name}: the calibration-wide median of {site.end!r} was not computed "
                 "(finish_end_energy) before its token weights were requested."
             )
-        energy = self._token_energy(self._reference_end(site))
+        end = self._reference_end(site)
+        energy = self._token_energy(end)
+        if self.symmetric(mode):
+            if feat is None or target is None or weight is None:
+                raise ValueError(
+                    f"{site.name}: the symmetric token weights ({mode}) need a residual-target solve "
+                    "(the quantized stream's residual sum is read from its mismatch)."
+                )
+            feat = feat.reshape(-1, feat.shape[-1]).float()
+            mismatch = target.reshape(-1, target.shape[-1]).float() - feat @ weight.detach().to(
+                device=feat.device, dtype=torch.float32
+            ).t()
+            student_end = end.reshape(-1, end.shape[-1]).to(mismatch.device).float() - mismatch
+            energy = torch.maximum(energy.to(mismatch.device), self._token_energy(student_end))
         median = self.median_energy[site.end]
         if base == "rmsnorm":
             return median / (median + energy)
         return median / energy.clamp_min(1e-30)
+
+    @staticmethod
+    def symmetric(mode: str) -> bool:
+        """Whether ``mode`` reads the quantized stream's energy next to the reference's."""
+        base = mode[: -len("_radial")] if mode.endswith("_radial") else mode
+        return base.endswith("_sym")
 
     @staticmethod
     def weight_base(mode: str) -> Optional[str]:
@@ -420,6 +455,8 @@ class ResidualTargets:
         base = mode[: -len("_radial")] if mode.endswith("_radial") else mode
         if base == "radial":
             return None
+        if base.endswith("_sym"):
+            base = base[: -len("_sym")]
         if base not in ("rmsnorm", "rms"):
             raise ValueError(f"unknown token weight mode {mode!r}")
         return base

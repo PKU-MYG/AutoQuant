@@ -2989,7 +2989,10 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         x_f_2d = fp_x.t().to(device=feat.device, dtype=torch.float32)
         tgt_2d = target.reshape(-1, W_f.shape[0]).float()
         target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
-    token_weight = state["token_weight"]() if state.get("token_weight") is not None else None
+    token_weight = (
+        state["token_weight"](feat=feat, target=target, weight=state["weight"])
+        if state.get("token_weight") is not None else None
+    )
     radial = state["radial"]() if state.get("radial") is not None else None
     if requant_diag.capture_layer() or requant_diag.token_dir():
         ref_end, student_start = residual.states(state["site"])
@@ -3241,6 +3244,14 @@ def requant_layer(
             raise ValueError(
                 f"layer {layer_idx} {names[0]}: the radial projection needs a residual-target solve "
                 "(this writer is scored against its paired output here)."
+            )
+        if (
+            weight_site is not None and site is None
+            and token_weight_source.symmetric(token_weight_mode)
+        ):
+            raise ValueError(
+                f"layer {layer_idx} {names[0]}: the symmetric token weights need a residual-target "
+                "solve (this writer is scored against its paired output here)."
             )
         if site is not None:
             # (2/n) (T - W D) D^T and its per-row energy, with the original

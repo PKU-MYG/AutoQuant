@@ -397,13 +397,18 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-token-weight",
-        choices=("none", "rmsnorm", "rms", "radial", "rmsnorm_radial", "rms_radial"),
+        choices=(
+            "none", "rmsnorm", "rms", "radial", "rmsnorm_radial", "rms_radial",
+            "rmsnorm_sym", "rms_sym", "rmsnorm_sym_radial", "rms_sym_radial",
+        ),
         default="none",
         help="Experimental. Token weights of the Phase-2 statistics of residual-stream writers: "
         "'rmsnorm' b / (b + r_t^2), 'rms' b / r_t^2, r_t^2 the mean square of the reference "
         "residual sum at the token and b its calibration-wide median. 'radial' (alone or as a "
         "suffix) removes from the mismatch of a residual-target solve its component along the "
-        "reference residual sum, which the next RMSNorm divides away.",
+        "reference residual sum, which the next RMSNorm divides away. The '*_sym' weights use "
+        "max(r_t^2, rhat_t^2), rhat_t the quantized stream's value of the same sum under the "
+        "original weight (residual-target solves only).",
     )
     parser.add_argument(
         "--requant-precision",
@@ -1049,9 +1054,16 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         hydrate_non_block_modules_(model, disk_ctx.loader, device="cpu", dtype=torch.bfloat16)
     else:
         moe_patched = patch_fused_moe_loading(args.pretrained_model)
+        # Experimental precision control (AQ_EXP_MODEL_DTYPE=float32): load, rotate,
+        # forward, capture and store in float32 instead of bfloat16. Default unchanged.
+        load_dtype = getattr(torch, os.environ.get("AQ_EXP_MODEL_DTYPE", "bfloat16"))
+        if load_dtype not in (torch.bfloat16, torch.float32):
+            raise SystemExit("AQ_EXP_MODEL_DTYPE must be bfloat16 or float32.")
+        if load_dtype != torch.bfloat16:
+            print(f"[Info] experimental model dtype: {load_dtype}")
         model = AutoModelForCausalLM.from_pretrained(
             args.pretrained_model,
-            dtype=torch.bfloat16,
+            dtype=load_dtype,
             device_map=load_device_map,
             trust_remote_code=True,
         )

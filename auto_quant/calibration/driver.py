@@ -2511,7 +2511,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             tgt_2d = target.reshape(-1, W_f.shape[0]).float()
                             target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
                         token_weight = (
-                            res_obj.token_weights(res_site, policy.token_weight)
+                            res_obj.token_weights(
+                                res_site, policy.token_weight, feat=feat, target=target, weight=W_orig_ref
+                            )
                             if policy.token_weight != "none" else None
                         )
                         radial = (

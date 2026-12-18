@@ -173,6 +173,27 @@ class ReQuantTokenWeight(StrEnum):
     RMSNorm, ``|P_t (Q D_t - T_t)|^2 / r_t^2`` (``P_t`` removes the direction of
     the reference sum), tight when the projection's own error is not radial."""
 
+    rmsnorm_sym = "rmsnorm_sym"
+    """``omega_t = b / (b + max(r_t^2, rhat_t^2))``: as ``rmsnorm`` with the
+    larger of the two streams' energies, ``rhat_t`` being the quantized
+    stream's value of the same residual sum under the original weight (the
+    state the solve's mismatch is measured from). For unit vectors
+    ``|x/|x| - y/|y||^2 <= 4 |x - y|^2 / max(|x|, |y|)^2``, so the weighted
+    mismatch bounds the error after the next normalisation whichever stream
+    carries the large norm: a token that is massive in only one of the two
+    streams (the reference wrote a massive activation the quantized model did
+    not, or the reverse) counts at most like ``4 b``, where the reference-only
+    weight would count its whole norm. Residual-target solves only."""
+
+    rms_sym = "rms_sym"
+    """``omega_t = b / max(r_t^2, rhat_t^2)``."""
+
+    rmsnorm_sym_radial = "rmsnorm_sym_radial"
+    """``rmsnorm_sym`` weights and the ``radial`` projection."""
+
+    rms_sym_radial = "rms_sym_radial"
+    """``rms_sym`` weights and the ``radial`` projection."""
+
 
 class ReQuantPrecision(StrEnum):
     """Experimental arithmetic of the Phase-2 statistics and solves."""

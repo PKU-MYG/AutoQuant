@@ -804,3 +804,117 @@ def test_mixed_precision_run_end_to_end(monkeypatch):
     assert all(stats["H"].dtype == torch.float64 for stats in record.jobs.values())
     import auto_quant.kernels.hessian as hessian
     assert hessian._PRODUCT_DTYPE is None  # the switch did not leak out of the run
+
+
+# --------------------------------------------------------------------------
+#  Symmetric token weights: the larger of the two streams' energies
+# --------------------------------------------------------------------------
+def test_normalised_error_is_bounded_by_the_symmetrically_weighted_error():
+    """``|x/|x| - y/|y||^2 <= 4 |x - y|^2 / max(|x|, |y|)^2`` on random pairs of any scale.
+
+    The bound behind the ``*_sym`` weights; the reference-only weight
+    ``1/|x|^2`` has no such bound (second half: a large ``y`` breaks it).
+    """
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(4000, 12, generator=g, dtype=torch.float64) * torch.logspace(-2, 3, 4000, dtype=torch.float64)[:, None]
+    y = torch.randn(4000, 12, generator=g, dtype=torch.float64) * torch.logspace(3, -2, 4000, dtype=torch.float64)[:, None]
+    # Second half: y close to x (ordinary tokens). First half: |x| << |y| (massive only in y).
+    y[2000:] = x[2000:] + 0.1 * torch.randn(2000, 12, generator=g, dtype=torch.float64) * x[2000:].norm(dim=1, keepdim=True)
+    nx, ny = x.norm(dim=1), y.norm(dim=1)
+    normalised = (x / nx[:, None] - y / ny[:, None]).square().sum(1)
+    sym = 4.0 * (x - y).square().sum(1) / torch.maximum(nx, ny).square()
+    assert bool((normalised <= sym * (1 + 1e-12)).all())
+    assert float((normalised / sym).max()) > 0.2  # not a vacuous bound
+    # Reference-only weight: the weighted error is unbounded where only y is large.
+    ref_only = (x - y).square().sum(1) / nx.square()
+    assert float(ref_only.max()) > 1e6 and float(sym.max()) <= 16.0 + 1e-9
+
+
+def _expected_sym_weights(original, batches, layer, kind, mode, student_end):
+    from _residual_models import residual_states
+
+    end = residual_states(original, batches)[layer]["r" if kind == "attention" else "y"]
+    energy = end.float().square().mean(dim=1).double()
+    median = energy.median()  # the reference's calibration-wide lower median, as for the plain weights
+    both = torch.maximum(energy, student_end.float().square().mean(dim=1).double())
+    return (median / (median + both) if mode.startswith("rmsnorm") else median / both), energy, both
+
+
+@pytest.mark.parametrize("mode", ["rmsnorm_sym", "rms_sym", "rmsnorm_sym_radial"])
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_symmetric_token_weights_in_the_driver(mode, reference_mode, monkeypatch):
+    """Residual writers: weights from ``max(reference, quantized stream under W)`` energies.
+
+    Everything is rebuilt from independent hooks and a float64 replay of the
+    committed model; the quantized stream's state is ``start + W D``.
+    """
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import expected_sites, residual_states
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    original, model, batches, record = _token_weight_run(mode, reference_mode, monkeypatch)
+    student = linear_inputs(model, batches)
+    s_states, t_states = residual_states(model, batches), residual_states(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    sites = {(layer, name): kind for layer, names in expected_sites(original).items() for name, kind in names.items()}
+    assert sites
+    differs = 0
+    for key, kind in sites.items():
+        stats = record.jobs[key]
+        D, W = student[key], weights[key]
+        n = D.shape[0]
+        end, start = ("r", "h") if kind == "attention" else ("y", "r")
+        ref_end = t_states[key[0]][end]
+        M = ref_end - s_states[key[0]][start] - D @ W.t()
+        omega, ref_energy, both = _expected_sym_weights(original, batches, key[0], kind, mode, ref_end - M)
+        differs += int((both > ref_energy * (1 + 1e-9)).sum())
+        if mode.endswith("_radial"):
+            unit = ref_end.float()
+            unit = (unit / unit.norm(dim=1, keepdim=True)).double()
+            M = M - unit * (unit * M).sum(1, keepdim=True)
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["cross"], (2.0 / n) * (M * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["energy"], (2.0 / n) * (M.square() * omega[:, None]).sum(0)) < EXACT, key
+    assert differs > 0, "the quantized stream must carry the larger energy at some token"
+
+
+def test_symmetric_token_weights_bound_a_token_massive_in_one_stream_only():
+    """A token massive only in the quantized stream: reference-only weights keep its full mismatch."""
+    from auto_quant.calibration.residual_targets import ResidualSite, ResidualTargets
+
+    g = torch.Generator().manual_seed(3)
+    tokens, d_in, d_out = 64, 10, 8
+    feat = torch.randn(tokens, d_in, generator=g)
+    W = torch.randn(d_out, d_in, generator=g) / d_in ** 0.5
+    start = torch.randn(tokens, d_out, generator=g)
+    ref_end = start + feat @ W.t() + 0.05 * torch.randn(tokens, d_out, generator=g)
+    start[7] += 300.0 * torch.ones(d_out)   # massive in the quantized stream only ("gained")
+    ref_end[11] += 300.0 * torch.ones(d_out)  # massive in the reference only ("lost")
+    target = ref_end - start
+    obj = ResidualTargets.__new__(ResidualTargets)
+    site = ResidualSite(name="o", kind="attention", start="h", end="r")
+    obj.keep, obj._cursor, obj._teacher = False, 0, [{"r": ref_end}]
+    energy = ref_end.square().mean(1)
+    obj.median_energy = {"r": float(energy.median())}
+    mismatch = target - feat @ W.t()
+    b = obj.median_energy["r"]
+    for mode in ("rmsnorm", "rmsnorm_sym", "rms", "rms_sym"):
+        omega = obj.token_weights(site, mode, feat=feat, target=target, weight=W)
+        weighted = omega * mismatch.square().mean(1)
+        if mode.endswith("_sym"):
+            # Every token's weighted mismatch energy is at most 4 b.
+            assert float(weighted.max()) <= 4.0 * b * (1 + 1e-5), mode
+        else:
+            # The reference sees token 7 as ordinary: its massive mismatch keeps its weight.
+            assert float(weighted[7]) > 100.0 * b, mode
+            assert int(weighted.argmax()) == 7, mode
+        # Both families bound the token that is massive in the reference.
+        assert float(weighted[11]) <= 4.0 * b * (1 + 1e-5), mode
+    with pytest.raises(ValueError, match="need a residual-target solve"):
+        obj.token_weights(site, "rmsnorm_sym")
+
+
+def test_symmetric_token_weights_need_a_residual_target(monkeypatch):
+    """Paired-only writers (AQ_ABLATION_ARM=U) have no residual mismatch to read: refused."""
+    with pytest.raises(ValueError, match="symmetric token weights need a residual-target solve"):
+        _token_weight_run("rmsnorm_sym", "stream", monkeypatch, arm="U")
