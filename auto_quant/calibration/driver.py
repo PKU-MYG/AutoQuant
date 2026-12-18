@@ -42,9 +42,17 @@ from auto_quant.calibration.qk_phase2 import (
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets
-from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
+from auto_quant.config import (
+    REQUANT_COMPENSATION,
+    check_quant_config_supported,
+    describe_resolved_quant,
+    is_upstream_gptq,
+    resolve_requant_policy,
+)
+from auto_quant.exceptions import AutoQuantConfigurationError
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
+from auto_quant.kernels.gptq_upstream import GPTQUpstream, make_upstream_quantizer
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
 from auto_quant.kernels.quant_primitives import WeightQuantizer
 from auto_quant.kernels.requant import (
@@ -569,6 +577,45 @@ def _forward_bank_batch(layer, activations, indices, ctx, layer_idx, dev, *, upd
             activations[rows] = output.to(activations.device)
 
 
+def _prepare_upstream_runtime(session, config) -> None:
+    """What ``gptq_implementation: upstream`` needs from the process; nothing for a native run.
+
+    The reference accumulates every Hessian in one process, one batch after
+    another, and solves every linear there, so more than one rank (Hessians
+    summed across ranks) or expert-parallel solves are refused instead of
+    being merged in another order. TF32 matrix products are switched off, as
+    the reference does when it is imported.
+    """
+    if not is_upstream_gptq(config):
+        return
+    ranks = int(getattr(session.dpc, "world_size", 1) or 1)
+    expert_parallel = bool(getattr(session, "ep_solve", False))
+    if ranks > 1 or expert_parallel:
+        raise AutoQuantConfigurationError(
+            "quant.gptq_implementation: upstream runs in one process: the reference accumulates "
+            "every Hessian in one place, one batch after another, and solves every linear there. "
+            f"Got {ranks} ranks, expert_parallel_solve={expert_parallel}. Run it without torchrun "
+            "and with --expert-parallel-solve false, or use gptq_implementation: native."
+        )
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+
+
+def _log_resolved_quant(session, config) -> None:
+    """Log what the run resolves to (quantizer, solver, preprocessing), once, on the main rank."""
+    _prepare_upstream_runtime(session, config)
+    if not session.dpc.is_main:
+        return
+    resolved = describe_resolved_quant(config)
+    resolved["runtime"] = {
+        "cuda_matmul_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+        "calibration_batch_size": int(session.ctx.batch_size) if getattr(session, "ctx", None) is not None else None,
+        "ranks": int(session.dpc.world_size) if hasattr(session.dpc, "world_size") else 1,
+    }
+    for section, values in resolved.items():
+        logger.info("resolved %s: %s", section, values)
+
+
 def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
     """Build a per-channel :class:`WeightQuantizer` from ``config``.
 
@@ -579,7 +626,13 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
 
     Returns:
         A configured but not-yet-fitted quantizer (call ``find_params`` next).
+        With ``quant.gptq_implementation: upstream`` it is the reference implementation's
+        quantizer (unsigned grid, plain min/max range, no range search).
     """
+    if is_upstream_gptq(config):
+        return make_upstream_quantizer(
+            config.bits, sym=bool(config.sym), mse=False, weight_groupsize=weight_groupsize
+        )
     q = WeightQuantizer()
     q.configure(
         config.bits,
@@ -595,6 +648,9 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
 def _static_groups(config) -> bool:
     if getattr(config, "static_groups", False):
         return True
+    if is_upstream_gptq(config):
+        # The reference keeps act-order and static groups independent.
+        return False
     # ReQuant DP: static_groups follows act_order when group quantization is on.
     # group_size=-1 must stay false (range(..., -1) would skip all groups).
     return bool(getattr(config, "act_order", False) and _group_size(config) != -1)
@@ -1004,6 +1060,13 @@ def _fingerprint_payload(config) -> dict:
         payload = dataclasses.asdict(config)
     else:
         payload = dict(vars(config))
+    if not is_upstream_gptq(config):
+        # Added after checkpoints existed, and read by the upstream
+        # implementation only (the native schedule refuses
+        # ``true_sequential=false``): a native run keeps the fingerprint it
+        # had, an upstream run records both, so neither resumes the other.
+        payload.pop("gptq_implementation", None)
+        payload.pop("true_sequential", None)
     requant = payload.get("requant")
     if isinstance(requant, dict) and str(requant.get("strategy", "cyclic")) == "cyclic":
         # Added after checkpoints existed: at its default the fingerprint stays
@@ -1994,6 +2057,10 @@ class _GPTQPolicy:
     #: ``requant.threshold=exact`` is in effect: paired linears collect their
     #: per-row mismatch energy with the statistics.
     exact_threshold: bool = False
+    #: Solve one dependency stage at a time, re-running the block in between
+    #: (always, natively). ``False`` (``gptq_implementation: upstream`` only) collects a
+    #: block's statistics in one pass; see :func:`_solve_block_one_pass`.
+    true_sequential: bool = True
 
 
 def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, names, *, routed_expert: bool):
@@ -2024,6 +2091,8 @@ def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, 
             )
         elif phase1_dxxt:
             wrappers[name] = GPTAQ(mod)
+        elif is_upstream_gptq(session.config):
+            wrappers[name] = GPTQUpstream(mod)
         else:
             wrappers[name] = GPTQ(mod)
         wrappers[name].quantizer = _make_quantizer(session.config)
@@ -2556,9 +2625,63 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         _free_group_wrappers(wrappers, empty_cache=False)
 
 
+def _solve_block_one_pass(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
+    """The reference schedule without ``true_sequential``: one statistics pass per block.
+
+    Every linear of the block is hooked in a single pass over the block as it
+    enters (none of its weights has changed yet), then all of them are solved.
+    Their inputs therefore come from the quantized blocks before this one and
+    the unquantized linears of this one.
+    """
+    dpc, config, timer = session.dpc, session.config, block.timer
+    group_states = []
+    routed = False
+    for names in block.groups:
+        routed_expert = _is_routed_expert_group(names)
+        routed = routed or routed_expert
+        wrappers, shared, collect_dxxt = _make_group_wrappers(
+            session, policy, block, names, routed_expert=routed_expert
+        )
+        group_states.append((names, wrappers, shared, collect_dxxt))
+    with timer.stage("stats"):
+        _collect_statistics(session, block, group_states, early_stop=policy.early_stop and not routed)
+    with timer.stage("merge"):
+        for names, wrappers, shared, collect_dxxt in group_states:
+            _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, block.dev)
+    sync_names: list[str] = []
+    owners: dict[str, int] = {}
+    qkeys: dict[str, str] = {}
+    with timer.stage("solve"):
+        for names, wrappers, _shared, _collect_dxxt in group_states:
+            owner = _solve_group_owner(names, dpc)
+            owned = (not session.ep_solve) or owner == dpc.rank
+            for name in names:
+                sync_names.append(name)
+                owners[name] = owner
+                qkeys[name] = _quantizer_key(block.index, name)
+                if owned:
+                    _fasterquant(wrappers[name], config, linear_name=name)
+                else:
+                    _drop_solve_buffers({name: wrappers[name]})
+                session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
+    block.qkeys.extend(qkeys[name] for name in sync_names)
+    with timer.stage("sync"):
+        _sync_phase1(session, policy, block, sync_names, owners, qkeys)
+    for _names, wrappers, _shared, _collect_dxxt in group_states:
+        _free_group_wrappers(wrappers, empty_cache=False)
+    block.finalized.update(sync_names)
+
+
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
     timer = block.timer
+    if not policy.true_sequential:
+        _solve_block_one_pass(session, policy, block)
+        with timer.stage("update"):
+            _forward_calibration_batches(
+                block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
+            )
+        return
     if policy.needs_fp:
         # Cache names come from the filtered groups the wrappers consume. The
         # reference stream is never activation-quantized.
@@ -2734,12 +2857,15 @@ def _run_gptq_family(
         early_stop=_env_flag("AUTOQUANT_STATS_EARLY_STOP", True),
         joint_qk=joint_qk,
         exact_threshold=rq_policy.exact_threshold,
+        true_sequential=not is_upstream_gptq(config) or bool(getattr(config, "true_sequential", True)),
     )
+    _log_resolved_quant(session, config)
     if session.dpc.is_main:
         logger.info(
-            "GPTQ calibration: share_plain_hessian=%s stats_early_stop=%s",
+            "GPTQ calibration: share_plain_hessian=%s stats_early_stop=%s true_sequential=%s",
             policy.share_plain_hessian,
             policy.early_stop,
+            policy.true_sequential,
         )
         logger.info(
             "Phase-2 objective: %s. Paired statistic dXXT=(X - U)U^T: phase1=%s phase2=%s "
@@ -3362,6 +3488,7 @@ def _run_rtn(
         solve_intra_parallel=solve_intra_parallel,
     )
     dpc = session.dpc
+    _log_resolved_quant(session, config)
     use_requant = rq_policy.enabled
     policy = _RTNPolicy(
         use_requant=use_requant,

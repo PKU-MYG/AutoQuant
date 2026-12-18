@@ -64,6 +64,7 @@ from auto_quant.calibration.data import (
 )
 from auto_quant.config import (
     REMOVED_REQUANT_OPTIONS,
+    describe_resolved_quant,
     parse_calib_act_quant,
     resolve_requant_policy,
     resolve_requant_selector,
@@ -119,6 +120,35 @@ def get_args() -> argparse.Namespace:
         "--w-asym",
         action="store_true",
         help="Use asymmetric weight quantization.",
+    )
+    parser.add_argument(
+        "--sym",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="Symmetric (--sym) or asymmetric (--no-sym) weight ranges; the explicit form of "
+        "--w-asym. Not given: symmetric natively, asymmetric with --gptq-implementation upstream "
+        "(the reference's default).",
+    )
+    parser.add_argument(
+        "--gptq-implementation",
+        type=str,
+        default=None,
+        choices=("native", "upstream"),
+        help="Quantizer and solver semantics (YAML: quant.gptq_implementation; default native). "
+        "'upstream' reproduces the original GPTQ implementation (IST-DASLab/gptq "
+        "2d65066): unsigned grid with a zero point, min/max ranges without search, "
+        "sequence-normalized Hessian, no solver fallbacks. Options not on the command line "
+        "then take that implementation's defaults: asymmetric, --group-size -1, "
+        "--no-act-order, --no-static-groups, --no-true-sequential, --no-clip-scale-search.",
+    )
+    parser.add_argument(
+        "--true-sequential",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="[--gptq-implementation upstream] Solve Q/K/V, then O, then gate/up, then down, re-running "
+        "the block after each stage (YAML: quant.true_sequential). --no-true-sequential (the "
+        "reference's default) collects every linear's statistics in one pass per block. "
+        "The native mode is always true-sequential.",
     )
     parser.add_argument(
         "--act-order",
@@ -211,6 +241,13 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
     parser.add_argument("--seed", type=int, default=0, help="Calibration and rotation seed.")
+    parser.add_argument(
+        "--rotation-seed",
+        type=int,
+        default=None,
+        help="Seed of the rotation alone (default: --seed), to vary the calibration sample "
+        "under a fixed rotation.",
+    )
     parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
     parser.add_argument("--rotate", action="store_true", help="Apply Hadamard rotation.")
     parser.add_argument(
@@ -560,7 +597,65 @@ def get_args() -> argparse.Namespace:
         # fields without a CLI option keep their YAML value (see
         # ``_experiment_from_args``).
         parser.set_defaults(preset_experiment=_apply_config_defaults(parser, pre.config))
-    return parser.parse_args()
+    args = parser.parse_args()
+    _resolve_gptq_implementation_options(parser, args, _explicit_options(parser, sys.argv[1:]))
+    return args
+
+
+def _explicit_options(parser: argparse.ArgumentParser, argv) -> set:
+    """Destinations of the options that are on the command line (not defaults, not the preset)."""
+    import copy
+
+    probe = copy.deepcopy(parser)
+    probe._defaults.clear()
+    for action in probe._actions:
+        action.default = argparse.SUPPRESS
+        action.required = False
+    namespace, _ = probe.parse_known_args(argv)
+    return set(vars(namespace))
+
+
+#: Options ``--gptq-implementation upstream`` resolves to the reference's defaults when
+#: they are not on the command line (see ``UPSTREAM_GPTQ_DEFAULTS``).
+_UPSTREAM_OPTION_DEFAULTS = {
+    "group_size": -1,
+    "act_order": False,
+    "static_groups": False,
+    "true_sequential": False,
+    "clip_scale_search": False,
+    "damp_percent": 0.01,
+    "block_size": 128,
+}
+
+
+def _resolve_gptq_implementation_options(parser: argparse.ArgumentParser, args: argparse.Namespace, explicit: set) -> None:
+    """Settle ``--sym`` / ``--w-asym`` and the defaults of ``--gptq-implementation upstream``.
+
+    When the command line selects the reference's semantics (and the preset,
+    if any, does not already), every option of ``_UPSTREAM_OPTION_DEFAULTS``
+    that is not on the command line takes the reference's default instead of
+    AutoQuant's (``--act-order`` and ``--clip-scale-search`` default to on
+    natively). A preset that selects the mode itself keeps its own values.
+    """
+    from auto_quant.config import is_upstream_gptq
+
+    preset = getattr(args, "preset_experiment", None)
+    preset_upstream = preset is not None and is_upstream_gptq(preset.quant)
+    selects_upstream = args.gptq_implementation == "upstream" and not preset_upstream
+    if "sym" in explicit and "w_asym" in explicit and args.sym == args.w_asym:
+        parser.error("--sym / --no-sym contradicts --w-asym; give one of them.")
+    if (selects_upstream or preset_upstream) and getattr(args, "awq", False):
+        parser.error("--awq is not part of --gptq-implementation upstream (the reference has no smoothing step).")
+    if selects_upstream:
+        for dest, value in _UPSTREAM_OPTION_DEFAULTS.items():
+            if dest not in explicit:
+                setattr(args, dest, value)
+        if "sym" not in explicit and "w_asym" not in explicit:
+            args.sym = False
+    if args.sym is None:
+        args.sym = not args.w_asym
+    args.w_asym = not args.sym
+    args.explicit_options = sorted(explicit)
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
@@ -611,6 +706,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
         "online_compensation": e.quant.rotation.online_compensation,
+        "rotation_seed": e.quant.rotation.seed if e.quant.rotation.seed != e.seed else None,
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
         "no_tie_gating": not e.quant.rotation.tie_gating,
         "spinquant_r1": e.quant.rotation.spinquant_r1,
@@ -701,6 +797,7 @@ _QUANT_PASSTHROUGH_OPTIONS = {
     "block_size": "block_size",
     "static_groups": "static_groups",
     "ignore_layers": "ignore_layers",
+    "true_sequential": "true_sequential",
 }
 
 
@@ -745,7 +842,7 @@ def _experiment_from_args(args: argparse.Namespace):
         },
         "rotation": {
             "enabled": args.rotate,
-            "seed": args.seed,
+            "seed": args.seed if getattr(args, "rotation_seed", None) is None else int(args.rotation_seed),
             "mode": args.rotation_mode,
             "online_compensation": args.online_compensation,
             "optimized_rotation_path": args.optimized_rotation_path,
@@ -768,6 +865,15 @@ def _experiment_from_args(args: argparse.Namespace):
             quant[name] = tuple(value) if name == "ignore_layers" else value
 
     base = preset if preset is not None else ExperimentConfig()
+    implementation = getattr(args, "gptq_implementation", None)
+    if implementation is not None and implementation != str(base.quant.gptq_implementation):
+        # Only a change of mode is named: every option was already resolved
+        # (``_resolve_gptq_implementation_options``), and ``quant`` carries those values.
+        quant["gptq_implementation"] = implementation
+        quant.setdefault("static_groups", base.quant.static_groups)
+        quant.setdefault("true_sequential", implementation != "upstream")
+        quant.setdefault("damp_percent", base.quant.damp_percent)
+        quant.setdefault("block_size", base.quant.block_size)
     run_name = Path(args.quantized_model_dir).name
     if preset is not None and preset.run_name != ExperimentConfig().run_name:
         run_name = preset.run_name  # named by the preset; there is no CLI option for it
@@ -1113,6 +1219,12 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         # The configuration the driver executed (every quant field, as resolved
         # from the CLI, the --config preset and the defaults).
         "quant_config": quant_config.asdict(),
+        # What that configuration means: quantizer, solver and preprocessing as executed.
+        "resolved": describe_resolved_quant(quant_config),
+        "seeds": {
+            "calibration": int(args.seed),
+            "rotation": int(args.seed if getattr(args, "rotation_seed", None) is None else args.rotation_seed),
+        },
     }
 
     # In DP every rank kept its replica on CPU, so after quant all GPUs are free:
@@ -1280,6 +1392,7 @@ def main() -> None:
             "w_asym": args.w_asym,
             "act_order": args.act_order,
             "clip_scale_search": args.clip_scale_search,
+            "gptq_implementation": run_summary["quant_config"].get("gptq_implementation", "native"),
             "rotate": args.rotate,
             "requant": args.requant,
             "requant_qk_mode": args.requant_qk_mode if args.requant else None,

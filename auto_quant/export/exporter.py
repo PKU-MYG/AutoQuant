@@ -69,6 +69,22 @@ def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
         "a_asym": bool(getattr(quant_config, "a_asym", True)),
         "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
     }
+    from auto_quant.config import is_upstream_gptq
+
+    if is_upstream_gptq(quant_config):
+        # Only for the opt-in mode: a native sidecar stays what it was. ``sym``
+        # above is the range rule there; the stored codes are unsigned with a
+        # zero point either way (``codes``).
+        payload.update(
+            gptq_implementation="upstream",
+            gptq_reference="IST-DASLab/gptq@2d65066eeb06a5c9ff5184d8cebdf33662c67faf",
+            codes=f"unsigned 0..{2 ** int(quant_config.bits) - 1} with zero point",
+            act_order=bool(quant_config.act_order),
+            static_groups=bool(quant_config.static_groups),
+            true_sequential=bool(quant_config.true_sequential),
+            block_size=int(quant_config.block_size),
+            damp_percent=float(quant_config.damp_percent),
+        )
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
 

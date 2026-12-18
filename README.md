@@ -641,6 +641,10 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--quantized-model-dir` | (required*) | Output directory |
 | `--config` | — | YAML preset under `configs/` |
 | `--algorithm` | `gptq` | `rtn`, `gptq`, `gptaq` |
+| `--gptq-implementation` | `native` | `native`: AutoQuant's quantizer and solver. `upstream`: the original GPTQ implementation's grid, range fit, Hessian, solver and defaults, as a baseline for exact comparisons (`rtn` / `gptq` only, one process; YAML: `quant.gptq_implementation`). Options not given then take that implementation's defaults. See [docs/gptq_upstream_implementation.md](docs/gptq_upstream_implementation.md) |
+| `--true-sequential` / `--no-true-sequential` | on | `upstream` only (off by default there): solve Q/K/V, O, gate/up, down in turn, re-running the block after each stage, or all linears of a block from one pass. The native schedule is always sequential (YAML: `quant.true_sequential`) |
+| `--sym` / `--no-sym` | on | Symmetric or asymmetric weight ranges; the explicit form of `--w-asym` (off by default with `--gptq-implementation upstream`) |
+| `--rotation-seed` | `--seed` | Seed of the rotation alone, to vary the calibration sample under a fixed rotation |
 | `--requant` | off | Enable ReQuant phase-2 |
 | `--requant-mismatch` | `paired` | Phase-2 reference for RTN, GPTQ and GPTAQ alike. `paired`: dense linears and the shared expert are scored against the reference stream on fresh quantized-stream inputs: a projection inside a branch against its paired output `W X`; with RTN + ReQuant a projection that writes the residual stream (attention output, MLP down, shared-expert down) against the reference residual sum minus what the quantized stream already carries. Routed experts stay H-only. `none`: H-only everywhere, target `W U` (YAML: `quant.requant.mismatch`) |
 | `--requant-calib-act-quant` | `auto` | `auto` / `on`: with `--a-bits < 16` the quantized calibration stream of a `--requant` run is activation-quantized; `off`: it is not (YAML: `quant.requant.calib_act_quant: null/true/false`). Evaluation is unaffected |
