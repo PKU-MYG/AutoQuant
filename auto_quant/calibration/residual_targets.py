@@ -514,8 +514,12 @@ class ResidualTargets:
                 return site.start
         return None
 
-    def input_weights(self, key: str) -> torch.Tensor:
+    def input_weights(self, key: str, mode: str = "mismatch") -> torch.Tensor:
         """Weights ``omega_t`` of the tokens of the running statistics forward for readers of ``key``.
+
+        ``mode="energy_ratio"``: ``min(e_t, ehat_t) / max(e_t, ehat_t)`` with the
+        token energies of the reference and the quantized state ``key``; 1 for
+        a token without energy in either stream. ``mode="mismatch"``:
 
         ``omega_t = b / (b + m_t^2)`` (``[tokens]``): ``m_t^2`` the mean square
         of the difference between the reference state ``key`` and the
@@ -536,8 +540,14 @@ class ResidualTargets:
                 f"reader weights of {key!r} are defined inside a recorded statistics forward, "
                 "after the block exposed that state."
             )
+        if mode not in ("mismatch", "energy_ratio"):
+            raise ValueError(f"unknown reader weight mode {mode!r}")
         student = self._now[key]
         reference = self._reference(key, student).float()
+        if mode == "energy_ratio":
+            ours, theirs = self._token_energy(reference), self._token_energy(student)
+            high = torch.maximum(ours, theirs)
+            return torch.where(high > 0, torch.minimum(ours, theirs) / high.clamp_min(1e-30), torch.ones_like(high))
         median = self.median_energy[key]
         factor = reader_class_factor()
         if factor is not None:

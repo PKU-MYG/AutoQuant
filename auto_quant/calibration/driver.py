@@ -2510,7 +2510,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         # Phase-2 gets its own token-weighted statistics, Phase-1 is untouched.
         reader_state = res_obj.input_state(names)
     if reader_state is not None:
-        wrappers[names[0]].enable_phase2_weights(functools.partial(res_obj.input_weights, reader_state))
+        wrappers[names[0]].enable_phase2_weights(
+            functools.partial(res_obj.input_weights, reader_state, mode=policy.reader_weight)
+        )
     with timer.stage("stats"):
         if res_site is not None:
             first_name = names[0]

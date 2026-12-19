@@ -3306,9 +3306,9 @@ def requant_layer(
     exact_threshold = threshold != "surrogate" or compensation_bound != "none"
     token_weight_mode = str(getattr(args, "requant_token_weight", "none"))
     reader_weight_mode = str(getattr(args, "requant_reader_weight", "none"))
-    if reader_weight_mode not in ("none", "mismatch"):
+    if reader_weight_mode not in ("none", "mismatch", "energy_ratio"):
         raise ValueError(f"unknown reader weight mode {reader_weight_mode!r}")
-    if reader_weight_mode == "none":
+    if reader_weight_mode != "mismatch":
         from auto_quant.calibration.residual_targets import READER_CLASS_ENV, reader_class_factor
 
         if reader_class_factor() is not None:
@@ -3423,7 +3423,9 @@ def requant_layer(
             else None
         )
         if state["reader_weight"] is not None:
-            state["token_weight"] = functools.partial(reader_source.input_weights, state["reader_weight"])
+            state["token_weight"] = functools.partial(
+                reader_source.input_weights, state["reader_weight"], mode=reader_weight_mode
+            )
         if (
             weight_site is not None and site is None
             and token_weight_source.projects(token_weight_mode)

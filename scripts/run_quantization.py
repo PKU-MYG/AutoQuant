@@ -424,13 +424,14 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-reader-weight",
-        choices=("none", "mismatch"),
+        choices=("none", "mismatch", "energy_ratio"),
         default="none",
         help="Experimental. Token weights of the paired-input statistics of the projections that "
         "read the residual stream (attention q/k/v, MLP gate/up): 'mismatch' is b / (b + m_t^2), "
         "m_t^2 the mean square of the difference of the two streams' states at the branch input "
-        "and b the calibration-wide median token energy of the reference state there. Needs "
-        "--requant-mismatch paired.",
+        "and b the calibration-wide median token energy of the reference state there; "
+        "'energy_ratio' is min(e_t, ehat_t) / max(e_t, ehat_t), the ratio of the two streams' "
+        "token energies at the branch input. Needs --requant-mismatch paired.",
     )
     parser.add_argument(
         "--requant-precision",

@@ -287,6 +287,16 @@ class ReQuantReaderWeight(StrEnum):
     statistics are weighted alike; residual writers, shared-input and routed
     solves are untouched, and so are the Phase-1 statistics of GPTQ / GPTAQ."""
 
+    energy_ratio = "energy_ratio"
+    """``omega_t = min(e_t, ehat_t) / max(e_t, ehat_t)``: ``e_t`` and ``ehat_t`` the
+    mean squares of the token's state at the branch input in the reference and
+    in the quantized stream. No scale and no calibration statistic: a token
+    keeps its weight when both streams give it the same energy, whatever that
+    energy is (a token that is massive in both streams is a consistent pair
+    and counts in full), and loses it in proportion when one stream holds a
+    massive activation where the other does not. Weighted and scoped as
+    ``mismatch``."""
+
 
 #: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
 #: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``

@@ -1592,27 +1592,31 @@ def _reader_states(original):
     return out
 
 
-def _expected_reader_weights(original, model, batches, layer, state):
-    """``b / (b + ms(s - s_hat))`` from independent hooks on the original and the committed model."""
+def _expected_reader_weights(original, model, batches, layer, state, mode="mismatch"):
+    """The reader weights of ``mode`` from independent hooks on the original and the committed model."""
     from _residual_models import residual_states
 
     reference = residual_states(original, batches)[layer][state]
     student = residual_states(model, batches)[layer][state]
-    median = reference.float().square().mean(dim=1).double().median()
+    ours, theirs = reference.float().square().mean(dim=1).double(), student.float().square().mean(dim=1).double()
+    if mode == "energy_ratio":
+        return torch.minimum(ours, theirs) / torch.maximum(ours, theirs)
+    median = ours.median()
     return median / (median + (reference.float() - student.float()).square().mean(dim=1).double())
 
 
 @pytest.mark.parametrize("arm", ["", "U", "RP"])
 @pytest.mark.parametrize("writer_mode", ["none", "mismatch"])
 @pytest.mark.parametrize("reference_mode", ["stream", "cache"])
-def test_reader_weights_in_the_rtn_driver(arm, writer_mode, reference_mode, monkeypatch):
+@pytest.mark.parametrize("reader_mode", ["mismatch", "energy_ratio"])
+def test_reader_weights_in_the_rtn_driver(arm, writer_mode, reference_mode, reader_mode, monkeypatch):
     """Paired input-side projections solve the weighted problem; writers keep their own statistics."""
     from _dependency_models import linear_inputs, relative_error
     from _residual_models import expected_sites
     from test_rtn_calibration_schedule import EXACT, _named_linears
 
     original, model, batches, record = _token_weight_run(
-        writer_mode, reference_mode, monkeypatch, arm=arm, bits=3, reader_weight="mismatch",
+        writer_mode, reference_mode, monkeypatch, arm=arm, bits=3, reader_weight=reader_mode,
     )
     student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
     weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
@@ -1623,7 +1627,7 @@ def test_reader_weights_in_the_rtn_driver(arm, writer_mode, reference_mode, monk
         stats = record.jobs[key]
         D, X, W = student[key], teacher[key], weights[key]
         n = D.shape[0]
-        omega = _expected_reader_weights(original, model, batches, key[0], state)
+        omega = _expected_reader_weights(original, model, batches, key[0], state, reader_mode)
         assert stats["cross"] is None and stats["dXXT"] is not None, key
         assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
         assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
@@ -1785,14 +1789,15 @@ def test_reader_weights_restore_the_response_shared_with_relocated_tokens():
 @pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
 @pytest.mark.parametrize("arm", ["", "UR", "RP"])
 @pytest.mark.parametrize("act_order", [False, True])
-def test_reader_weights_on_the_gptq_family_path(algorithm, arm, act_order, monkeypatch):
+@pytest.mark.parametrize("reader_mode", ["mismatch", "energy_ratio"])
+def test_reader_weights_on_the_gptq_family_path(algorithm, arm, act_order, reader_mode, monkeypatch):
     """Phase-2 of a paired input-side projection solves the weighted problem; the writers keep theirs."""
     from _dependency_models import closed_form, linear_inputs, relative_error
     from _residual_models import expected_sites
     from test_rtn_calibration_schedule import EXACT, _named_linears
 
     original, model, batches, jobs = _gptq_family_run(
-        algorithm, "none", monkeypatch, act_order=act_order, arm=arm, reader_weight="mismatch",
+        algorithm, "none", monkeypatch, act_order=act_order, arm=arm, reader_weight=reader_mode,
     )
     student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
     weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
@@ -1803,7 +1808,7 @@ def test_reader_weights_on_the_gptq_family_path(algorithm, arm, act_order, monke
         stats = jobs[key]
         D, X, W = student[key], teacher[key], weights[key]
         n = D.shape[0]
-        omega = _expected_reader_weights(original, model, batches, key[0], state)
+        omega = _expected_reader_weights(original, model, batches, key[0], state, reader_mode)
         assert stats["cross"] is None and stats["dXXT"] is not None, key
         assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
         assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
@@ -1878,6 +1883,38 @@ def test_phase2_weights_leave_the_phase1_statistics_and_codes_alone(phase1, act_
     )
     assert torch.allclose(plain.H_orig[back][:, back].double(), scale * Ud.t() @ Ud, rtol=1e-4, atol=1e-5)
     assert not torch.allclose(weighted.H_orig, plain.H_orig, rtol=1e-3, atol=1e-6)
+
+
+def test_energy_ratio_reader_weights_keep_consistent_massive_tokens(monkeypatch):
+    """``energy_ratio``: 1 for a token with the same energy in both streams, however large; the ratio otherwise."""
+    from auto_quant.calibration.residual_targets import READER_CLASS_ENV, ResidualTargets
+
+    monkeypatch.delenv(READER_CLASS_ENV, raising=False)
+    torch.manual_seed(0)
+    reference = torch.randn(1, 6, 8)
+    student = reference.clone()
+    reference[0, 0] *= 40.0  # massive in both streams: a consistent pair
+    student[0, 0] *= 40.0
+    student[0, 2] *= 40.0    # gained
+    reference[0, 4] *= 40.0  # lost
+    student[0, 5] *= 2.0     # an ordinary token with twice the amplitude
+    reference[0, 3] = 0.0    # no energy in either stream
+    student[0, 3] = 0.0
+    targets = object.__new__(ResidualTargets)
+    targets.median_energy = {"h": 1.0}
+    targets._role = "student"
+    targets._now = {"h": student}
+    targets.class_counts = {}
+    targets._reference = lambda key, like: reference
+    weights = targets.input_weights("h", mode="energy_ratio")
+    expected = torch.tensor([1.0, 1.0, 1.0 / 1600.0, 1.0, 1.0 / 1600.0, 0.25])
+    assert torch.allclose(weights, expected, rtol=1e-5), weights
+    # A common rescaling of both streams (or of the model) changes nothing: no scale enters.
+    targets._now = {"h": 7.0 * student}
+    targets._reference = lambda key, like: 7.0 * reference
+    assert torch.allclose(targets.input_weights("h", mode="energy_ratio"), expected, rtol=1e-5)
+    with pytest.raises(ValueError, match="unknown reader weight mode"):
+        targets.input_weights("h", mode="rms")
 
 
 def test_reader_class_diagnostic_drops_exactly_the_tokens_massive_in_one_stream(monkeypatch):
