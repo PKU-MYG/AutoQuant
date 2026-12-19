@@ -293,7 +293,7 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     del legacy["requant"]["calib_act_quant"]
     del legacy["requant"]["threshold"]  # the margin rule: omitted at ``surrogate``, the historical one
     # Experimental controls, omitted while they are off.
-    for key in ("compensation_bound", "token_weight", "precision", "reference_scope"):
+    for key in ("compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight"):
         del legacy["requant"][key]
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash

@@ -2606,7 +2606,8 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                     block,
                     [(names, wrappers, shared, collect_dxxt)],
                     early_stop=policy.early_stop and not routed_expert,
-                    recorder=res_obj if reader_state is not None else None,
+                    # Reader weights only: the default call is the one it always was.
+                    **({"recorder": res_obj} if reader_state is not None else {}),
                 )
     _check_paired_statistics(block, [(names, wrappers, shared, collect_dxxt)])
     with timer.stage("merge"):
