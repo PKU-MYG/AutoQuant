@@ -36,6 +36,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
+import os
 from typing import Callable, Mapping, Optional, Sequence
 
 import torch
@@ -70,6 +71,25 @@ class ResidualSite:
     def target(self) -> str:
         text = f"{self.end} - {self.start}_hat"
         return text + " - Z_hat" if self.parallel else text
+
+
+#: Diagnostic control of the reader weights (experimental): ``AQ_EXP_READER_WEIGHT_CLASS=<factor>`` replaces
+#: ``b / (b + m_t^2)`` by 1 for a token on the same side of ``factor * b`` in both streams and 0 otherwise.
+READER_CLASS_ENV = "AQ_EXP_READER_WEIGHT_CLASS"
+
+
+def reader_class_factor() -> Optional[float]:
+    """The factor of :data:`READER_CLASS_ENV`, or ``None`` when the diagnostic is off."""
+    raw = os.environ.get(READER_CLASS_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        factor = float(raw)
+    except ValueError:
+        raise ValueError(f"{READER_CLASS_ENV}: expected a number above 1, got {raw!r}") from None
+    if not factor > 1.0:
+        raise ValueError(f"{READER_CLASS_ENV}: expected a number above 1, got {raw!r}")
+    return factor
 
 
 def _strip(name: str) -> str:
@@ -188,6 +208,8 @@ class ResidualTargets:
         #: :meth:`token_weights`). Empty until :meth:`finish_end_energy`.
         self.median_energy: dict = {}
         self._energy: dict = {}
+        #: Diagnostic of :data:`READER_CLASS_ENV`: state -> [tokens dropped, tokens seen] of this block.
+        self.class_counts: dict = {}
         if self.sites:
             self._norm = analyzer.get_layernorms(layer)[1]
             self._attach()
@@ -515,8 +537,19 @@ class ResidualTargets:
                 "after the block exposed that state."
             )
         student = self._now[key]
-        gap = self._reference(key, student).float() - student.float()
+        reference = self._reference(key, student).float()
         median = self.median_energy[key]
+        factor = reader_class_factor()
+        if factor is not None:
+            # Diagnostic control: drop exactly the tokens that are massive (above ``factor * b``) in one
+            # stream only; every other token, the ones massive in both streams included, keeps weight 1.
+            threshold = factor * median
+            keep = (self._token_energy(reference) > threshold) == (self._token_energy(student) > threshold)
+            counts = self.class_counts.setdefault(key, [0, 0])
+            counts[0] += int((~keep).sum())
+            counts[1] += int(keep.numel())
+            return keep.to(torch.float32)
+        gap = reference - student.float()
         return median / (median + self._token_energy(gap))
 
     @staticmethod

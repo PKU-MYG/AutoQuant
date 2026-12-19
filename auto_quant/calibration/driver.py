@@ -3590,6 +3590,12 @@ def _refine_rtn_block_by_stage(
         finally:
             reference.close()
             times["ref_fwd"] += reference.seconds
+    if weight_source is not None and weight_source.class_counts and dpc.is_main:
+        logger.info(
+            "layer %d: diagnostic AQ_EXP_READER_WEIGHT_CLASS: tokens dropped from the paired reader statistics "
+            "(massive in one stream only) / tokens weighted: %s",
+            i, {key: f"{dropped}/{seen}" for key, (dropped, seen) in sorted(weight_source.class_counts.items())},
+        )
     times["stages"] = len(stages)
     times["sites"] = {name: site.target for name, site in sites.items()}
     return objectives

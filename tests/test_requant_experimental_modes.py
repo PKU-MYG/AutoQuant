@@ -1880,6 +1880,93 @@ def test_phase2_weights_leave_the_phase1_statistics_and_codes_alone(phase1, act_
     assert not torch.allclose(weighted.H_orig, plain.H_orig, rtol=1e-3, atol=1e-6)
 
 
+def test_reader_class_diagnostic_drops_exactly_the_tokens_massive_in_one_stream(monkeypatch):
+    """``AQ_EXP_READER_WEIGHT_CLASS``: weight 0 for a token above ``factor * b`` in exactly one stream, 1 otherwise."""
+    import pytest
+    import torch
+
+    from auto_quant.calibration.residual_targets import READER_CLASS_ENV, ResidualTargets, reader_class_factor
+
+    torch.manual_seed(0)
+    reference = torch.randn(1, 6, 8)
+    student = reference + 0.05 * torch.randn(1, 6, 8)
+    big = 40.0
+    reference[0, 0] *= big  # massive in both streams (the consistent sink)
+    student[0, 0] *= big
+    student[0, 2] *= big    # gained: massive in the quantized stream only
+    reference[0, 4] *= big  # lost: massive in the reference stream only
+    targets = object.__new__(ResidualTargets)
+    targets.median_energy = {"h": 1.0}
+    targets._role = "student"
+    targets._now = {"h": student}
+    targets.class_counts = {}
+    targets._reference = lambda key, like: reference
+
+    monkeypatch.delenv(READER_CLASS_ENV, raising=False)
+    plain = targets.input_weights("h")
+    gap = (reference - student).square().mean(dim=-1).reshape(-1)
+    assert torch.allclose(plain, 1.0 / (1.0 + gap)) and not targets.class_counts
+
+    monkeypatch.setenv(READER_CLASS_ENV, "100")
+    assert reader_class_factor() == 100.0
+    weights = targets.input_weights("h")
+    assert weights.tolist() == [1.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+    assert targets.class_counts == {"h": [2, 6]}
+    targets.input_weights("h")
+    assert targets.class_counts == {"h": [4, 12]}
+
+    for bad in ("1", "0.5", "x"):
+        monkeypatch.setenv(READER_CLASS_ENV, bad)
+        with pytest.raises(ValueError, match=READER_CLASS_ENV):
+            reader_class_factor()
+
+
+@pytest.mark.parametrize("reference_mode", ["stream", "cache"])
+def test_reader_class_diagnostic_in_the_rtn_driver(reference_mode, monkeypatch):
+    """With the diagnostic, the paired reader statistics are those of the tokens whose class agrees in both streams."""
+    from _dependency_models import linear_inputs, relative_error
+    from _residual_models import residual_states
+    from auto_quant.calibration.residual_targets import READER_CLASS_ENV
+    from test_rtn_calibration_schedule import EXACT, _named_linears
+
+    factor = 1.2  # just above the median: the toy streams disagree about the class of some tokens
+    monkeypatch.setenv(READER_CLASS_ENV, str(factor))
+    original, model, batches, record = _token_weight_run(
+        "mismatch", reference_mode, monkeypatch, bits=3, reader_weight="mismatch",
+    )
+    student, teacher = linear_inputs(model, batches), linear_inputs(original, batches)
+    weights = {key: linear.weight.detach().double() for linear, key in _named_linears(original).items()}
+    reference_states, student_states = residual_states(original, batches), residual_states(model, batches)
+    readers = _reader_states(original)
+    dropped = kept = 0
+    for key, state in readers.items():
+        stats = record.jobs[key]
+        ref_energy = reference_states[key[0]][state].float().square().mean(dim=1).double()
+        stu_energy = student_states[key[0]][state].float().square().mean(dim=1).double()
+        threshold = factor * ref_energy.median()
+        omega = ((ref_energy > threshold) == (stu_energy > threshold)).double()
+        dropped += int((omega == 0).sum())
+        kept += int((omega == 1).sum())
+        D, X, W = student[key], teacher[key], weights[key]
+        n = D.shape[0]
+        assert relative_error(stats["H"], (2.0 / n) * (D * omega[:, None]).t() @ D) < EXACT, key
+        assert relative_error(stats["dXXT"], (2.0 / n) * ((X - D) * omega[:, None]).t() @ D) < EXACT, key
+        paired = (X - D) @ W.t()
+        assert relative_error(stats["energy"], (2.0 / n) * (paired.square() * omega[:, None]).sum(0)) < EXACT, key
+    assert dropped > 0 and kept > dropped, "the toy streams must disagree about some tokens, not about most"
+
+
+def test_reader_class_diagnostic_needs_reader_weights(monkeypatch):
+    """The diagnostic is refused when the reader weights it controls are off."""
+    import pytest
+
+    from auto_quant.calibration.residual_targets import READER_CLASS_ENV
+
+    monkeypatch.setenv(READER_CLASS_ENV, "100")
+    with pytest.raises(ValueError, match=READER_CLASS_ENV):
+        _token_weight_run("mismatch", "stream", monkeypatch, kind="native-dense", bits=3)
+
+
 @pytest.mark.parametrize("entry, inner", [("run_gptq_family", "_run_gptq_family"), ("run_rtn", "_run_rtn")])
 def test_calibration_entry_points_run_without_autograd(monkeypatch, entry, inner):
     """Both drivers run with autograd off, whatever decorators the entry point carries.

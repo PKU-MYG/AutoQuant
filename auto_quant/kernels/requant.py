@@ -3308,6 +3308,11 @@ def requant_layer(
     reader_weight_mode = str(getattr(args, "requant_reader_weight", "none"))
     if reader_weight_mode not in ("none", "mismatch"):
         raise ValueError(f"unknown reader weight mode {reader_weight_mode!r}")
+    if reader_weight_mode == "none":
+        from auto_quant.calibration.residual_targets import READER_CLASS_ENV, reader_class_factor
+
+        if reader_class_factor() is not None:
+            raise ValueError(f"{READER_CLASS_ENV} is a control of requant.reader_weight=mismatch, which is off.")
     # One object holds both streams' residual states of the block: its sites
     # weight the residual writers (token_weight), the states those sites start
     # from weight the paired input-side projections (reader_weight).
