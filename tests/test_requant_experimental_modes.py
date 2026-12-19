@@ -1878,3 +1878,29 @@ def test_phase2_weights_leave_the_phase1_statistics_and_codes_alone(phase1, act_
     )
     assert torch.allclose(plain.H_orig[back][:, back].double(), scale * Ud.t() @ Ud, rtol=1e-4, atol=1e-5)
     assert not torch.allclose(weighted.H_orig, plain.H_orig, rtol=1e-3, atol=1e-6)
+
+
+@pytest.mark.parametrize("entry, inner", [("run_gptq_family", "_run_gptq_family"), ("run_rtn", "_run_rtn")])
+def test_calibration_entry_points_run_without_autograd(monkeypatch, entry, inner):
+    """Both drivers run with autograd off, whatever decorators the entry point carries.
+
+    With it on, every block forward keeps its graph through the in-place writes
+    into the activation bank (about 3 GiB per reference batch on an 8B model),
+    while the results stay bit-identical: only this check sees it.
+    """
+    from types import SimpleNamespace
+
+    from auto_quant.calibration import driver
+
+    seen = {}
+
+    def body(*_args, **_kwargs):
+        seen["grad"] = torch.is_grad_enabled()
+        return {}
+
+    monkeypatch.setattr(driver, inner, body)
+    config = SimpleNamespace(requant=SimpleNamespace(enabled=False))
+    assert torch.is_grad_enabled()
+    getattr(driver, entry)(SimpleNamespace(config=None), config, [])
+    assert seen == {"grad": False}
+    assert torch.is_grad_enabled()

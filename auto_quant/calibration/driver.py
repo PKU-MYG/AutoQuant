@@ -2890,7 +2890,6 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
         )
 
-@torch.no_grad()
 def _in_reference_scope(run):
     """Entry-point decorator: ``requant.reference_scope`` holds for the whole calibration."""
 
@@ -2902,6 +2901,7 @@ def _in_reference_scope(run):
     return wrapper
 
 
+@torch.no_grad()
 @_in_reference_scope
 def run_gptq_family(
     model,
