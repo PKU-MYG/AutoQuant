@@ -640,6 +640,7 @@ def _fasterquant(
             linear_name=linear_name,
             requant_strategy=str(getattr(rq, "strategy", "cyclic")),
             requant_threshold=str(getattr(rq, "threshold", "surrogate")),
+            requant_compensation=float(getattr(rq, "compensation", REQUANT_COMPENSATION)),
             requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
             requant_solve_dtype=(
                 "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
@@ -993,7 +994,7 @@ def _effective_config_fingerprint(config) -> str:
             # Any rule without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
         for key in (
-            "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
+            "compensation", "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
             "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
             "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val",
             "cross_layer_val_tokens", "cross_layer_val_samples",
@@ -1035,6 +1036,8 @@ def _fingerprint_payload(config) -> dict:
     if isinstance(requant, dict):
         # Experimental controls, added after checkpoints existed: at their
         # defaults the fingerprint is what it was.
+        if "compensation" in requant and float(requant["compensation"]) == REQUANT_COMPENSATION:
+            requant.pop("compensation", None)
         for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
                              ("reference_scope", "default"), ("reader_weight", "none"),
                              ("dir_comp", "none"), ("dir_comp_robust", "none"), ("cross_layer_val", "none")):
@@ -1099,7 +1102,7 @@ def _requant_objective_identity(config) -> dict | None:
         "targets": _PHASE2_TARGETS[policy.staged_rtn] if policy.paired else None,
         # Recorded only where it enters (paired runs), so the identities of
         # runs that never read the reference stream are what they were.
-        **({"compensation": REQUANT_COMPENSATION} if policy.paired else {}),
+        **({"compensation": float(policy.compensation)} if policy.paired else {}),
         "min_gain_eps": policy.min_gain_eps if policy.enabled else None,
         "alpha": policy.alpha,
         "a_bits": policy.a_bits,
@@ -3250,6 +3253,7 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
         requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         requant_threshold=str(getattr(rq, "threshold", "exact")),
+        requant_compensation=float(getattr(rq, "compensation", REQUANT_COMPENSATION)),
         requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
         requant_token_weight=str(getattr(rq, "token_weight", "none")),
         requant_reader_weight=str(getattr(rq, "reader_weight", "none")),

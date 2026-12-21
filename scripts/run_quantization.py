@@ -388,6 +388,12 @@ def get_args() -> argparse.Namespace:
         "of loss / in_features (see --requant-threshold). 0 accepts every strict decrease.",
     )
     parser.add_argument(
+        "--requant-compensation",
+        type=float,
+        default=0.5,
+        help="Experimental compensation coefficient gamma in [0, 1] (default 0.5; 0 keeps weighted H with zero cross term).",
+    )
+    parser.add_argument(
         "--requant-compensation-bound",
         choices=("none", "local"),
         default="none",
@@ -712,6 +718,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         ],
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
         "requant_threshold": str(getattr(e.quant.requant, "threshold", "exact")),
+        "requant_compensation": float(getattr(e.quant.requant, "compensation", 0.5)),
         "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
         "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
@@ -835,6 +842,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "calib_act_quant": _calib_act_quant_value(args),
             "min_gain_eps": args.requant_min_gain_eps,
             "threshold": getattr(args, "requant_threshold", "exact"),
+            "compensation": float(getattr(args, "requant_compensation", 0.5)),
             "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
             "token_weight": getattr(args, "requant_token_weight", "none"),
             "precision": getattr(args, "requant_precision", "default"),

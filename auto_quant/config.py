@@ -8,6 +8,8 @@ docstring instead of an inline comment.
 
 from __future__ import annotations
 
+import math
+
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
@@ -679,6 +681,9 @@ class ReQuantHParams(BaseConfig):
     count as too small differs. ``local`` and ``reducible`` are experimental
     controls."""
 
+    compensation: float = REQUANT_COMPENSATION
+    """Experimental compensation strength gamma in [0, 1] (default 0.5; 0 drops cross terms while keeping weighted H)."""
+
     compensation_bound: ReQuantCompensationBound = ReQuantCompensationBound.none
     """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""
 
@@ -775,6 +780,7 @@ class ReQuantPolicy:
 
     min_gain_eps: float = 0.2
 
+    compensation: float = REQUANT_COMPENSATION
     compensation_bound: str = ReQuantCompensationBound.none.value
     token_weight: str = ReQuantTokenWeight.none.value
     precision: str = ReQuantPrecision.default.value
@@ -818,6 +824,8 @@ class ReQuantPolicy:
     def experimental(self) -> dict:
         """The experimental controls that are on (empty: the default computation)."""
         out = {}
+        if self.enabled and self.paired and float(self.compensation) != REQUANT_COMPENSATION:
+            out["compensation"] = float(self.compensation)
         if self.enabled and self.paired and self.compensation_bound != ReQuantCompensationBound.none.value:
             out["compensation_bound"] = self.compensation_bound
         if self.effective_token_weight != ReQuantTokenWeight.none.value:
@@ -905,7 +913,7 @@ class ReQuantPolicy:
             "requested_mismatch": self.mismatch,
             # Reference targets T by where a refined linear sits; a paired solve
             # fits W D + compensation * (T - W D) (H-only solves read no T).
-            "compensation": REQUANT_COMPENSATION if self.paired else None,
+            "compensation": float(self.compensation) if self.paired else None,
             "targets": (
                 {
                     "branch_internal": "paired reference output W X",
@@ -947,7 +955,10 @@ class ReQuantPolicy:
             target = "paired (W X; routed experts H-only)"
         parts = [f"mismatch={target}"]
         if self.paired:
-            parts.append(f"compensation={REQUANT_COMPENSATION:g} (fixed)")
+            if float(self.compensation) == REQUANT_COMPENSATION:
+                parts.append(f"compensation={REQUANT_COMPENSATION:g} (fixed)")
+            else:
+                parts.append(f"compensation={float(self.compensation):g} (experimental)")
         if self.alpha is not None:
             parts.append(f"alpha={self.alpha:g} (Phase 1 only)")
         parts.append(
@@ -1095,6 +1106,15 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
             )
         return text
 
+    raw_comp = getattr(rq, "compensation", REQUANT_COMPENSATION)
+    if raw_comp is None:
+        raw_comp = REQUANT_COMPENSATION
+    try:
+        compensation = float(raw_comp)
+    except (TypeError, ValueError) as exc:
+        raise AutoQuantConfigurationError(f"requant.compensation must be a finite float in [0, 1]; got {raw_comp!r}.") from exc
+    if not math.isfinite(compensation) or not (0.0 <= compensation <= 1.0):
+        raise AutoQuantConfigurationError(f"requant.compensation must be a finite float in [0, 1]; got {raw_comp!r}.")
     compensation_bound = choice("compensation_bound", ReQuantCompensationBound)
     token_weight = choice("token_weight", ReQuantTokenWeight)
     precision = choice("precision", ReQuantPrecision)
@@ -1157,6 +1177,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
         threshold=threshold,
         min_gain_eps=float(getattr(rq, "min_gain_eps", 0.2)),
+        compensation=compensation,
         compensation_bound=compensation_bound,
         token_weight=token_weight,
         precision=precision,

@@ -293,7 +293,7 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     del legacy["requant"]["calib_act_quant"]
     del legacy["requant"]["threshold"]  # the margin rule: omitted at ``surrogate``, the historical one
     # Experimental controls, omitted while they are off.
-    for key in ("compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
+    for key in ("compensation", "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
                 "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
                 "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val", "cross_layer_val_tokens",
                 "cross_layer_val_samples"):

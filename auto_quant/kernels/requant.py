@@ -11,6 +11,7 @@ import contextlib
 import copy
 import functools
 import logging
+import math
 import os
 import pprint
 import time
@@ -196,8 +197,8 @@ REQUANT_SOLVE_DTYPES = ("float32", "float64")
 RESEARCH_BETA_ENV = "AQ_RESEARCH_BETA"
 
 
-def phase2_compensation() -> float:
-    """:data:`REQUANT_COMPENSATION`, refused while the research patch's variable is set."""
+def phase2_compensation(compensation: Optional[float] = None) -> float:
+    """Effective Phase-2 compensation strength (default :data:`REQUANT_COMPENSATION`), refused while AQ_RESEARCH_BETA is set."""
     if os.environ.get(RESEARCH_BETA_ENV) is not None:
         raise RuntimeError(
             f"{RESEARCH_BETA_ENV}={os.environ[RESEARCH_BETA_ENV]!r} is set. It belongs to the beta-study "
@@ -205,7 +206,10 @@ def phase2_compensation() -> float:
             f"{REQUANT_COMPENSATION:g} of the mismatch, which the patch would scale a second time. "
             f"Unset {RESEARCH_BETA_ENV}."
         )
-    return REQUANT_COMPENSATION
+    val = REQUANT_COMPENSATION if compensation is None else float(compensation)
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise ValueError(f"ReQuant compensation must be a finite float in [0, 1]; got {compensation!r}")
+    return val
 
 
 def normalize_requant_threshold(threshold: Any) -> str:
@@ -326,6 +330,7 @@ class ReQuantConfig:
     """Suppress per-sweep INFO logs (used by shape-batched / bulk solves)."""
     strategy: str = "cyclic"
     threshold: str = "surrogate"
+    compensation: float = REQUANT_COMPENSATION
     compensation_bound: str = "none"
     reducible_damp: float = 0.01
     solve_dtype: str = "float32"
@@ -333,6 +338,9 @@ class ReQuantConfig:
     def __post_init__(self) -> None:
         self.strategy = normalize_requant_strategy(self.strategy)
         self.threshold = normalize_requant_threshold(self.threshold)
+        self.compensation = float(self.compensation)
+        if not math.isfinite(self.compensation) or not (0.0 <= self.compensation <= 1.0):
+            raise ValueError(f"compensation must be a finite float in [0, 1]; got {self.compensation!r}")
         self.compensation_bound = _normalize_choice(
             "compensation bound", self.compensation_bound, REQUANT_COMPENSATION_BOUNDS
         )
@@ -384,7 +392,7 @@ def _row_loss_constant(
             "threshold='surrogate' without a bound."
         )
     energy = row_energy.to(device=like.device, dtype=like.dtype)
-    compensation = phase2_compensation()
+    compensation = phase2_compensation(cfg.compensation)
     # |c (T - W D)|^2 = c^2 |T - W D|^2; a new tensor, the statistic is shared.
     energy = energy * (compensation * compensation)
     if tuple(energy.shape) != tuple(like.shape):
@@ -503,13 +511,19 @@ def solver_tally():
 
 
 def _cross_statistic(
-    W_orig: torch.Tensor, dXXT: Optional[torch.Tensor], cross: Optional[torch.Tensor]
+    W_orig: torch.Tensor,
+    dXXT: Optional[torch.Tensor],
+    cross: Optional[torch.Tensor],
+    *, compensation: Optional[float] = None,
 ) -> Optional[torch.Tensor]:
-    """``c = REQUANT_COMPENSATION * (W_orig @ dXXT (+ cross))`` on ``W_orig``'s device and dtype.
+    """``c = gamma * (W_orig @ dXXT (+ cross))`` on ``W_orig``'s device and dtype.
 
-    ``None`` without either statistic. The result is a new tensor; the inputs
-    are not modified.
+    ``None`` without either statistic or when ``gamma == 0``. The result is a
+    new tensor; the inputs are not modified.
     """
+    comp = phase2_compensation(compensation)
+    if comp == 0.0:
+        return None
     out = None
     if dXXT is not None:
         # dXXT stores (X_fp - X_q) @ X_q.T, so this is the -wB term of the
@@ -519,7 +533,7 @@ def _cross_statistic(
         cross = cross.to(device=W_orig.device, dtype=W_orig.dtype)
         out = cross.clone() if out is None else out.add_(cross)
     if out is not None:
-        out = out.mul_(phase2_compensation())  # the compensated target's statistic
+        out = out.mul_(comp)  # the compensated target's statistic
     return out
 
 
@@ -800,6 +814,7 @@ def _job_batch_key(job: _RequantJob, device: Optional[torch.device] = None) -> t
         cfg.strategy,
         stored_weight_dtype(job.weight_dtype, dtype),
         cfg.threshold,
+        float(cfg.compensation),
         cfg.compensation_bound,
         float(cfg.reducible_damp),
         cfg.solve_dtype,
@@ -1077,6 +1092,8 @@ def requant_from_config(
     """
     if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
         return Q, W_int, 0
+    if phase2_compensation(cfg.compensation) == 0.0:
+        dXXT = cross = row_energy = None
     if cfg.strategy == "parallel_greedy":
         return _requant_parallel_greedy(
             W_orig, Q, W_int, Scale, W_zero, H_orig, dXXT, min_int, max_int, cfg,
@@ -1099,7 +1116,7 @@ def requant_from_config(
     E = W_orig - Q
     G = E @ H_orig
     L_row = (G * E).sum(dim=1)
-    WB = _cross_statistic(W_orig, dXXT, cross)
+    WB = _cross_statistic(W_orig, dXXT, cross, compensation=cfg.compensation)
     if WB is not None:
         # G = e H + c and L_row = e H e^T + 2 e c^T (+ K) track the row loss
         # (2/n) |T - q D|^2, so ``L_row += best_gain`` stays exact.
@@ -1278,11 +1295,13 @@ def requant_from_config_batched(
     for b in range(B):
         torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
     L_row = (G * E).sum(dim=2)
+    if phase2_compensation(cfg.compensation) == 0.0:
+        dXXT = row_energy = None
     if dXXT is not None:
         WB = torch.empty_like(E)
         for b in range(B):
             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
-        WB.mul_(phase2_compensation())  # the compensated target's statistic
+        WB.mul_(phase2_compensation(cfg.compensation))  # the compensated target's statistic
         G.add_(WB)
         L_row.add_(2.0 * (E * WB).sum(dim=2))
         del WB
@@ -1412,6 +1431,7 @@ def requant_objective(
     row_energy: Optional[torch.Tensor] = None,
     Q_anchor: Optional[torch.Tensor] = None,
     lambda_anchor: float = 0.0,
+    compensation: Optional[float] = None,
 ) -> torch.Tensor:
     """Per-row objective both ReQuant strategies descend, in float64.
 
@@ -1428,7 +1448,7 @@ def requant_objective(
     E = W - Q.to(device=dev, dtype=torch.float64)
     L = ((E @ H.to(device=dev, dtype=torch.float64)) * E).sum(dim=-1)
     if dXXT is not None or cross is not None or row_energy is not None:
-        c = phase2_compensation()
+        c = phase2_compensation(compensation)
     if dXXT is not None:
         L = L + 2.0 * c * (E * (W @ dXXT.to(device=dev, dtype=torch.float64))).sum(dim=-1)
     if cross is not None:
@@ -1797,7 +1817,7 @@ def _requant_parallel_greedy(
     E = W_orig - Q
     G = E @ H_orig
     L_row = (G * E).sum(dim=1)
-    WB = _cross_statistic(W_orig, dXXT, cross)
+    WB = _cross_statistic(W_orig, dXXT, cross, compensation=cfg.compensation)
     if not cfg.experimental and not requant_diag.enabled():
         # The baseline solve, statement for statement.
         if WB is not None:
@@ -1885,12 +1905,14 @@ def _requant_parallel_greedy_batched(
     for b in range(B):
         torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
     L_row = (G * E).sum(dim=2)
+    if phase2_compensation(cfg.compensation) == 0.0:
+        dXXT = row_energy = None
     WB = None
     if dXXT is not None:
         WB = torch.empty_like(E)
         for b in range(B):
             torch.matmul(W_orig[b], dXXT[d_of[b]], out=WB[b])
-        WB.mul_(phase2_compensation())  # the compensated target's statistic
+        WB.mul_(phase2_compensation(cfg.compensation))  # the compensated target's statistic
     ref_row, ref_tracks = None, False
     if not cfg.experimental:
         # The baseline solve, statement for statement.
@@ -2620,6 +2642,7 @@ class GPTQReQuant:
         linear_name: str = "",
         requant_strategy: str = "cyclic",
         requant_threshold: str = "surrogate",
+        requant_compensation: float = REQUANT_COMPENSATION,
         requant_compensation_bound: str = "none",
         requant_solve_dtype: str = "float32",
         **extra_kwargs,
@@ -2867,6 +2890,7 @@ class GPTQReQuant:
                 early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
                 strategy=requant_strategy,
                 threshold=requant_threshold,
+                compensation=requant_compensation,
                 compensation_bound=requant_compensation_bound,
                 solve_dtype=requant_solve_dtype,
             )
@@ -3297,6 +3321,7 @@ def requant_layer(
     num_candidates = getattr(args, "requant_candidates", 2)
     min_gain_eps = getattr(args, "requant_min_gain_eps", 0.2)
     threshold = normalize_requant_threshold(getattr(args, "requant_threshold", "surrogate"))
+    compensation = phase2_compensation(getattr(args, "requant_compensation", REQUANT_COMPENSATION))
     compensation_bound = str(getattr(args, "requant_compensation_bound", "none"))
     solve_dtype = str(getattr(args, "requant_solve_dtype", "float32"))
     stats_dtype = (
@@ -3708,6 +3733,7 @@ def requant_layer(
                 quiet=False,
                 strategy=strategy,
                 threshold=threshold,
+                compensation=compensation,
                 compensation_bound=compensation_bound,
                 solve_dtype=solve_dtype,
             )
@@ -3745,8 +3771,8 @@ def requant_layer(
                     cross=state["cross"] if site is not None else None,
                 )
             )
-            if drop_mismatch or _drops_mismatch(drop_at, layer_idx, name):
-                if not drop_mismatch and (jobs[-1].dXXT is not None or jobs[-1].cross is not None):
+            if drop_mismatch or _drops_mismatch(drop_at, layer_idx, name) or compensation == 0.0:
+                if not drop_mismatch and compensation != 0.0 and (jobs[-1].dXXT is not None or jobs[-1].cross is not None):
                     logger.info(
                         "layer %d: diagnostic AQ_EXP_DROP_MISMATCH_AT solves %s against the shared inputs only",
                         layer_idx, name,

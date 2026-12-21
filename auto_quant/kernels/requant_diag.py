@@ -203,6 +203,7 @@ class SolveDiag:
         payload["cfg"] = {
             "threshold": self.cfg.threshold,
             "min_gain_eps": float(self.cfg.min_gain_eps),
+            "compensation": float(getattr(self.cfg, "compensation", 0.5)),
             "compensation_bound": getattr(self.cfg, "compensation_bound", "none"),
             "solve_dtype": getattr(self.cfg, "solve_dtype", "float32"),
             "num_sweeps": int(self.cfg.num_sweeps),
