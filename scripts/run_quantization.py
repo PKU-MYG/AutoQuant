@@ -400,6 +400,7 @@ def get_args() -> argparse.Namespace:
         choices=(
             "none", "rmsnorm", "rms", "radial", "rmsnorm_radial", "rms_radial",
             "rmsnorm_sym", "rms_sym", "rmsnorm_sym_radial", "rms_sym_radial", "mismatch",
+            "norm_residual", "norm_residual_sym",
         ),
         default="none",
         help="Experimental. Token weights of the Phase-2 statistics of residual-stream writers: "
@@ -433,6 +434,35 @@ def get_args() -> argparse.Namespace:
         "'energy_ratio' is min(e_t, ehat_t) / max(e_t, ehat_t), the ratio of the two streams' "
         "token energies at the branch input. Needs --requant-mismatch paired.",
     )
+    parser.add_argument(
+        "--requant-dir-comp",
+        choices=("none", "gate", "gate_up"),
+        default="none",
+        help="Experimental Section 5.3/5.4 direction-aware SwiGLU compensation starting from H-only.",
+    )
+    parser.add_argument(
+        "--requant-dir-comp-robust",
+        choices=("none", "mean", "rms", "median_pos", "mismatch"),
+        default="none",
+        help="Experimental Section 5.5 robust token weighting for direction-aware compensation.",
+    )
+    parser.add_argument("--requant-dir-comp-top-features", type=int, default=32)
+    parser.add_argument("--requant-dir-comp-chunk-features", type=int, default=8)
+    parser.add_argument("--requant-dir-comp-rounds", type=int, default=1)
+    parser.add_argument(
+        "--requant-dir-comp-refresh",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Refresh block residual y_0 between feature chunks in direction-aware compensation.",
+    )
+    parser.add_argument(
+        "--requant-cross-layer-val",
+        choices=("none", "dir_comp", "existing"),
+        default="none",
+        help="Experimental Section 5.6 cross-layer validation candidate selection.",
+    )
+    parser.add_argument("--requant-cross-layer-val-tokens", type=str, default="")
+    parser.add_argument("--requant-cross-layer-val-samples", type=int, default=64)
     parser.add_argument(
         "--requant-precision",
         choices=("default", "high", "mixed"),
@@ -687,6 +717,15 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
         "requant_reference_scope": str(getattr(e.quant.requant, "reference_scope", "default")),
         "requant_reader_weight": str(getattr(e.quant.requant, "reader_weight", "none")),
+        "requant_dir_comp": str(getattr(e.quant.requant, "dir_comp", "none")),
+        "requant_dir_comp_robust": str(getattr(e.quant.requant, "dir_comp_robust", "none")),
+        "requant_dir_comp_top_features": int(getattr(e.quant.requant, "dir_comp_top_features", 32)),
+        "requant_dir_comp_chunk_features": int(getattr(e.quant.requant, "dir_comp_chunk_features", 8)),
+        "requant_dir_comp_rounds": int(getattr(e.quant.requant, "dir_comp_rounds", 1)),
+        "requant_dir_comp_refresh": bool(getattr(e.quant.requant, "dir_comp_refresh", True)),
+        "requant_cross_layer_val": str(getattr(e.quant.requant, "cross_layer_val", "none")),
+        "requant_cross_layer_val_tokens": str(getattr(e.quant.requant, "cross_layer_val_tokens", "")),
+        "requant_cross_layer_val_samples": int(getattr(e.quant.requant, "cross_layer_val_samples", 64)),
         "requant_lambda_anchor": e.quant.requant.lambda_anchor,
         "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
         "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
@@ -801,6 +840,15 @@ def _experiment_from_args(args: argparse.Namespace):
             "precision": getattr(args, "requant_precision", "default"),
             "reference_scope": getattr(args, "requant_reference_scope", "default"),
             "reader_weight": getattr(args, "requant_reader_weight", "none"),
+            "dir_comp": getattr(args, "requant_dir_comp", "none"),
+            "dir_comp_robust": getattr(args, "requant_dir_comp_robust", "none"),
+            "dir_comp_top_features": int(getattr(args, "requant_dir_comp_top_features", 32)),
+            "dir_comp_chunk_features": int(getattr(args, "requant_dir_comp_chunk_features", 8)),
+            "dir_comp_rounds": int(getattr(args, "requant_dir_comp_rounds", 1)),
+            "dir_comp_refresh": bool(getattr(args, "requant_dir_comp_refresh", True)),
+            "cross_layer_val": getattr(args, "requant_cross_layer_val", "none"),
+            "cross_layer_val_tokens": str(getattr(args, "requant_cross_layer_val_tokens", "") or ""),
+            "cross_layer_val_samples": int(getattr(args, "requant_cross_layer_val_samples", 64)),
             "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
             "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
             "strategy": getattr(args, "requant_strategy", "cyclic"),
@@ -1134,9 +1182,15 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         f"expert_parallel_solve={aq_kwargs['expert_parallel_solve']} "
         f"solve_intra_parallel={aq_kwargs['solve_intra_parallel']}"
     )
+    _prev_diag_out = os.environ.get("AUTOQUANT_DIAG_OUT_DIR")
+    os.environ["AUTOQUANT_DIAG_OUT_DIR"] = str(out_dir)
     try:
         quantizers = quant.quantize()
     finally:
+        if _prev_diag_out is None:
+            os.environ.pop("AUTOQUANT_DIAG_OUT_DIR", None)
+        else:
+            os.environ["AUTOQUANT_DIAG_OUT_DIR"] = _prev_diag_out
         if disk_ctx is not None:
             disk_ctx.close()
     elapsed_min = (time.time() - tick) / 60.0

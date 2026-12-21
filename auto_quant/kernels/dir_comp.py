@@ -1,0 +1,822 @@
+"""Direction-aware SwiGLU error compensation (Sections 5.3, 5.4, 5.5).
+
+Starts from the matched H-only quantized block Q0 = (Q_g0, Q_u0, D_q) and
+refines data-driven top-K intermediate features of gate_proj (and optionally
+alternating up_proj with refreshed intermediate activations) against bounded
+directional secant projections onto the RMSNorm sphere:
+
+    nu(y) = y / sqrt(||y||^2 + d * eps)
+    e_t   = nu(Y_f,t) - nu(y_0,t)
+    p_t   = nu(y_0,t + D_q[:, j] * Delta_z_t) - nu(y_0,t)
+    alpha = clip(gamma * <e_t, p_t> / ||p_t||^2, 0, 1)
+    c_t   = alpha * Delta_a_t
+    w_t   = ||p_t||^2 / Delta_a_t^2   (continuous derivative limit as Delta_a -> 0)
+
+Every statistic is accumulated via exact vectorless inner products (never
+materializing [tokens, hidden] perturbations per feature) and bounded-memory
+feature chunks (never allocating a separate Hessian for all intermediate
+features simultaneously). Coordinate updates reuse ``_parallel_greedy_rows``
+with actual stored-weight displacements while keeping scales, zero points,
+and group assignments strictly fixed.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import time
+from typing import Any, Callable, Optional, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.config import REQUANT_COMPENSATION
+from auto_quant.kernels.requant import (
+    ReQuantConfig,
+    _parallel_greedy_rows,
+    _recover_w_int,
+    stored_weight_dtype,
+)
+
+logger = logging.getLogger("auto_quant")
+
+_DERIV_THRESH = 1e-6
+
+
+def get_block_rms_norm_eps(analyzer, layer: nn.Module, default: float = 1e-6) -> float:
+    """Read RMSNorm epsilon from the block's post-attention/input norm (no hard-coding)."""
+    norms = analyzer.get_layernorms(layer)
+    for norm in reversed(norms):
+        if norm is None:
+            continue
+        for attr in ("variance_epsilon", "eps"):
+            val = getattr(norm, attr, None)
+            if val is not None:
+                return float(val)
+    return float(default)
+
+
+def find_swiglu_mlp(analyzer, layer: nn.Module, linears: dict[str, nn.Module]) -> Optional[dict[str, Any]]:
+    """Locate a standard SwiGLU MLP (gate_proj, up_proj, down_proj) in ``layer``."""
+    mlp = analyzer._mlp(layer)
+    if mlp is None:
+        return None
+    mlp_attr = None
+    for name, child in layer.named_children():
+        if child is mlp:
+            mlp_attr = name
+            break
+    if mlp_attr is None:
+        return None
+    gate_name = f"{mlp_attr}.gate_proj"
+    up_name = f"{mlp_attr}.up_proj"
+    down_name = f"{mlp_attr}.down_proj"
+    gate_mod = linears.get(gate_name) or linears.get(gate_name + ".module")
+    up_mod = linears.get(up_name) or linears.get(up_name + ".module")
+    down_mod = linears.get(down_name) or linears.get(down_name + ".module")
+    if gate_mod is None or up_mod is None or down_mod is None:
+        return None
+    gate_lin = unwrap_weight_module(gate_mod)
+    up_lin = unwrap_weight_module(up_mod)
+    down_lin = unwrap_weight_module(down_mod)
+    if (
+        gate_lin.weight.shape != up_lin.weight.shape
+        or down_lin.weight.shape[1] != gate_lin.weight.shape[0]
+        or down_lin.weight.shape[0] != gate_lin.weight.shape[1]
+    ):
+        return None
+    # Verify post-attention norm exists so residual skip S_q is well-defined
+    norms = analyzer.get_layernorms(layer)
+    if len(norms) < 2 or norms[1] is None:
+        return None
+    return {
+        "mlp": mlp,
+        "post_attn_norm": norms[1],
+        "gate_name": gate_name,
+        "up_name": up_name,
+        "down_name": down_name,
+        "gate": gate_lin,
+        "up": up_lin,
+        "down": down_lin,
+        "eps": get_block_rms_norm_eps(analyzer, layer),
+    }
+
+
+def rms_normalize_dir(y: torch.Tensor, eps: float) -> torch.Tensor:
+    """Directional map nu(y) = y / sqrt(||y||^2 + d * eps) in float64."""
+    y64 = y.to(torch.float64)
+    d = y64.shape[-1]
+    r = torch.sqrt(y64.pow(2).sum(dim=-1, keepdim=True) + d * float(eps))
+    return y64 / r
+
+
+def silu_derivative(a: torch.Tensor) -> torch.Tensor:
+    """Exact derivative d/da SiLU(a) = sigmoid(a) * (1 + a * (1 - sigmoid(a)))."""
+    sig = torch.sigmoid(a)
+    return sig * (1.0 + a * (1.0 - sig))
+
+
+def swiglu_midpoint_decomposition(
+    g_f: torch.Tensor, u_f: torch.Tensor, g_q: torch.Tensor, u_q: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact Section 5.3 SwiGLU decomposition:
+    Delta_z = 0.5*(u_f + u_q)*(SiLU(g_f) - SiLU(g_q)) + 0.5*(SiLU(g_f) + SiLU(g_q))*(u_f - u_q).
+    Returns (delta_z, gate_term, up_term).
+    """
+    sg_f = F.silu(g_f)
+    sg_q = F.silu(g_q)
+    delta_z = sg_f * u_f - sg_q * u_q
+    gate_term = 0.5 * (u_f + u_q) * (sg_f - sg_q)
+    up_term = 0.5 * (sg_f + sg_q) * (u_f - u_q)
+    return delta_z, gate_term, up_term
+
+
+def vectorless_secant_stats(
+    *,
+    y0: torch.Tensor,        # [T, d] float32
+    e_t: torch.Tensor,       # [T, d] float32  nu(Y_f) - nu(y0)
+    y2: torch.Tensor,        # [T] float64     ||y0||^2 + d*eps
+    ye: torch.Tensor,        # [T] float64     <y0, e_t>
+    D_chunk: torch.Tensor,   # [d, C] float32
+    delta_var: torch.Tensor, # [T, C] float64  Delta_a (gate) or Delta_u (up)
+    delta_z: torch.Tensor,   # [T, C] float64  induced Delta_z
+    dz_dvar: torch.Tensor,   # [T, C] float64  exact derivative d(z)/d(var) at current state
+    eps: float,
+    gamma: float = REQUANT_COMPENSATION,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact vectorless computation of (w_t, c_t, ell_t, ||p_t||^2, <e_t, p_t>).
+
+    Never materializes [T, C, d] vectors. Uses the cancellation-free identity
+    1/r1 - 1/r0 = -delta2 / (r0 * r1 * (r0 + r1)) and continuous derivative
+    limit when |delta_var| <= 1e-6. Applies ``gamma`` strictly once inside alpha_t.
+    """
+    d = y0.shape[-1]
+    e2 = float(d) * float(eps)
+
+    if D_chunk.shape[1] <= 64 or y0.dtype == torch.float64:
+        yd = y0.to(torch.float64) @ D_chunk.to(torch.float64)
+        ed = e_t.to(torch.float64) @ D_chunk.to(torch.float64)
+    else:
+        yd = (y0 @ D_chunk).to(torch.float64)        # [T, C]
+        ed = (e_t @ D_chunk).to(torch.float64)       # [T, C]
+    dd = D_chunk.to(torch.float64).pow(2).sum(dim=0).unsqueeze(0)  # [1, C]
+
+    y2c = y2.unsqueeze(1)
+    yec = ye.unsqueeze(1)
+    r0 = torch.sqrt(y2c)
+    delta2 = delta_z * (2.0 * yd + delta_z * dd)
+    r1 = torch.sqrt((y2c + delta2).clamp_min(e2))
+    A = -delta2 / (r0 * r1 * (r0 + r1))
+    B = delta_z / r1
+    p2 = (A * A * (y2c - e2) + 2.0 * A * B * yd + B * B * dd).clamp_min(0.0)
+    ep = A * yec + B * ed
+
+    # Continuous derivative limit: ||J_nu(y0) d_j||^2 = (1/r0^2)(dd - (yd^2/r0^2)(1 + e2/r0^2))
+    q_norm2 = (dd - (yd * yd / y2c) * (1.0 + e2 / y2c)).clamp_min(0.0) / y2c
+    w_lim = (dz_dvar * dz_dvar) * q_norm2
+
+    small = delta_var.abs() <= _DERIV_THRESH
+    w = torch.where(small, w_lim, p2 / delta_var.pow(2).clamp_min(1e-30))
+    alpha = torch.where(
+        (p2 > 1e-30) & (~small),
+        (float(gamma) * ep / p2.clamp_min(1e-30)).clamp(0.0, 1.0),
+        torch.zeros_like(p2),
+    )
+    c = torch.where(small, torch.zeros_like(delta_var), alpha * delta_var)
+    ell = w * c * c
+    return w, c, ell, p2, ep
+
+
+def vectorless_gate_stats(
+    y0: torch.Tensor,
+    e_t: torch.Tensor,
+    y2: torch.Tensor,
+    ye: torch.Tensor,
+    a_f: torch.Tensor,
+    a_0: torch.Tensor,
+    u_0: torch.Tensor,
+    D_chunk: torch.Tensor,
+    *,
+    eps: float,
+    gamma: float = REQUANT_COMPENSATION,
+):
+    af64 = a_f.to(torch.float64)
+    a064 = a_0.to(torch.float64)
+    u064 = u_0.to(torch.float64)
+    da = af64 - a064
+    dz = u064 * (F.silu(af64) - F.silu(a064))
+    dz_da = u064 * silu_derivative(a064)
+    return vectorless_secant_stats(
+        y0=y0, e_t=e_t, y2=y2, ye=ye, D_chunk=D_chunk,
+        delta_var=da, delta_z=dz, dz_dvar=dz_da, eps=eps, gamma=gamma,
+    )
+
+
+def vectorless_up_stats(
+    y0: torch.Tensor,
+    e_t: torch.Tensor,
+    y2: torch.Tensor,
+    ye: torch.Tensor,
+    a_cur: torch.Tensor,
+    u_f: torch.Tensor,
+    u_0: torch.Tensor,
+    D_chunk: torch.Tensor,
+    *,
+    eps: float,
+    gamma: float = REQUANT_COMPENSATION,
+):
+    ac64 = a_cur.to(torch.float64)
+    uf64 = u_f.to(torch.float64)
+    u064 = u_0.to(torch.float64)
+    du = uf64 - u064
+    sa = F.silu(ac64)
+    dz = sa * du
+    return vectorless_secant_stats(
+        y0=y0, e_t=e_t, y2=y2, ye=ye, D_chunk=D_chunk,
+        delta_var=du, delta_z=dz, dz_dvar=sa, eps=eps, gamma=gamma,
+    )
+
+
+def compute_robust_weights(
+    ell: torch.Tensor,           # [T, C] float64
+    mode: str,
+    *,
+    scale_b: Optional[torch.Tensor] = None,  # [C] float64 for streaming mean/rms/median_pos
+    mismatch_w: Optional[torch.Tensor] = None,  # [T] float64 for mode == "mismatch"
+) -> torch.Tensor:
+    """Compute robust token weights rho_t in (0, 1] for Section 5.5."""
+    if mode == "none":
+        return torch.ones_like(ell)
+    if mode == "mismatch":
+        if mismatch_w is None:
+            raise ValueError("dir_comp_robust='mismatch' requires residual mismatch weights")
+        return mismatch_w.to(device=ell.device, dtype=torch.float64).unsqueeze(1).expand_as(ell)
+    if scale_b is None:
+        if mode == "mean":
+            scale_b = ell.mean(dim=0)
+        elif mode == "rms":
+            scale_b = ell.pow(2).mean(dim=0).sqrt()
+        elif mode == "median_pos":
+            bs = []
+            for j in range(ell.shape[1]):
+                pos = ell[:, j][ell[:, j] > 0]
+                bs.append(float(pos.median().item()) if pos.numel() > 0 else 0.0)
+            scale_b = torch.tensor(bs, device=ell.device, dtype=torch.float64)
+        else:
+            raise ValueError(f"Unknown dir_comp_robust mode: {mode!r}")
+    b = scale_b.to(device=ell.device, dtype=torch.float64).unsqueeze(0)
+    return torch.where(b > 0, b / (b + ell), torch.ones_like(ell))
+
+
+@torch.no_grad()
+def solve_dircomp_rows_parallel_greedy(
+    Q_rows: torch.Tensor,        # [C, d_in] float64 (current weights of selected features)
+    W_int_rows: torch.Tensor,    # [C, d_in] float64 (integer codes of selected features)
+    Scale_rows: torch.Tensor,    # [C, d_in] float64 (fixed scales)
+    Zero_rows: torch.Tensor,     # [C, d_in] float64 (fixed zero points)
+    H_chunk: torch.Tensor,       # [C, d_in, d_in] float64 = (2/n) sum w_eff x x^T
+    h_chunk: torch.Tensor,       # [C, d_in] float64       = (2/n) sum w_eff c x
+    K_chunk: torch.Tensor,       # [C] float64             = (1/n) sum w_eff c^2
+    min_int: int,
+    max_int: int,
+    *,
+    num_sweeps: int = 4,
+    num_candidates: int = 2,
+    min_gain_eps: float = 0.2,
+    weight_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Solve C selected feature rows via exact reuse of ``_parallel_greedy_rows``.
+
+    Minimizes L_j(v) = 0.5 v^T H_j v - h_j^T v + K_j (with v = q_j - q0_j)
+    using actual stored-weight displacements for ``weight_dtype`` while
+    keeping scales, zero points, and group assignments fixed.
+    """
+    C, d_in = Q_rows.shape
+    dev = H_chunk.device
+    store = stored_weight_dtype(weight_dtype, torch.float64)
+    Q = Q_rows.to(device=dev, dtype=torch.float64, copy=True)
+    if store is not None:
+        Q = Q.to(store).to(torch.float64)
+    W_int = W_int_rows.to(device=dev, dtype=torch.float64, copy=True)
+    S = Scale_rows.to(device=dev, dtype=torch.float64)
+    Z0 = Zero_rows.to(device=dev, dtype=torch.float64)
+    G = h_chunk.to(device=dev, dtype=torch.float64, copy=True)
+    # _parallel_greedy_rows tracks 2*L(v) so L_row0 = 2*K_chunk keeps exact margin parity
+    L_row = (2.0 * K_chunk.to(device=dev, dtype=torch.float64)).clamp_min(1e-12)
+    row_h = torch.arange(C, device=dev, dtype=torch.long) if C > 1 else None
+    cfg = ReQuantConfig(
+        num_sweeps=num_sweeps,
+        num_candidates=num_candidates,
+        lambda_anchor=0.0,
+        min_gain_eps=min_gain_eps,
+        quiet=True,
+        strategy="parallel_greedy",
+        threshold="exact",
+        solve_dtype="float64",
+    )
+    n_updates, steps = _parallel_greedy_rows(
+        Q, W_int, S, Z0, G, L_row, H_chunk, row_h,
+        min_int, max_int, cfg, store=store,
+    )
+    return Q, W_int, n_updates, int(steps)
+
+
+@torch.no_grad()
+def _capture_block_mlp_streams(
+    layer: nn.Module,
+    mlp_info: dict[str, Any],
+    linears: dict[str, nn.Module],
+    fp_weights: dict[str, torch.Tensor],
+    layer_idx: int,
+    inps: torch.Tensor,
+    fp_inps: torch.Tensor,
+    local_rows: Sequence[int],
+    forward_bank_batch: Callable,
+    batch_size: int,
+    dev: torch.device,
+) -> dict[str, torch.Tensor]:
+    """Capture (x_q, x_f, S_q, Y_f, y_0) for this single block on CPU (freed right after block).
+
+    Attention runs once for teacher and once for student; subsequent SwiGLU
+    feature passes reuse (x_q, x_f, S_q, Y_f) directly with zero extra attention work.
+    """
+    n_win = len(local_rows)
+    seqlen = inps.shape[1]
+    hidden = inps.shape[2]
+    N = n_win * seqlen
+    dtype = inps.dtype
+
+    x_q_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
+    x_f_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
+    S_q_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
+    Y_f_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
+    y_0_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
+
+    rec: dict[str, torch.Tensor] = {}
+    post_norm = mlp_info["post_attn_norm"]
+    gate_lin = mlp_info["gate"]
+
+    def _on_norm_in(_m, args):
+        if args:
+            rec["S"] = args[0].detach()
+
+    def _on_gate_in(_m, args):
+        if args:
+            rec["x"] = args[0].detach()
+
+    def _on_block_out(_m, _args, out):
+        t = out[0] if isinstance(out, (tuple, list)) else out
+        rec["y"] = t.detach()
+
+    h1 = post_norm.register_forward_pre_hook(_on_norm_in)
+    h2 = gate_lin.register_forward_pre_hook(_on_gate_in)
+    h3 = layer.register_forward_hook(_on_block_out)
+
+    # Prepare FP weight swaps for teacher pass (advancing fp_inps happens outside or via caller)
+    swaps = []
+    for name, mod in linears.items():
+        w = fp_weights.get(f"model.layers.{layer_idx}.{name}")
+        if w is not None:
+            swaps.append((unwrap_weight_module(mod), w))
+
+    try:
+        offset = 0
+        # Pass A: Student block forwards (with current matched H-only weights)
+        for start in range(0, n_win, batch_size):
+            indices = local_rows[start : start + batch_size]
+            cnt = len(indices) * seqlen
+            rec.clear()
+            forward_bank_batch(layer, inps, indices, update=False)
+            x_q_buf[offset : offset + cnt].copy_(rec["x"].reshape(cnt, hidden), non_blocking=True)
+            S_q_buf[offset : offset + cnt].copy_(rec["S"].reshape(cnt, hidden), non_blocking=True)
+            y_0_buf[offset : offset + cnt].copy_(rec["y"].reshape(cnt, hidden), non_blocking=True)
+            offset += cnt
+
+        # Pass B: Teacher block forwards (restoring FP weights temporarily, advancing fp_inps!)
+        saved_q = [m.weight.data for m, _ in swaps]
+        try:
+            for m, w_fp in swaps:
+                m.weight.data = w_fp
+            offset = 0
+            for start in range(0, n_win, batch_size):
+                indices = local_rows[start : start + batch_size]
+                cnt = len(indices) * seqlen
+                rec.clear()
+                forward_bank_batch(layer, fp_inps, indices, update=True)
+                x_f_buf[offset : offset + cnt].copy_(rec["x"].reshape(cnt, hidden), non_blocking=True)
+                Y_f_buf[offset : offset + cnt].copy_(rec["y"].reshape(cnt, hidden), non_blocking=True)
+                offset += cnt
+        finally:
+            for (m, _), w_q in zip(swaps, saved_q):
+                m.weight.data = w_q
+    finally:
+        h1.remove()
+        h2.remove()
+        h3.remove()
+
+    return {
+        "x_q": x_q_buf,
+        "x_f": x_f_buf,
+        "S_q": S_q_buf,
+        "Y_f": Y_f_buf,
+        "y_0": y_0_buf,
+    }
+
+
+@torch.no_grad()
+def refine_block_direction_aware(
+    layer: nn.Module,
+    analyzer,
+    linears: dict[str, nn.Module],
+    quantizers: dict[str, Any],
+    fp_weights: dict[str, torch.Tensor],
+    layer_idx: int,
+    inps: torch.Tensor,
+    fp_inps: torch.Tensor,
+    local_rows: Sequence[int],
+    forward_bank_batch: Callable,
+    *,
+    batch_size: int,
+    dev: torch.device,
+    mode: str = "gate",          # "gate" or "gate_up"
+    robust: str = "none",        # "none", "mean", "rms", "median_pos", "mismatch"
+    top_features: int = 32,
+    chunk_features: int = 8,
+    rounds: int = 1,
+    refresh: bool = True,
+    num_sweeps: int = 4,
+    num_candidates: int = 2,
+    min_gain_eps: float = 0.2,
+    gamma: float = REQUANT_COMPENSATION,
+    on_after_gate: Optional[Callable[[], None]] = None,
+) -> dict[str, Any]:
+    """Run streaming direction-aware SwiGLU compensation on one block starting from H-only Q0.
+
+    ``on_after_gate`` (optional callback, used by A8 cross-layer validation):
+    invoked right after the gate_proj stage completes so the caller can snapshot
+    the gate-only candidate before alternating up_proj updates begin.
+    """
+    t0 = time.time()
+    mlp_info = find_swiglu_mlp(analyzer, layer, linears)
+    if mlp_info is None:
+        logger.info("layer %d: dir_comp skipped (no standard SwiGLU MLP detected)", layer_idx)
+        return {"skipped": True}
+
+    gate_key = f"model.layers.{layer_idx}.{mlp_info['gate_name']}"
+    up_key = f"model.layers.{layer_idx}.{mlp_info['up_name']}"
+    if gate_key not in quantizers or (mode == "gate_up" and up_key not in quantizers):
+        logger.info("layer %d: dir_comp skipped (gate/up quantizer missing)", layer_idx)
+        return {"skipped": True}
+
+    eps = mlp_info["eps"]
+    gate_lin = mlp_info["gate"]
+    up_lin = mlp_info["up"]
+    down_lin = mlp_info["down"]
+    weight_dtype = gate_lin.weight.dtype
+    d_inter, d_in = gate_lin.weight.shape
+
+    q_gate = quantizers[gate_key]
+    q_up = quantizers[up_key]
+    maxq_g = int(q_gate.maxq.item())
+    min_int_g = -(maxq_g + 1) if q_gate.sym else 0
+    max_int_g = maxq_g
+    maxq_u = int(q_up.maxq.item())
+    min_int_u = -(maxq_u + 1) if q_up.sym else 0
+    max_int_u = maxq_u
+
+    # Step 1: Capture block MLP streams once (and advance fp_inps once for this block)
+    streams = _capture_block_mlp_streams(
+        layer, mlp_info, linears, fp_weights, layer_idx,
+        inps, fp_inps, local_rows, forward_bank_batch, batch_size, dev,
+    )
+    x_q_cpu = streams["x_q"]
+    x_f_cpu = streams["x_f"]
+    Y_f_cpu = streams["Y_f"]
+    y_cur_cpu = streams["y_0"]  # refreshed incrementally as features move!
+    N = x_q_cpu.shape[0]
+    tok_batch = max(1, batch_size * inps.shape[1])
+
+    W_g_fp = fp_weights[gate_key].to(device=dev, dtype=torch.float32)
+    W_u_fp = fp_weights[up_key].to(device=dev, dtype=torch.float32)
+    D_q = down_lin.weight.data.to(device=dev, dtype=torch.float32)
+
+    # Precompute reference residual median energy if robust == "mismatch"
+    b_res = 0.0
+    if robust == "mismatch":
+        ref_ms = []
+        for s0 in range(0, N, tok_batch):
+            s1 = min(N, s0 + tok_batch)
+            yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+            ref_ms.append(yfb.pow(2).mean(dim=-1).cpu())
+        b_res = float(torch.cat(ref_ms).median().item())
+
+    # Initial directional loss before dir_comp
+    def _measure_l_norm() -> float:
+        tot = 0.0
+        for s0 in range(0, N, tok_batch):
+            s1 = min(N, s0 + tok_batch)
+            yfb = Y_f_cpu[s0:s1].to(dev)
+            ycb = y_cur_cpu[s0:s1].to(dev)
+            tot += float((rms_normalize_dir(yfb, eps) - rms_normalize_dir(ycb, eps)).pow(2).sum().item())
+        return tot / N
+
+    l_norm_start = _measure_l_norm()
+
+    def _run_proj_stage(target_kind: str) -> dict[str, Any]:
+        """Score all d_inter features via streaming Pass 1, select top-K, solve in bounded chunks."""
+        is_gate = target_kind == "gate"
+        mod_lin = gate_lin if is_gate else up_lin
+        q_obj = q_gate if is_gate else q_up
+        min_int = min_int_g if is_gate else min_int_u
+        max_int = max_int_g if is_gate else max_int_u
+
+        Q_g_cur = gate_lin.weight.data.to(device=dev, dtype=torch.float32)
+        Q_u_cur = up_lin.weight.data.to(device=dev, dtype=torch.float32)
+
+        # Streaming Pass 1: score all d_inter features in O(1024 * tok_batch) temporary memory
+        K_all = torch.zeros(d_inter, device=dev, dtype=torch.float64)
+        ell2_all = torch.zeros(d_inter, device=dev, dtype=torch.float64)
+        score_chunk = 1024
+
+        for s0 in range(0, N, tok_batch):
+            s1 = min(N, s0 + tok_batch)
+            xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
+            xfb = x_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+            yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+            ycb = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32)
+
+            nu_f = rms_normalize_dir(yfb, eps)
+            nu_c = rms_normalize_dir(ycb, eps)
+            eb = (nu_f - nu_c).float()
+            y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
+            yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
+
+            gq = xb @ Q_g_cur.t()
+            uq = xb @ Q_u_cur.t()
+            if is_gate:
+                tf = xfb @ W_g_fp.t()
+            else:
+                tf = xfb @ W_u_fp.t()
+
+            for c0 in range(0, d_inter, score_chunk):
+                c1 = min(d_inter, c0 + score_chunk)
+                if is_gate:
+                    _, _, ell_b, _, _ = vectorless_gate_stats(
+                        ycb, eb, y2b, yeb,
+                        tf[:, c0:c1], gq[:, c0:c1], uq[:, c0:c1], D_q[:, c0:c1],
+                        eps=eps, gamma=gamma,
+                    )
+                else:
+                    _, _, ell_b, _, _ = vectorless_up_stats(
+                        ycb, eb, y2b, yeb,
+                        gq[:, c0:c1], tf[:, c0:c1], uq[:, c0:c1], D_q[:, c0:c1],
+                        eps=eps, gamma=gamma,
+                    )
+                K_all[c0:c1] += ell_b.sum(dim=0)
+                ell2_all[c0:c1] += ell_b.pow(2).sum(dim=0)
+
+        K_all /= N
+        ell2_all /= N
+        k_sel = min(int(top_features), d_inter)
+        top_vals, top_idx = torch.topk(K_all, k_sel)
+        active = top_vals > 1e-15
+        selected = top_idx[active].tolist()
+        if not selected:
+            return {"selected": 0, "moves": 0, "K_total": float(K_all.sum().item())}
+
+        # Expand fixed scales/zeros/codes ONLY for selected rows (tiny: [k_sel, d_in])
+        scale_full, zero_full = q_obj.expanded_params(d_in, device=dev)
+        scale_full = scale_full.float().expand(d_inter, d_in)
+        zero_full = zero_full.float().expand(d_inter, d_in)
+        Q_full_cur = mod_lin.weight.data.to(device=dev, dtype=torch.float32)
+        W_int_full = _recover_w_int(Q_full_cur, q_obj)
+
+        total_moves = 0
+        retained_list = []
+        ess_list = []
+        top01_e_list = []
+        top01_g_list = []
+
+        # Pass 2: Bounded-memory chunked Hessian accumulation & solve
+        c_width = max(1, int(chunk_features))
+        for p0 in range(0, len(selected), c_width):
+            chunk_ids = selected[p0 : p0 + c_width]
+            C = len(chunk_ids)
+            idx_t = torch.tensor(chunk_ids, device=dev, dtype=torch.long)
+
+            D_c = D_q[:, idx_t]                     # [d_in, C]
+            Q_g_c = gate_lin.weight.data[idx_t].to(dev, dtype=torch.float32)
+            Q_u_c = up_lin.weight.data[idx_t].to(dev, dtype=torch.float32)
+            W_f_c = (W_g_fp if is_gate else W_u_fp)[idx_t]
+
+            # If refreshing y_cur between chunks (or for median_pos), compute exact scale_b on current y_cur
+            scale_b: Optional[torch.Tensor] = None
+            if robust in ("mean", "rms", "median_pos"):
+                if p0 == 0 and not refresh and robust in ("mean", "rms"):
+                    scale_b = K_all[idx_t] if robust == "mean" else ell2_all[idx_t].sqrt()
+                else:
+                    # Streaming pass over this tiny chunk to get exact robust scale b against live y_cur
+                    ell_sum = torch.zeros(C, device=dev, dtype=torch.float64)
+                    ell_sq = torch.zeros(C, device=dev, dtype=torch.float64)
+                    ell_buf = [] if robust == "median_pos" else None
+                    for s0 in range(0, N, tok_batch):
+                        s1 = min(N, s0 + tok_batch)
+                        xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        xfb = x_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        ycb = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        nu_f = rms_normalize_dir(yfb, eps)
+                        nu_c = rms_normalize_dir(ycb, eps)
+                        eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).float()
+                        y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
+                        yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
+                        gqb = xb @ Q_g_c.t()
+                        uqb = xb @ Q_u_c.t()
+                        tfb = xfb @ W_f_c.t()
+                        if is_gate:
+                            _, _, ell_b, _, _ = vectorless_gate_stats(
+                                ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c, eps=eps, gamma=gamma
+                            )
+                        else:
+                            _, _, ell_b, _, _ = vectorless_up_stats(
+                                ycb, eb, y2b, yeb, gqb, tfb, uqb, D_c, eps=eps, gamma=gamma
+                            )
+                        ell_sum += ell_b.sum(dim=0)
+                        ell_sq += ell_b.pow(2).sum(dim=0)
+                        if ell_buf is not None:
+                            ell_buf.append(ell_b.to(torch.float32).cpu())
+                    if robust == "mean":
+                        scale_b = ell_sum / N
+                    elif robust == "rms":
+                        scale_b = (ell_sq / N).sqrt()
+                    else:
+                        full_ell = torch.cat(ell_buf, dim=0)
+                        bs = []
+                        for j in range(C):
+                            pos = full_ell[:, j][full_ell[:, j] > 0]
+                            bs.append(float(pos.median().item()) if pos.numel() > 0 else 0.0)
+                        scale_b = torch.tensor(bs, device=dev, dtype=torch.float64)
+
+            # Bounded-memory accumulators: ONLY C Hessians alive simultaneously!
+            H_chunk = torch.zeros((C, d_in, d_in), device=dev, dtype=torch.float64)
+            h_chunk = torch.zeros((C, d_in), device=dev, dtype=torch.float64)
+            K_chunk = torch.zeros((C,), device=dev, dtype=torch.float64)
+            K_raw_chunk = torch.zeros((C,), device=dev, dtype=torch.float64)
+            ell_eff_sq = torch.zeros((C,), device=dev, dtype=torch.float64)
+            ell_eff_samples = []
+            grad_mag_samples = []
+
+            for s0 in range(0, N, tok_batch):
+                s1 = min(N, s0 + tok_batch)
+                xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
+                xfb = x_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+                yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+                ycb = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32)
+
+                nu_f = rms_normalize_dir(yfb, eps)
+                nu_c = rms_normalize_dir(ycb, eps)
+                eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).float()
+                y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
+                yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
+
+                gqb = xb @ Q_g_c.t()
+                uqb = xb @ Q_u_c.t()
+                tfb = xfb @ W_f_c.t()
+                if is_gate:
+                    wb, cb, ell_b, _, _ = vectorless_gate_stats(
+                        ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c, eps=eps, gamma=gamma
+                    )
+                else:
+                    wb, cb, ell_b, _, _ = vectorless_up_stats(
+                        ycb, eb, y2b, yeb, gqb, tfb, uqb, D_c, eps=eps, gamma=gamma
+                    )
+
+                mismatch_w = None
+                if robust == "mismatch":
+                    m2 = (yfb.to(torch.float64) - ycb.to(torch.float64)).pow(2).mean(dim=-1)
+                    mismatch_w = (b_res / (b_res + m2)).clamp(0.0, 1.0)
+                rho = compute_robust_weights(ell_b, robust, scale_b=scale_b, mismatch_w=mismatch_w)
+                w_eff = (rho * wb).clamp_min(0.0)
+                ell_eff = rho * ell_b
+
+                K_raw_chunk += ell_b.sum(dim=0)
+                K_chunk += ell_eff.sum(dim=0)
+                ell_eff_sq += ell_eff.pow(2).sum(dim=0)
+                ell_eff_samples.append(ell_eff.to(torch.float32).cpu())
+                grad_mag_samples.append((w_eff * cb).abs().to(torch.float32).cpu())
+
+                # Accumulate H_j and h_j per feature in chunk (f32 GEMM -> f64 sum for speed & accuracy)
+                wc_f32 = (w_eff * cb).to(torch.float32)  # [T, C]
+                h_chunk += (wc_f32.t() @ xb).to(torch.float64)
+                sw_f32 = w_eff.sqrt().to(torch.float32)  # [T, C]
+                for j in range(C):
+                    xw = xb * sw_f32[:, j : j + 1]
+                    H_chunk[j] += (xw.t() @ xw).to(torch.float64)
+
+            H_chunk.mul_(2.0 / N)
+            h_chunk.mul_(2.0 / N)
+            K_chunk.div_(N)
+
+            # Diagnostic concentration & ESS stats
+            e_all_c = torch.cat(ell_eff_samples, dim=0).to(torch.float64)
+            g_all_c = torch.cat(grad_mag_samples, dim=0).to(torch.float64)
+            k01 = max(1, int(0.001 * N))
+            for j in range(C):
+                tot_raw = float(K_raw_chunk[j].item())
+                tot_eff = float(K_chunk[j].item() * N)
+                retained_list.append(tot_eff / max(tot_raw, 1e-30))
+                ess_list.append((tot_eff * tot_eff) / max(float(ell_eff_sq[j].item()), 1e-30))
+                top01_e_list.append(float(e_all_c[:, j].topk(k01).values.sum().item() / max(tot_eff, 1e-30)))
+                g_tot = float(g_all_c[:, j].sum().item())
+                top01_g_list.append(float(g_all_c[:, j].topk(k01).values.sum().item() / max(g_tot, 1e-30)))
+
+            # Solve chunk via exact reuse of _parallel_greedy_rows
+            Q_c_old = mod_lin.weight.data[idx_t].to(dev, dtype=torch.float64)
+            Q_c_new, _, n_upds, _ = solve_dircomp_rows_parallel_greedy(
+                Q_c_old, W_int_full[idx_t], scale_full[idx_t], zero_full[idx_t],
+                H_chunk, h_chunk, K_chunk, min_int, max_int,
+                num_sweeps=num_sweeps, num_candidates=num_candidates,
+                min_gain_eps=min_gain_eps, weight_dtype=weight_dtype,
+            )
+            chunk_moves = int(n_upds.sum().item())
+            total_moves += chunk_moves
+
+            if chunk_moves > 0:
+                Q_c_new_stored = Q_c_new.to(weight_dtype)
+                dq_c = Q_c_new_stored.float() - mod_lin.weight.data[idx_t].to(dev, dtype=torch.float32)
+                mod_lin.weight.data[idx_t] = Q_c_new_stored.to(mod_lin.weight.device)
+                # Refresh y_cur incrementally for moved features!
+                if refresh:
+                    for s0 in range(0, N, tok_batch):
+                        s1 = min(N, s0 + tok_batch)
+                        xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        gqb = xb @ Q_g_c.t()
+                        uqb = xb @ Q_u_c.t()
+                        if is_gate:
+                            g_new = gqb + xb @ dq_c.t()
+                            dz_inc = uqb * (F.silu(g_new) - F.silu(gqb))
+                        else:
+                            u_new = uqb + xb @ dq_c.t()
+                            dz_inc = F.silu(gqb) * (u_new - uqb)
+                        y_new = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32) + dz_inc @ D_c.t()
+                        y_cur_cpu[s0:s1].copy_(y_new.to(y_cur_cpu.dtype), non_blocking=True)
+
+            del H_chunk, h_chunk, K_chunk, e_all_c, g_all_c
+
+        return {
+            "selected": len(selected),
+            "selected_ids": selected[:16],
+            "moves": total_moves,
+            "moves_per_selected_row": total_moves / max(len(selected), 1),
+            "K_total_all_features": float(K_all.sum().item()),
+            "K_top_capture_frac": float(K_all[selected].sum().item() / max(float(K_all.sum().item()), 1e-30)),
+            "retained_energy_mean": sum(retained_list) / max(len(retained_list), 1),
+            "top01_energy_conc_mean": sum(top01_e_list) / max(len(top01_e_list), 1),
+            "top01_grad_conc_mean": sum(top01_g_list) / max(len(top01_g_list), 1),
+            "ess_mean": sum(ess_list) / max(len(ess_list), 1),
+        }
+
+    stage_logs = []
+    n_rounds = max(1, int(rounds)) if mode == "gate_up" else 1
+    for r_idx in range(n_rounds):
+        g_stats = _run_proj_stage("gate")
+        l_after_g = _measure_l_norm()
+        g_stats["round"] = r_idx
+        g_stats["proj"] = "gate"
+        g_stats["l_norm_after"] = l_after_g
+        stage_logs.append(g_stats)
+
+        if r_idx == 0 and on_after_gate is not None:
+            on_after_gate()
+
+        if mode == "gate_up":
+            u_stats = _run_proj_stage("up")
+            l_after_u = _measure_l_norm()
+            u_stats["round"] = r_idx
+            u_stats["proj"] = "up"
+            u_stats["l_norm_after"] = l_after_u
+            stage_logs.append(u_stats)
+            if g_stats["moves"] == 0 and u_stats["moves"] == 0:
+                break
+
+    l_norm_end = _measure_l_norm()
+    elapsed = time.time() - t0
+    tot_moves = sum(s["moves"] for s in stage_logs)
+    summary = {
+        "layer": layer_idx,
+        "mode": mode,
+        "robust": robust,
+        "l_norm_start": l_norm_start,
+        "l_norm_end": l_norm_end,
+        "l_norm_gain": l_norm_start - l_norm_end,
+        "total_moves": tot_moves,
+        "elapsed_s": round(elapsed, 2),
+        "stages": stage_logs,
+    }
+    logger.info(
+        "layer %d: dir_comp(%s, robust=%s) done in %.1fs: moves=%d L_norm %.6f -> %.6f (gain %+.3e)",
+        layer_idx, mode, robust, elapsed, tot_moves, l_norm_start, l_norm_end, l_norm_start - l_norm_end,
+    )
+    del streams, x_q_cpu, x_f_cpu, Y_f_cpu, y_cur_cpu
+    return summary

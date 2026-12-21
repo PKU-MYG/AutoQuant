@@ -3108,10 +3108,15 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         x_f_2d = fp_x.t().to(device=feat.device, dtype=torch.float32)
         tgt_2d = target.reshape(-1, W_f.shape[0]).float()
         target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
-    token_weight = (
-        state["token_weight"](feat=feat, target=target, weight=state["weight"])
-        if state.get("token_weight") is not None else None
-    )
+    if state.get("norm_residual_mode") is not None:
+        target, token_weight = residual.norm_residual_target_and_weights(
+            state["site"], state["norm_residual_mode"], feat=feat, target=target, weight=state["weight"]
+        )
+    else:
+        token_weight = (
+            state["token_weight"](feat=feat, target=target, weight=state["weight"])
+            if state.get("token_weight") is not None else None
+        )
     radial = state["radial"]() if state.get("radial") is not None else None
     if requant_diag.capture_layer() or requant_diag.token_dir():
         ref_end, student_start = residual.states(state["site"])
@@ -3402,9 +3407,16 @@ def requant_layer(
             "routed": routed,
             "site": site,
             "skip_only_fp_cache": skip_only_fp_cache,
+            "norm_residual_mode": (
+                token_weight_mode
+                if site is not None and token_weight_source is not None
+                and token_weight_source.is_norm_residual(token_weight_mode)
+                else None
+            ),
             "token_weight": (
                 functools.partial(token_weight_source.token_weights, weight_site, token_weight_mode)
                 if weight_site is not None and token_weight_source.weight_base(token_weight_mode) is not None
+                and not (site is not None and token_weight_source.is_norm_residual(token_weight_mode))
                 else None
             ),
             # The radial projection acts on an explicit residual target only.

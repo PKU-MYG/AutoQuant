@@ -992,7 +992,12 @@ def _effective_config_fingerprint(config) -> str:
         if policy.effective_threshold == "surrogate":
             # Any rule without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
-        for key in ("compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight"):
+        for key in (
+            "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
+            "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
+            "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val",
+            "cross_layer_val_tokens", "cross_layer_val_samples",
+        ):
             # Experimental controls: canonical where they change nothing.
             if key in policy.experimental():
                 requant[key] = policy.experimental()[key]
@@ -1031,9 +1036,16 @@ def _fingerprint_payload(config) -> dict:
         # Experimental controls, added after checkpoints existed: at their
         # defaults the fingerprint is what it was.
         for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
-                             ("reference_scope", "default"), ("reader_weight", "none")):
+                             ("reference_scope", "default"), ("reader_weight", "none"),
+                             ("dir_comp", "none"), ("dir_comp_robust", "none"), ("cross_layer_val", "none")):
             if str(_plain(requant.get(key, default))) == default:
                 requant.pop(key, None)
+        if "dir_comp" not in requant:
+            for _k in ("dir_comp_top_features", "dir_comp_chunk_features", "dir_comp_rounds", "dir_comp_refresh"):
+                requant.pop(_k, None)
+        if "cross_layer_val" not in requant:
+            for _k in ("cross_layer_val_tokens", "cross_layer_val_samples"):
+                requant.pop(_k, None)
     if isinstance(requant, dict) and str((requant.get("qk") or {}).get("mode", "independent")) == "independent":
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
@@ -3166,6 +3178,7 @@ def run_rtn(
     hessian_device: str = "auto",
     expert_parallel_solve: str = "false",
     solve_intra_parallel: int = 1,
+    cross_layer_val_batches=None,
 ):
     """RTN / RTN+ReQuant block-wise driver.
 
@@ -3224,6 +3237,7 @@ def run_rtn(
             hessian_device=hessian_device,
             expert_parallel_solve=expert_parallel_solve,
             solve_intra_parallel=solve_intra_parallel,
+            cross_layer_val_batches=cross_layer_val_batches,
         )
 
 
@@ -3273,6 +3287,16 @@ class _RTNPolicy:
     token_weight: str = "none"
     #: Experimental token weights of the paired input-side statistics (``none``: off).
     reader_weight: str = "none"
+    #: Experimental Section 5.3-5.6 controls (all ``none`` by default).
+    dir_comp: str = "none"
+    dir_comp_robust: str = "none"
+    dir_comp_top_features: int = 32
+    dir_comp_chunk_features: int = 8
+    dir_comp_rounds: int = 1
+    dir_comp_refresh: bool = True
+    cross_layer_val: str = "none"
+    cross_layer_val_tokens: str = ""
+    cross_layer_val_samples: int = 64
 
 
 def _rtn_reference_mode(expert_parallel: bool) -> str:
@@ -3428,6 +3452,8 @@ def _refine_rtn_block_by_stage(
     session: _Session, policy: _RTNPolicy, block: _Block, fp_weights: dict, times: dict,
     residual: ResidualTargets | None = None,
     weight_source: ResidualTargets | None = None,
+    *,
+    advance_fp: bool = True,
 ) -> dict:
     """ReQuant of an RTN block, one dependency stage at a time.
 
@@ -3556,7 +3582,7 @@ def _refine_rtn_block_by_stage(
             ]
             if groups or sited or weighted:
                 reference = _StreamedReference(
-                    session, block, fp_weights, groups, advance=k == advance_at,
+                    session, block, fp_weights, groups, advance=(advance_fp and k == advance_at),
                     residual=residual if sited else weight_source if weighted else None,
                 )
                 fp_inputs = reference.inputs
@@ -3583,7 +3609,7 @@ def _refine_rtn_block_by_stage(
         for key, count in (solved or {}).items():
             objectives[key] += count
         block.finalized.update(collected)
-    if streamed and advance_at is None:
+    if streamed and advance_at is None and advance_fp:
         # No stage needed the reference: its stream still advances once.
         reference = _StreamedReference(session, block, fp_weights, [], advance=True)
         try:
@@ -3630,8 +3656,9 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
     try:
         if policy.use_requant:
             _t = time.time()
+            need_fp_weights = policy.paired or policy.dir_comp != "none" or policy.cross_layer_val != "none"
             fp_weights = _clone_requant_fp_weights(
-                full, i, config, dpc, session.ep_solve, keep_paired=policy.paired,
+                full, i, config, dpc, session.ep_solve, keep_paired=need_fp_weights,
             )
             arm = _ablation_arm()
             if policy.paired and (
@@ -3704,17 +3731,138 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
         if policy.use_requant:
             _t = time.time()
             with solver_tally() as tally:
-                # Paired-only arms score no projection against the residual sum; with
-                # token weights the object then only supplies the reference end states.
-                targets = residual if arm not in ("U", "S-U") else None
-                block.objectives.update(
-                    _refine_rtn_block_by_stage(
-                        session, policy, block, fp_weights, times, targets,
-                        weight_source=(
-                            residual if policy.token_weight != "none" or policy.reader_weight != "none" else None
-                        ),
+                if policy.dir_comp == "none" and policy.cross_layer_val == "none":
+                    # Unmodified baseline path (bit-identical to 471243d2).
+                    targets = residual if arm not in ("U", "S-U") else None
+                    block.objectives.update(
+                        _refine_rtn_block_by_stage(
+                            session, policy, block, fp_weights, times, targets,
+                            weight_source=(
+                                residual if policy.token_weight != "none" or policy.reader_weight != "none" else None
+                            ),
+                        )
                     )
-                )
+                elif policy.dir_comp != "none":
+                    from auto_quant.kernels.cross_layer_val import snapshot_block_weights
+                    from auto_quant.kernels.dir_comp import refine_block_direction_aware
+
+                    # 1. Matched H-only solution Q0 for every linear of this block.
+                    h_rq_args = SimpleNamespace(**vars(policy.rq_args))
+                    h_rq_args.requant_token_weight = "none"
+                    h_rq_args.requant_reader_weight = "none"
+                    h_policy = dataclasses.replace(
+                        policy, paired=False, reference="none", rq_args=h_rq_args,
+                        token_weight="none", reader_weight="none",
+                    )
+                    block.objectives.update(
+                        _refine_rtn_block_by_stage(session, h_policy, block, fp_weights, times, None, None)
+                    )
+                    cands = {}
+                    if policy.cross_layer_val == "dir_comp":
+                        cands["h_only"] = snapshot_block_weights(full)
+
+                    def _snap_after_gate():
+                        if policy.cross_layer_val == "dir_comp" and policy.dir_comp == "gate_up":
+                            cands["dir_comp_gate"] = snapshot_block_weights(full)
+
+                    def _fwd_batch(lay, bank, idxs, *, update=False):
+                        _forward_bank_batch(lay, bank, idxs, session.ctx, i, dev, update=update)
+
+                    dc_summary = refine_block_direction_aware(
+                        layer, session.analyzer, full, session.quantizers, fp_weights,
+                        i, session.inps, session.fp_inps, session.local_rows, _fwd_batch,
+                        batch_size=session.ctx.batch_size, dev=dev,
+                        mode=policy.dir_comp, robust=policy.dir_comp_robust,
+                        top_features=policy.dir_comp_top_features,
+                        chunk_features=policy.dir_comp_chunk_features,
+                        rounds=policy.dir_comp_rounds, refresh=policy.dir_comp_refresh,
+                        num_sweeps=policy.rq_args.requant_sweeps,
+                        num_candidates=policy.rq_args.requant_candidates,
+                        min_gain_eps=policy.rq_args.requant_min_gain_eps,
+                        on_after_gate=_snap_after_gate,
+                    )
+                    if dc_summary.get("skipped"):
+                        # Keep fp_inps synchronized on blocks without standard SwiGLU MLP.
+                        ref_adv = _StreamedReference(session, block, fp_weights, [], advance=True)
+                        try:
+                            for idxs in _iter_index_batches(session.local_rows, session.ctx.batch_size):
+                                ref_adv(idxs)
+                        finally:
+                            ref_adv.close()
+                    getattr(session, "dir_comp_logs", []).append(dc_summary)
+                    if policy.cross_layer_val == "dir_comp":
+                        cands[f"dir_comp_{policy.dir_comp}"] = snapshot_block_weights(full)
+                        validator = getattr(session, "cross_layer_validator", None)
+                        next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
+                        validator.select_candidate(
+                            layer_idx=i, layer=layer, next_layer=next_layer,
+                            analyzer=session.analyzer, linears=full, fp_weights=fp_weights,
+                            candidates=cands, dev=dev, fallback_name="h_only",
+                        )
+                elif policy.cross_layer_val == "existing":
+                    from auto_quant.kernels.cross_layer_val import restore_block_weights, snapshot_block_weights
+
+                    rtn_snap = snapshot_block_weights(full)
+                    cands = {}
+                    # Candidate 0: matched H-only fallback
+                    h_rq_args = SimpleNamespace(**vars(policy.rq_args))
+                    h_rq_args.requant_token_weight = "none"
+                    h_rq_args.requant_reader_weight = "none"
+                    h_policy = dataclasses.replace(
+                        policy, paired=False, reference="none", rq_args=h_rq_args,
+                        token_weight="none", reader_weight="none",
+                    )
+                    block.objectives.update(
+                        _refine_rtn_block_by_stage(session, h_policy, block, fp_weights, times, None, None)
+                    )
+                    cands["h_only"] = snapshot_block_weights(full)
+                    # Candidate 1: Original ReQuant (paired, unweighted; do NOT advance fp_inps yet)
+                    restore_block_weights(full, rtn_snap)
+                    orig_rq_args = SimpleNamespace(**vars(policy.rq_args))
+                    orig_rq_args.requant_token_weight = "none"
+                    orig_rq_args.requant_reader_weight = "none"
+                    orig_policy = dataclasses.replace(
+                        policy, paired=True, reference="stream", rq_args=orig_rq_args,
+                        token_weight="none", reader_weight="none",
+                    )
+                    res_orig = ResidualTargets(
+                        session.analyzer, layer, full, [n for n in full if not _skip(n, config)],
+                        keep=False, store_device=session.plan.inps_device, inputs=False,
+                    )
+                    try:
+                        _refine_rtn_block_by_stage(
+                            session, orig_policy, block, fp_weights, times, res_orig, None, advance_fp=False,
+                        )
+                    finally:
+                        res_orig.close()
+                    cands["orig_requant"] = snapshot_block_weights(full)
+                    # Candidate 2: Existing mismatch weighting (advances fp_inps once!)
+                    restore_block_weights(full, rtn_snap)
+                    mm_rq_args = SimpleNamespace(**vars(policy.rq_args))
+                    mm_rq_args.requant_token_weight = "mismatch"
+                    mm_rq_args.requant_reader_weight = "none"
+                    mm_policy = dataclasses.replace(
+                        policy, paired=True, reference="stream", rq_args=mm_rq_args,
+                        token_weight="mismatch", reader_weight="none",
+                    )
+                    res_mm = ResidualTargets(
+                        session.analyzer, layer, full, [n for n in full if not _skip(n, config)],
+                        keep=False, store_device=session.plan.inps_device, inputs=False,
+                    )
+                    try:
+                        _refine_rtn_block_by_stage(
+                            session, mm_policy, block, fp_weights, times, res_mm, res_mm, advance_fp=True,
+                        )
+                    finally:
+                        res_mm.close()
+                    cands["mismatch"] = snapshot_block_weights(full)
+                    validator = getattr(session, "cross_layer_validator", None)
+                    next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
+                    validator.select_candidate(
+                        layer_idx=i, layer=layer, next_layer=next_layer,
+                        analyzer=session.analyzer, linears=full, fp_weights=fp_weights,
+                        candidates=cands, dev=dev, fallback_name="h_only",
+                    )
             times["requant"] = time.time() - _t
             times["solver"] = tally
     finally:
@@ -3750,6 +3898,7 @@ def _run_rtn(
     hessian_device,
     expert_parallel_solve,
     solve_intra_parallel,
+    cross_layer_val_batches=None,
 ):
     if joint_qk_requested(config):
         # Raises: joint Q/K refinement is a GPTQ-family Phase-2 solver.
@@ -3783,6 +3932,15 @@ def _run_rtn(
         rq_args=_requant_args(config, solve_intra_parallel) if use_requant else None,
         token_weight=rq_policy.effective_token_weight,
         reader_weight=rq_policy.effective_reader_weight,
+        dir_comp=rq_policy.dir_comp if use_requant else "none",
+        dir_comp_robust=rq_policy.dir_comp_robust if use_requant else "none",
+        dir_comp_top_features=rq_policy.dir_comp_top_features,
+        dir_comp_chunk_features=rq_policy.dir_comp_chunk_features,
+        dir_comp_rounds=rq_policy.dir_comp_rounds,
+        dir_comp_refresh=rq_policy.dir_comp_refresh,
+        cross_layer_val=rq_policy.cross_layer_val if use_requant else "none",
+        cross_layer_val_tokens=rq_policy.cross_layer_val_tokens,
+        cross_layer_val_samples=rq_policy.cross_layer_val_samples,
     )
     if policy.token_weight != "none" and not policy.paired:
         raise AutoQuantConfigurationError(
@@ -3816,8 +3974,43 @@ def _run_rtn(
                 "RTN + ReQuant collects per dependency stage: each stage's statistics after "
                 "the stages that feed it were refined and written back."
             )
-        # The FP bank exists only when the paired statistic is collected.
-        _capture_calibration(session, batches, seqlen, keep_fp=policy.paired)
+        # The FP bank exists when paired stats, direction-aware comp, or cross-layer val is active.
+        _need_fp_bank = policy.paired or policy.dir_comp != "none" or policy.cross_layer_val != "none"
+        _capture_calibration(session, batches, seqlen, keep_fp=_need_fp_bank)
+        session.dir_comp_logs = []
+        session.cross_layer_validator = None
+        if policy.cross_layer_val != "none":
+            from auto_quant.kernels.cross_layer_val import CrossLayerValidator
+            val_b = cross_layer_val_batches
+            if val_b is None:
+                if not policy.cross_layer_val_tokens:
+                    raise AutoQuantConfigurationError(
+                        "requant.cross_layer_val requires --requant-cross-layer-val-tokens pointing "
+                        "to an independent validation token cache (never the final test set)."
+                    )
+                raw_toks = torch.load(policy.cross_layer_val_tokens, map_location="cpu", weights_only=False)
+                if torch.is_tensor(raw_toks):
+                    toks_2d = raw_toks[: policy.cross_layer_val_samples]
+                else:
+                    toks_2d = torch.stack([t.reshape(-1) for t in list(raw_toks)[: policy.cross_layer_val_samples]], dim=0)
+                bs_v = max(1, min(session.ctx.batch_size, toks_2d.shape[0]))
+                val_b = [toks_2d[j : j + bs_v] for j in range(0, toks_2d.shape[0], bs_v)]
+            val_seqlen = int(val_b[0].shape[1])
+            val_inps, val_args, val_kwargs = _capture_block_inputs(
+                session.model, session.analyzer, val_b, val_seqlen, session.plan.primary,
+                inps_device=torch.device("cpu"),
+            )
+            val_ctx = _build_block_context(
+                session.model, session.analyzer, val_b, session.plan.primary, val_args, val_kwargs
+            )
+            session.cross_layer_validator = CrossLayerValidator(
+                val_inps, val_ctx, batch_size=val_b[0].shape[0],
+            )
+            if dpc.is_main:
+                logger.info(
+                    "Cross-layer validation enabled (%s): %d independent validation windows of length %d.",
+                    policy.cross_layer_val, val_inps.shape[0], val_seqlen,
+                )
     _resume_session(session, batches, seqlen, needs_activations=use_requant)
 
     n_layers = session.n_layers
@@ -3873,4 +4066,15 @@ def _run_rtn(
         )
         if solver.solves:
             logger.info("RTN+requant solver totals (this rank): %s", solver.summary())
+        diag_out = os.environ.get("AUTOQUANT_DIAG_OUT_DIR", "").strip()
+        if diag_out:
+            os.makedirs(diag_out, exist_ok=True)
+            dc_logs = getattr(session, "dir_comp_logs", None)
+            if dc_logs:
+                with open(os.path.join(diag_out, "dir_comp_diag.json"), "w", encoding="utf-8") as _fh:
+                    json.dump(dc_logs, _fh, indent=2)
+            clv = getattr(session, "cross_layer_validator", None)
+            if clv is not None and clv.history:
+                with open(os.path.join(diag_out, "cross_layer_val.json"), "w", encoding="utf-8") as _fh:
+                    json.dump(clv.history, _fh, indent=2)
     return session.quantizers.result()

@@ -1,0 +1,210 @@
+"""Cross-layer validation candidate selector (Section 5.6).
+
+Compares candidate quantized weight states for block l (always retaining
+matched H-only Q0 as fallback) by executing actual forward passes on
+independent validation windows through block l and then through the SAME
+frozen subsequent FP Transformer block F_next = layers[l + 1] (or identity
+for the final block l = L - 1):
+
+    L_next(Q)      = (1/n_val) sum_t ||nu(F_next(Y_Q)_t) - nu(F_next(Y_f)_t)||^2
+    e_next         = nu(F_next(Y_f)) - nu(F_next(Y_0))
+    s_next(C)      = nu(F_next(Y_C)) - nu(F_next(Y_0))
+    Gain_next(C)   = (1/n_val) sum_t (2 <e_next, s_next(C)> - ||s_next(C)||^2)
+                   = L_next(Q_0) - L_next(Q_C)
+
+Validation windows are strictly disjoint from the final test set.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+import torch
+import torch.nn as nn
+
+from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.kernels.dir_comp import get_block_rms_norm_eps, rms_normalize_dir
+from auto_quant.modeling.block_replay import run_block as _run_block
+
+logger = logging.getLogger("auto_quant")
+
+
+def snapshot_block_weights(linears: Mapping[str, nn.Module]) -> dict[str, torch.Tensor]:
+    """Snapshot all linear weights of a block on CPU (lightweight, ~450 MiB/candidate)."""
+    snap: dict[str, torch.Tensor] = {}
+    for name, mod in linears.items():
+        w = unwrap_weight_module(mod).weight.data
+        snap[name] = w.detach().to("cpu", copy=True)
+    return snap
+
+
+def restore_block_weights(linears: Mapping[str, nn.Module], snap: Mapping[str, torch.Tensor]) -> None:
+    """Restore a candidate weight snapshot into ``linears`` in place."""
+    for name, w_cpu in snap.items():
+        mod = unwrap_weight_module(linears[name])
+        mod.weight.data.copy_(w_cpu.to(device=mod.weight.device, dtype=mod.weight.dtype))
+
+
+def compute_cross_layer_gain(
+    nu_f: torch.Tensor,  # [T, d] float64
+    nu_0: torch.Tensor,  # [T, d] float64
+    nu_c: torch.Tensor,  # [T, d] float64
+) -> dict[str, float]:
+    """Compute exact Section 5.6 L_next(Q0), L_next(QC), and Gain_next(C)."""
+    e_next = nu_f - nu_0
+    s_next = nu_c - nu_0
+    loss_0 = float(e_next.pow(2).sum(dim=-1).mean().item())
+    loss_c = float((nu_f - nu_c).pow(2).sum(dim=-1).mean().item())
+    gain_formula = float((2.0 * (e_next * s_next).sum(dim=-1) - s_next.pow(2).sum(dim=-1)).mean().item())
+    return {
+        "loss_0": loss_0,
+        "loss_c": loss_c,
+        "gain_formula": gain_formula,
+        "gain_direct": loss_0 - loss_c,
+    }
+
+
+class CrossLayerValidator:
+    """Propagates an independent validation stream alongside calibration and selects
+    among candidate block weight states using the frozen subsequent block F_next.
+    """
+
+    def __init__(
+        self,
+        val_inps: torch.Tensor,      # [N_val, seqlen, hidden] on CPU
+        val_ctx: Any,                # BlockContext matching val_inps batch_size
+        batch_size: int,
+    ):
+        self.val_inps = val_inps.to("cpu", copy=True)
+        self.val_fp_inps = val_inps.to("cpu", copy=True)
+        self.val_ctx = val_ctx
+        self.batch_size = max(1, int(batch_size))
+        self.n_samples = int(val_inps.shape[0])
+        self.history: list[dict[str, Any]] = []
+
+    @torch.no_grad()
+    def _run_through_block(
+        self,
+        block: nn.Module,
+        inps_cpu: torch.Tensor,
+        layer_idx: int,
+        dev: torch.device,
+    ) -> torch.Tensor:
+        out_cpu = torch.empty_like(inps_cpu)
+        for s0 in range(0, self.n_samples, self.batch_size):
+            s1 = min(self.n_samples, s0 + self.batch_size)
+            extra_args, kwargs = self.val_ctx.resized(layer_idx, s1 - s0)
+            out = _run_block(block, inps_cpu[s0:s1], extra_args, kwargs, dev)
+            out_cpu[s0:s1].copy_(out.to("cpu"))
+        return out_cpu
+
+    @torch.no_grad()
+    def select_candidate(
+        self,
+        *,
+        layer_idx: int,
+        layer: nn.Module,
+        next_layer: Optional[nn.Module],
+        analyzer,
+        linears: Mapping[str, nn.Module],
+        fp_weights: Mapping[str, torch.Tensor],
+        candidates: Mapping[str, Mapping[str, torch.Tensor]],
+        dev: torch.device,
+        fallback_name: str = "h_only",
+    ) -> tuple[str, dict[str, Any]]:
+        """Evaluate all candidates on independent validation windows through block l
+        and frozen F_next = next_layer (or identity on final block), select the best
+        improving candidate (or fallback_name), commit it to ``layer``, and advance
+        the validation streams.
+        """
+        if fallback_name not in candidates:
+            raise ValueError(f"CrossLayerValidator requires fallback candidate {fallback_name!r}")
+        t0 = time.time()
+        eps_local = get_block_rms_norm_eps(analyzer, layer)
+        eps_next = get_block_rms_norm_eps(analyzer, next_layer) if next_layer is not None else eps_local
+
+        # 1. Forward teacher validation stream through original FP weights of block l
+        fp_snap = {
+            name: fp_weights[f"model.layers.{layer_idx}.{name}"]
+            for name in linears
+            if f"model.layers.{layer_idx}.{name}" in fp_weights
+        }
+        restore_block_weights(linears, fp_snap)
+        Y_f = self._run_through_block(layer, self.val_fp_inps, layer_idx, dev)
+
+        # 2. Forward each candidate through block l on current student val_inps
+        Y_cands: dict[str, torch.Tensor] = {}
+        for cname, csnap in candidates.items():
+            restore_block_weights(linears, csnap)
+            Y_cands[cname] = self._run_through_block(layer, self.val_inps, layer_idx, dev)
+
+        # 3. Compute local directional gains on validation windows
+        nu_f_loc = rms_normalize_dir(Y_f.reshape(-1, Y_f.shape[-1]), eps_local)
+        nu_0_loc = rms_normalize_dir(Y_cands[fallback_name].reshape(-1, Y_f.shape[-1]), eps_local)
+        local_metrics: dict[str, dict[str, float]] = {}
+        for cname, Y_c in Y_cands.items():
+            nu_c_loc = rms_normalize_dir(Y_c.reshape(-1, Y_c.shape[-1]), eps_local)
+            local_metrics[cname] = compute_cross_layer_gain(nu_f_loc, nu_0_loc, nu_c_loc)
+
+        # 4. Forward Y_f and Y_cands through the SAME frozen subsequent block F_next
+        if next_layer is not None:
+            orig_dev = next(iter(next_layer.parameters())).device
+            if orig_dev != dev:
+                next_layer.to(dev)
+            try:
+                Z_f = self._run_through_block(next_layer, Y_f, layer_idx + 1, dev)
+                Z_0 = self._run_through_block(next_layer, Y_cands[fallback_name], layer_idx + 1, dev)
+                nu_f_nxt = rms_normalize_dir(Z_f.reshape(-1, Z_f.shape[-1]), eps_next)
+                nu_0_nxt = rms_normalize_dir(Z_0.reshape(-1, Z_0.shape[-1]), eps_next)
+                next_metrics: dict[str, dict[str, float]] = {
+                    fallback_name: compute_cross_layer_gain(nu_f_nxt, nu_0_nxt, nu_0_nxt)
+                }
+                for cname, Y_c in Y_cands.items():
+                    if cname == fallback_name:
+                        continue
+                    Z_c = self._run_through_block(next_layer, Y_c, layer_idx + 1, dev)
+                    nu_c_nxt = rms_normalize_dir(Z_c.reshape(-1, Z_c.shape[-1]), eps_next)
+                    next_metrics[cname] = compute_cross_layer_gain(nu_f_nxt, nu_0_nxt, nu_c_nxt)
+            finally:
+                if orig_dev != dev:
+                    next_layer.to(orig_dev)
+        else:
+            # Final layer: F_next = Id (normalized output feeds final RMSNorm + LM head)
+            next_metrics = {k: dict(v) for k, v in local_metrics.items()}
+
+        # 5. Select candidate maximizing Gain_next > 0, else fallback to H-only
+        winner = fallback_name
+        best_gain = 0.0
+        for cname, m in next_metrics.items():
+            if cname == fallback_name:
+                continue
+            if m["gain_formula"] > best_gain:
+                best_gain = m["gain_formula"]
+                winner = cname
+
+        # 6. Commit winner weights and advance validation streams
+        restore_block_weights(linears, candidates[winner])
+        self.val_fp_inps.copy_(Y_f)
+        self.val_inps.copy_(Y_cands[winner])
+
+        record = {
+            "layer": layer_idx,
+            "has_next_block": next_layer is not None,
+            "winner": winner,
+            "best_gain_next": best_gain,
+            "elapsed_s": round(time.time() - t0, 2),
+            "local": local_metrics,
+            "next": next_metrics,
+        }
+        self.history.append(record)
+        cand_str = ", ".join(
+            f"{k}: loc={local_metrics[k]['gain_formula']:+.3e} next={next_metrics[k]['gain_formula']:+.3e}"
+            for k in candidates
+            if k != fallback_name
+        )
+        logger.info(
+            "layer %d: cross_layer_val winner=%s (%.1fs; %s)",
+            layer_idx, winner, record["elapsed_s"], cand_str,
+        )
+        return winner, record

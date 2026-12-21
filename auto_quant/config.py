@@ -31,6 +31,9 @@ __all__ = [
     "QKObjective",
     "QKRefineMode",
     "QKRefineHParams",
+    "ReQuantDirComp",
+    "ReQuantDirCompRobust",
+    "ReQuantCrossLayerVal",
     "ReQuantHParams",
     "QuantConfig",
     "CalibrationConfig",
@@ -203,6 +206,46 @@ class ReQuantTokenWeight(StrEnum):
     token's whole energy; no token's weighted mismatch energy exceeds ``b``.
     Unlike the ``*_sym`` weights, a token that is massive in both streams and
     agrees keeps its full weight."""
+
+    norm_residual = "norm_residual"
+    """Section 5.2 RMSNorm-aware residual objective: exact row-separable
+    Gauss-Newton majorizer of ``sum_t ||nu(Y_f,t) - nu(S_q,t + Q x_q,t)||^2``
+    around ``y_W,t = S_q,t + W x_q,t`` with ``omega_t = b / (||y_W,t||^2 + d*eps)``
+    and tangential directional target ``r_W,t (I - nu_W nu_W^T)(nu(Y_f) - nu_W)``."""
+
+    norm_residual_sym = "norm_residual_sym"
+    """As ``norm_residual`` with symmetric denominator ``max(r_W,t^2, r_f,t^2)``."""
+
+
+class ReQuantDirComp(StrEnum):
+    """Experimental Section 5.3/5.4 direction-aware SwiGLU compensation starting from H-only."""
+
+    none = "none"
+    """Off (default)."""
+
+    gate = "gate"
+    """Direction-aware gate_proj compensation starting from matched H-only Q0."""
+
+    gate_up = "gate_up"
+    """Alternating direction-aware gate_proj and refreshed up_proj compensation."""
+
+
+class ReQuantDirCompRobust(StrEnum):
+    """Experimental Section 5.5 robust token weighting rho_t = b / (b + ell_t)."""
+
+    none = "none"
+    mean = "mean"
+    rms = "rms"
+    median_pos = "median_pos"
+    mismatch = "mismatch"
+
+
+class ReQuantCrossLayerVal(StrEnum):
+    """Experimental Section 5.6 cross-layer validation candidate selection."""
+
+    none = "none"
+    dir_comp = "dir_comp"
+    existing = "existing"
 
 
 class ReQuantPrecision(StrEnum):
@@ -651,6 +694,33 @@ class ReQuantHParams(BaseConfig):
     reader_weight: ReQuantReaderWeight = ReQuantReaderWeight.none
     """Experimental (:class:`ReQuantReaderWeight`); ``none`` is the default objective."""
 
+    dir_comp: ReQuantDirComp = ReQuantDirComp.none
+    """Experimental (:class:`ReQuantDirComp`); ``none`` is off."""
+
+    dir_comp_robust: ReQuantDirCompRobust = ReQuantDirCompRobust.none
+    """Experimental (:class:`ReQuantDirCompRobust`); ``none`` is unweighted."""
+
+    dir_comp_top_features: int = 32
+    """Data-driven top-K intermediate features selected per block for direction-aware compensation."""
+
+    dir_comp_chunk_features: int = 8
+    """Bounded-memory Hessian chunk size for direction-aware compensation."""
+
+    dir_comp_rounds: int = 1
+    """Alternating gate/up rounds when ``dir_comp=gate_up``."""
+
+    dir_comp_refresh: bool = True
+    """Refresh block residual y_0 incrementally between feature chunks."""
+
+    cross_layer_val: ReQuantCrossLayerVal = ReQuantCrossLayerVal.none
+    """Experimental (:class:`ReQuantCrossLayerVal`); ``none`` is off."""
+
+    cross_layer_val_tokens: str = ""
+    """Path to independent validation token cache for cross-layer selection (never test set)."""
+
+    cross_layer_val_samples: int = 64
+    """Number of independent validation windows used by cross-layer selection."""
+
     early_stop_consecutive_cols: int = 0
     """Stop after this many consecutive no-improvement columns (0 disables; cyclic only)."""
 
@@ -710,6 +780,15 @@ class ReQuantPolicy:
     precision: str = ReQuantPrecision.default.value
     reference_scope: str = ReQuantReferenceScope.default.value
     reader_weight: str = ReQuantReaderWeight.none.value
+    dir_comp: str = ReQuantDirComp.none.value
+    dir_comp_robust: str = ReQuantDirCompRobust.none.value
+    dir_comp_top_features: int = 32
+    dir_comp_chunk_features: int = 8
+    dir_comp_rounds: int = 1
+    dir_comp_refresh: bool = True
+    cross_layer_val: str = ReQuantCrossLayerVal.none.value
+    cross_layer_val_tokens: str = ""
+    cross_layer_val_samples: int = 64
 
     @property
     def effective_reader_weight(self) -> str:
@@ -749,6 +828,16 @@ class ReQuantPolicy:
             out["reference_scope"] = self.reference_scope
         if self.effective_reader_weight != ReQuantReaderWeight.none.value:
             out["reader_weight"] = self.reader_weight
+        if self.enabled and self.dir_comp != ReQuantDirComp.none.value:
+            out["dir_comp"] = self.dir_comp
+            if self.dir_comp_robust != ReQuantDirCompRobust.none.value:
+                out["dir_comp_robust"] = self.dir_comp_robust
+            out["dir_comp_top_features"] = self.dir_comp_top_features
+            out["dir_comp_rounds"] = self.dir_comp_rounds
+            out["dir_comp_refresh"] = self.dir_comp_refresh
+        if self.enabled and self.cross_layer_val != ReQuantCrossLayerVal.none.value:
+            out["cross_layer_val"] = self.cross_layer_val
+            out["cross_layer_val_samples"] = self.cross_layer_val_samples
         return out
 
     @property
@@ -1011,6 +1100,23 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     precision = choice("precision", ReQuantPrecision)
     reference_scope = choice("reference_scope", ReQuantReferenceScope)
     reader_weight = choice("reader_weight", ReQuantReaderWeight)
+    dir_comp = choice("dir_comp", ReQuantDirComp)
+    dir_comp_robust = choice("dir_comp_robust", ReQuantDirCompRobust)
+    dir_comp_top_features = int(getattr(rq, "dir_comp_top_features", 32) or 32)
+    dir_comp_chunk_features = int(getattr(rq, "dir_comp_chunk_features", 8) or 8)
+    dir_comp_rounds = int(getattr(rq, "dir_comp_rounds", 1) or 1)
+    dir_comp_refresh = bool(getattr(rq, "dir_comp_refresh", True))
+    cross_layer_val = choice("cross_layer_val", ReQuantCrossLayerVal)
+    cross_layer_val_tokens = str(getattr(rq, "cross_layer_val_tokens", "") or "")
+    cross_layer_val_samples = int(getattr(rq, "cross_layer_val_samples", 64) or 64)
+    if enabled and dir_comp != ReQuantDirComp.none.value and algorithm != "rtn":
+        raise AutoQuantConfigurationError("requant.dir_comp is implemented for RTN + ReQuant only.")
+    if enabled and dir_comp_robust != ReQuantDirCompRobust.none.value and dir_comp == ReQuantDirComp.none.value:
+        raise AutoQuantConfigurationError("requant.dir_comp_robust requires requant.dir_comp != none.")
+    if enabled and cross_layer_val != ReQuantCrossLayerVal.none.value and algorithm != "rtn":
+        raise AutoQuantConfigurationError("requant.cross_layer_val is implemented for RTN + ReQuant only.")
+    if enabled and cross_layer_val == ReQuantCrossLayerVal.dir_comp.value and dir_comp == ReQuantDirComp.none.value:
+        raise AutoQuantConfigurationError("requant.cross_layer_val=dir_comp requires requant.dir_comp != none.")
     if enabled and reader_weight != ReQuantReaderWeight.none.value:
         if mismatch != ReQuantMismatch.paired.value:
             raise AutoQuantConfigurationError(
@@ -1056,6 +1162,15 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         precision=precision,
         reference_scope=reference_scope,
         reader_weight=reader_weight,
+        dir_comp=dir_comp,
+        dir_comp_robust=dir_comp_robust,
+        dir_comp_top_features=dir_comp_top_features,
+        dir_comp_chunk_features=dir_comp_chunk_features,
+        dir_comp_rounds=dir_comp_rounds,
+        dir_comp_refresh=dir_comp_refresh,
+        cross_layer_val=cross_layer_val,
+        cross_layer_val_tokens=cross_layer_val_tokens,
+        cross_layer_val_samples=cross_layer_val_samples,
     )
 
 

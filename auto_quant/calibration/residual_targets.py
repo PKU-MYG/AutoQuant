@@ -203,6 +203,7 @@ class ResidualTargets:
         self._mlp = analyzer._mlp(layer)
         self._wrapped = False
         self._norm = None
+        self.norm_eps: float = 1e-6
         #: Calibration-wide median of the per-token mean square of each
         #: reference end state (experimental token weights; see
         #: :meth:`token_weights`). Empty until :meth:`finish_end_energy`.
@@ -211,7 +212,19 @@ class ResidualTargets:
         #: Diagnostic of :data:`READER_CLASS_ENV`: state -> [tokens dropped, tokens seen] of this block.
         self.class_counts: dict = {}
         if self.sites:
-            self._norm = analyzer.get_layernorms(layer)[1]
+            norms = analyzer.get_layernorms(layer)
+            self._norm = norms[1]
+            for _nm in reversed(norms):
+                if _nm is None:
+                    continue
+                for _attr in ("variance_epsilon", "eps"):
+                    _v = getattr(_nm, _attr, None)
+                    if _v is not None:
+                        self.norm_eps = float(_v)
+                        break
+                else:
+                    continue
+                break
             self._attach()
 
     # -- hooks ---------------------------------------------------------
@@ -569,13 +582,20 @@ class ResidualTargets:
         return base.endswith("_sym")
 
     @staticmethod
+    def is_norm_residual(mode: str) -> bool:
+        """Whether ``mode`` replaces residual MSE with the Section 5.2 RMSNorm-aware residual objective."""
+        return mode in ("norm_residual", "norm_residual_sym")
+
+    @staticmethod
     def reads_student(mode: str) -> bool:
-        """Whether the weights of ``mode`` need the quantized stream's state (``*_sym``, ``mismatch``)."""
-        return ResidualTargets.symmetric(mode) or mode == "mismatch"
+        """Whether the weights of ``mode`` need the quantized stream's state (``*_sym``, ``mismatch``, ``norm_residual*``)."""
+        return ResidualTargets.symmetric(mode) or mode == "mismatch" or ResidualTargets.is_norm_residual(mode)
 
     @staticmethod
     def weight_base(mode: str) -> Optional[str]:
-        """``rmsnorm`` / ``rms`` / ``mismatch`` (the weight of ``mode``) or ``None`` (``radial``: no weight)."""
+        """``rmsnorm`` / ``rms`` / ``mismatch`` / ``norm_residual`` or ``None`` (``radial``: no weight)."""
+        if ResidualTargets.is_norm_residual(mode):
+            return mode
         base = mode[: -len("_radial")] if mode.endswith("_radial") else mode
         if base == "radial":
             return None
@@ -584,6 +604,46 @@ class ResidualTargets:
         if base not in ("rmsnorm", "rms", "mismatch") or (base == "mismatch" and mode != "mismatch"):
             raise ValueError(f"unknown token weight mode {mode!r}")
         return base
+
+    def norm_residual_target_and_weights(
+        self,
+        site: ResidualSite,
+        mode: str,
+        *,
+        feat: torch.Tensor,
+        target: torch.Tensor,
+        weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact row-separable Gauss-Newton target and scale-invariant token weights
+        for Section 5.2 RMSNorm-aware residual objective L_norm(Q).
+        """
+        if site.end not in self.median_energy:
+            raise RuntimeError(
+                f"{site.name}: calibration-wide median of {site.end!r} was not computed before norm_residual."
+            )
+        feat_2d = feat.reshape(-1, feat.shape[-1]).float()
+        tgt_2d = target.reshape(-1, target.shape[-1]).float()
+        W_f = weight.detach().to(device=feat_2d.device, dtype=torch.float32)
+        wd = feat_2d @ W_f.t()
+        end = self._reference_end(site).reshape(-1, tgt_2d.shape[-1]).to(device=feat_2d.device, dtype=torch.float32)
+        y_w = end - (tgt_2d - wd)
+        d = float(tgt_2d.shape[-1])
+        e2 = d * float(self.norm_eps)
+        r_w2 = y_w.pow(2).sum(dim=-1, keepdim=True) + e2
+        r_w = r_w2.sqrt()
+        nu_w = y_w / r_w
+        r_f2 = end.pow(2).sum(dim=-1, keepdim=True) + e2
+        nu_f = end / r_f2.sqrt()
+        e_dir = nu_f - nu_w
+        e_tan = e_dir - (e_dir * nu_w).sum(dim=-1, keepdim=True) * nu_w
+        b_norm2 = max(float(self.median_energy[site.end]) * d + e2, 1e-12)
+        if mode == "norm_residual_sym":
+            denom = torch.maximum(r_w2, r_f2).squeeze(-1)
+        else:
+            denom = r_w2.squeeze(-1)
+        omega = b_norm2 / denom.clamp_min(1e-30)
+        target_eff = (wd + r_w * e_tan).reshape_as(target).to(target.dtype)
+        return target_eff, omega
 
     @staticmethod
     def projects(mode: str) -> bool:
