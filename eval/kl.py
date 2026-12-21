@@ -30,7 +30,11 @@ from auto_quant.utils.fingerprint import model_semantics
 from eval import cache_store
 from eval.data import eval_windows, get_test_encoding, tokenizer_fingerprint
 from eval.distribute import cleanup_memory
-from eval.layerwise import get_hidden_states, ppl_kl_from_hidden
+from eval.layerwise import (
+    get_hidden_states,
+    ppl_kl_from_hidden,
+    ppl_kl_metrics_from_hidden,
+)
 from eval.ppl import pretty_print_metrics
 
 logger = logging.getLogger("auto_quant.eval")
@@ -400,6 +404,27 @@ def get_or_build_ref_cache(
     return ref_hidden, ref_lm_head
 
 
+def _tensor_sha256(tensor: torch.Tensor) -> str:
+    h = hashlib.sha256()
+    t = tensor.detach().cpu().contiguous()
+    h.update(f"{tuple(t.shape)}|{t.dtype}|".encode("utf-8"))
+    for chunk in _tensor_bytes_chunks(t):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _lm_head_metadata(lm_head: nn.Module) -> dict[str, Any]:
+    weight = getattr(lm_head, "weight", None)
+    if weight is None or getattr(weight, "device", None) is None or weight.device.type == "meta":
+        return {"present": False}
+    return {
+        "present": True,
+        "shape": list(weight.shape),
+        "dtype": str(weight.dtype),
+        "sha256": _tensor_sha256(weight),
+    }
+
+
 @torch.no_grad()
 def run_kl_ppl(
     fp_model,
@@ -416,13 +441,18 @@ def run_kl_ppl(
     fp_model_path: str | Path | None = None,
     ref_cache_identity: str = "auto",
     fp_model_generation: str | None = None,
+    kl_position_mask: str = "next_token",
+    details_out: dict[str, Any] | None = None,
 ) -> OrderedDict[str, float]:
-    """FlexRound ``run_kl_ppl``: per-dataset KL + quant PPL, both models on CPU.
+    """Per-dataset FP32 PPL + full-vocab & teacher-top-k KL, both models on CPU.
 
     ``ref_cache_identity`` / ``fp_model_generation`` select how FP reference
     caches identify the teacher (see :func:`checkpoint_identity`; the default
     ``auto`` hashes every weight unless a generation label is given); the
-    identity is computed once and reused for every dataset.
+    identity is computed once and reused for every dataset. When ``details_out``
+    is provided, full per-dataset provenance (full KL, top-k KL, mean NLL,
+    token counts, position mask, token hash, teacher/cache identity, and head
+    hashes) is stored there without altering the flat metric keys.
     """
     metrics: OrderedDict[str, float] = OrderedDict()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -440,10 +470,12 @@ def run_kl_ppl(
     q_lm_head = ModelAnalyzer(quant_model).get_lm_head()
     if q_lm_head is None:
         raise RuntimeError("Could not locate quant lm_head")
+    q_head_meta = _lm_head_metadata(q_lm_head) if details_out is not None else None
+    tok_fp = tokenizer_fingerprint(tokenizer) if details_out is not None else None
 
     for name in datasets:
         logger.info("=" * 60)
-        logger.info("KL & PPL on %s (FlexRound-style layerwise)", name)
+        logger.info("KL & PPL on %s (layerwise FP32, kl_position_mask=%s)", name, kl_position_mask)
         ids = get_test_encoding(
             tokenizer, name, dataset_root=dataset_root, use_cache=use_cache
         )
@@ -474,19 +506,54 @@ def run_kl_ppl(
         n = min(q_hidden.shape[0], ref_hidden.shape[0], windows.shape[0])
         logger.info("Using %d sequences x %d tokens", n, seq_len)
 
-        ppl, kl = ppl_kl_from_hidden(
+        detail = ppl_kl_metrics_from_hidden(
             q_hidden[:n],
             ref_hidden[:n],
             windows[:n],
             q_lm_head,
             ref_lm_head,
             device=device,
-            top_k=top_k,
+            top_k=top_k if int(top_k) > 0 else 20,
             chunk_size=chunk_size,
+            kl_position_mask=kl_position_mask,
         )
+        ppl = detail["ppl"]
+        primary_kl = detail["kl_full"] if int(top_k) <= 0 else detail["kl_topk"]
         metrics[f"PPL-{name}"] = ppl
-        metrics[f"KL-{name}"] = kl
-        logger.info("%s: PPL=%.4f  KL=%.4e", name, ppl, kl)
+        metrics[f"KL-{name}"] = primary_kl
+        logger.info(
+            "%s: PPL=%.6f  mean_NLL=%.6f  KL_full=%.6f  KL_top%d=%.6f "
+            "(windows=%d nll_tokens=%d kl_tokens=%d mask=%s)",
+            name,
+            ppl,
+            detail["mean_nll"],
+            detail["kl_full"],
+            detail["top_k"],
+            detail["kl_topk"],
+            detail["windows"],
+            detail["nll_tokens"],
+            detail["kl_tokens"],
+            detail["kl_position_mask"],
+        )
+        if details_out is not None:
+            ref_head_meta = _lm_head_metadata(ref_lm_head)
+            details_out[name] = {
+                **detail,
+                "kl_primary_mode": "full" if int(top_k) <= 0 else f"top{int(top_k)}",
+                "kl_primary": primary_kl,
+                "eval_tokens_sha256": _tensor_sha256(windows[:n]),
+                "tokenizer_fingerprint": tok_fp,
+                "teacher_checkpoint": str(fp_model_path) if fp_model_path is not None else None,
+                "teacher_cache_identity": identity,
+                "ref_lm_head": ref_head_meta,
+                "student_lm_head": q_head_meta,
+                "matching_head": bool(
+                    ref_head_meta.get("present")
+                    and q_head_meta is not None
+                    and q_head_meta.get("present")
+                    and ref_head_meta.get("sha256") == q_head_meta.get("sha256")
+                ),
+            }
 
         del q_hidden, ref_hidden, ref_lm_head, windows, ids
         cleanup_memory()

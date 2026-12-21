@@ -51,6 +51,10 @@ class RotationConfig(BaseConfig):
     rotation is applied at inference time. When False the down_proj Hadamard is
     skipped and the export needs no hooks."""
 
+    online_hadamard_fp32: bool = True
+    """Run the online ``down_proj`` Hadamard in FP32 (cast back to activation
+    dtype). Set False to match REAL-Q's ``fp32_had=False`` native-dtype path."""
+
     tie_gating: bool = True
     """For tied-embedding models, skip LN fusion and the R1 residual rotation,
     keeping only R2 (OV) + the down_proj online Hadamard. When False, untie the

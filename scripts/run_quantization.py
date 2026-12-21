@@ -142,6 +142,38 @@ def get_args() -> argparse.Namespace:
         "with serial nested search.",
     )
     parser.add_argument(
+        "--clip-norm",
+        type=float,
+        default=None,
+        help="Lp error exponent for clip-scale search (YAML: quant.clip_norm; default 2.4).",
+    )
+    parser.add_argument(
+        "--clip-grid",
+        type=int,
+        default=None,
+        help="Shrink-grid resolution per side (YAML: quant.clip_grid; default 50).",
+    )
+    parser.add_argument(
+        "--clip-maxshrink",
+        type=float,
+        default=None,
+        help="Maximum shrink fraction in (0, 1] (YAML: quant.clip_maxshrink; default 0.5).",
+    )
+    parser.add_argument(
+        "--clip-search-impl",
+        type=str,
+        default=None,
+        choices=("auto", "symmetric_union_exact", "cartesian"),
+        help="Clip-scale search backend (YAML: quant.clip_search_impl; default auto).",
+    )
+    parser.add_argument(
+        "--fit-dtype",
+        type=str,
+        default=None,
+        choices=("native", "float32"),
+        help="Weight dtype used during RTN scale fitting (YAML: quant.fit_dtype; default native).",
+    )
+    parser.add_argument(
         "--n-samples",
         type=int,
         default=128,
@@ -210,9 +242,26 @@ def get_args() -> argparse.Namespace:
         "world_size>1.",
     )
     parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
-    parser.add_argument("--seed", type=int, default=0, help="Calibration and rotation seed.")
+    parser.add_argument("--seed", type=int, default=0, help="Default calibration and rotation seed.")
+    parser.add_argument(
+        "--rotation-seed",
+        type=int,
+        default=None,
+        help="Independent seed for Hadamard rotation matrices (defaults to YAML quant.rotation.seed or --seed).",
+    )
+    parser.add_argument(
+        "--calib-seed",
+        type=int,
+        default=None,
+        help="Independent seed for calibration sampling (defaults to YAML calibration.seed or --seed).",
+    )
     parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
-    parser.add_argument("--rotate", action="store_true", help="Apply Hadamard rotation.")
+    parser.add_argument(
+        "--rotate",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Apply Hadamard rotation.",
+    )
     parser.add_argument(
         "--rotation-mode",
         type=str,
@@ -223,8 +272,15 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--online-compensation",
-        action="store_true",
+        default=False,
+        action=argparse.BooleanOptionalAction,
         help="With --rotate (QuaRot), keep the down_proj online Hadamard compensation.",
+    )
+    parser.add_argument(
+        "--online-hadamard-fp32",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="Run down_proj online Hadamard in FP32 (default True; --no-online-hadamard-fp32 matches REAL-Q fp32_had=False).",
     )
     parser.add_argument(
         "--optimized-rotation-path",
@@ -233,10 +289,10 @@ def get_args() -> argparse.Namespace:
         help="Path to a fixed R1/R2 rotation checkpoint.",
     )
     parser.add_argument(
-        "--no-tie-gating",
-        action="store_true",
-        help="Disable tie-gating: untie lm_head and apply full R1+R2 "
-        "rotation (recommended for Qwen3 dense models).",
+        "--tie-gating",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="Keep tie-gating on tied embeddings (--no-tie-gating unties lm_head for full R1+R2).",
     )
     parser.add_argument(
         "--spinquant-r1",
@@ -321,6 +377,44 @@ def get_args() -> argparse.Namespace:
         default=None,
         help="Activation quantization range: -1 (default) one range per token; N > 0 one range "
         "per token and group of N consecutive features (YAML: quant.a_groupsize).",
+    )
+    parser.add_argument(
+        "--k-bits",
+        type=int,
+        default=16,
+        help="K-cache bits after RoPE and paired Q/K Hadamard (16 = off).",
+    )
+    parser.add_argument(
+        "--k-asym",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Asymmetric K-cache quantization (default False = symmetric).",
+    )
+    parser.add_argument("--k-clip-ratio", type=float, default=0.9)
+    parser.add_argument(
+        "--k-groupsize",
+        type=int,
+        default=None,
+        help="K-cache group size: -1 (default) one range across all KV heads per token; N > 0 groupwise.",
+    )
+    parser.add_argument(
+        "--v-bits",
+        type=int,
+        default=16,
+        help="V-cache bits at v_proj output (16 = off).",
+    )
+    parser.add_argument(
+        "--v-asym",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="Asymmetric V-cache quantization (default False = symmetric).",
+    )
+    parser.add_argument("--v-clip-ratio", type=float, default=0.9)
+    parser.add_argument(
+        "--v-groupsize",
+        type=int,
+        default=None,
+        help="V-cache group size: -1 (default) per token; N > 0 groupwise.",
     )
     parser.add_argument(
         "--damp-percent",
@@ -560,7 +654,16 @@ def get_args() -> argparse.Namespace:
         # fields without a CLI option keep their YAML value (see
         # ``_experiment_from_args``).
         parser.set_defaults(preset_experiment=_apply_config_defaults(parser, pre.config))
-    return parser.parse_args()
+    argv = sys.argv[1:]
+    args = parser.parse_args()
+    args._explicit_seed = any(tok == "--seed" or tok.startswith("--seed=") for tok in argv)
+    args._explicit_rotation_seed = any(
+        tok == "--rotation-seed" or tok.startswith("--rotation-seed=") for tok in argv
+    )
+    args._explicit_calib_seed = any(
+        tok == "--calib-seed" or tok.startswith("--calib-seed=") for tok in argv
+    )
+    return args
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
@@ -603,16 +706,30 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "act_order": e.quant.act_order,
         "clip_scale_search": e.quant.clip_scale_search,
         "clip_scale_search_chunk": getattr(e.quant, "clip_scale_search_chunk", 16),
+        "clip_norm": getattr(e.quant, "clip_norm", 2.4),
+        "clip_grid": getattr(e.quant, "clip_grid", 50),
+        "clip_maxshrink": getattr(e.quant, "clip_maxshrink", 0.5),
+        "clip_search_impl": getattr(e.quant, "clip_search_impl", "auto"),
+        "fit_dtype": getattr(e.quant, "fit_dtype", "native"),
         "a_bits": getattr(e.quant, "a_bits", 16),
         "a_asym": getattr(e.quant, "a_asym", True),
         "a_clip_ratio": getattr(e.quant, "a_clip_ratio", 0.9),
+        "k_bits": getattr(e.quant, "k_bits", 16),
+        "k_asym": getattr(e.quant, "k_asym", False),
+        "k_clip_ratio": getattr(e.quant, "k_clip_ratio", 0.9),
+        "v_bits": getattr(e.quant, "v_bits", 16),
+        "v_asym": getattr(e.quant, "v_asym", False),
+        "v_clip_ratio": getattr(e.quant, "v_clip_ratio", 0.9),
         "alpha": e.quant.alpha,
         "requant": use_requant,
         "rotate": e.quant.rotation.enabled,
         "rotation_mode": str(e.quant.rotation.mode),
         "online_compensation": e.quant.rotation.online_compensation,
+        "online_hadamard_fp32": getattr(e.quant.rotation, "online_hadamard_fp32", True),
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
-        "no_tie_gating": not e.quant.rotation.tie_gating,
+        "tie_gating": e.quant.rotation.tie_gating,
+        "rotation_seed": e.quant.rotation.seed,
+        "calib_seed": e.calibration.seed,
         "spinquant_r1": e.quant.rotation.spinquant_r1,
         "spinquant_r2": e.quant.rotation.spinquant_r2,
         "spinquant_r3": e.quant.rotation.spinquant_r3,
@@ -697,6 +814,13 @@ def _resolve_solve_intra_parallel_arg(args: argparse.Namespace) -> int:
 #: value (or the schema default) stays unless the option is on the command line.
 _QUANT_PASSTHROUGH_OPTIONS = {
     "a_groupsize": "a_groupsize",
+    "k_groupsize": "k_groupsize",
+    "v_groupsize": "v_groupsize",
+    "clip_norm": "clip_norm",
+    "clip_grid": "clip_grid",
+    "clip_maxshrink": "clip_maxshrink",
+    "clip_search_impl": "clip_search_impl",
+    "fit_dtype": "fit_dtype",
     "damp_percent": "damp_percent",
     "block_size": "block_size",
     "static_groups": "static_groups",
@@ -719,6 +843,53 @@ def _experiment_from_args(args: argparse.Namespace):
 
     preset = getattr(args, "preset_experiment", None)
 
+    explicit_seed = bool(getattr(args, "_explicit_seed", False))
+    explicit_rot_seed = bool(getattr(args, "_explicit_rotation_seed", False))
+    explicit_cal_seed = bool(getattr(args, "_explicit_calib_seed", False))
+    raw_rot_seed = getattr(args, "rotation_seed", None)
+    raw_cal_seed = getattr(args, "calib_seed", None)
+    if explicit_rot_seed and raw_rot_seed is not None:
+        rotation_seed = int(raw_rot_seed)
+    elif explicit_seed:
+        rotation_seed = int(args.seed)
+    elif raw_rot_seed is not None:
+        rotation_seed = int(raw_rot_seed)
+    else:
+        rotation_seed = int(args.seed)
+    if explicit_cal_seed and raw_cal_seed is not None:
+        calib_seed = int(raw_cal_seed)
+    elif explicit_seed:
+        calib_seed = int(args.seed)
+    elif raw_cal_seed is not None:
+        calib_seed = int(raw_cal_seed)
+    else:
+        calib_seed = int(args.seed)
+
+    # Support legacy namespaces built in tests with ``no_tie_gating``.
+    if hasattr(args, "tie_gating"):
+        tie_gating = bool(args.tie_gating)
+    else:
+        tie_gating = not bool(getattr(args, "no_tie_gating", False))
+
+    rotation_dict = {
+        "enabled": args.rotate,
+        "seed": rotation_seed,
+        "mode": args.rotation_mode,
+        "online_compensation": args.online_compensation,
+        "optimized_rotation_path": args.optimized_rotation_path,
+        "tie_gating": tie_gating,
+        "spinquant_r1": getattr(args, "spinquant_r1", True),
+        "spinquant_r2": getattr(args, "spinquant_r2", True),
+        "spinquant_r3": getattr(args, "spinquant_r3", False),
+        "spinquant_r4": getattr(args, "spinquant_r4", False),
+        "spinquant_online_r1": getattr(args, "spinquant_online_r1", False),
+        "spinquant_trainable": getattr(args, "spinquant_train", False),
+        "spinquant_train_iters": getattr(args, "spinquant_train_iters", 200),
+        "spinquant_train_lr": getattr(args, "spinquant_train_lr", 1e-4),
+    }
+    if getattr(args, "online_hadamard_fp32", None) is not None:
+        rotation_dict["online_hadamard_fp32"] = bool(args.online_hadamard_fp32)
+
     quant = {
         "algorithm": args.algorithm,
         "bits": args.bits,
@@ -729,6 +900,12 @@ def _experiment_from_args(args: argparse.Namespace):
         "a_bits": getattr(args, "a_bits", 16),
         "a_asym": getattr(args, "a_asym", True),
         "a_clip_ratio": getattr(args, "a_clip_ratio", 0.9),
+        "k_bits": getattr(args, "k_bits", 16),
+        "k_asym": getattr(args, "k_asym", False),
+        "k_clip_ratio": getattr(args, "k_clip_ratio", 0.9),
+        "v_bits": getattr(args, "v_bits", 16),
+        "v_asym": getattr(args, "v_asym", False),
+        "v_clip_ratio": getattr(args, "v_clip_ratio", 0.9),
         "alpha": float(getattr(args, "alpha", 0.25)),
         "use_requant": args.requant,
         "requant": {
@@ -743,22 +920,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "strategy": getattr(args, "requant_strategy", "cyclic"),
             "qk": _qk_hparams_dict(args),
         },
-        "rotation": {
-            "enabled": args.rotate,
-            "seed": args.seed,
-            "mode": args.rotation_mode,
-            "online_compensation": args.online_compensation,
-            "optimized_rotation_path": args.optimized_rotation_path,
-            "tie_gating": not getattr(args, "no_tie_gating", False),
-            "spinquant_r1": getattr(args, "spinquant_r1", True),
-            "spinquant_r2": getattr(args, "spinquant_r2", True),
-            "spinquant_r3": getattr(args, "spinquant_r3", False),
-            "spinquant_r4": getattr(args, "spinquant_r4", False),
-            "spinquant_online_r1": getattr(args, "spinquant_online_r1", False),
-            "spinquant_trainable": getattr(args, "spinquant_train", False),
-            "spinquant_train_iters": getattr(args, "spinquant_train_iters", 200),
-            "spinquant_train_lr": getattr(args, "spinquant_train_lr", 1e-4),
-        },
+        "rotation": rotation_dict,
     }
     if getattr(args, "clip_scale_search_chunk", None) is not None:
         quant["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
@@ -793,7 +955,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "nsamples": args.n_samples,
             "seqlen": args.seq_len,
             "batch_size": args.batch_size,
-            "seed": args.seed,
+            "seed": calib_seed,
             "dataset": args.dataset,
         },
     )
@@ -915,13 +1077,22 @@ def eval_wikitext2_ppl(
         limit = full_limit
     else:
         limit = min(full_limit, max_batches * seqlen)
+    import math as _math
+    import torch.nn.functional as _F
+
     for i in range(0, limit, seqlen):
         chunk = input_ids[:, i : i + seqlen]
-        labels = chunk.clone()
-        out = model(chunk, labels=labels)
-        nll += out.loss.item() * (seqlen - 1)
-        ntok += seqlen - 1
-    return float(torch.exp(torch.tensor(nll / max(ntok, 1))))
+        out = model(chunk)
+        shift_logits = out.logits[:, :-1, :].float()
+        shift_labels = chunk[:, 1:]
+        loss_sum = _F.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.size(-1)),
+            shift_labels.reshape(-1),
+            reduction="sum",
+        )
+        nll += float(loss_sum.item())
+        ntok += int(shift_labels.numel())
+    return float(_math.exp(nll / max(ntok, 1)))
 
 
 def _resolve_eval_device(model, fallback: str) -> str:
@@ -933,12 +1104,15 @@ def _resolve_eval_device(model, fallback: str) -> str:
         return fallback
 
 
-def _load_calibration_dataset(args: argparse.Namespace, tokenizer, model_name: str):
+def _load_calibration_dataset(
+    args: argparse.Namespace, tokenizer, model_name: str, *, calib_seed: int | None = None
+):
+    seed_val = int(calib_seed) if calib_seed is not None else int(getattr(args, "seed", 0) or 0)
     raw = get_calibration_batches(
         tokenizer,
         nsamples=args.n_samples,
         seqlen=args.seq_len,
-        seed=getattr(args, "seed", 0) or 0,
+        seed=seed_val,
         model_name=model_name,
         dataset=args.dataset,
         dataset_root=getattr(args, "dataset_root", None),
@@ -1027,13 +1201,28 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         prepare_fused_moe_after_load(model, moe_patched)
     tokenizer = AutoTokenizer.from_pretrained(args.pretrained_model, trust_remote_code=True)
 
-    calib_batches = _load_calibration_dataset(args, tokenizer, model_name)
+    resolved_exp = _experiment_from_args(args)
     quant_config = _build_standalone_quant_config(args)
+    calib_seed = int(resolved_exp.calibration.seed)
+    needs_calib = not (
+        args.algorithm == "rtn"
+        and not resolve_requant_policy(quant_config).enabled
+        and not (
+            bool(quant_config.rotation.enabled)
+            and str(quant_config.rotation.mode) == "spinquant"
+            and bool(quant_config.rotation.spinquant_trainable)
+        )
+    )
+    calib_batches = (
+        _load_calibration_dataset(args, tokenizer, model_name, calib_seed=calib_seed)
+        if needs_calib
+        else None
+    )
     calib_config = CalibrationConfig(
         nsamples=args.n_samples,
         seqlen=args.seq_len,
         batch_size=args.batch_size,
-        seed=args.seed,
+        seed=calib_seed,
     )
 
     aq_kwargs = dict(
@@ -1076,31 +1265,23 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
     print(f"Elapsed time: {elapsed_min:.2f} minutes. Quantized {len(quantizers)} layers.")
 
+    rtn_diagnostics = getattr(model, "_autoquant_rtn_diagnostics", None)
+
     if disk_layerwise:
+        from auto_quant.export.exporter import _format_quant_config
         from auto_quant.modeling.disk_layerwise import assemble_hf_checkpoint
 
         assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
         tokenizer.save_pretrained(out_dir)
-        import json as _json
-
         (out_dir / "quant_config.json").write_text(
-            _json.dumps(
-                {
-                    "bits": args.bits,
-                    "algorithm": args.algorithm,
-                    "a_bits": int(getattr(args, "a_bits", 16)),
-                    "a_asym": bool(getattr(args, "a_asym", True)),
-                    "a_clip_ratio": float(getattr(args, "a_clip_ratio", 0.9)),
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
+            _format_quant_config(args.format, quant_config),
             encoding="utf-8",
         )
     else:
         quant.export(str(out_dir))
         tokenizer.save_pretrained(out_dir)
+
+    from auto_quant.algorithms.quantization.act import describe_akv_settings
 
     summary = {
         "backend": "standalone",
@@ -1108,12 +1289,18 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         "quantized_layers": len(quantizers),
         "elapsed_min": elapsed_min,
         "disk_layerwise": disk_layerwise,
+        "rotation_seed": int(quant_config.rotation.seed),
+        "calibration_seed": calib_seed,
+        "fit_dtype": str(getattr(quant_config, "fit_dtype", "native")),
+        "akv_settings": describe_akv_settings(quant_config),
         # Effective phase-2 objective and calibration policy of this run.
         "requant_objective": resolve_requant_policy(quant_config).summary(),
         # The configuration the driver executed (every quant field, as resolved
         # from the CLI, the --config preset and the defaults).
         "quant_config": quant_config.asdict(),
     }
+    if rtn_diagnostics is not None:
+        summary["rtn_diagnostics"] = rtn_diagnostics
 
     # In DP every rank kept its replica on CPU, so after quant all GPUs are free:
     # rank 0 spreads the full model across them for PPL (the other ranks idle at
@@ -1175,15 +1362,21 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
                 wrap_online_hadamard_for_inference,
             )
 
-            n = wrap_online_hadamard_for_inference(model)
-            print(f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval")
-        if int(getattr(args, "a_bits", 16)) < 16:
-            from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
-
-            n_aq = wrap_actquant_for_inference(model, quant_config)
+            fp32_had = bool(getattr(quant_config.rotation, "online_hadamard_fp32", True))
+            n = wrap_online_hadamard_for_inference(model, fp32_had=fp32_had)
+            summary["down_proj_online_hadamard_count"] = n
             print(
-                f"[Info] restored ActQuant on {n_aq} linears for PPL eval "
-                f"(a_bits={args.a_bits})"
+                f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval "
+                f"(fp32_had={fp32_had})"
+            )
+        akv_s = summary["akv_settings"]
+        if akv_s["a_bits"] < 16 or akv_s["k_bits"] < 16 or akv_s["v_bits"] < 16:
+            from auto_quant.algorithms.quantization.act import restore_akv_quant_for_inference
+
+            akv_sites = restore_akv_quant_for_inference(model, quant_config)
+            summary["akv_sites"] = akv_sites
+            print(
+                f"[Info] restored AKV wrappers for PPL eval: sites={akv_sites} settings={akv_s}"
             )
 
         eval_seqlen = int(getattr(args, "eval_seq_len", 2048) or 2048)

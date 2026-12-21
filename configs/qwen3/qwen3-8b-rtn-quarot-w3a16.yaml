@@ -1,0 +1,39 @@
+# Qwen3-8B W3A16 pure RTN + QuaRot (R1 + R2 + R4), aligned with REAL-Q baseline settings.
+# Pass --pretrained-model, --quantized-model-dir, and --dataset-root on the CLI.
+run_name: qwen3-8b-rtn-quarot-w3a16
+backend: standalone
+device_map: "0"
+seed: 0
+eval_ppl: true
+eval_seqlen: 2048
+eval_max_batches: 0
+
+quant:
+  algorithm: rtn
+  bits: 3
+  group_size: 128
+  sym: true
+  clip_scale_search: true
+  clip_scale_search_chunk: 16
+  clip_norm: 2.4
+  clip_grid: 50
+  clip_maxshrink: 0.5
+  clip_search_impl: auto
+  fit_dtype: native
+  a_bits: 16
+  k_bits: 16
+  v_bits: 16
+  use_requant: false
+  rotation:
+    enabled: true
+    mode: quarot
+    seed: 0
+    tie_gating: false
+    online_compensation: true
+    online_hadamard_fp32: true
+
+calibration:
+  dataset: wikitext2
+  nsamples: 256
+  seqlen: 2048
+  seed: 0

@@ -121,6 +121,19 @@ def _parse_args(argv: list[str] | None = None):
         help="Limit number of seq_len windows (<=0 or omit = full test set)",
     )
     p.add_argument(
+        "--kl-top-k",
+        type=int,
+        default=0,
+        help="Primary KL metric mode: <=0 (default) reports full-vocabulary KL(teacher||student); "
+        ">0 reports renormalized teacher top-k KL. Both full and top-20 KL are always recorded.",
+    )
+    p.add_argument(
+        "--kl-position-mask",
+        default="next_token",
+        choices=("next_token", "all_tokens"),
+        help="Positions included in KL: 'next_token' ([:, :-1], matching NLL targets) or 'all_tokens' ([:, :]).",
+    )
+    p.add_argument(
         "--local-only",
         action="store_true",
         help="Skip eval datasets that have no local mirror under datasets/",
@@ -375,6 +388,8 @@ def main(argv: list[str] | None = None) -> None:
         eval_fp=args.eval_fp,
         ref_cache_identity=args.ref_cache_identity,
         fp_model_generation=args.fp_model_generation,
+        kl_top_k=args.kl_top_k,
+        kl_position_mask=args.kl_position_mask,
         speed=speed,
         qa=qa,
     )

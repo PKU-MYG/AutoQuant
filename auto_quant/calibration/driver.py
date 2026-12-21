@@ -586,8 +586,12 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
         perchannel=True,
         sym=config.sym,
         clip_scale_search=bool(getattr(config, "clip_scale_search", True)),
+        norm=float(getattr(config, "clip_norm", 2.4)),
+        grid=int(getattr(config, "clip_grid", 50)),
+        maxshrink=float(getattr(config, "clip_maxshrink", 0.5)),
         weight_groupsize=weight_groupsize,
         clip_scale_search_chunk=int(getattr(config, "clip_scale_search_chunk", 16)),
+        clip_search_impl=str(getattr(config, "clip_search_impl", "auto")),
     )
     return q
 
@@ -978,6 +982,8 @@ def _effective_config_fingerprint(config) -> str:
             requant.pop("threshold", None)
     if policy.algorithm != "gptaq":
         payload.pop("alpha", None)
+    # Exact symmetric endpoint union and Cartesian oracle compute bit-identical grids.
+    payload.pop("clip_search_impl", None)
     blob = json.dumps(payload, sort_keys=True, default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -1009,6 +1015,26 @@ def _fingerprint_payload(config) -> dict:
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
         requant.pop("qk", None)
+    # Drop fields added after historical checkpoints when at their original defaults.
+    if float(payload.get("clip_norm", 2.4)) == 2.4:
+        payload.pop("clip_norm", None)
+    if int(payload.get("clip_grid", 50)) == 50:
+        payload.pop("clip_grid", None)
+    if float(payload.get("clip_maxshrink", 0.5)) == 0.5:
+        payload.pop("clip_maxshrink", None)
+    if str(payload.get("clip_search_impl", "auto")).strip().lower() == "auto":
+        payload.pop("clip_search_impl", None)
+    if str(payload.get("fit_dtype", "native")).strip().lower() == "native":
+        payload.pop("fit_dtype", None)
+    if int(payload.get("k_bits", 16)) >= 16:
+        for _k in ("k_bits", "k_asym", "k_clip_ratio", "k_groupsize"):
+            payload.pop(_k, None)
+    if int(payload.get("v_bits", 16)) >= 16:
+        for _k in ("v_bits", "v_asym", "v_clip_ratio", "v_groupsize"):
+            payload.pop(_k, None)
+    rot_payload = payload.get("rotation")
+    if isinstance(rot_payload, dict) and rot_payload.get("online_hadamard_fp32", True) is True:
+        rot_payload.pop("online_hadamard_fp32", None)
     policy = resolve_requant_policy(config)
     if policy.algorithm == "rtn":
         # ``quant.alpha`` joined the shared schema after RTN checkpoints
@@ -3213,10 +3239,14 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
         # Phase-1 RTN: fit scale/zero (optional clip_scale_search grid), then
         # overwrite weights with fake-quant. Phase-2 ReQuant (below) only moves
         # integer codes and keeps these scales fixed.
+        from auto_quant.kernels.quant_primitives import compute_rtn_quant_stats
+
         layer_dtype = next(iter(layer.parameters())).dtype
+        fit_dtype_mode = str(getattr(config, "fit_dtype", "native")).strip().lower()
         sync_names: list[str] = []
         qkeys_by_name: dict[str, str] = {}
         name_to_owner: dict[str, int] = {}
+        rtn_stats: list[tuple[str, dict]] = []
         _t = time.time()
         for name, mod in full.items():
             if _skip(name, config):
@@ -3229,12 +3259,24 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
             quantizer = _make_quantizer(config, weight_groupsize=policy.group_size)
             if (not session.ep_solve) or owner == dpc.rank:
                 weight = mod.weight.data
-                quantizer.find_params(weight)
-                q_weight, _, _ = quantizer.fake_quantize(weight)
-                mod.weight.data = q_weight.to(layer_dtype)
+                fit_weight = weight.float() if fit_dtype_mode == "float32" else weight
+                quantizer.find_params(fit_weight)
+                q_weight, qint, _ = quantizer.fake_quantize(fit_weight)
+                q_stored = q_weight.to(layer_dtype)
+                mod.weight.data = q_stored
+                if qint is not None:
+                    rtn_stats.append(
+                        (
+                            name,
+                            compute_rtn_quant_stats(
+                                weight, q_stored, qint, quantizer
+                            ),
+                        )
+                    )
             quantizers[q_key] = quantizer
         block.qkeys.extend(qkeys_by_name.values())
         times["rtn"] = time.time() - _t
+        times["rtn_stats"] = rtn_stats
 
         if session.ep_solve and sync_names:
             _t = time.time()
@@ -3358,6 +3400,10 @@ def _run_rtn(
     )
     objectives = dict.fromkeys(_OBJECTIVES, 0)
     solver = SolverTally()
+    rtn_by_proj: dict[str, dict] = {}
+    rtn_backends: dict[str, int] = {}
+    rtn_fit_dtypes: set[str] = set()
+    rtn_storage_dtypes: set[str] = set()
     for i in range(session.start_layer, n_layers):
         _t0 = time.time()
         block = _open_block(session, i, actquant=policy.calib_act_quant)
@@ -3374,6 +3420,40 @@ def _run_rtn(
         progress.advance(task)
         for key, count in block.objectives.items():
             objectives[key] += count
+        for linear_name, st in times.get("rtn_stats", ()):
+            proj = linear_name.rsplit(".", 1)[-1]
+            bucket = rtn_by_proj.setdefault(
+                proj,
+                {
+                    "linears": 0,
+                    "total_weights": 0,
+                    "total_groups": 0,
+                    "floor_hit_groups": 0,
+                    "clamp_floor_groups": 0,
+                    "zero_count": 0,
+                    "lowest_code": st["lowest_code"],
+                    "lowest_code_count": 0,
+                    "mse_num": 0.0,
+                    "energy_den": 0.0,
+                    "code_histogram": {},
+                },
+            )
+            bucket["linears"] += 1
+            bucket["total_weights"] += st["total_weights"]
+            bucket["total_groups"] += st["total_groups"]
+            bucket["floor_hit_groups"] += st["floor_hit_groups"]
+            bucket["clamp_floor_groups"] += st["clamp_floor_groups"]
+            bucket["zero_count"] += st["zero_count"]
+            bucket["lowest_code_count"] += st["lowest_code_count"]
+            bucket["mse_num"] += st["mse_num"]
+            bucket["energy_den"] += st["energy_den"]
+            for code_k, cnt in st["code_histogram"].items():
+                bucket["code_histogram"][code_k] = bucket["code_histogram"].get(code_k, 0) + cnt
+            backend_name = st.get("clip_search_backend", "none")
+            rtn_backends[backend_name] = rtn_backends.get(backend_name, 0) + 1
+            fit_mode = str(getattr(config, "fit_dtype", "native")).strip().lower()
+            rtn_storage_dtypes.add(st["fit_dtype"])
+            rtn_fit_dtypes.add("torch.float32" if fit_mode == "float32" else st["fit_dtype"])
         if use_requant:
             solver.add(times["solver"])
         if dpc.is_main:
@@ -3398,6 +3478,110 @@ def _run_rtn(
                 if use_requant else "",
             )
         del block
+    if rtn_by_proj:
+        def _finalize_bucket(b: dict) -> dict:
+            tw = b["total_weights"]
+            tg = b["total_groups"]
+            den = b["energy_den"]
+            hist_sorted = dict(
+                sorted(b["code_histogram"].items(), key=lambda kv: int(kv[0]))
+            )
+            return {
+                "linears": b["linears"],
+                "total_weights": tw,
+                "total_groups": tg,
+                "floor_hit_groups": b["floor_hit_groups"],
+                "floor_hit_fraction": (b["floor_hit_groups"] / tg) if tg else 0.0,
+                "clamp_floor_groups": b["clamp_floor_groups"],
+                "zero_count": b["zero_count"],
+                "zero_fraction": (b["zero_count"] / tw) if tw else 0.0,
+                "lowest_code": b["lowest_code"],
+                "lowest_code_count": b["lowest_code_count"],
+                "lowest_code_fraction": (b["lowest_code_count"] / tw) if tw else 0.0,
+                "mse_num": b["mse_num"],
+                "energy_den": den,
+                "nmse": (b["mse_num"] / den) if den > 0.0 else 0.0,
+                "code_histogram": hist_sorted,
+            }
+
+        agg = {
+            "linears": 0,
+            "total_weights": 0,
+            "total_groups": 0,
+            "floor_hit_groups": 0,
+            "clamp_floor_groups": 0,
+            "zero_count": 0,
+            "lowest_code": next(iter(rtn_by_proj.values()))["lowest_code"],
+            "lowest_code_count": 0,
+            "mse_num": 0.0,
+            "energy_den": 0.0,
+            "code_histogram": {},
+        }
+        per_proj_summary = {}
+        for proj, b in sorted(rtn_by_proj.items()):
+            per_proj_summary[proj] = _finalize_bucket(b)
+            agg["linears"] += b["linears"]
+            agg["total_weights"] += b["total_weights"]
+            agg["total_groups"] += b["total_groups"]
+            agg["floor_hit_groups"] += b["floor_hit_groups"]
+            agg["clamp_floor_groups"] += b["clamp_floor_groups"]
+            agg["zero_count"] += b["zero_count"]
+            agg["lowest_code_count"] += b["lowest_code_count"]
+            agg["mse_num"] += b["mse_num"]
+            agg["energy_den"] += b["energy_den"]
+            for code_k, cnt in b["code_histogram"].items():
+                agg["code_histogram"][code_k] = agg["code_histogram"].get(code_k, 0) + cnt
+        agg_summary = _finalize_bucket(agg)
+        diag_payload = {
+            "bits": int(config.bits),
+            "group_size": int(policy.group_size),
+            "sym": bool(config.sym),
+            "clip_scale_search": bool(getattr(config, "clip_scale_search", True)),
+            "clip_norm": float(getattr(config, "clip_norm", 2.4)),
+            "clip_grid": int(getattr(config, "clip_grid", 50)),
+            "clip_maxshrink": float(getattr(config, "clip_maxshrink", 0.5)),
+            "fit_dtype_mode": str(getattr(config, "fit_dtype", "native")),
+            "actual_fit_dtypes": sorted(rtn_fit_dtypes),
+            "storage_dtypes": sorted(rtn_storage_dtypes),
+            "clip_search_backends": dict(sorted(rtn_backends.items())),
+            "aggregate": agg_summary,
+            "by_projection": per_proj_summary,
+        }
+        model._autoquant_rtn_diagnostics = diag_payload
+        if dpc.is_main:
+            logger.info(
+                "RTN diagnostics (W%d G%d sym=%s norm=%g grid=%d maxshrink=%g fit=%s backends=%s): "
+                "weights=%d groups=%d floor_hits=%d (%.2f%%) zero=%.2f%% lowest(%d)=%.2f%% NMSE=%.6f hist=%s",
+                diag_payload["bits"],
+                diag_payload["group_size"],
+                diag_payload["sym"],
+                diag_payload["clip_norm"],
+                diag_payload["clip_grid"],
+                diag_payload["clip_maxshrink"],
+                ",".join(diag_payload["actual_fit_dtypes"]),
+                diag_payload["clip_search_backends"],
+                agg_summary["total_weights"],
+                agg_summary["total_groups"],
+                agg_summary["floor_hit_groups"],
+                agg_summary["floor_hit_fraction"] * 100.0,
+                agg_summary["zero_fraction"] * 100.0,
+                agg_summary["lowest_code"],
+                agg_summary["lowest_code_fraction"] * 100.0,
+                agg_summary["nmse"],
+                agg_summary["code_histogram"],
+            )
+            for proj, ps in per_proj_summary.items():
+                logger.info(
+                    "  RTN %-10s: linears=%d groups=%d floor_hits=%d (%.2f%%) zero=%.2f%% lowest=%.2f%% NMSE=%.6f",
+                    proj,
+                    ps["linears"],
+                    ps["total_groups"],
+                    ps["floor_hit_groups"],
+                    ps["floor_hit_fraction"] * 100.0,
+                    ps["zero_fraction"] * 100.0,
+                    ps["lowest_code_fraction"] * 100.0,
+                    ps["nmse"],
+                )
     if dpc.is_main and use_requant and n_layers > session.start_layer:
         logger.info(
             "RTN+requant: %s on this rank (%s)", _describe_objectives(objectives), rq_policy.describe()

@@ -13,9 +13,10 @@ class OnlineHadamardLinear(nn.Module):
     preserved while the (rotated) weight quantizes better.
     """
 
-    def __init__(self, module: nn.Linear) -> None:
+    def __init__(self, module: nn.Module, *, fp32_had: bool = True) -> None:
         super().__init__()
         self.module = module
+        self.fp32_had = bool(fp32_had)
 
     @property
     def weight(self):
@@ -26,5 +27,5 @@ class OnlineHadamardLinear(nn.Module):
         return self.module.bias
 
     def forward(self, x):
-        x = online_hadamard(x)
+        x = online_hadamard(x, fp32=self.fp32_had)
         return self.module(x)

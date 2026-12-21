@@ -291,6 +291,24 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     del legacy["requant"]["mismatch"]
     del legacy["requant"]["calib_act_quant"]
     del legacy["requant"]["threshold"]  # the margin rule: omitted at ``surrogate``, the historical one
+    for _added in (
+        "clip_norm",
+        "clip_grid",
+        "clip_maxshrink",
+        "clip_search_impl",
+        "fit_dtype",
+        "k_bits",
+        "k_asym",
+        "k_clip_ratio",
+        "k_groupsize",
+        "v_bits",
+        "v_asym",
+        "v_clip_ratio",
+        "v_groupsize",
+    ):
+        legacy.pop(_added, None)
+    if isinstance(legacy.get("rotation"), dict):
+        legacy["rotation"].pop("online_hadamard_fp32", None)
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
     assert _config_fingerprint(h_only(strategy="parallel_greedy")) != legacy_hash

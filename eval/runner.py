@@ -153,11 +153,21 @@ def _structured_metrics(results: dict) -> dict:
     """``{"ppl": {dataset: value}, "kl": {...}, "accuracy": {...}}`` from flat results."""
     out: dict = {}
     ppl = {k[len("PPL-"):]: v for k, v in results.items() if k.startswith("PPL-")}
-    kl = {k[len("KL-"):]: v for k, v in results.items() if k.startswith("KL-")}
+    kl_full = {k[len("KL-full-"):]: v for k, v in results.items() if k.startswith("KL-full-")}
+    kl_top20 = {k[len("KL-top20-"):]: v for k, v in results.items() if k.startswith("KL-top20-")}
+    kl = {
+        k[len("KL-"):]: v
+        for k, v in results.items()
+        if k.startswith("KL-") and not k.startswith("KL-full-") and not k.startswith("KL-top")
+    }
     if ppl:
         out["ppl"] = ppl
     if kl:
         out["kl"] = kl
+    if kl_full:
+        out["kl_full"] = kl_full
+    if kl_top20:
+        out["kl_top20"] = kl_top20
     if "qa" in results:
         out["accuracy"] = results["qa"]
     return out
@@ -343,6 +353,8 @@ def run_benchmark(
     eval_fp: bool = False,
     ref_cache_identity: str = "auto",
     fp_model_generation: str | None = None,
+    kl_top_k: int = 0,
+    kl_position_mask: str = "next_token",
     speed=None,
     qa: QAConfig | None = None,
 ) -> dict:
@@ -606,28 +618,47 @@ def run_benchmark(
         q, q_cfg = load_eval_model(quant_model, ckpt_cfg=ckpt_cfg, rotate=rotate)
     q_metrics: OrderedDict = OrderedDict()
 
+    kl_details: dict = {}
     # ---- KL + quant PPL (layer-wise; never full-model GPU) ----
     if need_ppl:
         started = time.time()
         if need_kl:
+            import inspect as _inspect
+
             assert fp is not None
+            kl_kwargs = dict(
+                seq_len=eval_seq_len,
+                max_batches=max_batches,
+                dataset_root=dataset_root,
+                use_cache=use_cache,
+                fp_model_path=fp_model,
+                ref_cache_identity=_runner_teacher_identity(
+                    ref_cache_identity, fp_model_generation
+                ),
+                fp_model_generation=fp_model_generation,
+            )
+            sig = _inspect.signature(run_kl_ppl)
+            has_varkw = any(
+                p.kind == _inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "top_k" in sig.parameters:
+                kl_kwargs["top_k"] = int(kl_top_k)
+            if has_varkw or "kl_position_mask" in sig.parameters:
+                kl_kwargs["kl_position_mask"] = kl_position_mask
+            if has_varkw or "details_out" in sig.parameters:
+                kl_kwargs["details_out"] = kl_details
             q_metrics.update(
                 run_kl_ppl(
                     fp,
                     q,
                     tokenizer,
                     eval_datasets,
-                    seq_len=eval_seq_len,
-                    max_batches=max_batches,
-                    dataset_root=dataset_root,
-                    use_cache=use_cache,
-                    fp_model_path=fp_model,
-                    ref_cache_identity=_runner_teacher_identity(
-                        ref_cache_identity, fp_model_generation
-                    ),
-                    fp_model_generation=fp_model_generation,
+                    **kl_kwargs,
                 )
             )
+            for ds_name, det in kl_details.items():
+                q_metrics[f"KL-full-{ds_name}"] = det["kl_full"]
+                q_metrics[f"KL-top{det['top_k']}-{ds_name}"] = det["kl_topk"]
             del fp
             fp = None
             cleanup_memory()
@@ -671,11 +702,29 @@ def run_benchmark(
 
         q_cfg = effective_checkpoint_config(quant_model, None, rotate)
 
+    restored_akv = getattr(q, "_autoquant_restored_akv", None) if q is not None else None
+    restored_oh = (
+        getattr(q, "_autoquant_restored_online_hadamard", None) if q is not None else None
+    )
+
     def _quant_results() -> None:
         summary["quant"] = {
             k: (dict(v) if isinstance(v, OrderedDict) else v) for k, v in q_metrics.items()
         }
         summary["quant"]["rotation_mode"] = q_cfg.rotation_mode
+        runtime_settings = {
+            "rotation_mode": q_cfg.rotation_mode,
+            "online_compensation": bool(q_cfg.online_compensation),
+            "online_hadamard_fp32": bool(getattr(q_cfg, "online_hadamard_fp32", True)),
+            "akv_settings": q_cfg.akv_settings,
+        }
+        if restored_akv is not None:
+            runtime_settings["akv_sites"] = restored_akv["sites"]
+        if restored_oh is not None:
+            runtime_settings["down_proj_online_hadamard_count"] = int(restored_oh)
+        summary["runtime_settings"] = runtime_settings
+        if kl_details:
+            summary["kl_details"] = kl_details
         _save(out / "quant_results.json", summary["quant"])
         summary["metrics"] = _structured_metrics(summary["quant"])
 

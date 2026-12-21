@@ -24,13 +24,24 @@ def _load_act_quant_config(path: str | Path) -> SimpleNamespace | None:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
-    if int(data.get("a_bits", 16)) >= 16:
+    a_bits = int(data.get("a_bits", 16))
+    k_bits = int(data.get("k_bits", 16))
+    v_bits = int(data.get("v_bits", 16))
+    if a_bits >= 16 and k_bits >= 16 and v_bits >= 16:
         return None
     return SimpleNamespace(
-        a_bits=int(data.get("a_bits", 16)),
+        a_bits=a_bits,
         a_asym=bool(data.get("a_asym", False)),
         a_clip_ratio=float(data.get("a_clip_ratio", 1.0)),
         a_groupsize=int(data.get("a_groupsize", -1)),
+        k_bits=k_bits,
+        k_asym=bool(data.get("k_asym", False)),
+        k_clip_ratio=float(data.get("k_clip_ratio", 0.9)),
+        k_groupsize=int(data.get("k_groupsize", -1)),
+        v_bits=v_bits,
+        v_asym=bool(data.get("v_asym", False)),
+        v_clip_ratio=float(data.get("v_clip_ratio", 0.9)),
+        v_groupsize=int(data.get("v_groupsize", -1)),
         enable_aq_calibration=True,
     )
 
@@ -63,14 +74,20 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig) -> None:
             wrap_online_hadamard_for_inference,
         )
 
-        n = wrap_online_hadamard_for_inference(model)
-        logger.info("Restored OnlineHadamard on %d down_proj layers", n)
+        fp32_had = bool(getattr(ckpt_cfg, "online_hadamard_fp32", True))
+        n = wrap_online_hadamard_for_inference(model, fp32_had=fp32_had)
+        model._autoquant_restored_online_hadamard = n
+        logger.info(
+            "Restored OnlineHadamard on %d down_proj layers (fp32_had=%s)",
+            n,
+            fp32_had,
+        )
 
 
 def effective_act_quant_config(ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> SimpleNamespace | None:
-    """Activation-quantization settings :func:`load_eval_model` restores for ``path``.
+    """Activation / KV-quantization settings :func:`load_eval_model` restores for ``path``.
 
-    The checkpoint config's ``a_bits`` first, else the ``quant_config.json``
+    The checkpoint config's A/K/V settings first, else the ``quant_config.json``
     sidecar (which ``config.yaml`` checkpoints may also carry).
     """
     return ckpt_cfg.act_quant_config or _load_act_quant_config(path)
@@ -81,22 +98,38 @@ def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) 
     if aq_cfg is None:
         return
     try:
-        from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+        from auto_quant.algorithms.quantization.act import (
+            describe_akv_settings,
+            restore_akv_quant_for_inference,
+        )
     except ImportError:
         logger.warning(
-            "Checkpoint requests a_bits=%s but AutoQuant-MoE has no act-quant "
-            "module; skipping ActQuant restore.",
-            aq_cfg.a_bits,
+            "Checkpoint requests A/K/V quantization but AutoQuant has no act-quant "
+            "module; skipping restore."
         )
         return
 
-    n_aq = wrap_actquant_for_inference(model, aq_cfg)
+    sites = restore_akv_quant_for_inference(model, aq_cfg)
+    settings = describe_akv_settings(aq_cfg)
+    model._autoquant_restored_akv = {"sites": sites, "settings": settings}
     logger.info(
-        "Restored ActQuant on %d linears (a_bits=%s a_asym=%s a_clip_ratio=%s)",
-        n_aq,
-        aq_cfg.a_bits,
-        aq_cfg.a_asym,
-        aq_cfg.a_clip_ratio,
+        "Restored AKV wrappers (a_sites=%d v_sites=%d k_sites=%d; "
+        "A=%d/%s/clip=%g/gs=%d, K=%d/%s/clip=%g/gs=%d, V=%d/%s/clip=%g/gs=%d)",
+        sites["a_sites"],
+        sites["v_sites"],
+        sites["k_sites"],
+        settings["a_bits"],
+        "asym" if settings["a_asym"] else "sym",
+        settings["a_clip_ratio"],
+        settings["a_groupsize"],
+        settings["k_bits"],
+        "asym" if settings["k_asym"] else "sym",
+        settings["k_clip_ratio"],
+        settings["k_groupsize"],
+        settings["v_bits"],
+        "asym" if settings["v_asym"] else "sym",
+        settings["v_clip_ratio"],
+        settings["v_groupsize"],
     )
 
 

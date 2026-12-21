@@ -68,10 +68,12 @@ def hadamard_matrix(size: int, device) -> torch.Tensor:
     return matmul_hadU(Q).to(device)
 
 
-def online_hadamard(x: torch.Tensor) -> torch.Tensor:
+def online_hadamard(x: torch.Tensor, *, fp32: bool = True) -> torch.Tensor:
     """Runtime Hadamard transform on activations (matches the offline weight rotation)."""
     dtype = x.dtype
-    return matmul_hadU(x.float()).to(dtype)
+    if fp32:
+        return matmul_hadU(x.float()).to(dtype)
+    return matmul_hadU(x).to(dtype)
 
 
 @torch.no_grad()

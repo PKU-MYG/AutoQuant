@@ -587,7 +587,12 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
 
         act_quant = effective_act_quant_config(ckpt_cfg, model_path)
     if act_quant is not None:
-        wrappers.append(f"activation quantization (a_bits={act_quant.a_bits})")
+        if int(getattr(act_quant, "a_bits", 16)) < 16:
+            wrappers.append(f"activation quantization (a_bits={act_quant.a_bits})")
+        if int(getattr(act_quant, "k_bits", 16)) < 16:
+            wrappers.append(f"K-cache quantization (k_bits={act_quant.k_bits})")
+        if int(getattr(act_quant, "v_bits", 16)) < 16:
+            wrappers.append(f"V-cache quantization (v_bits={act_quant.v_bits})")
     return wrappers
 
 
@@ -597,7 +602,19 @@ def restore_settings(ckpt_cfg, model_path: str | Path) -> dict:
         "rotate": bool(ckpt_cfg.rotate),
         "rotation_mode": ckpt_cfg.rotation_mode,
         "online_compensation": bool(ckpt_cfg.online_compensation),
+        "online_hadamard_fp32": bool(getattr(ckpt_cfg, "online_hadamard_fp32", True)),
         "a_bits": int(ckpt_cfg.a_bits),
+        "a_asym": bool(getattr(ckpt_cfg, "a_asym", False)),
+        "a_clip_ratio": float(getattr(ckpt_cfg, "a_clip_ratio", 1.0)),
+        "a_groupsize": int(getattr(ckpt_cfg, "a_groupsize", -1)),
+        "k_bits": int(getattr(ckpt_cfg, "k_bits", 16)),
+        "k_asym": bool(getattr(ckpt_cfg, "k_asym", False)),
+        "k_clip_ratio": float(getattr(ckpt_cfg, "k_clip_ratio", 0.9)),
+        "k_groupsize": int(getattr(ckpt_cfg, "k_groupsize", -1)),
+        "v_bits": int(getattr(ckpt_cfg, "v_bits", 16)),
+        "v_asym": bool(getattr(ckpt_cfg, "v_asym", False)),
+        "v_clip_ratio": float(getattr(ckpt_cfg, "v_clip_ratio", 0.9)),
+        "v_groupsize": int(getattr(ckpt_cfg, "v_groupsize", -1)),
         "wrappers": needs_online_wrappers(ckpt_cfg, model_path),
     }
 

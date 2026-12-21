@@ -23,16 +23,21 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
+    from auto_quant.algorithms.quantization.act import unwrap_akv_quant
     from auto_quant.algorithms.transforms.rotation.transform import (
         unwrap_online_hadamard_for_export,
     )
 
+    akv_removed = unwrap_akv_quant(model)
     n_unwrapped = unwrap_online_hadamard_for_export(model)
-    if n_unwrapped:
+    if n_unwrapped or akv_removed["av_removed"] or akv_removed["k_removed"]:
         import logging
 
         logging.getLogger("auto_quant").info(
-            "Unwrapped %d OnlineHadamardLinear modules before export.", n_unwrapped
+            "Unwrapped inference wrappers before export (online_hadamard=%d, act_v=%d, kv=%d).",
+            n_unwrapped,
+            akv_removed["av_removed"],
+            akv_removed["k_removed"],
         )
 
     from auto_quant.modeling.qwen35_mtp import (
@@ -59,15 +64,45 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
     import json
 
+    rot = getattr(quant_config, "rotation", None)
     payload = {
         "format": format,
-        "bits": quant_config.bits,
-        "group_size": quant_config.group_size,
-        "sym": quant_config.sym,
-        "algorithm": quant_config.algorithm,
+        "bits": int(quant_config.bits),
+        "group_size": int(quant_config.group_size),
+        "sym": bool(quant_config.sym),
+        "algorithm": str(getattr(quant_config.algorithm, "value", quant_config.algorithm)),
+        "clip_scale_search": bool(getattr(quant_config, "clip_scale_search", True)),
+        "clip_norm": float(getattr(quant_config, "clip_norm", 2.4)),
+        "clip_grid": int(getattr(quant_config, "clip_grid", 50)),
+        "clip_maxshrink": float(getattr(quant_config, "clip_maxshrink", 0.5)),
+        "clip_search_impl": str(getattr(quant_config, "clip_search_impl", "auto")),
+        "fit_dtype": str(getattr(quant_config, "fit_dtype", "native")),
         "a_bits": int(getattr(quant_config, "a_bits", 16)),
         "a_asym": bool(getattr(quant_config, "a_asym", True)),
         "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
+        "a_groupsize": int(getattr(quant_config, "a_groupsize", -1)),
+        "k_bits": int(getattr(quant_config, "k_bits", 16)),
+        "k_asym": bool(getattr(quant_config, "k_asym", False)),
+        "k_clip_ratio": float(getattr(quant_config, "k_clip_ratio", 0.9)),
+        "k_groupsize": int(getattr(quant_config, "k_groupsize", -1)),
+        "v_bits": int(getattr(quant_config, "v_bits", 16)),
+        "v_asym": bool(getattr(quant_config, "v_asym", False)),
+        "v_clip_ratio": float(getattr(quant_config, "v_clip_ratio", 0.9)),
+        "v_groupsize": int(getattr(quant_config, "v_groupsize", -1)),
+        "rotate": bool(getattr(rot, "enabled", False)) if rot is not None else False,
+        "rotation_mode": (
+            str(getattr(getattr(rot, "mode", "quarot"), "value", getattr(rot, "mode", "quarot")))
+            if rot is not None
+            else "quarot"
+        ),
+        "online_compensation": (
+            bool(getattr(rot, "online_compensation", False)) if rot is not None else False
+        ),
+        "online_hadamard_fp32": (
+            bool(getattr(rot, "online_hadamard_fp32", True)) if rot is not None else True
+        ),
+        "tie_gating": bool(getattr(rot, "tie_gating", True)) if rot is not None else True,
+        "rotation_seed": int(getattr(rot, "seed", 0)) if rot is not None else 0,
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 

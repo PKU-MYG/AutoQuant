@@ -683,6 +683,79 @@ def check_quant_config_supported(config: Any) -> None:
             "quant.a_groupsize must be -1 (one activation range per token) or a positive "
             f"feature-group size; got {a_groupsize!r}."
         )
+    import math as _math
+
+    clip_norm = getattr(config, "clip_norm", 2.4)
+    if (
+        isinstance(clip_norm, bool)
+        or not isinstance(clip_norm, (int, float))
+        or not _math.isfinite(float(clip_norm))
+        or float(clip_norm) <= 0.0
+    ):
+        raise AutoQuantConfigurationError(
+            f"quant.clip_norm must be a finite positive number; got {clip_norm!r}."
+        )
+    clip_grid = getattr(config, "clip_grid", 50)
+    if isinstance(clip_grid, bool) or not isinstance(clip_grid, int) or clip_grid < 1:
+        raise AutoQuantConfigurationError(
+            f"quant.clip_grid must be a positive integer; got {clip_grid!r}."
+        )
+    clip_maxshrink = getattr(config, "clip_maxshrink", 0.5)
+    if (
+        isinstance(clip_maxshrink, bool)
+        or not isinstance(clip_maxshrink, (int, float))
+        or not _math.isfinite(float(clip_maxshrink))
+        or not (0.0 < float(clip_maxshrink) <= 1.0)
+    ):
+        raise AutoQuantConfigurationError(
+            f"quant.clip_maxshrink must be a finite number in (0, 1]; got {clip_maxshrink!r}."
+        )
+    clip_search_impl = str(getattr(config, "clip_search_impl", "auto")).strip().lower()
+    if clip_search_impl not in ("auto", "symmetric_union_exact", "cartesian"):
+        raise AutoQuantConfigurationError(
+            "quant.clip_search_impl must be 'auto', 'symmetric_union_exact', or 'cartesian'; "
+            f"got {getattr(config, 'clip_search_impl', None)!r}."
+        )
+    fit_dtype = str(getattr(config, "fit_dtype", "native")).strip().lower()
+    if fit_dtype not in ("native", "float32"):
+        raise AutoQuantConfigurationError(
+            f"quant.fit_dtype must be 'native' or 'float32'; got {getattr(config, 'fit_dtype', None)!r}."
+        )
+    for bits_field in ("k_bits", "v_bits"):
+        bits_val = getattr(config, bits_field, 16)
+        if isinstance(bits_val, bool) or not isinstance(bits_val, int) or not (2 <= bits_val <= 16):
+            raise AutoQuantConfigurationError(
+                f"quant.{bits_field} must be an integer in [2, 16] (16 disables); got {bits_val!r}."
+            )
+    for ratio_field in ("k_clip_ratio", "v_clip_ratio"):
+        ratio_val = getattr(config, ratio_field, 0.9)
+        if (
+            isinstance(ratio_val, bool)
+            or not isinstance(ratio_val, (int, float))
+            or not _math.isfinite(float(ratio_val))
+            or not (0.0 < float(ratio_val) <= 1.0)
+        ):
+            raise AutoQuantConfigurationError(
+                f"quant.{ratio_field} must be a finite number in (0, 1]; got {ratio_val!r}."
+            )
+    for gs_field in ("k_groupsize", "v_groupsize"):
+        gs_val = getattr(config, gs_field, -1)
+        if isinstance(gs_val, bool) or not isinstance(gs_val, int) or gs_val == 0 or gs_val < -1:
+            raise AutoQuantConfigurationError(
+                f"quant.{gs_field} must be -1 (per-token) or a positive group size; got {gs_val!r}."
+            )
+    rot = getattr(config, "rotation", None)
+    if (
+        int(getattr(config, "k_bits", 16)) < 16
+        and rot is not None
+        and bool(getattr(rot, "enabled", False))
+        and str(_enum_value(getattr(rot, "mode", "quarot"))) == "spinquant"
+        and bool(getattr(rot, "spinquant_r3", False))
+    ):
+        raise AutoQuantConfigurationError(
+            "quant.k_bits < 16 cannot be combined with SpinQuant spinquant_r3: both install "
+            "post-RoPE Q/K rotation hooks. Use rotation.mode='quarot' or disable spinquant_r3."
+        )
     if str(_enum_value(getattr(config, "algorithm", "rtn"))) in (Algorithm.gptq.value, Algorithm.gptaq.value):
         damp = getattr(config, "damp_percent", 0.01)
         if isinstance(damp, bool) or not isinstance(damp, (int, float)) or not 0.0 < float(damp) < 1.0:
@@ -777,7 +850,22 @@ class QuantConfig(BaseConfig):
     """
 
     clip_scale_search_chunk: int = 16
-    """``(i, j)`` candidates per batched clip-grid step (native dtype; bit-exact)."""
+    """Candidates per batched clip-grid step (native dtype; bit-exact)."""
+
+    clip_norm: float = 2.4
+    """Lp error exponent used by clip-scale search (QuaRot/REAL-Q default 2.4)."""
+
+    clip_grid: int = 50
+    """Number of shrink steps per side in clip-scale search (default 50)."""
+
+    clip_maxshrink: float = 0.5
+    """Maximum shrink fraction in clip-scale search (depth = int(clip_maxshrink * clip_grid))."""
+
+    clip_search_impl: str = "auto"
+    """Clip-scale search backend: ``auto``, ``symmetric_union_exact``, or ``cartesian``."""
+
+    fit_dtype: str = "native"
+    """Weight dtype used during RTN scale fitting: ``native`` (default) or ``float32``."""
 
     block_size: int = 128
     """GPTQ error-feedback column block size."""
@@ -810,6 +898,30 @@ class QuantConfig(BaseConfig):
 
     a_groupsize: int = -1
     """Activation group size; ``-1`` is per-token."""
+
+    k_bits: int = 16
+    """K-cache bit-width after RoPE and paired Q/K Hadamard (16 = disabled)."""
+
+    k_asym: bool = False
+    """Asymmetric K-cache quantization (False = symmetric, aligned with REAL-Q)."""
+
+    k_clip_ratio: float = 0.9
+    """Per-token clipping ratio for K-cache quantization."""
+
+    k_groupsize: int = -1
+    """K-cache group size; ``-1`` uses one range across all KV heads per token."""
+
+    v_bits: int = 16
+    """V-cache bit-width at ``v_proj`` output (16 = disabled)."""
+
+    v_asym: bool = False
+    """Asymmetric V-cache quantization (False = symmetric, aligned with REAL-Q)."""
+
+    v_clip_ratio: float = 0.9
+    """Per-token clipping ratio for V-cache quantization."""
+
+    v_groupsize: int = -1
+    """V-cache group size; ``-1`` is per-token."""
 
     use_requant: bool = False
     """Enable the phase-2 ReQuant refinement."""

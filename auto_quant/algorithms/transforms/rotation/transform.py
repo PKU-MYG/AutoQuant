@@ -346,7 +346,7 @@ def _rotate_mtp_head(model, config: RotationConfig, R1, head_scale, device) -> N
     )
 
 
-def _wrap_down_proj_online_hadamard(analyzer) -> int:
+def _wrap_down_proj_online_hadamard(analyzer, *, fp32_had: bool = True) -> int:
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
@@ -355,34 +355,43 @@ def _wrap_down_proj_online_hadamard(analyzer) -> int:
     for block in analyzer.get_layers():
         # Dense: one (mlp, "down_proj").  MoE: one owner per expert + shared.
         for owner, attr, down in analyzer.get_down_proj_owners(block):
-            if not isinstance(down, OnlineHadamardLinear):
-                setattr(owner, attr, OnlineHadamardLinear(down))
-                count += 1
+            if isinstance(down, OnlineHadamardLinear):
+                down.fp32_had = bool(fp32_had)
+            else:
+                setattr(owner, attr, OnlineHadamardLinear(down, fp32_had=fp32_had))
+            count += 1
     return count
 
 
-def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
+def _wrap_block_down_proj_online_hadamard(analyzer, block, *, fp32_had: bool = True) -> int:
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
 
     count = 0
     for owner, attr, down in analyzer.get_down_proj_owners(block):
-        if not isinstance(down, OnlineHadamardLinear):
-            setattr(owner, attr, OnlineHadamardLinear(down))
-            count += 1
+        if isinstance(down, OnlineHadamardLinear):
+            down.fp32_had = bool(fp32_had)
+        else:
+            setattr(owner, attr, OnlineHadamardLinear(down, fp32_had=fp32_had))
+        count += 1
     return count
 
 
-def wrap_online_hadamard_for_inference(model: "torch.nn.Module") -> int:
+def wrap_online_hadamard_for_inference(
+    model: "torch.nn.Module",
+    *,
+    fp32_had: bool = True,
+) -> int:
     """Re-wrap every ``down_proj`` after loading a rotated checkpoint.
 
     Disk-layerwise assemble writes standard Linear / fused-expert weights. After
     unfuse, call this so the offline down_proj Hadamard is cancelled at runtime.
+    Idempotent: re-calling updates ``fp32_had`` without double-wrapping.
     """
     from auto_quant.modeling.analyzer import ModelAnalyzer
 
-    return _wrap_down_proj_online_hadamard(ModelAnalyzer(model))
+    return _wrap_down_proj_online_hadamard(ModelAnalyzer(model), fp32_had=fp32_had)
 
 
 def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
@@ -577,7 +586,11 @@ class StreamingRotation:
 
             _staged(block, device, _apply)
             if self.rotate_down:
-                _wrap_block_down_proj_online_hadamard(analyzer, block)
+                _wrap_block_down_proj_online_hadamard(
+                    analyzer,
+                    block,
+                    fp32_had=bool(getattr(config, "online_hadamard_fp32", True)),
+                )
         self._rotated_blocks.add(idx)
 
 
@@ -729,7 +742,14 @@ class RotationTransform:
                 torch.random.set_rng_state(rng_state)
             if not tie_gated:
                 _rotate_mtp_head(model, self.config, R1, head_scale, dev)
-            n = _wrap_down_proj_online_hadamard(analyzer) if self.config.online_compensation else 0
+            n = (
+                _wrap_down_proj_online_hadamard(
+                    analyzer,
+                    fp32_had=bool(getattr(self.config, "online_hadamard_fp32", True)),
+                )
+                if self.config.online_compensation
+                else 0
+            )
         logger.info(
             "Applied QuaRot rotation (mode=%s) + online Hadamard on %d down_proj layers.",
             self.config.mode, n,
