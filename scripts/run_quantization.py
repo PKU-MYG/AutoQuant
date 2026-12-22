@@ -142,6 +142,14 @@ def get_args() -> argparse.Namespace:
         "with serial nested search.",
     )
     parser.add_argument(
+        "--clip-scale-search-dtype",
+        choices=("weight", "float32"),
+        default="weight",
+        help="Dtype the clip search compares candidate errors in. 'weight' (default): the "
+        "weight's own; bfloat16 sums tie candidates closer than 0.4%%. 'float32': the same "
+        "candidate scales, compared in float32 (changes the RTN grid of bfloat16 weights).",
+    )
+    parser.add_argument(
         "--n-samples",
         type=int,
         default=128,
@@ -701,6 +709,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "act_order": e.quant.act_order,
         "clip_scale_search": e.quant.clip_scale_search,
         "clip_scale_search_chunk": getattr(e.quant, "clip_scale_search_chunk", 16),
+        "clip_scale_search_dtype": getattr(e.quant, "clip_scale_search_dtype", "weight"),
         "a_bits": getattr(e.quant, "a_bits", 16),
         "a_asym": getattr(e.quant, "a_asym", True),
         "a_clip_ratio": getattr(e.quant, "a_clip_ratio", 0.9),
@@ -892,6 +901,7 @@ def _experiment_from_args(args: argparse.Namespace):
     }
     if getattr(args, "clip_scale_search_chunk", None) is not None:
         quant["clip_scale_search_chunk"] = int(args.clip_scale_search_chunk)
+    quant["clip_scale_search_dtype"] = getattr(args, "clip_scale_search_dtype", None) or "weight"
     for dest, name in _QUANT_PASSTHROUGH_OPTIONS.items():
         value = getattr(args, dest, None)
         if value is not None:

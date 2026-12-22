@@ -111,9 +111,10 @@ class WeightQuantizer(torch.nn.Module):
     scale/zero are chosen by a shrink-grid search on ``xmin``/``xmax`` that
     minimizes ``|q - x|**norm`` (default ``norm=2.4``, not pure MSE).
 
-    Clip search runs in the weight's native dtype (no FP32 upcast). Candidates
-    may be evaluated in chunks of ``clip_scale_search_chunk`` while staying
-    bit-exact with the serial nested ``(i, j)`` order.
+    Clip search runs in the weight's native dtype (no FP32 upcast) unless
+    ``clip_scale_search_dtype="float32"`` scores the same candidates in float32.
+    Candidates may be evaluated in chunks of ``clip_scale_search_chunk`` while
+    staying bit-exact with the serial nested ``(i, j)`` order.
 
     Parameter layouts (``scale`` / ``zero``):
 
@@ -147,6 +148,7 @@ class WeightQuantizer(torch.nn.Module):
         maxshrink: float = 0.5,
         weight_groupsize: int = -1,
         clip_scale_search_chunk: int = 16,
+        clip_scale_search_dtype: str = "weight",
     ) -> None:
         """
         Configure bit-width and optional clip-based scale search.
@@ -164,7 +166,14 @@ class WeightQuantizer(torch.nn.Module):
             clip_scale_search_chunk: Number of ``(i, j)`` clip candidates evaluated
                 together. Arithmetic stays in the weight dtype (no FP32 upcast);
                 results are bit-exact with the serial nested loops.
+            clip_scale_search_dtype: Dtype the candidates' errors are summed and
+                compared in. ``"weight"``: the weight's own; a bfloat16 sum
+                resolves relative differences of 2^-8 only, so candidates closer
+                than that tie and the least clipped of them is kept.
+                ``"float32"``: the same candidate scales, compared exactly enough.
         """
+        if clip_scale_search_dtype not in ("weight", "float32"):
+            raise ValueError(f"clip_scale_search_dtype must be 'weight' or 'float32'; got {clip_scale_search_dtype!r}")
         self.bits = bits
         self.perchannel = perchannel
         self.sym = sym
@@ -174,6 +183,7 @@ class WeightQuantizer(torch.nn.Module):
         self.maxshrink = maxshrink
         self.weight_groupsize = weight_groupsize
         self.clip_scale_search_chunk = max(1, int(clip_scale_search_chunk))
+        self.clip_scale_search_dtype = clip_scale_search_dtype
         if sym:
             self.maxq = torch.tensor(2 ** (bits - 1) - 1)
         else:
@@ -218,6 +228,11 @@ class WeightQuantizer(torch.nn.Module):
         self.zero = self.zero[..., 0].reshape(init_shape[:-1] + (-1,)).contiguous()
         self.g_idx = None
 
+    def _score_dtype(self, x) -> torch.dtype:
+        """Dtype the clip search computes and compares the errors of ``x`` in."""
+        widen = getattr(self, "clip_scale_search_dtype", "weight") == "float32"
+        return torch.float32 if widen and x.dtype in (torch.bfloat16, torch.float16) else x.dtype
+
     def _search_symmetric_clip(self, x, xmin, xmax, scale):
         """Symmetric clip search; returns ``scale`` with every improved range replaced.
 
@@ -244,9 +259,9 @@ class WeightQuantizer(torch.nn.Module):
         first = torch.cat([own * t + first_j, first_i * t + own])
         del low, high, first_i, first_j
 
-        best = torch.full_like(scale, float("inf"))
+        x_b = x.unsqueeze(0).to(self._score_dtype(x))
+        best = torch.full_like(scale, float("inf"), dtype=torch.promote_types(x_b.dtype, scale.dtype))
         best_first = torch.full_like(scale, -1, dtype=first.dtype)
-        x_b = x.unsqueeze(0)
         chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
         for start in range(0, 2 * t, chunk):
             part = slice(start, start + chunk)
@@ -272,9 +287,10 @@ class WeightQuantizer(torch.nn.Module):
         if t <= 0:
             return
         chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
+        x_b = x.unsqueeze(0).to(self._score_dtype(x))
         best = torch.full(
             [x.shape[0], x.shape[1]], float("inf"), device=x.device
-        ).type_as(x)
+        ).type_as(x_b)
         # Match nested: factor is Python float ``1 - i/grid``, then * tensor.
         fac = [1.0 - i / self.grid for i in range(t)]
         pairs = [(i, j) for i in range(t) for j in range(t)]
@@ -293,7 +309,6 @@ class WeightQuantizer(torch.nn.Module):
             # x: [O, G, g], scales: [N, O, G, 1]
             scale1 = (xmax1 - xmin1) / self.maxq
             zero1 = torch.round(-xmin1 / scale1)
-            x_b = x.unsqueeze(0)
             q = asym_quant_dequant(x_b, scale1, zero1, self.maxq)
 
             q = q - x_b
@@ -377,6 +392,7 @@ class WeightQuantizer(torch.nn.Module):
         chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
         # Match nested: ``best`` is fp32 ``inf`` (default dtype of ``torch.full``).
         best = torch.full([x.shape[0]], float("inf"), device=x.device)
+        x_b = x.unsqueeze(0).to(self._score_dtype(x))
         fac = [1.0 - i / self.grid for i in range(t)]
         pairs = [(i, j) for i in range(t) for j in range(t)]
         n_out = x.shape[0]
@@ -390,14 +406,14 @@ class WeightQuantizer(torch.nn.Module):
             scale1 = (xmax1 - xmin1) / self.maxq
             zero1 = torch.round(-xmin1 / scale1)
             q = asym_quant_dequant(
-                x.unsqueeze(0),
+                x_b,
                 scale1.unsqueeze(-1),
                 zero1.unsqueeze(-1),
                 self.maxq,
             )
 
             # Same reduction as nested in-place abs/pow/sum over the in-dim.
-            q = q - x.unsqueeze(0)
+            q = q - x_b
             q.abs_()
             q.pow_(self.norm)
             err = torch.sum(q, -1)  # [N, O]

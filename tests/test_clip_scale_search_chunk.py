@@ -302,6 +302,81 @@ def test_matches_autoquant_main_orig_if_present():
         _assert_equal(zero, q_old.zero, f"zero vs AutoQuant-main-orig ({tag})")
 
 
+def _power_errors(w: torch.Tensor, scale: torch.Tensor, q: WeightQuantizer) -> torch.Tensor:
+    """The searched quantity ``sum |q - x|^norm`` of every group, in float64."""
+    x = w.double().reshape(w.shape[0], -1, q.weight_groupsize)
+    return (sym_quant_dequant(x, scale.double().unsqueeze(-1), q.maxq) - x).abs().pow(q.norm).sum(-1)
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float16), ids=str)
+@torch.no_grad()
+def test_float32_scoring_picks_the_better_of_the_same_candidates(dtype):
+    """``clip_scale_search_dtype="float32"``: no new scale, only fewer rounding ties."""
+    g = torch.Generator().manual_seed(4)
+    w = (torch.randn(64, 512, generator=g) * 0.03).to(dtype)
+
+    def fit(weight, scoring):
+        q = WeightQuantizer()
+        q.configure(3, perchannel=True, sym=True, clip_scale_search=True, weight_groupsize=128,
+                    clip_scale_search_dtype=scoring)
+        q.find_params(weight)
+        return q
+
+    own, wide = fit(w, "weight"), fit(w, "float32")
+    assert own.scale.dtype == wide.scale.dtype == dtype
+    x = w.reshape(64, -1, 128)
+    low, high = x.amin(-1).abs(), x.amax(-1)
+    grid = torch.stack([(1 - i / 50) * end for i in range(25) for end in (low, high)]).clamp(min=1e-5) / own.maxq
+    for q in (own, wide):
+        assert bool((grid == q.scale).any(0).all())  # both choose from one grid
+    allowed = torch.stack([_power_errors(w, s, own) for s in grid.unbind(0)])
+    # No pair of the grid shrinks the larger end below its last step.
+    floor = ((1 - 24 / 50) * torch.maximum(low, high)).clamp(min=1e-5) / own.maxq
+    best = allowed.masked_fill(grid < floor, float("inf")).amin(0)
+    own_error, wide_error = (_power_errors(w, q.scale, q) for q in (own, wide))
+    assert bool((wide_error <= best * (1 + 1e-5)).all())
+    assert float(wide_error.sum()) <= float(own_error.sum())
+    if dtype == torch.bfloat16:
+        assert float((own_error > best * (1 + 1e-3)).float().mean()) > 0.1  # what the option is for
+        assert float(own_error.max()) > 0 and bool((own_error <= best * 1.02).all())
+    full = w.float()
+    assert torch.equal(fit(full, "weight").scale, fit(full, "float32").scale)
+
+
+@torch.no_grad()
+def test_float32_scoring_of_asymmetric_and_perchannel_grids():
+    g = torch.Generator().manual_seed(6)
+    w = (torch.randn(48, 256, generator=g) * 0.03 + 0.01).to(torch.bfloat16)
+    for sym, group in ((False, 64), (False, -1), (True, -1)):
+        errors = []
+        for scoring in ("weight", "float32"):
+            q = WeightQuantizer()
+            q.configure(3, perchannel=True, sym=sym, clip_scale_search=True, weight_groupsize=group,
+                        clip_scale_search_dtype=scoring)
+            q.find_params(w)
+            scale, zero = (t.double().expand(w.shape) for t in q.expanded_params(w.shape[1]))
+            code = (torch.round(w.double() / scale) + zero).clamp(-(int(q.maxq) + 1) if sym else 0, int(q.maxq))
+            errors.append(float(((code - zero) * scale - w.double()).abs().pow(q.norm).sum()))
+        assert errors[1] <= errors[0] * (1 + 1e-6), (sym, group, errors)
+
+
+def test_scoring_dtype_reaches_the_quantizer_and_the_run_identity():
+    from auto_quant.calibration import driver
+    from auto_quant.config import AutoQuantConfigurationError, QuantConfig, check_quant_config_supported
+
+    default, wide = QuantConfig(bits=3), QuantConfig(bits=3, clip_scale_search_dtype="float32")
+    assert driver._make_quantizer(default).clip_scale_search_dtype == "weight"
+    assert driver._make_quantizer(wide).clip_scale_search_dtype == "float32"
+    assert "clip_scale_search_dtype" not in driver._fingerprint_payload(default)  # old checkpoints resume
+    assert driver._config_fingerprint(default) != driver._config_fingerprint(wide)
+    off = [QuantConfig(bits=3, clip_scale_search=False, clip_scale_search_dtype=d) for d in ("weight", "float32")]
+    assert driver._config_fingerprint(off[0]) == driver._config_fingerprint(off[1])  # nothing reads it
+    with pytest.raises(AutoQuantConfigurationError, match="clip_scale_search_dtype"):
+        check_quant_config_supported(QuantConfig(bits=3, clip_scale_search_dtype="bf16"))
+    with pytest.raises(ValueError, match="clip_scale_search_dtype"):
+        WeightQuantizer().configure(3, clip_scale_search_dtype="bf16")
+
+
 @requires_cuda
 @torch.no_grad()
 def test_cuda_bf16_chunk_vs_nested():

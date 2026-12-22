@@ -1108,6 +1108,11 @@ def check_quant_config_supported(config: Any) -> None:
             "quant.ignore_layers must be a list of non-empty module-name substrings; got "
             f"{ignore_layers!r} (a bare string would match its single characters)."
         )
+    clip_dtype = getattr(config, "clip_scale_search_dtype", None) or "weight"
+    if clip_dtype not in ("weight", "float32"):
+        raise AutoQuantConfigurationError(
+            f"quant.clip_scale_search_dtype must be 'weight' or 'float32'; got {clip_dtype!r}"
+        )
     a_groupsize = getattr(config, "a_groupsize", -1)
     if isinstance(a_groupsize, bool) or not isinstance(a_groupsize, int) or a_groupsize == 0 or a_groupsize < -1:
         raise AutoQuantConfigurationError(
@@ -1314,6 +1319,16 @@ class QuantConfig(BaseConfig):
 
     clip_scale_search_chunk: int = 16
     """``(i, j)`` candidates per batched clip-grid step (native dtype; bit-exact)."""
+
+    clip_scale_search_dtype: str = "weight"
+    """Dtype the clip search compares its candidates' errors in (CLI ``--clip-scale-search-dtype``).
+
+    ``weight`` (default): the weight's own dtype. A bfloat16 error sum only
+    resolves relative differences of 2^-8, so close candidates tie and the
+    least clipped of them is kept. ``float32``: the same candidate scales with
+    their errors summed and compared in float32 (a different RTN grid where
+    the default tied; no effect on float32 weights).
+    """
 
     block_size: int = 128
     """GPTQ error-feedback column block size."""

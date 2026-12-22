@@ -601,6 +601,7 @@ def _make_quantizer(config, *, weight_groupsize: int = -1) -> WeightQuantizer:
         clip_scale_search=bool(getattr(config, "clip_scale_search", True)),
         weight_groupsize=weight_groupsize,
         clip_scale_search_chunk=int(getattr(config, "clip_scale_search_chunk", 16)),
+        clip_scale_search_dtype=str(getattr(config, "clip_scale_search_dtype", None) or "weight"),
     )
     return q
 
@@ -1041,6 +1042,9 @@ def _fingerprint_payload(config) -> dict:
         payload = dataclasses.asdict(config)
     else:
         payload = dict(vars(config))
+    if payload.get("clip_scale_search_dtype") in (None, "weight") or not payload.get("clip_scale_search", True):
+        # Added after checkpoints existed; read by the clip search only.
+        payload.pop("clip_scale_search_dtype", None)
     requant = payload.get("requant")
     if isinstance(requant, dict) and str(requant.get("strategy", "cyclic")) == "cyclic":
         # Added after checkpoints existed: at its default the fingerprint stays

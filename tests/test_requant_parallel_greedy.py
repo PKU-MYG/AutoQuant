@@ -299,6 +299,7 @@ def test_default_strategy_keeps_the_resume_fingerprint():
                 "cross_layer_val_samples",
                 "arithmetic"):  # recorded in the run identity instead (``phase2_residuals``)
         del legacy["requant"][key]
+    del legacy["clip_scale_search_dtype"]  # omitted at ``weight``, what the search always did
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
     assert _config_fingerprint(h_only(strategy="parallel_greedy")) != legacy_hash
