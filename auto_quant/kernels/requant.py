@@ -1622,6 +1622,75 @@ def _parallel_greedy_rows(
     that dtype; moves are found by :class:`_StoredMoves` and applied with
     their actual displacement.
 
+    On CUDA the rows run as one kernel (:mod:`~auto_quant.kernels.requant_triton`,
+    same bits), elsewhere and with ``diag`` or an anchor in :func:`_tensor_greedy_rows`.
+    """
+    R, d = G.shape
+    dev = G.device
+    K, budget = int(cfg.num_candidates), int(cfg.num_sweeps) * d
+    if max_steps is not None:
+        budget = min(budget, int(max_steps))
+    if R == 0 or d == 0 or budget <= 0:
+        return torch.zeros(R, dtype=torch.int64, device=dev), 0
+    lam, eps = float(cfg.lambda_anchor), float(cfg.min_gain_eps)
+    tally = _ACTIVE_TALLY
+    sum_dtype = torch.float32 if dev.type == "mps" else torch.float64
+    start = None if tally is None else L_row.sum(dtype=sum_dtype)
+    options = dict(K=K, budget=budget, eps=eps, store=store)
+
+    solved = None
+    if dev.type == "cuda" and diag is None and lam == 0:
+        from auto_quant.kernels import requant_triton
+
+        def tensor_solver(rows):
+            """The given rows solved on copies by the tensor solver."""
+            q, z = Q[rows], W_int[rows]
+            moves, _, _ = _tensor_greedy_rows(
+                q, z, Scale[rows], W_zero[rows], G[rows], L_row[rows], H, None if row_h is None else row_h[rows],
+                min_int, max_int, ref_row=None if ref_row is None else ref_row[rows], ref_tracks=ref_tracks, **options,
+            )
+            return q, z, moves
+
+        if requant_triton.usable(dev, G.dtype, store, min_int, max_int, K):
+            solved = requant_triton.descend(
+                Q, W_int, Scale, W_zero, G, L_row, H, row_h, H.diagonal(dim1=-2, dim2=-1), min_int, max_int,
+                ref=ref_row, tracks=ref_tracks, reference=tensor_solver, **options,
+            )
+    if solved is not None:
+        n_updates, change = solved
+        change = change.sum()
+        capped_rows = int((n_updates == budget).sum())
+    else:
+        n_updates, change, capped_rows = _tensor_greedy_rows(
+            Q, W_int, Scale, W_zero, G, L_row, H, row_h, min_int, max_int, lam=lam,
+            ref_row=ref_row, ref_tracks=ref_tracks, diag=diag, sum_dtype=sum_dtype, **options,
+        )
+    steps = int(n_updates.max())
+    if stats is not None:
+        stats.update(steps=steps, converged=capped_rows == 0)
+    if tally is not None:
+        tally.loss_start += float(start)
+        tally.loss_end += float(start + change)
+        tally.solves += 1
+        tally.rows += R
+        tally.moves += int(n_updates.sum().item())
+        tally.steps += steps
+        tally.max_step_fraction = max(tally.max_step_fraction, steps / budget)
+        if capped_rows:
+            tally.capped += 1
+            tally.capped_rows += capped_rows
+    return n_updates, steps
+
+
+def _tensor_greedy_rows(
+    Q, W_int, Scale, W_zero, G, L_row, H, row_h, min_int: int, max_int: int, *, K: int, budget: int, eps: float,
+    store: Optional[torch.dtype], lam: float = 0.0, ref_row: Optional[torch.Tensor] = None, ref_tracks: bool = False,
+    diag: Optional[Any] = None, sum_dtype: torch.dtype = torch.float64,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """:func:`_parallel_greedy_rows` with tensor operations, all rows together.
+
+    Returns ``(moves per row, sum of the accepted gains, rows that ran out of budget)``.
+
     The rows are solved in blocks (:data:`_GREEDY_BLOCK_ELEMENTS`). Inside a
     block the rows that still move fill the leading ``n`` slots of every
     working buffer: a rejected row is overwritten by a moving one from the
@@ -1631,14 +1700,7 @@ def _parallel_greedy_rows(
     R, d = G.shape
     dev, rdtype = G.device, G.dtype
     n_updates = torch.zeros(R, dtype=torch.int64, device=dev)
-    K = int(cfg.num_candidates)
-    budget = int(cfg.num_sweeps) * d
-    if max_steps is not None:
-        budget = min(budget, int(max_steps))
-    if R == 0 or d == 0 or budget <= 0:
-        return n_updates, 0
-    lam = float(cfg.lambda_anchor)
-    min_gain_eps = float(cfg.min_gain_eps)
+    loss_change = torch.zeros((), dtype=sum_dtype, device=dev)
     bounds = functools.partial(
         _greedy_move_bounds, min_int=min_int, max_int=max_int, K=K,
         dtype=torch.int8 if K <= 127 else torch.int32,
@@ -1651,15 +1713,9 @@ def _parallel_greedy_rows(
         h_eff = h_eff + lam
     h_diag = h_eff.reshape(-1)
 
-    tally = _ACTIVE_TALLY
-    if tally is not None:
-        sum_dtype = torch.float32 if dev.type == "mps" else torch.float64
-        loss_start = L_row.sum(dtype=sum_dtype)
-        loss_change = torch.zeros((), dtype=sum_dtype, device=dev)
     block_rows = max(1, _GREEDY_BLOCK_ELEMENTS // d)
     slots = torch.arange(min(R, block_rows), device=dev)
-    steps = capped_rows = 0
-    moves = None
+    capped_rows = 0
     for start in range(0, R, block_rows):
         part = slice(start, min(R, start + block_rows))
         n = part.stop - start
@@ -1677,7 +1733,7 @@ def _parallel_greedy_rows(
         buffers += [t for t in (None if ref_row is None else ref, h_base) if t is not None]
         for step_index in range(budget):
             gain, col, step = moves.best(g[:n])
-            margin = min_gain_eps * (ref[:n] / d)
+            margin = eps * (ref[:n] / d)
             accept = gain < -margin
             if diag is not None and step_index == 0:
                 diag.first_step(gain, margin, rows)
@@ -1685,7 +1741,6 @@ def _parallel_greedy_rows(
             n_moved = int(moved.numel())
             if n_moved == 0:
                 break
-            steps = max(steps, step_index + 1)
             if n_moved < n:
                 # A rejected row never changes again (its gradient, loss and
                 # threshold are final): the last moving rows take these slots.
@@ -1697,8 +1752,7 @@ def _parallel_greedy_rows(
                 n = n_moved
                 gain, col, step = gain[:n], col[:n], step[:n]
             r, g_rows = slots[:n], rows[:n]
-            if tally is not None:
-                loss_change += gain.sum(dtype=sum_dtype)
+            loss_change += gain.sum(dtype=sum_dtype)
             if diag is not None:
                 diag.add_gain(g_rows, gain)
 
@@ -1724,21 +1778,7 @@ def _parallel_greedy_rows(
             n_updates[g_rows] += 1
         else:  # the budget ran out while ``n`` rows still moved
             capped_rows += n
-
-    if stats is not None:
-        stats.update(steps=steps, converged=capped_rows == 0)
-    if tally is not None:
-        tally.loss_start += float(loss_start)
-        tally.loss_end += float(loss_start + loss_change)
-        tally.solves += 1
-        tally.rows += R
-        tally.moves += int(n_updates.sum().item())
-        tally.steps += steps
-        tally.max_step_fraction = max(tally.max_step_fraction, steps / budget)
-        if capped_rows:
-            tally.capped += 1
-            tally.capped_rows += capped_rows
-    return n_updates, steps
+    return n_updates, loss_change, capped_rows
 
 
 def _greedy_objective_setup(
