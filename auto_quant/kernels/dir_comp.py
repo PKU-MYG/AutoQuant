@@ -38,6 +38,7 @@ from auto_quant.kernels.requant import (
     _recover_w_int,
     stored_weight_dtype,
 )
+from auto_quant.utils.host_memory import host_bank
 
 logger = logging.getLogger("auto_quant")
 
@@ -362,9 +363,9 @@ def _capture_block_mlp_streams(
     N = n_win * seqlen
     dtype = inps.dtype
 
-    x_q_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
-    x_f_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
-    y_0_buf = torch.empty((N, hidden), dtype=y_dtype or dtype, device="cpu")
+    x_q_buf = host_bank((N, hidden), dtype)
+    x_f_buf = host_bank((N, hidden), dtype)
+    y_0_buf = host_bank((N, hidden), y_dtype or dtype)
 
     rec: dict[str, torch.Tensor] = {}
     gate_lin = mlp_info["gate"]

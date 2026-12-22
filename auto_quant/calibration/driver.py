@@ -99,6 +99,7 @@ from auto_quant.modeling.resume_checkpoints import (
 from auto_quant.exceptions import AutoQuantConfigurationError
 from auto_quant.utils import distributed as dp
 from auto_quant.utils.fingerprint import model_semantics
+from auto_quant.utils.host_memory import host_bank
 from auto_quant.utils.logging import get_progress_bar
 
 logger = logging.getLogger("auto_quant")
@@ -487,7 +488,7 @@ def _capture_block_inputs(
     layers = analyzer.get_layers()
     dtype = next(iter(model.parameters())).dtype
     hidden_size = analyzer.hidden_size
-    inps = torch.zeros((hi - lo, seqlen, hidden_size), dtype=dtype, device=inps_device)
+    inps = host_bank((hi - lo, seqlen, hidden_size), dtype, inps_device).zero_()
     store = {
         "rows": None,
         "inps": inps,
@@ -1928,7 +1929,7 @@ def _capture_calibration(session: _Session, batches, seqlen, *, keep_fp: bool) -
     )
     session.ctx = _build_block_context(session.model, session.analyzer, batches, dev, extra_args, kwargs)
     session.inps = inps
-    session.fp_inps = inps.clone() if keep_fp else None
+    session.fp_inps = host_bank(inps.shape, inps.dtype, inps.device).copy_(inps) if keep_fp else None
 
 
 def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bool) -> None:
