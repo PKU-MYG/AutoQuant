@@ -48,6 +48,7 @@ from auto_quant.kernels.quant_primitives import (
     sym_dequant,
 )
 from auto_quant.modeling.block_replay import resize_batch_context
+from auto_quant.utils.host_memory import stored_copy
 
 logger = logging.getLogger("auto_quant")
 
@@ -147,7 +148,7 @@ class FPInputsCache:
     def _cache_pre(self, _m, inp, name):
         if not self.recording:
             return
-        x = inp[0].detach().to(self.device)
+        x = stored_copy(inp[0].detach(), self.device)
         if x.dim() == 3:
             x = x.reshape(-1, x.shape[-1])
         self.fp_cache[name].append(x.t())

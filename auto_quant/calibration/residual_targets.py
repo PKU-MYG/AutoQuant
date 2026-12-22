@@ -45,6 +45,7 @@ import torch.nn as nn
 from auto_quant.modeling.dependency import projection_site
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
 from auto_quant.kernels.hessian import target_residual
+from auto_quant.utils.host_memory import stored_copy
 
 logger = logging.getLogger("auto_quant")
 
@@ -170,7 +171,9 @@ class ResidualTargets:
     right before its statistics forward) holds one batch; ``keep=True``
     (cached reference: one reference pass over the shard up front) holds all
     of them on ``store_device`` and :meth:`rewind` restarts the pairing for
-    each new collection pass.
+    each new collection pass. With ``compute_device`` the kept states are
+    measured and read there, so their token energies and weights have the bits
+    of a streamed reference; without it, where they are stored.
 
     ``inputs=True`` (experimental reader weights) also keeps, per reference
     batch, the state every site's output is added to: the state the branch
@@ -191,6 +194,7 @@ class ResidualTargets:
     stream_only: bool = False
     work_dtype: torch.dtype = torch.float32
     label: str = ""
+    compute_device = None
 
     def __init__(
         self,
@@ -201,6 +205,7 @@ class ResidualTargets:
         *,
         keep: bool = False,
         store_device=None,
+        compute_device=None,
         inputs: bool = False,
         stream_only: bool = False,
         work_dtype: torch.dtype = torch.float32,
@@ -213,6 +218,11 @@ class ResidualTargets:
         self.sites: dict = find_residual_sites(analyzer, layer, [_strip(n) for n in names])
         self.keep = keep
         self.store_device = store_device
+        self.compute_device = compute_device if keep else None
+        #: Kept states of the current batch, on ``compute_device``.
+        self._loaded: dict = {}
+        #: :meth:`probe` has verified the sites.
+        self.probed = False
         self.inputs = bool(inputs)
         self.stream_only = bool(stream_only)
         self.dropped: dict = {}
@@ -305,6 +315,7 @@ class ResidualTargets:
             del self._mlp.experts_forward
             self._wrapped = False
         self._teacher.clear()
+        self._loaded.clear()
         self._student.clear()
         self._now.clear()
 
@@ -343,7 +354,9 @@ class ResidualTargets:
             if key not in self._now:
                 raise RuntimeError(f"reference forward did not expose the residual state {key!r}")
             value = self._now[key]
-            entry[key] = value.to(self.store_device) if self.keep and self.store_device is not None else value
+            if self.compute_device is not None:
+                self._energy.setdefault(key, []).append(self._token_energy(value, self.work_dtype).cpu())
+            entry[key] = stored_copy(value, self.store_device) if self.keep and self.store_device is not None else value
         self._now = {}
         if self.keep:
             self._teacher.append(entry)
@@ -385,10 +398,12 @@ class ResidualTargets:
     def rewind(self) -> None:
         """Pair the next student forward with the first kept reference batch again."""
         self._cursor = 0
+        self._loaded = {}
 
     def advance(self) -> None:
         """The current student forward is consumed: move on to the next reference batch."""
         self._student = {}
+        self._loaded = {}
         if self.keep:
             self._cursor += 1
         else:
@@ -402,13 +417,22 @@ class ResidualTargets:
                 "no reference batch is paired with this statistics forward "
                 f"({len(self._teacher)} recorded, position {index})."
             )
-        value = self._teacher[index][key]
+        value = self._read(index, key)
         if tuple(value.shape) != tuple(like.shape):
             raise ValueError(
                 f"reference state {key!r} is shaped {tuple(value.shape)}, the quantized stream's "
                 f"{tuple(like.shape)}: the two streams do not cover the same tokens."
             )
         return value.to(like.device)
+
+    def _read(self, index: int, key: str) -> torch.Tensor:
+        """State ``key`` of the kept reference batch ``index``; on ``compute_device``, copied there once per batch."""
+        value = self._teacher[index][key]
+        if self.compute_device is None:
+            return value
+        if key not in self._loaded:
+            self._loaded[key] = value.to(self.compute_device)
+        return self._loaded[key]
 
     def _gate(self, site: ResidualSite, tokens: int) -> Optional[torch.Tensor]:
         if not site.gated:
@@ -504,6 +528,8 @@ class ResidualTargets:
 
     def observe_kept_end_energy(self) -> None:
         """As :meth:`observe_end_energy` for every kept reference batch (``keep=True``)."""
+        if self.compute_device is not None:
+            return  # measured while they were recorded
         for entry in self._teacher:
             for key, value in entry.items():
                 self._energy.setdefault(key, []).append(self._token_energy(value, self.work_dtype).cpu())
@@ -775,7 +801,7 @@ class ResidualTargets:
         index = self._cursor if self.keep else 0
         if index >= len(self._teacher):
             raise RuntimeError("no reference batch is paired with this statistics forward")
-        return self._teacher[index][site.end]
+        return self._read(index, site.end)
 
     def radial_direction(self, site: ResidualSite) -> torch.Tensor:
         """Unit vectors along the reference residual sum ``site`` writes into (``[tokens, d]``, float32)."""
@@ -806,6 +832,7 @@ class ResidualTargets:
         projections keep the direct paired target) and listed in
         :attr:`dropped`.
         """
+        self.probed = True
         if not self.sites:
             return {}
         outputs: dict = {}

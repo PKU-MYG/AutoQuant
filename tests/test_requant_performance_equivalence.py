@@ -431,3 +431,54 @@ def test_host_banks_cross_in_their_own_dtype():
     out = dir_comp._to_device(bank.as_subclass(Recording), slice(1, 3), torch.device("cpu"), torch.float32)
     assert seen == [torch.device("cpu"), torch.float32]  # moved first, widened there
     assert torch.equal(out.as_subclass(torch.Tensor), bank[1:3].float())
+
+
+def _paired_config(**options):
+    from auto_quant.config import QuantConfig, ReQuantHParams
+
+    return QuantConfig(
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        requant=ReQuantHParams(strategy="parallel_greedy", num_sweeps=2, min_gain_eps=0.2, **options),
+    )
+
+
+def test_the_cached_reference_keeps_only_what_a_stage_reads(monkeypatch):
+    """One teacher pass per block; no inputs of a projection that is solved against its residual sum."""
+    from auto_quant.calibration import driver
+    from test_requant_compensation_gamma import _tiny_qwen3_and_batches
+
+    model, batches = _tiny_qwen3_and_batches()
+    monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", "cache")
+    kept, streamed = [], []
+    capture, stream = driver._capture_fp_block_inputs, driver._StreamedReference.__call__
+
+    def spy(layer, linears, sequential, *args, **kwargs):
+        cache = capture(layer, linears, sequential, *args, **kwargs)
+        kept.append({name: len(entries) for name, entries in cache.fp_cache.items()})
+        return cache
+
+    monkeypatch.setattr(driver, "_capture_fp_block_inputs", spy)
+    monkeypatch.setattr(driver._StreamedReference, "__call__", lambda *a: streamed.append(1) or stream(*a))
+    driver.run_rtn(model, _paired_config(token_weight="mismatch"), batches, device="cpu", seqlen=batches[0].shape[1])
+    assert all(set(entry) == {"self_attn.q_proj", "mlp.gate_proj"} for entry in kept), kept
+    assert len(kept) == len(model.model.layers) and not streamed
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+@pytest.mark.parametrize("options", (
+    dict(token_weight="mismatch"), dict(token_weight="rmsnorm"), dict(reader_weight="mismatch"), dict(),
+), ids=("mismatch", "rmsnorm", "readers", "unweighted"))
+def test_cached_and_streamed_reference_agree_on_a_gpu(options, monkeypatch):
+    """Token energies of kept states are measured on the GPU, like those of a streamed batch."""
+    from auto_quant.calibration.driver import run_rtn
+    from test_requant_compensation_gamma import _tiny_qwen3_and_batches
+
+    runs = {}
+    for reference in ("stream", "cache"):
+        monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference)
+        model, batches = _tiny_qwen3_and_batches()
+        model = model.to(torch.bfloat16)
+        run_rtn(model, _paired_config(**options), batches, device="cuda:0", seqlen=batches[0].shape[1])
+        runs[reference] = {name: value.detach().cpu() for name, value in model.state_dict().items()}
+    for name, value in runs["stream"].items():
+        assert torch.equal(value, runs["cache"][name]), name

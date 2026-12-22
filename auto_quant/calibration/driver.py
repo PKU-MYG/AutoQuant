@@ -3460,6 +3460,31 @@ def _reference_groups(block: _Block, config) -> list:
     ]
 
 
+def _reads_reference_inputs(names, residual: ResidualTargets | None) -> bool:
+    """The statistics of the paired group ``names`` read its reference inputs.
+
+    A verified residual writer is scored against the reference sum it writes
+    into instead. The stream-only arms once took its paired term from its inputs.
+    """
+    return (
+        residual is None
+        or residual.site_for(names) is None
+        or (_ablation_arm() in ("R", "RP") and not residual.stream_only)
+    )
+
+
+def _probe_sites(session: _Session, block: _Block, residual: ResidualTargets | None) -> None:
+    """Verify the residual writers of ``residual`` on the block's first batch, once per block."""
+    if residual is None or residual.probed or not residual.sites:
+        return
+    first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
+    if first is not None:
+        residual.probe(
+            lambda: _forward_bank_batch(block.layer, session.inps, first, session.ctx, block.index, block.dev),
+            label=f"layer {block.index}: ",
+        )
+
+
 class _StreamedReference:
     """Reference stream of one RTN block, advanced one batch at a time.
 
@@ -3640,22 +3665,9 @@ def _refine_rtn_block_by_stage(
     """
     config, dpc = session.config, session.dpc
     i, layer, dev = block.index, block.layer, block.dev
-    if residual is not None and residual.sites:
-        first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
-        if first is not None:
-            residual.probe(
-                lambda: _forward_bank_batch(layer, session.inps, first, session.ctx, i, dev),
-                label=f"layer {i}: ",
-            )
+    _probe_sites(session, block, residual)
+    _probe_sites(session, block, weight_source)  # a weights-only source is another object
     arm = _ablation_arm()
-    if weight_source is not None and weight_source is not residual and weight_source.sites:
-        # A weights-only source is verified like ``residual`` (which was probed above).
-        first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
-        if first is not None:
-            weight_source.probe(
-                lambda: _forward_bank_batch(layer, session.inps, first, session.ctx, i, dev),
-                label=f"layer {i}: ",
-            )
     if weight_source is not None and not weight_source.sites:
         weight_source = None
     reader_weighted = policy.reader_weight != "none"
@@ -3722,10 +3734,7 @@ def _refine_rtn_block_by_stage(
         if streamed:
             groups = [
                 names for names in stage
-                if tuple(names) in paired and (
-                    residual is None or residual.site_for(names) is None
-                    or (arm in ("R", "RP") and not residual.stream_only)
-                )
+                if tuple(names) in paired and _reads_reference_inputs(names, residual)
             ]
             if groups or sited or weighted:
                 recorded = residual if sited else weight_source if weighted else None
@@ -3814,7 +3823,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
             ):
                 residual = ResidualTargets(
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
-                    keep=policy.reference == "cache", store_device=session.plan.inps_device,
+                    keep=policy.reference == "cache", store_device=session.plan.inps_device, compute_device=dev,
                     inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
                     work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                 )
@@ -3822,10 +3831,13 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                 # Before RTN: the block still holds its original weights.
                 bits_config = disable_act_quant(layer) if policy.calib_act_quant else None
                 try:
+                    # Verified first, so that only inputs some statistic reads are kept.
+                    _probe_sites(session, block, residual)
+                    targets = residual if arm not in ("U", "S-U") else None
                     block.fp_cache = _capture_fp_block_inputs(
                         layer,
                         full,
-                        _reference_groups(block, config),
+                        [names for names in _reference_groups(block, config) if _reads_reference_inputs(names, targets)],
                         session.fp_inps,
                         session.local_rows,
                         session.ctx,

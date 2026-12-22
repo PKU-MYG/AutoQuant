@@ -40,3 +40,10 @@ def host_bank(shape, dtype: torch.dtype, device="cpu") -> torch.Tensor:
     if bank.device.type == "cpu" and bank.numel() * bank.element_size() >= _MIN_BYTES:
         _ask_for_huge_pages(bank)
     return bank
+
+
+def stored_copy(tensor: torch.Tensor, device) -> torch.Tensor:
+    """``tensor.to(device)``, where a copy that leaves the GPU for the host is a :func:`host_bank`."""
+    if tensor.device.type == "cpu" or torch.device(device).type != "cpu":
+        return tensor.to(device)
+    return host_bank(tensor.shape, tensor.dtype).copy_(tensor)
