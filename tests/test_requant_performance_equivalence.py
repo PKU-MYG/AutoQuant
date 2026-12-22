@@ -7,7 +7,8 @@ or a run with the shortcut with the run without it:
   front) with a loop over single rows that decodes every candidate every step;
 * the symmetric clip search (distinct scales only) with the nested grid;
 * statistics forwards that end behind their last recording with complete ones;
-* direction-aware compensation: how often its token streams are read.
+* direction-aware compensation: how often its token streams are read, and the
+  refreshed block output with a bank that is rewritten after every solve.
 
 Runs on CPU; no download.
 """
@@ -297,7 +298,11 @@ def test_errors_of_a_stopped_pass_still_surface():
 # ----------------------------------------------------------- direction-aware
 @pytest.mark.parametrize("mode,robust", (("gate", "none"), ("gate", "mismatch"), ("gate_up", "rms")))
 def test_direction_aware_passes_read_the_teacher_inputs_twice_per_projection(monkeypatch, mode, robust):
-    """Scoring and the first chunk; more chunks add no transfer of the teacher's inputs."""
+    """Scoring and the first chunk; more chunks add no transfer of the teacher's inputs.
+
+    Of the reference output there is one pass per projection for scoring, one or two per chunk, and one for the final
+    loss: the loss before a projection comes out of its scoring pass.
+    """
     model = _make_tiny_model(seed=11).to(torch.bfloat16)
     torch.manual_seed(7)
     batches = [torch.randint(0, 64, (2, 16)) for _ in range(3)]
@@ -310,7 +315,7 @@ def test_direction_aware_passes_read_the_teacher_inputs_twice_per_projection(mon
         return streams
 
     def count(bank, rows, dev, dtype):
-        assert bank.dtype in (torch.bfloat16, torch.float32)
+        assert bank.dtype == torch.bfloat16
         reads.append((id(bank), rows.stop - rows.start))
         return load(bank, rows, dev, dtype)
 
@@ -323,12 +328,93 @@ def test_direction_aware_passes_read_the_teacher_inputs_twice_per_projection(mon
         _quantized(model, batches, dir_comp_chunk_features=chunk, **options)
         assert banks
         passes = [
-            tuple(sum(n for owner, n in reads if owner == id(held[key])) / held[key].shape[0] for key in ("x_f", "x_q"))
+            tuple(sum(n for owner, n in reads if owner == id(held[key])) / held[key].shape[0] for key in ("x_f", "x_q", "Y_f"))
             for held in banks
         ]
-        assert {teacher for teacher, _student in passes} == {4 if mode == "gate_up" else 2}
-        student[chunk] = sum(count for _teacher, count in passes)
+        projections = 2 if mode == "gate_up" else 1
+        assert {teacher for teacher, _student, _reference in passes} == {2 * projections}
+        per_chunk = 2 if robust == "rms" else 1  # its token scale is measured first
+        assert {reference for *_, reference in passes} == {projections * (1 + per_chunk * 8 // chunk) + 1}
+        student[chunk] = sum(count for _teacher, count, _reference in passes)
     assert student[2] > student[8]  # every chunk does read the student's
+
+
+def _reference_passes(bank, moves, inputs, dtype):
+    """The outputs every pass reads if the bank is rewritten after each solve; ``moves[k]`` precede pass ``k``."""
+    y, passes = bank.float(), []
+    for batch in moves:
+        for change, down in batch:
+            y = (y + change(inputs) @ down.t()).to(dtype).float()
+        passes.append(y.clone())
+    return passes
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16))
+@pytest.mark.parametrize("max_bytes", (0, 700, 1 << 30))
+def test_the_refreshed_output_equals_a_bank_rewritten_after_every_solve(dtype, max_bytes):
+    """Kept changes, and a bank rewritten once they grow too large, give the same bits; new inputs are read once per solve."""
+    g = torch.Generator().manual_seed(2)
+    tokens, hidden, batch = 48, 24, 16
+    bank = (torch.randn(tokens, hidden, generator=g) * 3).to(torch.bfloat16)
+    kept = bank.clone()
+    inputs = torch.randn(tokens, hidden, generator=g).to(torch.bfloat16).float()
+    moves = [[]]
+    for k in range(6):
+        gate, up = torch.randn(4, hidden, generator=g), torch.randn(4, hidden, generator=g)
+        change = dir_comp._feature_change(k % 2 == 0, gate, up, 0.1 * torch.randn(4, hidden, generator=g))
+        moves.append([(change, 0.02 * torch.randn(hidden, 4, generator=g))])
+        if k % 3 == 2:
+            moves.append([])  # a pass without a new solve
+    loads, asked = [], []
+
+    def load(held, rows):
+        loads.append(held.dtype)
+        return held[rows].float()
+
+    output = dir_comp._BlockOutput(bank, dtype, load, max_bytes=max_bytes)
+    for want, batch_moves in zip(_reference_passes(bank, moves, inputs, dtype), moves):
+        for change, down in batch_moves:
+            output.add(change, down)
+        for start in range(0, tokens, batch):
+            rows = slice(start, start + batch)
+
+            def mlp_inputs():
+                asked.append(start)
+                return inputs[rows]
+
+            assert torch.equal(output.read(rows, mlp_inputs), want[rows])
+        output.end_pass()
+    assert len(loads) == len(moves) * tokens // batch
+    assert len(asked) == 6 * tokens // batch
+    if max_bytes == 1 << 30:
+        assert set(loads) == {torch.bfloat16} and torch.equal(bank, kept)
+    else:
+        assert loads[-1] == dtype
+
+
+@pytest.mark.parametrize("stats", (dir_comp.vectorless_gate_stats, dir_comp.vectorless_up_stats))
+def test_scoring_needs_no_derivative_limit(stats):
+    """``energy_only`` leaves out the weight of tokens that do not contribute; the energies keep their bits."""
+    g = torch.Generator().manual_seed(5)
+    tokens, hidden, features, eps = 96, 32, 80, 1e-6
+    y = torch.randn(tokens, hidden, generator=g) * 2
+    e = dir_comp.rms_normalize_dir(y + 0.2 * torch.randn(tokens, hidden, generator=g), eps) - dir_comp.rms_normalize_dir(y, eps)
+    y2 = y.double().square().sum(-1) + hidden * eps
+    ye = (y.double() * e).sum(-1)
+    down = torch.randn(hidden, features, generator=g)
+    now, other = torch.randn(tokens, features, generator=g), torch.randn(tokens, features, generator=g)
+    step = torch.randn(tokens, features, generator=g)
+    step[::3] = 0.0
+    step[1::3] *= 1e-7  # inside the limit
+    teacher = now.double() + step.double()
+    # gate: (teacher gate, gate, up); up: (gate, teacher up, up)
+    values = (teacher, now, other) if stats is dir_comp.vectorless_gate_stats else (other, teacher, now)
+    full = stats(y, e.float(), y2, ye, *values, down, eps=eps, gamma=0.5)
+    short = stats(y, e.float(), y2, ye, *values, down, eps=eps, gamma=0.5, energy_only=True)
+    small = step.abs() <= 1e-6
+    assert small.any() and (full[2][~small] > 0).any()
+    assert torch.equal(full[2], short[2]) and torch.equal(full[1], short[1])
+    assert not full[2][small].any() and full[0][small].any()  # weight without energy
 
 
 def test_host_banks_cross_in_their_own_dtype():
