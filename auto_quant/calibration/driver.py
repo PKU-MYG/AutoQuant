@@ -2625,9 +2625,13 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             if policy.token_weight != "none":
                 # The weighted problem's own H, kept for Phase-2 (Phase-1 statistics unchanged).
                 w_obj.residual_H = H_unused
+            # ``T - W D`` once for the weights and the statistics (the historical
+            # control lets each form its own).
+            corrected = get_residual_arithmetic() == "corrected"
+            stream_only = arm in ("R", "RP")  # the target is the own output plus the incoming stream error
             fp_x_list = (
                 list(block.fp_cache.fp_cache[first_name])
-                if ((arm in ("R", "RP") or paired_site) and block.fp_cache is not None) else None
+                if (((stream_only and not corrected) or paired_site) and block.fp_cache is not None) else None
             )
             if paired_site and fp_x_list is None:
                 raise RuntimeError(
@@ -2658,16 +2662,18 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                         with res_obj.student():
                             _run_block(block.layer, batch, extra_args, kwargs, block.dev)
                         feat, target = res_obj.target(res_site, pending_box.pop("in"))
-                        if arm in ("R", "RP"):
+                        gap = None
+                        if corrected:
+                            gap = (
+                                res_obj.stream_gap(res_site) if stream_only
+                                else target_residual(feat, target, W_orig_ref, torch.float32)
+                            )
+                        elif stream_only:
                             W_f = W_orig_ref.to(device=feat.device, dtype=torch.float32)
                             feat_2d = feat.reshape(-1, W_f.shape[1]).float()
                             x_f_2d = fp_x_list[b_idx].t().to(device=feat.device, dtype=torch.float32)
                             tgt_2d = target.reshape(-1, W_f.shape[0]).float()
                             target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
-                        # ``T - W D`` once for the weights and the statistics (the historical
-                        # control lets each form its own).
-                        corrected = get_residual_arithmetic() == "corrected"
-                        gap = target_residual(feat, target, W_orig_ref, torch.float32) if corrected else None
                         token_weight = (
                             res_obj.token_weights(
                                 res_site, policy.token_weight, feat=feat, target=target, weight=W_orig_ref,
@@ -2689,6 +2695,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                                 gap = (x_f_2d - feat.reshape(-1, W_f.shape[1]).float()) @ W_f.t()
                         if requant_diag.capture_layer() or requant_diag.token_dir():
                             ref_end, student_start = res_obj.states(res_site)
+                            if gap is not None and stream_only:
+                                # The records keep the target the solve fits, not the raw residual sum.
+                                target = feat @ W_orig_ref.to(device=feat.device, dtype=feat.dtype).t() + gap
                             requant_diag.statistics_batch(
                                 first_name, feat=feat, target=target, weight=W_orig_ref,
                                 ref_end=ref_end, student_start=student_start, token_weight=token_weight,
@@ -2842,6 +2851,15 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         _free_group_wrappers(wrappers, empty_cache=False)
 
 
+def _stream_error_writers() -> bool:
+    """The residual writers are solved against the incoming stream error, measured from the recorded states.
+
+    (Arms ``R`` / ``RP``. The historical arithmetic recovers that error from the full
+    target and the writer's own reference inputs instead.)
+    """
+    return _ablation_arm() in ("R", "RP") and get_residual_arithmetic() == "corrected"
+
+
 def _weighted_paired_sites(policy, arm: str) -> bool:
     """Paired-only arm with token weights that read both streams (``*_sym``, ``mismatch``; experimental).
 
@@ -2890,7 +2908,7 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             session.analyzer, block.layer, block.linears,
             [n for g in block.groups for n in g],
             keep=True, store_device=session.plan.inps_device,
-            inputs=policy.reader_weight != "none",
+            inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
         )
     if policy.needs_fp:
         with timer.stage("fp"):
@@ -3698,7 +3716,8 @@ def _refine_rtn_block_by_stage(
             groups = [
                 names for names in stage
                 if tuple(names) in paired and (
-                    arm in ("R", "RP") or residual is None or residual.site_for(names) is None
+                    residual is None or residual.site_for(names) is None
+                    or (arm in ("R", "RP") and not residual.stream_only)
                 )
             ]
             if groups or sited or weighted:
@@ -3789,7 +3808,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                 residual = ResidualTargets(
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
                     keep=policy.reference == "cache", store_device=session.plan.inps_device,
-                    inputs=policy.reader_weight != "none",
+                    inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
                     work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                 )
             if policy.reference == "cache":
@@ -3954,6 +3973,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     res_orig = ResidualTargets(
                         session.analyzer, layer, full, [n for n in full if not _skip(n, config)],
                         keep=False, store_device=session.plan.inps_device, inputs=False,
+                        stream_only=_stream_error_writers(),
                         work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                     )
                     try:
@@ -3975,6 +3995,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     res_mm = ResidualTargets(
                         session.analyzer, layer, full, [n for n in full if not _skip(n, config)],
                         keep=False, store_device=session.plan.inps_device, inputs=False,
+                        stream_only=_stream_error_writers(),
                         work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                     )
                     try:

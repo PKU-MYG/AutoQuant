@@ -176,12 +176,19 @@ class ResidualTargets:
     batch, the state every site's output is added to: the state the branch
     reads (:meth:`input_state`, :meth:`input_weights`).
 
+    ``stream_only=True`` (the writers are solved against the incoming stream
+    error only: ``requant.reference_scope`` ``writers_stream`` /
+    ``stream_and_readers``) keeps what that error is measured from: the state
+    every site's output is added to and the routed sum of a parallel site
+    (:meth:`stream_gap`).
+
     ``work_dtype`` is the dtype the differences, projections and energies are
     formed in: float32, or float64 for ``requant.precision=high`` (casting a
     float32 difference afterwards would not make it a float64 one).
     ``label`` names the block in errors.
     """
 
+    stream_only: bool = False
     work_dtype: torch.dtype = torch.float32
     label: str = ""
 
@@ -195,6 +202,7 @@ class ResidualTargets:
         keep: bool = False,
         store_device=None,
         inputs: bool = False,
+        stream_only: bool = False,
         work_dtype: torch.dtype = torch.float32,
         label: str = "",
     ):
@@ -206,6 +214,7 @@ class ResidualTargets:
         self.keep = keep
         self.store_device = store_device
         self.inputs = bool(inputs)
+        self.stream_only = bool(stream_only)
         self.dropped: dict = {}
         self._role: Optional[str] = None
         self._now: dict = {}
@@ -257,7 +266,7 @@ class ResidualTargets:
                 out = inner(*args, **kwargs)
                 if self._role is not None:
                     # Before the gated shared output is added to it in place.
-                    self._now["Z"] = out.detach().clone()
+                    self._record_state("Z", out.clone())
                 return out
 
             mlp.experts_forward = experts_forward  # instance attribute over the method
@@ -349,11 +358,19 @@ class ResidualTargets:
         self._student, self._now = self._now, {}
 
     def _kept_states(self) -> list:
-        """Reference states a recorded batch holds: every site's end and, with ``inputs``, its start."""
+        """Reference states a recorded batch holds: every site's end, with ``inputs`` its start, with
+        ``stream_only`` everything its output is added to."""
         keys = {site.end for site in self.sites.values()}
         if self.inputs:
             keys |= {site.start for site in self.sites.values()}
+        if self.stream_only:
+            keys |= {key for site in self.sites.values() for key in self._added_to(site)}
         return sorted(keys)
+
+    @staticmethod
+    def _added_to(site: ResidualSite) -> tuple:
+        """States ``site``'s output is added to: the residual state and the routed sum of a parallel site."""
+        return (site.start, "Z") if site.parallel else (site.start,)
 
     def states_read(self, groups: Sequence[Sequence[str]]) -> set:
         """Reference states that targets and token weights of the sequential groups ``groups`` may read."""
@@ -361,6 +378,8 @@ class ResidualTargets:
         for names in groups:
             site = self.site_for(names)
             keys.add(site.end if site is not None else self.input_state(names) if self.inputs else None)
+            if site is not None and self.stream_only:
+                keys.update(self._added_to(site))
         return keys - {None}
 
     def rewind(self) -> None:
@@ -433,6 +452,27 @@ class ResidualTargets:
             bias = bias.detach().to(device=target.device, dtype=work)
             target = target - (bias if gate is None else gate * bias)
         return feat, target
+
+    def stream_gap(self, site: ResidualSite) -> torch.Tensor:
+        """``T_t - W D_t`` of a writer solved against the incoming stream error only (``[tokens, out]``).
+
+        Its target is its own output on the quantized input plus the error of
+        what that output is added to, so the residual is that error itself:
+        ``start - start_hat``, plus ``Z - Z_hat`` for a parallel site. Formed
+        from the recorded states it is exactly 0 where the streams agree. The
+        difference ``end - start_hat - W X`` of the full target and the
+        writer's own reference output would leave the rounding of the stored
+        reference sum and of two projections there.
+        """
+        gap = None
+        for key in self._added_to(site):
+            if key not in self._student:
+                raise RuntimeError(f"{site.name}: the statistics forward did not expose {key!r}")
+            state = self._student[key]
+            error = self._reference(key, state).to(self.work_dtype) - state.to(self.work_dtype)
+            error = error.reshape(-1, error.shape[-1])
+            gap = error if gap is None else gap + error
+        return gap
 
     # -- experimental token weights ------------------------------------
     @staticmethod
@@ -683,43 +723,32 @@ class ResidualTargets:
         """Exact row-separable Gauss-Newton target and scale-invariant token weights
         for Section 5.2 RMSNorm-aware residual objective L_norm(Q).
         """
-        gap, omega, projected = self._norm_residual(site, mode, feat=feat, target=target, weight=weight)
+        work = self.work_dtype
+        feat_2d = feat.reshape(-1, feat.shape[-1]).to(work)
+        projected = feat_2d @ weight.detach().to(device=feat_2d.device, dtype=work).t()
+        mismatch = target.reshape(-1, target.shape[-1]).to(work) - projected
+        gap, omega = self.norm_residual_gap_and_weights(site, mode, mismatch)
         return (projected + gap).reshape_as(target).to(target.dtype), omega
 
     def norm_residual_gap_and_weights(
-        self,
-        site: ResidualSite,
-        mode: str,
-        *,
-        feat: torch.Tensor,
-        target: torch.Tensor,
-        weight: torch.Tensor,
+        self, site: ResidualSite, mode: str, mismatch: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """As :meth:`norm_residual_target_and_weights` with the residual ``U_t - W D_t`` itself.
 
-        The Gauss-Newton residual is small next to ``W D_t``; adding it to the
-        projection only for the statistics to subtract the projection again
-        would round it to the projection's precision.
+        ``mismatch`` (``[tokens, out]``) is ``T_t - W D_t``. The Gauss-Newton
+        residual is small next to ``W D_t``; adding it to the projection only
+        for the statistics to subtract the projection again would round it to
+        the projection's precision.
         """
-        gap, omega, _projected = self._norm_residual(site, mode, feat=feat, target=target, weight=weight)
-        return gap, omega
-
-    def _norm_residual(
-        self, site: ResidualSite, mode: str, *, feat: torch.Tensor, target: torch.Tensor, weight: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``(residual, token weights, W D)`` of the RMSNorm-aware objective (``[tokens, out]``)."""
         work = self.work_dtype
         if site.end not in self.median_energy:
             raise RuntimeError(
                 f"{site.name}: calibration-wide median of {site.end!r} was not computed before norm_residual."
             )
-        feat_2d = feat.reshape(-1, feat.shape[-1]).to(work)
-        tgt_2d = target.reshape(-1, target.shape[-1]).to(work)
-        W_f = weight.detach().to(device=feat_2d.device, dtype=work)
-        wd = feat_2d @ W_f.t()
-        end = self._reference_end(site).reshape(-1, tgt_2d.shape[-1]).to(device=feat_2d.device, dtype=work)
-        y_w = end - (tgt_2d - wd)
-        d = float(tgt_2d.shape[-1])
+        mismatch = mismatch.to(work)
+        end = self._reference_end(site).reshape(-1, mismatch.shape[-1]).to(device=mismatch.device, dtype=work)
+        y_w = end - mismatch
+        d = float(mismatch.shape[-1])
         e2 = d * float(self.norm_eps)
         # The floor only matters for a zero state under a norm without epsilon (direction 0, not 0/0).
         r_w2 = (y_w.pow(2).sum(dim=-1, keepdim=True) + e2).clamp_min(1e-30)
@@ -735,7 +764,7 @@ class ResidualTargets:
         else:
             denom = r_w2.squeeze(-1)
         omega = b_norm2 / denom.clamp_min(1e-30)
-        return r_w * e_tan, omega, wd
+        return r_w * e_tan, omega
 
     @staticmethod
     def projects(mode: str) -> bool:

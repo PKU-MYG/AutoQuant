@@ -445,6 +445,64 @@ def test_high_precision_forms_targets_and_weights_in_float64(tiny, monkeypatch):
         assert seen == {("target", F32, F32), ("weights", F32)}
 
 
+# -- the incoming stream error alone ------------------------------------------------------
+
+@pytest.mark.parametrize("scope", ["writers_stream", "stream_and_readers"])
+@pytest.mark.parametrize("reference", ["stream", "cache"])
+@pytest.mark.parametrize("kind,dtype", [("native-dense", F32), ("native-dense", torch.bfloat16), ("native-moe", F32)])
+def test_the_incoming_stream_error_is_measured_where_it_enters(scope, reference, kind, dtype, monkeypatch):
+    """The residual of such a writer is what the streams differ by before its output is added, and nothing else.
+
+    Checked against independent hooks on whole-model forwards in float64. Its own output cancels from
+    the residual: a parallel site's gate, which differs between the streams, must not enter, and the first
+    block's attention output (equal streams) has exactly nothing to compensate, in BF16 as well.
+    """
+    from _dependency_models import linear_inputs
+    from _residual_models import expected_sites, residual_states
+    from test_requant_experimental_modes import _token_weight_run
+    from test_rtn_calibration_schedule import MODELS
+
+    original = MODELS[kind]().to(dtype)
+    original, model, batches, record = _token_weight_run(
+        "none", reference, monkeypatch, original=original, reference_scope=scope
+    )
+    student, s_states, t_states = linear_inputs(model, batches), *(residual_states(m, batches) for m in (model, original))
+    checked = set()
+    for layer, sites in expected_sites(original).items():
+        ours, theirs = s_states[layer], t_states[layer]
+        for name, site in sites.items():
+            stats, D = record.jobs[layer, name], student[layer, name]
+            start = "h" if site == "attention" else "r"
+            gap = theirs[start] - ours[start]
+            if site == "shared_expert":
+                gap, D = gap + theirs["Z"] - ours["Z"], D * ours["g"]
+            H, cross, energy = _exact(D, None, gap)
+            if not gap.any():
+                assert not stats["cross"].any() and not stats["energy"].any()
+            else:
+                assert _rel(stats["cross"], cross) < 2e-6 and _rel(stats["energy"], energy) < 2e-6
+            assert _rel(stats["H"], H) < 1e-6
+            checked.add((site, bool(gap.any())))
+    assert ("attention", False) in checked and ("attention", True) in checked
+    assert ("shared_expert" if kind == "native-moe" else "mlp", True) in checked
+
+
+def test_the_incoming_stream_error_has_the_statistics_precision(tiny, monkeypatch):
+    base, batches = tiny
+    seen, gap = set(), ResidualTargets.stream_gap
+
+    def spy(self, site):
+        out = gap(self, site)
+        seen.add(out.dtype)
+        return out
+
+    monkeypatch.setattr(ResidualTargets, "stream_gap", spy)
+    for precision, dtype in (("default", F32), ("mixed", F32), ("high", F64)):
+        seen.clear()
+        _refined(_greedy(reference_scope="writers_stream", precision=precision), base, batches)
+        assert seen == {dtype}
+
+
 # -- direction-aware compensation --------------------------------------------------------
 
 def _dir_comp(gamma, mode="gate", **requant):

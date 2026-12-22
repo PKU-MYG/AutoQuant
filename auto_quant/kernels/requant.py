@@ -3236,12 +3236,18 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
             f"requant_layer layers.{layer_idx}.{state['names'][0]}: the statistics forward did "
             "not run this projection, so its residual target has no input."
         )
-    feat, target = residual.target(state["site"], state.pop("pending"))
+    site = state["site"]
+    feat, target = residual.target(site, state.pop("pending"))
     # ``T - W D`` once, for the token weights and the statistics alike; the
     # historical control lets each form its own.
     corrected = get_residual_arithmetic() == "corrected"
     gap = None
-    if state.get("skip_only_fp_cache") is not None:
+    if corrected:
+        gap = (
+            residual.stream_gap(site) if state["stream_only"]
+            else target_residual(feat, target, state["weight"], statistics_dtype(state["H"]))
+        )
+    elif state.get("skip_only_fp_cache") is not None:
         fp_x = state.pop("pending_fp_x")
         W_f = state["weight"].to(device=feat.device, dtype=torch.float32)
         feat_2d = feat.reshape(-1, W_f.shape[1]).float()
@@ -3249,28 +3255,22 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         tgt_2d = target.reshape(-1, W_f.shape[0]).float()
         target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
     if state.get("norm_residual_mode") is not None:
-        operands = dict(feat=feat, target=target, weight=state["weight"])
         if corrected:
-            gap, token_weight = residual.norm_residual_gap_and_weights(
-                state["site"], state["norm_residual_mode"], **operands
-            )
+            gap, token_weight = residual.norm_residual_gap_and_weights(site, state["norm_residual_mode"], gap)
         else:
             target, token_weight = residual.norm_residual_target_and_weights(
-                state["site"], state["norm_residual_mode"], **operands
+                site, state["norm_residual_mode"], feat=feat, target=target, weight=state["weight"]
             )
     else:
-        extra = {}
-        if corrected:
-            gap = target_residual(feat, target, state["weight"], statistics_dtype(state["H"]))
-            extra["gap"] = gap
+        extra = {} if gap is None else {"gap": gap}
         token_weight = (
             state["token_weight"](feat=feat, target=target, weight=state["weight"], **extra)
             if state.get("token_weight") is not None else None
         )
     radial = state["radial"]() if state.get("radial") is not None else None
     if requant_diag.capture_layer() or requant_diag.token_dir():
-        ref_end, student_start = residual.states(state["site"])
-        if gap is not None and state.get("norm_residual_mode") is not None:
+        ref_end, student_start = residual.states(site)
+        if gap is not None and (state["stream_only"] or state.get("norm_residual_mode") is not None):
             # The records keep the target the solve fits, not the raw residual sum.
             target = (feat @ state["weight"].to(device=feat.device, dtype=feat.dtype).t() + gap).to(target.dtype)
         requant_diag.statistics_batch(
@@ -3511,6 +3511,7 @@ def requant_layer(
     # match the per-group re-forwarding scheme.
     group_states: list = []
     handles = []
+    direct_residuals = (getattr(args, "requant_arithmetic", None) or get_residual_arithmetic()) != "historical"
     gate = {"on": True}
     stop = StopAfterRecording()
     #: Linears without a reference scale (solved H-only) and the reference
@@ -3538,13 +3539,21 @@ def requant_layer(
             if weight_site is not None and f"model.layers.{layer_idx}.{names[0]}" not in quantizers:
                 weight_site = None
         arm = _ablation_arm()
+        # R / RP: a writer is solved against the incoming stream error only.
+        stream_only = arm in ("R", "RP") and site is not None
         skip_only_fp_cache = None
-        if arm in ("R", "W"):
-            if arm == "R" and site is not None and not routed:
-                skip_only_fp_cache = fp_cache
-            fp_cache = None
-        elif routed or site is not None:
-            if arm == "RP" and site is not None and not routed:
+        if arm in ("R", "W") or routed or site is not None:
+            if stream_only and direct_residuals:
+                # Measured from the recorded states (ResidualTargets.stream_gap).
+                if not residual.stream_only:
+                    for h in handles:
+                        h.remove()
+                    raise RuntimeError(
+                        f"requant_layer layers.{layer_idx}.{names[0]}: the incoming stream error needs the "
+                        "reference states this writer's output is added to (ResidualTargets(stream_only=True))."
+                    )
+                unread_caches += [fp_cache] if fp_cache is not None else []
+            elif stream_only:
                 # The writer's own paired term is taken out of its residual target.
                 skip_only_fp_cache = fp_cache
             fp_cache = None
@@ -3579,7 +3588,7 @@ def requant_layer(
             # limit is the H-only problem (ResidualTargets.zero_scale).
             unread_caches += [cache for cache in (fp_cache, skip_only_fp_cache) if cache is not None]
             site = weight_site = fp_cache = skip_only_fp_cache = None
-            use_dxxt = False
+            use_dxxt = stream_only = False
             zero_scale_names += [name for name in names if f"model.layers.{layer_idx}.{name}" in quantizers]
             logger.warning(
                 "layer %d %s: the calibration-wide median token energy of reference state %r is 0, so its "
@@ -3597,6 +3606,7 @@ def requant_layer(
             "fp_cache": fp_cache,
             "routed": routed,
             "site": site,
+            "stream_only": stream_only,
             "skip_only_fp_cache": skip_only_fp_cache,
             "norm_residual_mode": (
                 token_weight_mode
