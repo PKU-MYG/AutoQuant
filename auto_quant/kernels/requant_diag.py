@@ -69,6 +69,13 @@ def _layer_list(name: str) -> Optional[set]:
     return {int(item) for item in raw.split(",") if item.strip()}
 
 
+def phase2_compensation_of(cfg: Any) -> float:
+    """The coefficient a solve with ``cfg`` compensates with (resolved where the solve resolves it)."""
+    from auto_quant.kernels.requant import phase2_compensation  # imports this module
+
+    return phase2_compensation(getattr(cfg, "compensation", None))
+
+
 def _tag() -> str:
     layer = _STATE["layer"]
     label = _STATE["label"] or "unnamed"
@@ -203,7 +210,7 @@ class SolveDiag:
         payload["cfg"] = {
             "threshold": self.cfg.threshold,
             "min_gain_eps": float(self.cfg.min_gain_eps),
-            "compensation": float(getattr(self.cfg, "compensation", 0.5)),
+            "compensation": phase2_compensation_of(self.cfg),
             "compensation_bound": getattr(self.cfg, "compensation_bound", "none"),
             "solve_dtype": getattr(self.cfg, "solve_dtype", "float32"),
             "num_sweeps": int(self.cfg.num_sweeps),

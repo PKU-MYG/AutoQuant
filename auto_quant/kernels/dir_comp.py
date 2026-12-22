@@ -31,7 +31,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
-from auto_quant.config import REQUANT_COMPENSATION
+from auto_quant.kernels.hessian import get_residual_arithmetic
 from auto_quant.kernels.requant import (
     ReQuantConfig,
     _parallel_greedy_rows,
@@ -143,7 +143,7 @@ def vectorless_secant_stats(
     delta_z: torch.Tensor,   # [T, C] float64  induced Delta_z
     dz_dvar: torch.Tensor,   # [T, C] float64  exact derivative d(z)/d(var) at current state
     eps: float,
-    gamma: float = REQUANT_COMPENSATION,
+    gamma: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact vectorless computation of (w_t, c_t, ell_t, ||p_t||^2, <e_t, p_t>).
 
@@ -199,7 +199,7 @@ def vectorless_gate_stats(
     D_chunk: torch.Tensor,
     *,
     eps: float,
-    gamma: float = REQUANT_COMPENSATION,
+    gamma: float,
 ):
     af64 = a_f.to(torch.float64)
     a064 = a_0.to(torch.float64)
@@ -224,7 +224,7 @@ def vectorless_up_stats(
     D_chunk: torch.Tensor,
     *,
     eps: float,
-    gamma: float = REQUANT_COMPENSATION,
+    gamma: float,
 ):
     ac64 = a_cur.to(torch.float64)
     uf64 = u_f.to(torch.float64)
@@ -448,15 +448,36 @@ def refine_block_direction_aware(
     num_sweeps: int = 4,
     num_candidates: int = 2,
     min_gain_eps: float = 0.2,
-    gamma: float = REQUANT_COMPENSATION,
+    gamma: float,
+    product_dtype: torch.dtype = torch.float32,
     on_after_gate: Optional[Callable[[], None]] = None,
 ) -> dict[str, Any]:
     """Run streaming direction-aware SwiGLU compensation on one block starting from H-only Q0.
+
+    ``gamma`` is the run's compensation coefficient (``requant.compensation``),
+    applied once, in the directional step ``alpha`` of gate and up alike. It has
+    no default here: a caller that forgets it must fail, not run another one.
+
+    ``product_dtype``: dtype of the projections and matrix products (the sums
+    are float64 in any case); float64 for ``requant.precision=high``.
+
+    The block output refreshed after every chunk stays in float32. Under the
+    historical residual arithmetic it is rounded back to the model dtype each
+    time, which drops the part of a chunk's contribution below half a unit in
+    the last place of the residual stream.
+
+    ``robust="mismatch"`` with a zero median token energy of the reference
+    output has no scale to weight a mismatch against: the block keeps its
+    H-only codes (summary key ``zero_scale``).
 
     ``on_after_gate`` (optional callback, used by A8 cross-layer validation):
     invoked right after the gate_proj stage completes so the caller can snapshot
     the gate-only candidate before alternating up_proj updates begin.
     """
+    gamma = float(gamma)
+    if not (math.isfinite(gamma) and 0.0 <= gamma <= 1.0):
+        raise ValueError(f"layer {layer_idx}: dir_comp gamma must be a finite float in [0, 1]; got {gamma!r}")
+    work = product_dtype
     t0 = time.time()
     mlp_info = find_swiglu_mlp(analyzer, layer, linears)
     if mlp_info is None:
@@ -494,12 +515,14 @@ def refine_block_direction_aware(
     x_f_cpu = streams["x_f"]
     Y_f_cpu = streams["Y_f"]
     y_cur_cpu = streams["y_0"]  # refreshed incrementally as features move!
+    if refresh and get_residual_arithmetic() == "corrected":
+        y_cur_cpu = y_cur_cpu.to(torch.float32)
     N = x_q_cpu.shape[0]
     tok_batch = max(1, batch_size * inps.shape[1])
 
-    W_g_fp = fp_weights[gate_key].to(device=dev, dtype=torch.float32)
-    W_u_fp = fp_weights[up_key].to(device=dev, dtype=torch.float32)
-    D_q = down_lin.weight.data.to(device=dev, dtype=torch.float32)
+    W_g_fp = fp_weights[gate_key].to(device=dev, dtype=work)
+    W_u_fp = fp_weights[up_key].to(device=dev, dtype=work)
+    D_q = down_lin.weight.data.to(device=dev, dtype=work)
 
     # Precompute reference residual median energy if robust == "mismatch"
     b_res = 0.0
@@ -507,9 +530,26 @@ def refine_block_direction_aware(
         ref_ms = []
         for s0 in range(0, N, tok_batch):
             s1 = min(N, s0 + tok_batch)
-            yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
+            yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
             ref_ms.append(yfb.pow(2).mean(dim=-1).cpu())
-        b_res = float(torch.cat(ref_ms).median().item())
+        energies = torch.cat(ref_ms)
+        broken = int((~torch.isfinite(energies)).sum())
+        if broken:
+            raise FloatingPointError(
+                f"layer {layer_idx}: {broken} of {N} calibration tokens have a NaN or infinite reference "
+                "output energy, so no token can be weighted against it (dir_comp_robust=mismatch)."
+            )
+        b_res = float(energies.median().item())
+        if not b_res > 0.0:
+            logger.warning(
+                "layer %d: the calibration-wide median token energy of the reference output is 0, so its "
+                "mismatch has no scale; dir_comp(%s, robust=%s) keeps the H-only codes",
+                layer_idx, mode, robust,
+            )
+            return {
+                "layer": layer_idx, "mode": mode, "robust": robust, "gamma": gamma,
+                "zero_scale": True, "total_moves": 0, "elapsed_s": round(time.time() - t0, 2), "stages": [],
+            }
 
     # Initial directional loss before dir_comp
     def _measure_l_norm() -> float:
@@ -531,8 +571,8 @@ def refine_block_direction_aware(
         min_int = min_int_g if is_gate else min_int_u
         max_int = max_int_g if is_gate else max_int_u
 
-        Q_g_cur = gate_lin.weight.data.to(device=dev, dtype=torch.float32)
-        Q_u_cur = up_lin.weight.data.to(device=dev, dtype=torch.float32)
+        Q_g_cur = gate_lin.weight.data.to(device=dev, dtype=work)
+        Q_u_cur = up_lin.weight.data.to(device=dev, dtype=work)
 
         # Streaming Pass 1: score all d_inter features in O(1024 * tok_batch) temporary memory
         K_all = torch.zeros(d_inter, device=dev, dtype=torch.float64)
@@ -541,14 +581,14 @@ def refine_block_direction_aware(
 
         for s0 in range(0, N, tok_batch):
             s1 = min(N, s0 + tok_batch)
-            xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
-            xfb = x_f_cpu[s0:s1].to(dev, dtype=torch.float32)
-            yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
-            ycb = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32)
+            xb = x_q_cpu[s0:s1].to(dev, dtype=work)
+            xfb = x_f_cpu[s0:s1].to(dev, dtype=work)
+            yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
+            ycb = y_cur_cpu[s0:s1].to(dev, dtype=work)
 
             nu_f = rms_normalize_dir(yfb, eps)
             nu_c = rms_normalize_dir(ycb, eps)
-            eb = (nu_f - nu_c).float()
+            eb = (nu_f - nu_c).to(work)
             y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
             yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
 
@@ -578,6 +618,12 @@ def refine_block_direction_aware(
 
         K_all /= N
         ell2_all /= N
+        broken = int((~torch.isfinite(K_all)).sum())
+        if broken:
+            raise FloatingPointError(
+                f"layer {layer_idx} {target_kind}_proj: the directional statistics of {broken} of {d_inter} "
+                "features are NaN or infinite. A calibration activation or block output is not finite."
+            )
         k_sel = min(int(top_features), d_inter)
         top_vals, top_idx = torch.topk(K_all, k_sel)
         active = top_vals > 1e-15
@@ -606,8 +652,8 @@ def refine_block_direction_aware(
             idx_t = torch.tensor(chunk_ids, device=dev, dtype=torch.long)
 
             D_c = D_q[:, idx_t]                     # [d_in, C]
-            Q_g_c = gate_lin.weight.data[idx_t].to(dev, dtype=torch.float32)
-            Q_u_c = up_lin.weight.data[idx_t].to(dev, dtype=torch.float32)
+            Q_g_c = gate_lin.weight.data[idx_t].to(dev, dtype=work)
+            Q_u_c = up_lin.weight.data[idx_t].to(dev, dtype=work)
             W_f_c = (W_g_fp if is_gate else W_u_fp)[idx_t]
 
             # If refreshing y_cur between chunks (or for median_pos), compute exact scale_b on current y_cur
@@ -622,13 +668,13 @@ def refine_block_direction_aware(
                     ell_buf = [] if robust == "median_pos" else None
                     for s0 in range(0, N, tok_batch):
                         s1 = min(N, s0 + tok_batch)
-                        xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
-                        xfb = x_f_cpu[s0:s1].to(dev, dtype=torch.float32)
-                        yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
-                        ycb = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        xb = x_q_cpu[s0:s1].to(dev, dtype=work)
+                        xfb = x_f_cpu[s0:s1].to(dev, dtype=work)
+                        yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
+                        ycb = y_cur_cpu[s0:s1].to(dev, dtype=work)
                         nu_f = rms_normalize_dir(yfb, eps)
                         nu_c = rms_normalize_dir(ycb, eps)
-                        eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).float()
+                        eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).to(work)
                         y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
                         yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
                         gqb = xb @ Q_g_c.t()
@@ -669,14 +715,14 @@ def refine_block_direction_aware(
 
             for s0 in range(0, N, tok_batch):
                 s1 = min(N, s0 + tok_batch)
-                xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
-                xfb = x_f_cpu[s0:s1].to(dev, dtype=torch.float32)
-                yfb = Y_f_cpu[s0:s1].to(dev, dtype=torch.float32)
-                ycb = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32)
+                xb = x_q_cpu[s0:s1].to(dev, dtype=work)
+                xfb = x_f_cpu[s0:s1].to(dev, dtype=work)
+                yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
+                ycb = y_cur_cpu[s0:s1].to(dev, dtype=work)
 
                 nu_f = rms_normalize_dir(yfb, eps)
                 nu_c = rms_normalize_dir(ycb, eps)
-                eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).float()
+                eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).to(work)
                 y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
                 yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
 
@@ -706,12 +752,12 @@ def refine_block_direction_aware(
                 ell_eff_samples.append(ell_eff.to(torch.float32).cpu())
                 grad_mag_samples.append((w_eff * cb).abs().to(torch.float32).cpu())
 
-                # Accumulate H_j and h_j per feature in chunk (f32 GEMM -> f64 sum for speed & accuracy)
-                wc_f32 = (w_eff * cb).to(torch.float32)  # [T, C]
-                h_chunk += (wc_f32.t() @ xb).to(torch.float64)
-                sw_f32 = w_eff.sqrt().to(torch.float32)  # [T, C]
+                # Accumulate H_j and h_j per feature in chunk (GEMM in ``work`` -> f64 sum for speed & accuracy)
+                wc = (w_eff * cb).to(work)  # [T, C]
+                h_chunk += (wc.t() @ xb).to(torch.float64)
+                sw = w_eff.sqrt().to(work)  # [T, C]
                 for j in range(C):
-                    xw = xb * sw_f32[:, j : j + 1]
+                    xw = xb * sw[:, j : j + 1]
                     H_chunk[j] += (xw.t() @ xw).to(torch.float64)
 
             H_chunk.mul_(2.0 / N)
@@ -744,13 +790,13 @@ def refine_block_direction_aware(
 
             if chunk_moves > 0:
                 Q_c_new_stored = Q_c_new.to(weight_dtype)
-                dq_c = Q_c_new_stored.float() - mod_lin.weight.data[idx_t].to(dev, dtype=torch.float32)
+                dq_c = Q_c_new_stored.to(work) - mod_lin.weight.data[idx_t].to(dev, dtype=work)
                 mod_lin.weight.data[idx_t] = Q_c_new_stored.to(mod_lin.weight.device)
                 # Refresh y_cur incrementally for moved features!
                 if refresh:
                     for s0 in range(0, N, tok_batch):
                         s1 = min(N, s0 + tok_batch)
-                        xb = x_q_cpu[s0:s1].to(dev, dtype=torch.float32)
+                        xb = x_q_cpu[s0:s1].to(dev, dtype=work)
                         gqb = xb @ Q_g_c.t()
                         uqb = xb @ Q_u_c.t()
                         if is_gate:
@@ -759,7 +805,7 @@ def refine_block_direction_aware(
                         else:
                             u_new = uqb + xb @ dq_c.t()
                             dz_inc = F.silu(gqb) * (u_new - uqb)
-                        y_new = y_cur_cpu[s0:s1].to(dev, dtype=torch.float32) + dz_inc @ D_c.t()
+                        y_new = y_cur_cpu[s0:s1].to(dev, dtype=work) + dz_inc @ D_c.t()
                         y_cur_cpu[s0:s1].copy_(y_new.to(y_cur_cpu.dtype), non_blocking=True)
 
             del H_chunk, h_chunk, K_chunk, e_all_c, g_all_c
@@ -807,6 +853,7 @@ def refine_block_direction_aware(
         "layer": layer_idx,
         "mode": mode,
         "robust": robust,
+        "gamma": gamma,
         "l_norm_start": l_norm_start,
         "l_norm_end": l_norm_end,
         "l_norm_gain": l_norm_start - l_norm_end,
@@ -815,8 +862,8 @@ def refine_block_direction_aware(
         "stages": stage_logs,
     }
     logger.info(
-        "layer %d: dir_comp(%s, robust=%s) done in %.1fs: moves=%d L_norm %.6f -> %.6f (gain %+.3e)",
-        layer_idx, mode, robust, elapsed, tot_moves, l_norm_start, l_norm_end, l_norm_start - l_norm_end,
+        "layer %d: dir_comp(%s, robust=%s, gamma=%g) done in %.1fs: moves=%d L_norm %.6f -> %.6f (gain %+.3e)",
+        layer_idx, mode, robust, gamma, elapsed, tot_moves, l_norm_start, l_norm_end, l_norm_start - l_norm_end,
     )
     del streams, x_q_cpu, x_f_cpu, Y_f_cpu, y_cur_cpu
     return summary

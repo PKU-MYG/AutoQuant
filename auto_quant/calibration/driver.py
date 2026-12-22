@@ -43,7 +43,13 @@ from auto_quant.calibration.qk_phase2 import (
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets
-from auto_quant.kernels.hessian import accumulate_target_
+from auto_quant.kernels.hessian import (
+    accumulate_target_,
+    configure_residual_arithmetic,
+    get_residual_arithmetic,
+    residual_arithmetic,
+    target_residual,
+)
 from auto_quant.kernels.requant import _ablation_arm, reference_scope_arm
 from auto_quant.kernels import requant_diag
 from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
@@ -969,6 +975,14 @@ _PHASE2_STATISTICS_REVISION = 2
 #: ``_PHASE2_STATISTICS_REVISION`` 2 (see :func:`_pre_fix_resume_problem`).
 _PRE_FIX_RESUME_ENV = "AUTOQUANT_RESUME_PRE_PHASE2_FIX"
 
+#: How the residual of a reference-stream statistic is formed, recorded in the
+#: run identity (``phase2_residuals``) of the runs that form one, unless they
+#: ask for ``requant.arithmetic=historical``. Checkpoints without the field scaled
+#: both operands before subtracting them; only such a historical run continues
+#: them. Runs without a reference mismatch never carry it (their results did
+#: not change).
+_PHASE2_RESIDUALS = "subtract_before_scaling"
+
 
 def _config_fingerprint(config) -> str:
     blob = json.dumps(_fingerprint_payload(config), sort_keys=True, default=str)
@@ -995,7 +1009,7 @@ def _effective_config_fingerprint(config) -> str:
             requant.pop("threshold", None)
         for key in (
             "compensation", "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
-            "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
+            "dir_comp_compensation", "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
             "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val",
             "cross_layer_val_tokens", "cross_layer_val_samples",
         ):
@@ -1049,6 +1063,8 @@ def _fingerprint_payload(config) -> dict:
         if "cross_layer_val" not in requant:
             for _k in ("cross_layer_val_tokens", "cross_layer_val_samples"):
                 requant.pop(_k, None)
+        # The run identity records it where it enters (``_PHASE2_RESIDUALS``).
+        requant.pop("arithmetic", None)
     if isinstance(requant, dict) and str((requant.get("qk") or {}).get("mode", "independent")) == "independent":
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
@@ -1375,6 +1391,29 @@ def _reconcile_resume_identity(disk_ctx, identity: dict) -> dict:
     return identity
 
 
+def _describe_residuals(identity: dict) -> str:
+    return (
+        "subtracts the streams before scaling them (corrected)"
+        if identity.get("phase2_residuals") == _PHASE2_RESIDUALS
+        else "scales and rounds both streams before subtracting them (historical)"
+    )
+
+
+def _dir_comp_coefficient_hint(saved: dict, current: dict) -> str:
+    """Why direction-aware checkpoints of a non-default coefficient cannot be told apart from the default's."""
+    options = [
+        (identity.get("requant_objective") or {}).get("experimental") or {} for identity in (saved, current)
+    ]
+    if not all("dir_comp" in option for option in options):
+        return ""
+    if "dir_comp_compensation" not in options[1] or "dir_comp_compensation" in options[0]:
+        return ""
+    return (
+        " Releases that did not record dir_comp_compensation ran the directional step with the default "
+        f"coefficient {REQUANT_COMPENSATION:g} whatever requant.compensation asked for."
+    )
+
+
 def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
     """Explain a refused resume when the ReQuant objective is (or may be) what changed."""
     if not saved or not current:
@@ -1391,7 +1430,14 @@ def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
         return (
             " The ReQuant objective differs: the checkpoint was written with "
             f"[{_describe_objective(saved.get('requant_objective'))}], this run uses "
-            f"[{_describe_objective(objective)}]."
+            f"[{_describe_objective(objective)}]." + _dir_comp_coefficient_hint(saved, current)
+        )
+    if "phase2_residuals" in changed:
+        return (
+            " The arithmetic of the reference-stream statistics differs: the checkpoint "
+            + _describe_residuals(saved) + ", this run " + _describe_residuals(current)
+            + ". The two are not mixed. Set requant.arithmetic=historical (--requant-arithmetic historical) "
+            "to continue a checkpoint of the first kind, or start from an empty checkpoint directory."
         )
     problem = _pre_coefficient_free_resume_problem(saved, current) or _full_compensation_resume_problem(
         saved, current
@@ -1445,6 +1491,10 @@ def _checkpoint_run_identity(
         "model_semantics": model_semantics(model),
         "dtype": str(dtype) if dtype is not None else None,
         "calibration_order": calibration_order,
+        **(
+            {"phase2_residuals": _PHASE2_RESIDUALS}
+            if resolve_requant_policy(config).effective_arithmetic == "corrected" else {}
+        ),
     }
 
 
@@ -1583,9 +1633,10 @@ def _calibration_session(model):
 
     Disables ``config.use_cache`` for the block forwards and yields the run's
     progress bar; on every exit (including exceptions) the progress bar is
-    stopped and ``use_cache`` restored. Weights are not rolled back: a failure
-    mid-layer can leave that block partly quantized, so a retry must start
-    from a reloaded model or a committed disk-layerwise boundary.
+    stopped, ``use_cache`` restored and the residual arithmetic the session
+    selects (:func:`_open_session`) put back. Weights are not rolled back: a
+    failure mid-layer can leave that block partly quantized, so a retry must
+    start from a reloaded model or a committed disk-layerwise boundary.
     """
     config = getattr(model, "config", None)
     saved = getattr(config, "use_cache", None)
@@ -1593,7 +1644,8 @@ def _calibration_session(model):
     try:
         if saved is not None:
             config.use_cache = False
-        yield progress
+        with residual_arithmetic(None):
+            yield progress
     finally:
         progress.stop()
         if saved is not None:
@@ -1719,6 +1771,9 @@ class _Block:
     timer: _StageTimer = dataclasses.field(default_factory=_StageTimer)
     #: Ordinary Phase-2 jobs of this rank by objective (see :func:`_count_objectives`).
     objectives: dict = dataclasses.field(default_factory=lambda: dict.fromkeys(_OBJECTIVES, 0))
+    #: Token-weighted linears whose reference state has no scale: refined H-only
+    #: (:meth:`ResidualTargets.zero_scale`).
+    zero_scale: set = dataclasses.field(default_factory=set)
 
 
 def _quantizer_key(layer_idx: int, name: str) -> str:
@@ -1733,7 +1788,8 @@ def _count_objectives(block: _Block, jobs, *, paired: bool, owned_groups=()) -> 
     H-only job means a required statistic was lost, which is an error rather
     than a silent fallback. Linears of ``owned_groups`` that got no job
     because no token reached them on any rank are counted as ``unobserved``:
-    skipped, not solved.
+    skipped, not solved. Token-weighted linears without a reference scale
+    (``block.zero_scale``) are H-only on purpose and counted as well.
     """
     for _names, wrappers in owned_groups:
         block.objectives["unobserved"] += sum(
@@ -1746,6 +1802,9 @@ def _count_objectives(block: _Block, jobs, *, paired: bool, owned_groups=()) -> 
             key = "paired"
         elif _is_routed_expert_group([job.name]):
             key = "h_only_routed"
+        elif job.name in block.zero_scale:
+            key = "h_only"
+            block.objectives["zero_scale"] = block.objectives.get("zero_scale", 0) + 1
         else:
             key = "h_only"
             if paired and _ablation_arm() not in ("R", "W"):
@@ -1763,7 +1822,15 @@ def _describe_objectives(objectives: dict) -> str:
     ) % (
         objectives["paired"], objectives.get("residual", 0), objectives["h_only"],
         objectives["h_only_routed"], objectives["unobserved"],
+    ) + (
+        "; h_only because the reference state has no scale (zero median energy)=%d" % objectives["zero_scale"]
+        if objectives.get("zero_scale") else ""
     )
+
+
+def _add_objectives(total: dict, counts) -> None:
+    for key, count in (counts or {}).items():
+        total[key] = total.get(key, 0) + count
 
 
 def _open_session(
@@ -1784,6 +1851,7 @@ def _open_session(
     """Placement, device policy and rotation (before any block forward)."""
     _assert_disk_ctx_supported(config, disk_ctx)
     configure_hessian_device(hessian_device)
+    configure_residual_arithmetic(resolve_requant_policy(config).effective_arithmetic)
     analyzer = ModelAnalyzer(model)
     layers = analyzer.get_layers()
     plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
@@ -2524,6 +2592,23 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         # Paired input-side projections of a branch with a verified site:
         # Phase-2 gets its own token-weighted statistics, Phase-1 is untouched.
         reader_state = res_obj.input_state(names)
+    scale_state = None
+    if res_site is not None and policy.token_weight != "none":
+        if res_obj.weight_base(policy.token_weight) is not None and not res_obj.is_norm_residual(policy.token_weight):
+            scale_state = res_site.end
+    elif reader_state is not None and policy.reader_weight == "mismatch":
+        scale_state = reader_state
+    if scale_state is not None and res_obj.zero_scale(scale_state):
+        # As in RTN + ReQuant: no reference scale, so Phase-2 is H-only here.
+        logger.warning(
+            "layer %d %s: the calibration-wide median token energy of reference state %r is 0, so its "
+            "mismatch has no scale; refined H-only (unweighted H, compensation cleared)",
+            block.index, "/".join(names), scale_state,
+        )
+        res_site = reader_state = None
+        for wrapper in wrappers.values():
+            wrapper.use_phase2_dxxt = False
+        block.zero_scale.update(names)
     if reader_state is not None:
         wrappers[names[0]].enable_phase2_weights(
             functools.partial(res_obj.input_weights, reader_state, mode=policy.reader_weight)
@@ -2581,9 +2666,14 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             x_f_2d = fp_x_list[b_idx].t().to(device=feat.device, dtype=torch.float32)
                             tgt_2d = target.reshape(-1, W_f.shape[0]).float()
                             target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
+                        # ``T - W D`` once for the weights and the statistics (the historical
+                        # control lets each form its own).
+                        corrected = get_residual_arithmetic() == "corrected"
+                        gap = target_residual(feat, target, W_orig_ref, torch.float32) if corrected else None
                         token_weight = (
                             res_obj.token_weights(
-                                res_site, policy.token_weight, feat=feat, target=target, weight=W_orig_ref
+                                res_site, policy.token_weight, feat=feat, target=target, weight=W_orig_ref,
+                                **({} if gap is None else {"gap": gap}),
                             )
                             if policy.token_weight != "none" else None
                         )
@@ -2597,6 +2687,8 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             W_f = W_orig_ref.to(device=feat.device, dtype=torch.float32)
                             x_f_2d = fp_x_list[b_idx].t().to(device=feat.device, dtype=torch.float32)
                             target = (x_f_2d @ W_f.t()).reshape_as(target).to(target.dtype)
+                            if corrected:  # W (X_f - X_q), not the difference of two projections
+                                gap = (x_f_2d - feat.reshape(-1, W_f.shape[1]).float()) @ W_f.t()
                         if requant_diag.capture_layer() or requant_diag.token_dir():
                             ref_end, student_start = res_obj.states(res_site)
                             requant_diag.statistics_batch(
@@ -2608,6 +2700,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             w_obj.residual_n_acc, feat, target, W_orig_ref,
                             **({} if token_weight is None else {"token_weight": token_weight}),
                             **({} if radial is None else {"radial": radial}),
+                            **({} if gap is None else {"residual": gap}),
                         )
                         res_obj.advance()
                         b_idx += 1
@@ -3138,8 +3231,7 @@ def _run_gptq_family(
                 cleanup_memory(collect=False, empty_cache=True)
         progress.advance(task)
         totals.add(block.timer)
-        for key, count in block.objectives.items():
-            objectives[key] += count
+        _add_objectives(objectives, block.objectives)
         if session.dpc.is_main:
             logger.info(
                 "%s%s: layer %d/%d done on %s (%d groups) in %.1fs (%s)%s",
@@ -3266,9 +3358,25 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_stats_product_dtype=(
             "float32" if str(getattr(rq, "precision", "default")) == "mixed" else None
         ),
+        requant_arithmetic=resolve_requant_policy(config).effective_arithmetic,
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )
+
+
+def _reference_dtype(rq_args) -> torch.dtype:
+    """Dtype residual targets, token energies and token weights are formed in.
+
+    float64 where the statistics' products are (``precision=high``): summing
+    float64 products of float32 differences would not make them float64
+    statistics. float32 otherwise, and in the historical control.
+    """
+    double = (
+        getattr(rq_args, "requant_arithmetic", "corrected") == "corrected"
+        and getattr(rq_args, "requant_stats_dtype", "float32") == "float64"
+        and getattr(rq_args, "requant_stats_product_dtype", None) is None
+    )
+    return torch.float64 if double else torch.float32
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3610,8 +3718,7 @@ def _refine_rtn_block_by_stage(
             if reference is not None:
                 reference.close()
                 times["ref_fwd"] += reference.seconds
-        for key, count in (solved or {}).items():
-            objectives[key] += count
+        _add_objectives(objectives, solved)
         block.finalized.update(collected)
     if streamed and advance_at is None and advance_fp:
         # No stage needed the reference: its stream still advances once.
@@ -3672,6 +3779,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
                     keep=policy.reference == "cache", store_device=session.plan.inps_device,
                     inputs=policy.reader_weight != "none",
+                    work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                 )
             if policy.reference == "cache":
                 # Before RTN: the block still holds its original weights.
@@ -3783,6 +3891,8 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                         num_sweeps=policy.rq_args.requant_sweeps,
                         num_candidates=policy.rq_args.requant_candidates,
                         min_gain_eps=policy.rq_args.requant_min_gain_eps,
+                        gamma=policy.rq_args.requant_compensation,
+                        product_dtype=_reference_dtype(policy.rq_args),
                         on_after_gate=_snap_after_gate,
                     )
                     if dc_summary.get("skipped"):
@@ -3832,6 +3942,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     res_orig = ResidualTargets(
                         session.analyzer, layer, full, [n for n in full if not _skip(n, config)],
                         keep=False, store_device=session.plan.inps_device, inputs=False,
+                        work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                     )
                     try:
                         _refine_rtn_block_by_stage(
@@ -3852,6 +3963,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     res_mm = ResidualTargets(
                         session.analyzer, layer, full, [n for n in full if not _skip(n, config)],
                         keep=False, store_device=session.plan.inps_device, inputs=False,
+                        work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                     )
                     try:
                         _refine_rtn_block_by_stage(
@@ -4038,8 +4150,7 @@ def _run_rtn(
         times["save"] = time.time() - _t
         cleanup_memory(collect=False, empty_cache=True)
         progress.advance(task)
-        for key, count in block.objectives.items():
-            objectives[key] += count
+        _add_objectives(objectives, block.objectives)
         if use_requant:
             solver.add(times["solver"])
         if dpc.is_main:

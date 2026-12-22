@@ -24,7 +24,12 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from auto_quant.kernels import hessian
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
-from auto_quant.kernels.hessian import accumulate_hessian_, configure_hessian_device
+from auto_quant.kernels.hessian import (
+    accumulate_hessian_,
+    configure_hessian_device,
+    get_residual_arithmetic,
+    residual_arithmetic,
+)
 from auto_quant.kernels.quant_primitives import WeightQuantizer
 from auto_quant.kernels.requant import GPTQReQuant, requant_layer
 
@@ -140,19 +145,52 @@ def _reference_accumulate(H, n, x, dXXT=None, fp=None):
     return n
 
 
-def test_shared_accumulator_is_bit_exact_with_historical_formula():
+def _paired_batches():
     generator = torch.Generator().manual_seed(0)
     batches = [torch.randn(b, 5, COLS, generator=generator) for b in (2, 1, 3)]
     fps = [torch.randn(COLS, b * 5, generator=generator) for b in (2, 1, 3)]
+    return batches, fps
+
+
+def test_shared_accumulator_is_bit_exact_with_historical_formula():
+    batches, fps = _paired_batches()
     H, dXXT = torch.zeros(COLS, COLS), torch.zeros(COLS, COLS)
     H_ref, dXXT_ref = torch.zeros(COLS, COLS), torch.zeros(COLS, COLS)
     n = n_ref = 0
-    for x, fp in zip(batches, fps):
-        n = accumulate_hessian_(H, n, x, dXXT=dXXT, fp_inp=fp)
-        n_ref = _reference_accumulate(H_ref, n_ref, x, dXXT_ref, fp)
+    with residual_arithmetic("historical"):
+        for x, fp in zip(batches, fps):
+            n = accumulate_hessian_(H, n, x, dXXT=dXXT, fp_inp=fp)
+            n_ref = _reference_accumulate(H_ref, n_ref, x, dXXT_ref, fp)
     assert n == n_ref == 30
     assert torch.equal(H, H_ref)
     assert torch.equal(dXXT, dXXT_ref)
+
+
+def test_default_accumulator_changes_only_where_the_residual_is_subtracted():
+    """Default arithmetic: ``H`` keeps its historical bits, ``dXXT`` is the difference scaled afterwards."""
+    assert get_residual_arithmetic() == "corrected"
+    batches, fps = _paired_batches()
+    H, dXXT = torch.zeros(COLS, COLS), torch.zeros(COLS, COLS)
+    H_ref, dXXT_ref, dXXT_old = (torch.zeros(COLS, COLS) for _ in range(3))
+    exact = torch.zeros(COLS, COLS, dtype=torch.float64)
+    n = n_ref = 0
+    for x, fp in zip(batches, fps):
+        n = accumulate_hessian_(H, n, x, dXXT=dXXT, fp_inp=fp)
+        seen = n_ref
+        n_ref = _reference_accumulate(H_ref, n_ref, x, dXXT_old, fp)
+        x = x.reshape(-1, COLS).t()
+        root = math.sqrt(2 / n_ref)
+        dXXT_ref *= seen / n_ref
+        dXXT_ref += (root * (fp - x)).matmul((root * x).t())
+        exact += (fp.double() - x.double()) @ x.double().t()
+    exact *= 2 / n
+    assert n == n_ref == 30
+    assert torch.equal(H, H_ref)
+    assert torch.equal(dXXT, dXXT_ref)
+    # One statistic, two roundings: both within float32 of the exact one.
+    scale = float(exact.abs().max())
+    assert float((dXXT.double() - exact).abs().max()) < 1e-6 * scale
+    assert float((dXXT_old.double() - exact).abs().max()) < 1e-6 * scale
 
 
 def test_requant_layer_statistics_match_gptq_requant_wrapper(monkeypatch):

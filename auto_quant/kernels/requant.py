@@ -31,11 +31,15 @@ from auto_quant.kernels.hessian import (
     accumulate_target_,
     accumulate_hessian_,
     cholesky_inverse_hessian,
+    get_residual_arithmetic,
     gptaq_build_correction_P,
     hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
     product_dtype as hessian_product_dtype,
+    residual_arithmetic,
+    statistics_dtype,
+    target_residual,
 )
 from auto_quant.kernels.quant_primitives import (
     act_order_group_index,
@@ -330,7 +334,8 @@ class ReQuantConfig:
     """Suppress per-sweep INFO logs (used by shape-batched / bulk solves)."""
     strategy: str = "cyclic"
     threshold: str = "surrogate"
-    compensation: float = REQUANT_COMPENSATION
+    compensation: Optional[float] = None
+    """``None``: :data:`REQUANT_COMPENSATION`, resolved where a solve reads it (:func:`phase2_compensation`)."""
     compensation_bound: str = "none"
     reducible_damp: float = 0.01
     solve_dtype: str = "float32"
@@ -338,9 +343,10 @@ class ReQuantConfig:
     def __post_init__(self) -> None:
         self.strategy = normalize_requant_strategy(self.strategy)
         self.threshold = normalize_requant_threshold(self.threshold)
-        self.compensation = float(self.compensation)
-        if not math.isfinite(self.compensation) or not (0.0 <= self.compensation <= 1.0):
-            raise ValueError(f"compensation must be a finite float in [0, 1]; got {self.compensation!r}")
+        if self.compensation is not None:
+            self.compensation = float(self.compensation)
+            if not math.isfinite(self.compensation) or not (0.0 <= self.compensation <= 1.0):
+                raise ValueError(f"compensation must be a finite float in [0, 1]; got {self.compensation!r}")
         self.compensation_bound = _normalize_choice(
             "compensation bound", self.compensation_bound, REQUANT_COMPENSATION_BOUNDS
         )
@@ -521,6 +527,8 @@ def _cross_statistic(
     ``None`` without either statistic or when ``gamma == 0``. The result is a
     new tensor; the inputs are not modified.
     """
+    if dXXT is None and cross is None:
+        return None
     comp = phase2_compensation(compensation)
     if comp == 0.0:
         return None
@@ -814,7 +822,7 @@ def _job_batch_key(job: _RequantJob, device: Optional[torch.device] = None) -> t
         cfg.strategy,
         stored_weight_dtype(job.weight_dtype, dtype),
         cfg.threshold,
-        float(cfg.compensation),
+        None if cfg.compensation is None else float(cfg.compensation),
         cfg.compensation_bound,
         float(cfg.reducible_damp),
         cfg.solve_dtype,
@@ -1092,7 +1100,7 @@ def requant_from_config(
     """
     if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
         return Q, W_int, 0
-    if phase2_compensation(cfg.compensation) == 0.0:
+    if (dXXT is not None or cross is not None) and phase2_compensation(cfg.compensation) == 0.0:
         dXXT = cross = row_energy = None
     if cfg.strategy == "parallel_greedy":
         return _requant_parallel_greedy(
@@ -1295,7 +1303,7 @@ def requant_from_config_batched(
     for b in range(B):
         torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
     L_row = (G * E).sum(dim=2)
-    if phase2_compensation(cfg.compensation) == 0.0:
+    if dXXT is not None and phase2_compensation(cfg.compensation) == 0.0:
         dXXT = row_energy = None
     if dXXT is not None:
         WB = torch.empty_like(E)
@@ -1905,7 +1913,7 @@ def _requant_parallel_greedy_batched(
     for b in range(B):
         torch.matmul(E[b], H_orig[h_of[b]], out=G[b])
     L_row = (G * E).sum(dim=2)
-    if phase2_compensation(cfg.compensation) == 0.0:
+    if dXXT is not None and phase2_compensation(cfg.compensation) == 0.0:
         dXXT = row_energy = None
     WB = None
     if dXXT is not None:
@@ -2040,6 +2048,31 @@ def _phase2_statistics(
     return H, dXXT
 
 
+def _require_finite_statistics(where: str, **statistics: Optional[torch.Tensor]) -> None:
+    """Refuse Phase-2 statistics holding NaN / Inf, naming the site and the statistic.
+
+    Nothing downstream would fail on its own: every comparison with a NaN
+    gain is false, so the rows it reaches would keep their Phase-1 codes
+    without a word. ``H`` is checked on its diagonal, which bounds it
+    (``|H_ij| <= sqrt(H_ii H_jj)``; a non-finite token reaches every entry).
+    """
+    broken = {}
+    for name, value in statistics.items():
+        if value is None:
+            continue
+        sample = value.diagonal() if name == "H" else value
+        finite = torch.isfinite(sample)
+        if not bool(finite.all()):
+            broken[name] = f"{int((~finite).sum())} of {sample.numel()}"
+    if broken:
+        raise FloatingPointError(
+            f"{where}: non-finite Phase-2 statistics ("
+            + ", ".join(f"{name}: {count} entries" for name, count in broken.items())
+            + "). A calibration activation, target or token weight of this site is NaN or infinite, "
+            "or overflowed the statistics' dtype."
+        )
+
+
 def _unobserved(wrapper: Any, H: torch.Tensor) -> bool:
     """No calibration token reached ``wrapper``'s linear on any rank.
 
@@ -2146,6 +2179,7 @@ def gptq_phase1_shape_batched(
     requant_early_stop_consecutive_cols: int = 0,
     device: Optional[torch.device] = None,
     requant_strategy: str = "cyclic",
+    requant_solve_dtype: str = "float32",
 ) -> None:
     """GPTQ Phase-1 for independent same-shaped linears on a batch dim.
 
@@ -2337,6 +2371,7 @@ def gptq_phase1_shape_batched(
             min_gain_eps=requant_min_gain_eps,
             early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
             strategy=requant_strategy,
+            solve_dtype=requant_solve_dtype,
         )
         for b, (name, wr) in enumerate(items):
             assert W_int is not None and Scale is not None and Zero is not None
@@ -2458,6 +2493,9 @@ def _execute_gptq_phase1_shape_batched(
             getattr(rq, "early_stop_consecutive_cols", 0) if rq is not None else 0
         ),
         requant_strategy=getattr(rq, "strategy", "cyclic") if rq is not None else "cyclic",
+        requant_solve_dtype=(
+            "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
+        ),
         device=device,
     )
 
@@ -2706,6 +2744,12 @@ class GPTQReQuant:
                 H_undamped, dXXT_p2 = _phase2_statistics(
                     self.phase2_H.to(H_raw.device), self.phase2_dXXT.to(H_raw.device)
                 )
+            _require_finite_statistics(
+                linear_name or type(self.layer).__name__,
+                H=H_undamped, dXXT=dXXT_p2, cross=self.residual_cross,
+                row_energy=self.residual_energy if self.residual_cross is not None
+                else self.row_energy if dXXT_p2 is not None else None,
+            )
 
         invperm = None
         if actorder:
@@ -3125,6 +3169,10 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
             "not run this projection, so its residual target has no input."
         )
     feat, target = residual.target(state["site"], state.pop("pending"))
+    # ``T - W D`` once, for the token weights and the statistics alike; the
+    # historical control lets each form its own.
+    corrected = get_residual_arithmetic() == "corrected"
+    gap = None
     if state.get("skip_only_fp_cache") is not None:
         fp_x = state.pop("pending_fp_x")
         W_f = state["weight"].to(device=feat.device, dtype=torch.float32)
@@ -3133,22 +3181,35 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         tgt_2d = target.reshape(-1, W_f.shape[0]).float()
         target = (tgt_2d - (x_f_2d - feat_2d) @ W_f.t()).reshape_as(target).to(target.dtype)
     if state.get("norm_residual_mode") is not None:
-        target, token_weight = residual.norm_residual_target_and_weights(
-            state["site"], state["norm_residual_mode"], feat=feat, target=target, weight=state["weight"]
-        )
+        operands = dict(feat=feat, target=target, weight=state["weight"])
+        if corrected:
+            gap, token_weight = residual.norm_residual_gap_and_weights(
+                state["site"], state["norm_residual_mode"], **operands
+            )
+        else:
+            target, token_weight = residual.norm_residual_target_and_weights(
+                state["site"], state["norm_residual_mode"], **operands
+            )
     else:
+        extra = {}
+        if corrected:
+            gap = target_residual(feat, target, state["weight"], statistics_dtype(state["H"]))
+            extra["gap"] = gap
         token_weight = (
-            state["token_weight"](feat=feat, target=target, weight=state["weight"])
+            state["token_weight"](feat=feat, target=target, weight=state["weight"], **extra)
             if state.get("token_weight") is not None else None
         )
     radial = state["radial"]() if state.get("radial") is not None else None
     if requant_diag.capture_layer() or requant_diag.token_dir():
         ref_end, student_start = residual.states(state["site"])
+        if gap is not None and state.get("norm_residual_mode") is not None:
+            # The records keep the target the solve fits, not the raw residual sum.
+            target = (feat @ state["weight"].to(device=feat.device, dtype=feat.dtype).t() + gap).to(target.dtype)
         requant_diag.statistics_batch(
             state["names"][0], feat=feat, target=target, weight=state["weight"],
             ref_end=ref_end, student_start=student_start, token_weight=token_weight,
         )
-    extra = {}
+    extra = {} if gap is None else {"residual": gap}
     if token_weight is not None:
         extra["token_weight"] = token_weight
     if radial is not None:
@@ -3305,7 +3366,11 @@ def requant_layer(
     Returns the number of linears per outcome (this rank's):
     ``{"paired": .., "residual": .., "h_only": .., "h_only_routed": .., "unobserved": ..}``;
     the first four are solved (``residual``: against a residual-sum target),
-    ``unobserved`` ones were skipped.
+    ``unobserved`` ones were skipped. ``zero_scale`` is added when token
+    weights had no reference scale (``ResidualTargets.zero_scale``): how many
+    of the ``h_only`` solves are such fallbacks.
+
+    Statistics holding NaN / Inf raise with the site's name.
     """
     sweeps = getattr(args, "requant_sweeps", 0)
     if sweeps <= 0:
@@ -3373,6 +3438,10 @@ def requant_layer(
     group_states: list = []
     handles = []
     gate = {"on": True}
+    #: Linears without a reference scale (solved H-only) and the reference
+    #: inputs recorded for them, which nobody reads.
+    zero_scale_names: list = []
+    unread_caches: list = []
     for names in sequential_names:
         first_mod = full.get(names[0]) or full.get(names[0] + ".module")
         if first_mod is None:
@@ -3420,6 +3489,28 @@ def requant_layer(
                 "group's full-precision inputs, but none were captured. Refusing to fall "
                 "back to H-only silently."
             )
+        scale_state = None
+        if token_weight_source is not None and weight_site is not None:
+            if (
+                token_weight_source.weight_base(token_weight_mode) is not None
+                and not token_weight_source.is_norm_residual(token_weight_mode)
+            ):
+                scale_state = weight_site.end  # the RMSNorm-aware weights have the norm's own epsilon
+        elif reader_source is not None and reader_weight_mode == "mismatch" and use_dxxt and not routed:
+            scale_state = reader_source.input_state(names)
+        unscaled = scale_state is not None and stream_source.zero_scale(scale_state)
+        if unscaled:
+            # No reference scale to measure a mismatch against: the documented
+            # limit is the H-only problem (ResidualTargets.zero_scale).
+            unread_caches += [cache for cache in (fp_cache, skip_only_fp_cache) if cache is not None]
+            site = weight_site = fp_cache = skip_only_fp_cache = None
+            use_dxxt = False
+            zero_scale_names += [name for name in names if f"model.layers.{layer_idx}.{name}" in quantizers]
+            logger.warning(
+                "layer %d %s: the calibration-wide median token energy of reference state %r is 0, so its "
+                "mismatch has no scale; refined H-only (unweighted H, compensation cleared)",
+                layer_idx, "/".join(names), scale_state,
+            )
         hdev = hessian_storage_device(cols, torch.device(dev))
         state = {
             "names": names,
@@ -3459,6 +3550,7 @@ def requant_layer(
             if reader_source is not None and use_dxxt and site is None and weight_site is None and not routed
             else None
         )
+        state["zero_scale"] = unscaled
         if state["reader_weight"] is not None:
             state["token_weight"] = functools.partial(
                 reader_source.input_weights, state["reader_weight"], mode=reader_weight_mode
@@ -3574,6 +3666,7 @@ def requant_layer(
                 )
     stats_products = contextlib.ExitStack()
     stats_products.enter_context(hessian_product_dtype(stats_product_dtype))
+    stats_products.enter_context(residual_arithmetic(getattr(args, "requant_arithmetic", None)))
     try:
         for start in range(0, len(sample_indices), forward_batch_size):
             indices = sample_indices[start : start + forward_batch_size]
@@ -3585,6 +3678,8 @@ def requant_layer(
                     before_batch(indices)
                 finally:
                     gate["on"] = True
+            for cache in unread_caches:
+                cache.clear()
             with recorder.student() if recorder is not None else contextlib.nullcontext():
                 if forward_batch is not None:
                     forward_batch(indices)
@@ -3681,6 +3776,12 @@ def requant_layer(
         # No token on any rank (an unrouted expert): there is nothing to
         # refine against. The linears keep their Phase-1 weights and grids.
         unobserved = float(n_total) == 0.0
+        _require_finite_statistics(
+            f"layer {layer_idx} {'/'.join(names)}",
+            H=state["H"], dXXT=state["dXXT"] if use_dxxt else None, cross=state.get("cross"),
+            row_energy=state.get("site_energy"),
+            **{f"row_energy[{name}]": acc for name, acc in (state.get("energy") or {}).items()},
+        )
         # ReQuant solves against the statistics as collected, which the
         # group's jobs share read-only.
         H_orig, dXXT = _phase2_statistics(state["H"], state["dXXT"] if use_dxxt else None)
@@ -3827,4 +3928,6 @@ def requant_layer(
         distributed.sync_module_weights_(
             full, uniq_names, name_to_owner, group=group, device=dev
         )
+    if zero_scale_names:
+        objectives["zero_scale"] = len(zero_scale_names)
     return objectives

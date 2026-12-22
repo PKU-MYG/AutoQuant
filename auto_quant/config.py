@@ -265,6 +265,27 @@ class ReQuantPrecision(StrEnum):
     the default (a float64 product costs a consumer GPU ~35x a float32 one)."""
 
 
+class ReQuantArithmetic(StrEnum):
+    """Where the residual of a reference-stream statistic is formed.
+
+    The two compute the same statistics in exact arithmetic; H-only solves
+    form no residual and are identical under both.
+    """
+
+    corrected = "corrected"
+    """``X_f - X_q`` / ``T - W D`` is subtracted on the operands as recorded and
+    scaled afterwards, so equal streams give exactly 0; ``precision=high`` forms
+    targets, energies and token weights in float64 as well; direction-aware
+    compensation carries its refreshed block output in float32."""
+
+    historical = "historical"
+    """The control of historical comparisons, bit for bit what commit 15ffe45
+    computed: both operands are scaled and rounded before the subtraction,
+    targets and token weights are float32 whatever ``precision`` says, and the
+    refreshed block output of direction-aware compensation is rounded back to
+    the model dtype after every chunk. Continues checkpoints written that way."""
+
+
 class ReQuantReferenceScope(StrEnum):
     """Experimental: which Phase-2 solves read the reference stream.
 
@@ -682,7 +703,8 @@ class ReQuantHParams(BaseConfig):
     controls."""
 
     compensation: float = REQUANT_COMPENSATION
-    """Experimental compensation strength gamma in [0, 1] (default 0.5; 0 drops cross terms while keeping weighted H)."""
+    """Experimental compensation strength gamma in [0, 1] (default 0.5; 0 drops cross terms while keeping weighted H).
+    It scales the reference mismatch of paired solves and the directional step of ``dir_comp`` (once in either)."""
 
     compensation_bound: ReQuantCompensationBound = ReQuantCompensationBound.none
     """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""
@@ -692,6 +714,9 @@ class ReQuantHParams(BaseConfig):
 
     precision: ReQuantPrecision = ReQuantPrecision.default
     """Experimental (:class:`ReQuantPrecision`); ``default`` is float32."""
+
+    arithmetic: ReQuantArithmetic = ReQuantArithmetic.corrected
+    """Order of subtraction and scaling in the reference-stream statistics (:class:`ReQuantArithmetic`)."""
 
     reference_scope: ReQuantReferenceScope = ReQuantReferenceScope.default
     """Experimental (:class:`ReQuantReferenceScope`); ``default`` is the path's own objective."""
@@ -795,6 +820,28 @@ class ReQuantPolicy:
     cross_layer_val: str = ReQuantCrossLayerVal.none.value
     cross_layer_val_tokens: str = ""
     cross_layer_val_samples: int = 64
+    arithmetic: str = ReQuantArithmetic.corrected.value
+
+    @property
+    def direction_aware(self) -> bool:
+        """Direction-aware compensation refines the MLP input projections."""
+        return self.enabled and self.dir_comp != ReQuantDirComp.none.value
+
+    @property
+    def compares_paired(self) -> bool:
+        """Some candidate of the run is refined against the reference stream."""
+        return self.enabled and (self.paired or self.cross_layer_val == ReQuantCrossLayerVal.existing.value)
+
+    @property
+    def effective_arithmetic(self) -> str:
+        """The residual arithmetic of the run; ``historical`` where no refinement forms a residual.
+
+        Runs without a reference mismatch keep the bits (and the identity)
+        they always had, Phase-1 of plain GPTAQ included.
+        """
+        if self.compares_paired or self.direction_aware:
+            return self.arithmetic
+        return ReQuantArithmetic.historical.value
 
     @property
     def effective_reader_weight(self) -> str:
@@ -824,8 +871,11 @@ class ReQuantPolicy:
     def experimental(self) -> dict:
         """The experimental controls that are on (empty: the default computation)."""
         out = {}
-        if self.enabled and self.paired and float(self.compensation) != REQUANT_COMPENSATION:
+        if self.compares_paired and float(self.compensation) != REQUANT_COMPENSATION:
             out["compensation"] = float(self.compensation)
+        if self.direction_aware and float(self.compensation) != REQUANT_COMPENSATION:
+            # Its own key: with mismatch=none the coefficient enters nowhere else.
+            out["dir_comp_compensation"] = float(self.compensation)
         if self.enabled and self.paired and self.compensation_bound != ReQuantCompensationBound.none.value:
             out["compensation_bound"] = self.compensation_bound
         if self.effective_token_weight != ReQuantTokenWeight.none.value:
@@ -841,6 +891,10 @@ class ReQuantPolicy:
             if self.dir_comp_robust != ReQuantDirCompRobust.none.value:
                 out["dir_comp_robust"] = self.dir_comp_robust
             out["dir_comp_top_features"] = self.dir_comp_top_features
+            if self.dir_comp_chunk_features != _DIR_COMP_CHUNK_FEATURES:
+                # The features of a chunk are solved against one refreshed output,
+                # so the chunk size is part of the computation.
+                out["dir_comp_chunk_features"] = self.dir_comp_chunk_features
             out["dir_comp_rounds"] = self.dir_comp_rounds
             out["dir_comp_refresh"] = self.dir_comp_refresh
         if self.enabled and self.cross_layer_val != ReQuantCrossLayerVal.none.value:
@@ -914,6 +968,9 @@ class ReQuantPolicy:
             # Reference targets T by where a refined linear sits; a paired solve
             # fits W D + compensation * (T - W D) (H-only solves read no T).
             "compensation": float(self.compensation) if self.paired else None,
+            # The coefficient of the directional step of dir_comp (a different objective).
+            "dir_comp_compensation": float(self.compensation) if self.direction_aware else None,
+            "arithmetic": self.effective_arithmetic,
             "targets": (
                 {
                     "branch_internal": "paired reference output W X",
@@ -959,6 +1016,10 @@ class ReQuantPolicy:
                 parts.append(f"compensation={REQUANT_COMPENSATION:g} (fixed)")
             else:
                 parts.append(f"compensation={float(self.compensation):g} (experimental)")
+        if self.direction_aware:
+            parts.append(f"direction-aware compensation={float(self.compensation):g}")
+        if self.compares_paired or self.direction_aware:
+            parts.append(f"arithmetic={self.effective_arithmetic}")
         if self.alpha is not None:
             parts.append(f"alpha={self.alpha:g} (Phase 1 only)")
         parts.append(
@@ -1066,6 +1127,10 @@ def check_quant_config_supported(config: Any) -> None:
             )
 
 
+#: ``requant.dir_comp_chunk_features`` of runs whose identity does not name it.
+_DIR_COMP_CHUNK_FEATURES = 8
+
+
 def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     """Effective Phase-2 policy of ``config`` (a :class:`QuantConfig` or a namespace like it)."""
     algorithm = str(getattr(config, "algorithm", "rtn"))
@@ -1106,6 +1171,22 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
             )
         return text
 
+    def positive(field_name, default):
+        """A count; an explicit 0 is refused instead of silently meaning the default."""
+        raw_value = getattr(rq, field_name, None)
+        if raw_value is None:
+            return default
+        try:
+            value = int(raw_value)
+            exact = float(raw_value) == value
+        except (TypeError, ValueError):
+            exact = False
+        if not exact or value < 1:
+            raise AutoQuantConfigurationError(
+                f"requant.{field_name} must be a positive integer; got {raw_value!r}"
+            )
+        return value
+
     raw_comp = getattr(rq, "compensation", REQUANT_COMPENSATION)
     if raw_comp is None:
         raw_comp = REQUANT_COMPENSATION
@@ -1118,17 +1199,18 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     compensation_bound = choice("compensation_bound", ReQuantCompensationBound)
     token_weight = choice("token_weight", ReQuantTokenWeight)
     precision = choice("precision", ReQuantPrecision)
+    arithmetic = choice("arithmetic", ReQuantArithmetic)
     reference_scope = choice("reference_scope", ReQuantReferenceScope)
     reader_weight = choice("reader_weight", ReQuantReaderWeight)
     dir_comp = choice("dir_comp", ReQuantDirComp)
     dir_comp_robust = choice("dir_comp_robust", ReQuantDirCompRobust)
-    dir_comp_top_features = int(getattr(rq, "dir_comp_top_features", 32) or 32)
-    dir_comp_chunk_features = int(getattr(rq, "dir_comp_chunk_features", 8) or 8)
-    dir_comp_rounds = int(getattr(rq, "dir_comp_rounds", 1) or 1)
+    dir_comp_top_features = positive("dir_comp_top_features", 32)
+    dir_comp_chunk_features = positive("dir_comp_chunk_features", _DIR_COMP_CHUNK_FEATURES)
+    dir_comp_rounds = positive("dir_comp_rounds", 1)
     dir_comp_refresh = bool(getattr(rq, "dir_comp_refresh", True))
     cross_layer_val = choice("cross_layer_val", ReQuantCrossLayerVal)
     cross_layer_val_tokens = str(getattr(rq, "cross_layer_val_tokens", "") or "")
-    cross_layer_val_samples = int(getattr(rq, "cross_layer_val_samples", 64) or 64)
+    cross_layer_val_samples = positive("cross_layer_val_samples", 64)
     if enabled and dir_comp != ReQuantDirComp.none.value and algorithm != "rtn":
         raise AutoQuantConfigurationError("requant.dir_comp is implemented for RTN + ReQuant only.")
     if enabled and dir_comp_robust != ReQuantDirCompRobust.none.value and dir_comp == ReQuantDirComp.none.value:
@@ -1192,6 +1274,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         cross_layer_val=cross_layer_val,
         cross_layer_val_tokens=cross_layer_val_tokens,
         cross_layer_val_samples=cross_layer_val_samples,
+        arithmetic=arithmetic,
     )
 
 

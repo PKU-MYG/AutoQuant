@@ -391,7 +391,8 @@ def get_args() -> argparse.Namespace:
         "--requant-compensation",
         type=float,
         default=0.5,
-        help="Experimental compensation coefficient gamma in [0, 1] (default 0.5; 0 keeps weighted H with zero cross term).",
+        help="Experimental compensation coefficient gamma in [0, 1] (default 0.5; 0 keeps weighted H with zero cross term). "
+        "Also the coefficient of the directional step of --requant-dir-comp.",
     )
     parser.add_argument(
         "--requant-compensation-bound",
@@ -475,6 +476,14 @@ def get_args() -> argparse.Namespace:
         default="default",
         help="Experimental. 'high': float64 Phase-2 statistics and solves. 'mixed': float32 "
         "per-batch products accumulated in float64, float64 solves.",
+    )
+    parser.add_argument(
+        "--requant-arithmetic",
+        choices=("corrected", "historical"),
+        default="corrected",
+        help="Reference-stream statistics: 'corrected' subtracts the operands before scaling them "
+        "(equal streams give exactly 0); 'historical' reproduces commit 15ffe45 bit for bit, for "
+        "comparisons and to continue its checkpoints. H-only runs are identical under both.",
     )
     parser.add_argument(
         "--requant-threshold",
@@ -722,6 +731,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
         "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
+        "requant_arithmetic": str(getattr(e.quant.requant, "arithmetic", "corrected")),
         "requant_reference_scope": str(getattr(e.quant.requant, "reference_scope", "default")),
         "requant_reader_weight": str(getattr(e.quant.requant, "reader_weight", "none")),
         "requant_dir_comp": str(getattr(e.quant.requant, "dir_comp", "none")),
@@ -846,6 +856,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
             "token_weight": getattr(args, "requant_token_weight", "none"),
             "precision": getattr(args, "requant_precision", "default"),
+            "arithmetic": getattr(args, "requant_arithmetic", "corrected"),
             "reference_scope": getattr(args, "requant_reference_scope", "default"),
             "reader_weight": getattr(args, "requant_reader_weight", "none"),
             "dir_comp": getattr(args, "requant_dir_comp", "none"),

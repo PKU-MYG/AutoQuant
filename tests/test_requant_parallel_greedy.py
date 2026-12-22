@@ -296,7 +296,8 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     for key in ("compensation", "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
                 "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
                 "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val", "cross_layer_val_tokens",
-                "cross_layer_val_samples"):
+                "cross_layer_val_samples",
+                "arithmetic"):  # recorded in the run identity instead (``phase2_residuals``)
         del legacy["requant"][key]
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash

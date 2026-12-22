@@ -44,6 +44,7 @@ import torch.nn as nn
 
 from auto_quant.modeling.dependency import projection_site
 from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.kernels.hessian import target_residual
 
 logger = logging.getLogger("auto_quant")
 
@@ -174,7 +175,15 @@ class ResidualTargets:
     ``inputs=True`` (experimental reader weights) also keeps, per reference
     batch, the state every site's output is added to: the state the branch
     reads (:meth:`input_state`, :meth:`input_weights`).
+
+    ``work_dtype`` is the dtype the differences, projections and energies are
+    formed in: float32, or float64 for ``requant.precision=high`` (casting a
+    float32 difference afterwards would not make it a float64 one).
+    ``label`` names the block in errors.
     """
+
+    work_dtype: torch.dtype = torch.float32
+    label: str = ""
 
     def __init__(
         self,
@@ -186,7 +195,11 @@ class ResidualTargets:
         keep: bool = False,
         store_device=None,
         inputs: bool = False,
+        work_dtype: torch.dtype = torch.float32,
+        label: str = "",
     ):
+        self.work_dtype = work_dtype
+        self.label = label
         self.layer = layer
         self.linears = linears
         self.sites: dict = find_residual_sites(analyzer, layer, [_strip(n) for n in names])
@@ -368,21 +381,22 @@ class ResidualTargets:
         gate = gate.reshape(-1, gate.shape[-1])
         if gate.shape != (tokens, 1):
             raise ValueError(f"{site.name}: gate shaped {tuple(gate.shape)}, expected ({tokens}, 1)")
-        return gate.float()
+        return gate.to(self.work_dtype)
 
     def target(self, site: ResidualSite, feat: torch.Tensor):
         """``(D, T)`` of ``site`` for the last student forward (``[tokens, in]`` / ``[tokens, out]``).
 
         ``feat`` is the input the site's linear saw in that forward. Stored
-        operands are cast to float32 before any subtraction.
+        operands are cast to :attr:`work_dtype` before any subtraction.
         """
+        work = self.work_dtype
         student = self._student
         if site.start not in student:
             raise RuntimeError(f"{site.name}: the statistics forward did not expose {site.start!r}")
         start = student[site.start]
-        target = self._reference(site.end, start).float() - start.float()
+        target = self._reference(site.end, start).to(work) - start.to(work)
         target = target.reshape(-1, target.shape[-1])
-        feat = feat.reshape(-1, feat.shape[-1]).float()
+        feat = feat.reshape(-1, feat.shape[-1]).to(work)
         if feat.shape[0] != target.shape[0]:
             raise ValueError(
                 f"{site.name}: {feat.shape[0]} input tokens, {target.shape[0]} residual tokens."
@@ -391,34 +405,49 @@ class ResidualTargets:
             routed = student.get("Z")
             if routed is None:
                 raise RuntimeError(f"{site.name}: the statistics forward did not run the routed experts")
-            target = target - routed.reshape(-1, routed.shape[-1]).float()
+            target = target - routed.reshape(-1, routed.shape[-1]).to(work)
         gate = self._gate(site, feat.shape[0])
         if gate is not None:
             feat = feat * gate
         bias = getattr(unwrap_weight_module(self._module(site)), "bias", None)
         if bias is not None:
-            bias = bias.detach().float().to(target.device)
+            bias = bias.detach().to(device=target.device, dtype=work)
             target = target - (bias if gate is None else gate * bias)
         return feat, target
 
     # -- experimental token weights ------------------------------------
     @staticmethod
-    def _token_energy(state: torch.Tensor) -> torch.Tensor:
+    def _token_energy(state: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Mean square over the features of every token of a residual state (``[tokens]``)."""
-        return state.float().square().mean(dim=-1).reshape(-1)
+        return state.to(dtype).square().mean(dim=-1).reshape(-1)
+
+    def zero_scale(self, key: str) -> bool:
+        """The calibration-wide median token energy ``b`` of the reference state ``key`` is 0.
+
+        At least half of the calibration tokens then carry no energy there, and
+        ``b / (b + m_t^2)`` / ``b / r_t^2`` have no scale (0/0 for a token whose
+        streams agree). Their limit for ``b -> 0`` is still defined where it
+        matters: ``omega_t |m_t| <= sqrt(b) / 2`` and ``omega_t m_t^2 <= b``
+        vanish for every token, so no compensation is left, while ``H`` would
+        keep only the tokens with ``m_t = 0`` (possibly none). The projections
+        weighted by ``key`` are therefore refined H-only: unweighted ``H``, no
+        cross statistic, no row energy. The statistics collection does that and
+        records it; the weights returned for such a state are all 1.
+        """
+        return key in self.median_energy and not self.median_energy[key] > 0.0
 
     def observe_end_energy(self) -> None:
         """Add the reference end states of the last reference forward to the median's sample."""
         if not self._teacher:
             raise RuntimeError("no reference forward was recorded")
         for key, value in self._teacher[-1].items():
-            self._energy.setdefault(key, []).append(self._token_energy(value).cpu())
+            self._energy.setdefault(key, []).append(self._token_energy(value, self.work_dtype).cpu())
 
     def observe_kept_end_energy(self) -> None:
         """As :meth:`observe_end_energy` for every kept reference batch (``keep=True``)."""
         for entry in self._teacher:
             for key, value in entry.items():
-                self._energy.setdefault(key, []).append(self._token_energy(value).cpu())
+                self._energy.setdefault(key, []).append(self._token_energy(value, self.work_dtype).cpu())
 
     def finish_end_energy(self, gather: Optional[Callable] = None) -> dict:
         """Set :attr:`median_energy` from everything observed (on every rank, with ``gather``).
@@ -435,6 +464,13 @@ class ResidualTargets:
                 values = torch.cat([torch.as_tensor(part).reshape(-1) for part in gather(values)])
             if values.numel() == 0:
                 raise RuntimeError(f"no reference token was observed for the residual state {key!r}")
+            broken = int((~torch.isfinite(values)).sum())
+            if broken:
+                raise FloatingPointError(
+                    f"{self.label}reference residual state {key!r}: {broken} of {values.numel()} "
+                    "calibration tokens have a NaN or infinite energy, so no token can be weighted "
+                    "against it."
+                )
             self.median_energy[key] = float(values.double().median())
         self._energy = {}
         return dict(self.median_energy)
@@ -447,8 +483,14 @@ class ResidualTargets:
         feat: Optional[torch.Tensor] = None,
         target: Optional[torch.Tensor] = None,
         weight: Optional[torch.Tensor] = None,
+        gap: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Weights ``omega_t`` of the tokens of the current reference batch for ``site`` (``[tokens]``).
+
+        ``gap`` (``[tokens, out]``): the mismatch ``T_t - W D_t`` where the caller
+        already formed it for the statistics; the weights and the statistics
+        then read one and the same residual. A state without a scale
+        (:meth:`zero_scale`) gives weight 1 for every token.
 
         ``r_t^2`` is the mean square of the reference residual sum the site's
         projection writes into (``site.end``) and ``b`` its calibration-wide
@@ -483,27 +525,28 @@ class ResidualTargets:
                 "(finish_end_energy) before its token weights were requested."
             )
         end = self._reference_end(site)
-        energy = self._token_energy(end)
+        work = self.work_dtype
+        energy = self._token_energy(end, work)
+        if self.zero_scale(site.end):
+            return torch.ones_like(energy)
         if self.reads_student(mode):
-            if feat is None or target is None or weight is None:
+            if gap is None and (feat is None or target is None or weight is None):
                 raise ValueError(
                     f"{site.name}: the token weights ({mode}) need the projection's input, "
                     "residual-sum target and original weight (the quantized stream's residual sum is "
                     "read from its mismatch)."
                 )
-            feat = feat.reshape(-1, feat.shape[-1]).float()
-            mismatch = target.reshape(-1, target.shape[-1]).float() - feat @ weight.detach().to(
-                device=feat.device, dtype=torch.float32
-            ).t()
+            mismatch = target_residual(feat, target, weight, work) if gap is None else gap.to(work)
             if base == "mismatch":
-                energy = self._token_energy(mismatch)
+                energy = self._token_energy(mismatch, work)
             else:
-                student_end = end.reshape(-1, end.shape[-1]).to(mismatch.device).float() - mismatch
-                energy = torch.maximum(energy.to(mismatch.device), self._token_energy(student_end))
+                student_end = end.reshape(-1, end.shape[-1]).to(device=mismatch.device, dtype=work) - mismatch
+                energy = torch.maximum(energy.to(mismatch.device), self._token_energy(student_end, work))
         median = self.median_energy[site.end]
         if base in ("rmsnorm", "mismatch"):
             return median / (median + energy)
-        return median / energy.clamp_min(1e-30)
+        # ``rms`` is unbounded in 1 / r_t: a token without any energy has no scale of its own and counts once.
+        return torch.where(energy > 0, median / energy.clamp_min(1e-30), torch.ones_like(energy))
 
     def input_state(self, names: Sequence[str]) -> Optional[str]:
         """Residual state the linears ``names`` read through their branch's norm, or ``None``.
@@ -541,7 +584,8 @@ class ResidualTargets:
         the reference state. The weight of ``mode="mismatch"`` in
         :meth:`token_weights`, measured at the branch input: a function of the
         token alone, ``1`` where the two streams agree (the first block's
-        input), and no token's weighted stream difference exceeds ``b``.
+        input), and no token's weighted stream difference exceeds ``b``. A
+        state without a scale (:meth:`zero_scale`) gives weight 1 throughout.
         """
         if key not in self.median_energy:
             raise RuntimeError(
@@ -556,9 +600,10 @@ class ResidualTargets:
         if mode not in ("mismatch", "energy_ratio"):
             raise ValueError(f"unknown reader weight mode {mode!r}")
         student = self._now[key]
-        reference = self._reference(key, student).float()
+        work = self.work_dtype
+        reference = self._reference(key, student).to(work)
         if mode == "energy_ratio":
-            ours, theirs = self._token_energy(reference), self._token_energy(student)
+            ours, theirs = self._token_energy(reference, work), self._token_energy(student, work)
             high = torch.maximum(ours, theirs)
             return torch.where(high > 0, torch.minimum(ours, theirs) / high.clamp_min(1e-30), torch.ones_like(high))
         median = self.median_energy[key]
@@ -567,13 +612,15 @@ class ResidualTargets:
             # Diagnostic control: drop exactly the tokens that are massive (above ``factor * b``) in one
             # stream only; every other token, the ones massive in both streams included, keeps weight 1.
             threshold = factor * median
-            keep = (self._token_energy(reference) > threshold) == (self._token_energy(student) > threshold)
+            keep = (self._token_energy(reference, work) > threshold) == (self._token_energy(student, work) > threshold)
             counts = self.class_counts.setdefault(key, [0, 0])
             counts[0] += int((~keep).sum())
             counts[1] += int(keep.numel())
             return keep.to(torch.float32)
-        gap = reference - student.float()
-        return median / (median + self._token_energy(gap))
+        energy = self._token_energy(reference - student.to(work), work)
+        if self.zero_scale(key):
+            return torch.ones_like(energy)
+        return median / (median + energy)
 
     @staticmethod
     def symmetric(mode: str) -> bool:
@@ -617,22 +664,49 @@ class ResidualTargets:
         """Exact row-separable Gauss-Newton target and scale-invariant token weights
         for Section 5.2 RMSNorm-aware residual objective L_norm(Q).
         """
+        gap, omega, projected = self._norm_residual(site, mode, feat=feat, target=target, weight=weight)
+        return (projected + gap).reshape_as(target).to(target.dtype), omega
+
+    def norm_residual_gap_and_weights(
+        self,
+        site: ResidualSite,
+        mode: str,
+        *,
+        feat: torch.Tensor,
+        target: torch.Tensor,
+        weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """As :meth:`norm_residual_target_and_weights` with the residual ``U_t - W D_t`` itself.
+
+        The Gauss-Newton residual is small next to ``W D_t``; adding it to the
+        projection only for the statistics to subtract the projection again
+        would round it to the projection's precision.
+        """
+        gap, omega, _projected = self._norm_residual(site, mode, feat=feat, target=target, weight=weight)
+        return gap, omega
+
+    def _norm_residual(
+        self, site: ResidualSite, mode: str, *, feat: torch.Tensor, target: torch.Tensor, weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(residual, token weights, W D)`` of the RMSNorm-aware objective (``[tokens, out]``)."""
+        work = self.work_dtype
         if site.end not in self.median_energy:
             raise RuntimeError(
                 f"{site.name}: calibration-wide median of {site.end!r} was not computed before norm_residual."
             )
-        feat_2d = feat.reshape(-1, feat.shape[-1]).float()
-        tgt_2d = target.reshape(-1, target.shape[-1]).float()
-        W_f = weight.detach().to(device=feat_2d.device, dtype=torch.float32)
+        feat_2d = feat.reshape(-1, feat.shape[-1]).to(work)
+        tgt_2d = target.reshape(-1, target.shape[-1]).to(work)
+        W_f = weight.detach().to(device=feat_2d.device, dtype=work)
         wd = feat_2d @ W_f.t()
-        end = self._reference_end(site).reshape(-1, tgt_2d.shape[-1]).to(device=feat_2d.device, dtype=torch.float32)
+        end = self._reference_end(site).reshape(-1, tgt_2d.shape[-1]).to(device=feat_2d.device, dtype=work)
         y_w = end - (tgt_2d - wd)
         d = float(tgt_2d.shape[-1])
         e2 = d * float(self.norm_eps)
-        r_w2 = y_w.pow(2).sum(dim=-1, keepdim=True) + e2
+        # The floor only matters for a zero state under a norm without epsilon (direction 0, not 0/0).
+        r_w2 = (y_w.pow(2).sum(dim=-1, keepdim=True) + e2).clamp_min(1e-30)
         r_w = r_w2.sqrt()
         nu_w = y_w / r_w
-        r_f2 = end.pow(2).sum(dim=-1, keepdim=True) + e2
+        r_f2 = (end.pow(2).sum(dim=-1, keepdim=True) + e2).clamp_min(1e-30)
         nu_f = end / r_f2.sqrt()
         e_dir = nu_f - nu_w
         e_tan = e_dir - (e_dir * nu_w).sum(dim=-1, keepdim=True) * nu_w
@@ -642,8 +716,7 @@ class ResidualTargets:
         else:
             denom = r_w2.squeeze(-1)
         omega = b_norm2 / denom.clamp_min(1e-30)
-        target_eff = (wd + r_w * e_tan).reshape_as(target).to(target.dtype)
-        return target_eff, omega
+        return r_w * e_tan, omega, wd
 
     @staticmethod
     def projects(mode: str) -> bool:

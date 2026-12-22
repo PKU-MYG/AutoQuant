@@ -117,6 +117,58 @@ def product_dtype(dtype: torch.dtype | None):
         _PRODUCT_DTYPE = previous
 
 
+#: Where the small residual of a paired or explicit-target statistic is formed
+#: (``requant.arithmetic``). Both compute the same statistics in exact arithmetic.
+#:
+#: * ``corrected``: ``X_f - X_q`` / ``T - W D`` is subtracted on the operands as
+#:   they are, then scaled by ``sqrt(2/n)`` and ``sqrt(omega)``. Equal operands
+#:   give exactly 0 and nothing is rounded before the cancellation.
+#: * ``historical``: both operands are scaled (each product rounded) before the
+#:   subtraction, bit for bit what releases up to commit 15ffe45 computed. The
+#:   rounding of the large operands then stays in the residual. Kept as the
+#:   control of historical comparisons and to continue their checkpoints.
+RESIDUAL_ARITHMETICS = ("corrected", "historical")
+
+_residual_arithmetic: str = "corrected"
+
+
+def normalize_residual_arithmetic(mode: str | None) -> str:
+    """``mode`` as one of :data:`RESIDUAL_ARITHMETICS` (``None``: ``corrected``)."""
+    text = "corrected" if mode is None else str(getattr(mode, "value", mode)).strip().lower()
+    if text not in RESIDUAL_ARITHMETICS:
+        raise ValueError(f"residual arithmetic must be one of {RESIDUAL_ARITHMETICS}; got {mode!r}")
+    return text
+
+
+def configure_residual_arithmetic(mode: str | None = None) -> None:
+    """Set the process-wide residual arithmetic (the calibration driver does, per run)."""
+    global _residual_arithmetic
+    _residual_arithmetic = normalize_residual_arithmetic(mode)
+
+
+def get_residual_arithmetic() -> str:
+    """The residual arithmetic statistics are collected with (``corrected`` / ``historical``)."""
+    return _residual_arithmetic
+
+
+@contextlib.contextmanager
+def residual_arithmetic(mode: str | None):
+    """Collect the enclosed statistics with ``mode`` (``None``: unchanged) and restore the setting after."""
+    global _residual_arithmetic
+    previous = _residual_arithmetic
+    if mode is not None:
+        _residual_arithmetic = normalize_residual_arithmetic(mode)
+    try:
+        yield
+    finally:
+        _residual_arithmetic = previous
+
+
+def statistics_dtype(accumulator: torch.Tensor) -> torch.dtype:
+    """Dtype the products of a statistic run in: the accumulator's unless :func:`product_dtype` set one."""
+    return _PRODUCT_DTYPE or accumulator.dtype
+
+
 def accumulate_hessian_(
     H: torch.Tensor,
     n_acc: int,
@@ -158,7 +210,9 @@ def accumulate_hessian_(
     Inputs are moved to the accumulator's device and dtype (float32 in every
     default path) before the products, so block computation on CUDA may
     accumulate into CPU storage (``hessian_device=cpu`` or the size
-    heuristic). Returns the new count.
+    heuristic). ``X_fp - X_q`` is formed before either factor scales it
+    (:data:`RESIDUAL_ARITHMETICS`); ``H`` does not depend on that choice.
+    Returns the new count.
     """
     if inp.dim() == 2:
         inp = inp.unsqueeze(0)
@@ -187,33 +241,54 @@ def accumulate_hessian_(
         acc.mul_(factor)
     n_acc += tmp
     hdev = H.device
-    work = _PRODUCT_DTYPE or H.dtype  # float32 unless the caller asked for float64 statistics
-    inp = math.sqrt(2 / n_acc) * (inp.float() if work == torch.float32 else inp.to(work)).to(hdev)
+    work = statistics_dtype(H)  # float32 unless the caller asked for float64 statistics
+    scale = math.sqrt(2 / n_acc)
+    inp = (inp.float() if work == torch.float32 else inp.to(work)).to(hdev)
     root = None
     if token_weight is not None:
         root = token_weight.reshape(1, -1).to(device=hdev, dtype=work).sqrt()
+    delta = None
+    paired = (dXXT is not None and fp_inp is not None) or bool(row_energy)
+    if paired and _residual_arithmetic == "corrected":
+        # The difference of the two streams first: exactly 0 where they agree.
+        delta = fp_inp.to(device=hdev, dtype=work) - inp
+        delta.mul_(scale)
+        if root is not None:
+            delta.mul_(root)
+    inp = scale * inp
+    if root is not None:
         inp = inp * root
     H.add_(inp.matmul(inp.t()).to(H.dtype))
+    if not paired:
+        return n_acc
+    if delta is None:  # historical: scale and round both operands, then subtract
+        fp_row = fp_inp.to(device=hdev, dtype=work)
+        if root is not None:
+            fp_row = fp_row * root
+        delta = fp_row * scale - inp
+        del fp_row
     if dXXT is not None and fp_inp is not None:
         if dXXT.device != hdev:
             raise ValueError(
                 f"H ({hdev}) and dXXT ({dXXT.device}) must share a storage device."
             )
-        fp_row = fp_inp.to(device=hdev, dtype=work)
-        if root is not None:
-            fp_row = fp_row * root
-        delta = fp_row * math.sqrt(2 / n_acc) - inp
         dXXT.add_(delta.matmul(inp.t()).to(dXXT.dtype))
-        for acc, weight in row_energy or ():
-            _accumulate_row_energy_(acc, weight, delta)
-    elif row_energy:
-        fp_row = fp_inp.to(device=hdev, dtype=work)
-        if root is not None:
-            fp_row = fp_row * root
-        delta = fp_row * math.sqrt(2 / n_acc) - inp
-        for acc, weight in row_energy:
-            _accumulate_row_energy_(acc, weight, delta)
+    for acc, weight in row_energy or ():
+        _accumulate_row_energy_(acc, weight, delta)
     return n_acc
+
+
+def target_residual(
+    feat: torch.Tensor, target: torch.Tensor, weight: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """``T_t - W D_t`` (``[tokens, out]``) in ``dtype`` on ``feat``'s device, unscaled.
+
+    The product and the subtraction both run in ``dtype``: a float32 product
+    cast to float64 afterwards would keep the float32 rounding of ``W D``.
+    """
+    feat = feat.reshape(-1, feat.shape[-1]).to(dtype)
+    target = target.reshape(-1, target.shape[-1]).to(device=feat.device, dtype=dtype)
+    return target - feat @ weight.detach().to(device=feat.device, dtype=dtype).t()
 
 
 def accumulate_target_(
@@ -226,8 +301,15 @@ def accumulate_target_(
     weight: torch.Tensor,
     token_weight: torch.Tensor | None = None,
     radial: torch.Tensor | None = None,
+    *,
+    residual: torch.Tensor | None = None,
 ) -> int:
     """Fold one batch of an explicit-target least-squares problem into its statistics.
+
+    ``residual`` (``[tokens, out]``): ``T_t - W D_t`` as the caller constructed it,
+    used instead of ``target`` (which may then be ``None``). A small mismatch is
+    then never recovered from the difference of two large projections, and the
+    product ``W D`` is not computed a second time where the caller needed it too.
 
     ``radial`` (``[tokens, out]`` unit vectors, experimental): the mismatch
     ``T_t - W D_t`` loses its component along ``radial_t`` before it enters
@@ -252,21 +334,25 @@ def accumulate_target_(
     so that for any ``Q`` the row loss ``k sum_t (T_t - Q D_t)_i^2`` equals
     ``e H e^T + 2 e.cross_i + energy_i`` with ``e = W_i - Q_i``. All three are
     token-normalized exactly like :func:`accumulate_hessian_`, and an empty
-    batch changes nothing. The products run in float32 on ``H``'s device (the
-    operands are cast before the subtraction); the squares are summed in
-    float64. Returns the new token count.
+    batch changes nothing. The products run in float32 (:func:`statistics_dtype`)
+    on ``H``'s device and the operands are cast to it before the subtraction,
+    which precedes both scale factors (:data:`RESIDUAL_ARITHMETICS`); the
+    squares are summed in float64. Returns the new token count.
     """
     feat = feat.reshape(-1, feat.shape[-1])
-    target = target.reshape(-1, target.shape[-1])
-    if feat.shape[0] != target.shape[0]:
+    if target is None and residual is None:
+        raise ValueError("target statistics need a target or a directly constructed residual.")
+    outputs = target if residual is None else residual
+    outputs = outputs.reshape(-1, outputs.shape[-1])
+    if feat.shape[0] != outputs.shape[0]:
         raise ValueError(
             "target statistics need features and targets of the same tokens: "
-            f"{feat.shape[0]} feature rows, {target.shape[0]} target rows."
+            f"{feat.shape[0]} feature rows, {outputs.shape[0]} target rows."
         )
-    if tuple(cross.shape) != (target.shape[1], feat.shape[1]) or tuple(weight.shape) != tuple(cross.shape):
+    if tuple(cross.shape) != (outputs.shape[1], feat.shape[1]) or tuple(weight.shape) != tuple(cross.shape):
         raise ValueError(
             f"cross statistic {tuple(cross.shape)} / weight {tuple(weight.shape)} do not match "
-            f"targets x features ({target.shape[1]}, {feat.shape[1]})."
+            f"targets x features ({outputs.shape[1]}, {feat.shape[1]})."
         )
     tmp = feat.shape[0]
     if tmp == 0:
@@ -277,10 +363,17 @@ def accumulate_target_(
     energy.mul_(factor)
     n_acc += tmp
     hdev = H.device
-    work = _PRODUCT_DTYPE or H.dtype  # float32 unless the caller asked for float64 statistics
+    work = statistics_dtype(H)  # float32 unless the caller asked for float64 statistics
     scale = math.sqrt(2 / n_acc)
-    feat = feat.to(device=hdev, dtype=work) * scale
-    residual = target.to(device=hdev, dtype=work) * scale
+    feat = feat.to(device=hdev, dtype=work)
+    # What enters the statistics is (T - W D) scaled: formed on the unscaled
+    # operands, except in the historical control.
+    scaled_first = residual is None and _residual_arithmetic == "historical"
+    if residual is not None or scaled_first:
+        residual = outputs.to(device=hdev, dtype=work) * scale
+    else:
+        residual = target_residual(feat, outputs, weight, work).mul_(scale)
+    feat = feat * scale
     if token_weight is not None:
         if token_weight.numel() != tmp:
             raise ValueError(f"token_weight has {token_weight.numel()} entries for {tmp} tokens.")
@@ -288,7 +381,8 @@ def accumulate_target_(
         feat = feat * root
         residual = residual * root
     H.add_(feat.t().matmul(feat).to(H.dtype))
-    residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=work).t()))
+    if scaled_first:
+        residual.sub_(feat.matmul(weight.detach().to(device=hdev, dtype=work).t()))
     if radial is not None:
         if tuple(radial.shape) != tuple(residual.shape):
             raise ValueError(
@@ -313,7 +407,7 @@ def _accumulate_row_energy_(acc: torch.Tensor, weight: torch.Tensor, delta: torc
     """``acc += sum_t (weight @ delta[:, t])^2`` per output row, in token chunks.
 
     ``delta`` is ``[cols, tokens]``, already scaled by ``sqrt(2/n)``. The
-    products run in float32 on ``delta``'s device; the squares are summed in
+    products run in ``delta``'s dtype on its device; the squares are summed in
     float64 so that long streams do not lose small rows.
     """
     weight = weight.detach().to(device=delta.device, dtype=delta.dtype)
