@@ -3504,9 +3504,15 @@ class _StreamedReference:
             residual.on_state["teacher"] = self.stop.seen
         self.swaps = []
         for name, module in block.linears.items():
-            weight = fp_weights.get(_quantizer_key(block.index, name))
+            key = _quantizer_key(block.index, name)
+            weight = fp_weights.get(key)
             if weight is not None:
                 self.swaps.append((unwrap_weight_module(module), weight))
+            elif key in session.quantizers:
+                raise RuntimeError(
+                    f"{key}: a streamed reference forward needs its original weight, which this rank did not "
+                    "keep. Run without expert_parallel_solve."
+                )
         self.act_quantizers = [
             quantizer
             for module in block.layer.modules()
@@ -4060,6 +4066,11 @@ def _run_rtn(
     rq_policy.check_supported(config)
     if rq_policy.calib_act_quant:
         _check_act_quant(config)
+    if rq_policy.direction_aware and dp.get_world_size() > 1:
+        raise AutoQuantConfigurationError(
+            "requant.dir_comp runs in one process: its statistics are not merged across ranks, so every rank "
+            "would solve on its own share of the calibration windows and keep other weights."
+        )
     session = _open_session(
         model,
         config,
@@ -4074,11 +4085,18 @@ def _run_rtn(
     )
     dpc = session.dpc
     use_requant = rq_policy.enabled
+    # dir_comp and cross_layer_val run the reference forwards of their solves
+    # themselves and advance its bank once. A pass that captures the reference
+    # up front would advance it a second time, and hand its inputs to the
+    # H-only solve they start from.
+    own_reference = rq_policy.direction_aware or rq_policy.cross_layer_val != "none"
     policy = _RTNPolicy(
         use_requant=use_requant,
         paired=rq_policy.paired,
         calib_act_quant=rq_policy.calib_act_quant,
-        reference=_rtn_reference_mode(session.ep_solve) if rq_policy.paired else "none",
+        reference=(
+            "none" if not rq_policy.paired else "stream" if own_reference else _rtn_reference_mode(session.ep_solve)
+        ),
         group_size=_group_size(config),
         rq_args=_requant_args(config, solve_intra_parallel) if use_requant else None,
         token_weight=rq_policy.effective_token_weight,

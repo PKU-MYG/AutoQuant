@@ -368,6 +368,56 @@ def test_the_log_counts_the_jobs_of_the_candidate_that_was_kept(caplog):
         assert (int(paired) + int(residual) > 0) == (winner != "h_only"), (winner, paired, residual, h_only)
 
 
+@pytest.mark.parametrize("options", (
+    dict(cross_layer_val="existing"),
+    dict(mismatch="paired", dir_comp="gate", dir_comp_top_features=6, dir_comp_chunk_features=2),
+), ids=("cross_layer_val", "dir_comp"))
+def test_a_cached_reference_leaves_modes_with_their_own_reference_alone(options, monkeypatch):
+    """The reference bank advances once per block, and the H-only start gets no reference inputs."""
+    torch.manual_seed(5)
+    batches = [torch.randint(0, 64, (4, 16)) for _ in range(4)]
+    config = QuantConfig(
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        requant=ReQuantHParams(strategy="parallel_greedy", num_sweeps=2, min_gain_eps=0.2, **options),
+    )
+    validation = {"cross_layer_val_batches": batches[:2]} if "cross_layer_val" in options else {}
+    runs = {}
+    for reference in ("stream", "cache"):
+        monkeypatch.setenv("AUTOQUANT_RTN_REFERENCE", reference)
+        runs[reference] = _make_tiny_model(seed=5, dtype=torch.float32, n_layers=3)
+        run_rtn(runs[reference], config, batches, device="cpu", seqlen=16, **validation)
+    for (name, streamed), cached in zip(runs["stream"].named_parameters(), runs["cache"].parameters()):
+        assert torch.equal(streamed, cached), name
+
+
+def test_direction_aware_compensation_refuses_several_processes(monkeypatch):
+    """Its statistics are not merged: every rank would keep the weights of its own share of the data."""
+    from auto_quant.calibration import driver
+    from auto_quant.exceptions import AutoQuantConfigurationError
+
+    monkeypatch.setattr(driver.dp, "get_world_size", lambda: 2)
+    config = QuantConfig(
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        requant=ReQuantHParams(strategy="parallel_greedy", mismatch="none", dir_comp="gate"),
+    )
+    with pytest.raises(AutoQuantConfigurationError, match="dir_comp runs in one process"):
+        run_rtn(_make_tiny_model(), config, [torch.randint(0, 64, (2, 16))], device="cpu", seqlen=16)
+
+
+def test_a_streamed_reference_refuses_a_missing_original_weight():
+    """Under expert-parallel solve a rank keeps only its own experts: the forward would use quantized ones."""
+    from types import SimpleNamespace
+
+    from auto_quant.calibration import driver
+
+    linears = {"mlp.experts.0.gate_proj": nn.Linear(4, 4, bias=False), "mlp.experts.1.gate_proj": nn.Linear(4, 4, bias=False)}
+    keys = [f"model.layers.0.{name}" for name in linears]
+    session = SimpleNamespace(quantizers=dict.fromkeys(keys))
+    block = SimpleNamespace(index=0, dev=torch.device("cpu"), linears=linears, layer=nn.ModuleDict())
+    with pytest.raises(RuntimeError, match=r"experts\.1\.gate_proj: a streamed reference forward needs its original weight"):
+        driver._StreamedReference(session, block, {keys[0]: linears["mlp.experts.0.gate_proj"].weight.data}, [])
+
+
 def test_norm_residual_target_bounded_under_massive_outliers():
     from auto_quant.calibration.residual_targets import ResidualSite, ResidualTargets
 
