@@ -503,3 +503,40 @@ def test_a_large_weight_is_rotated_in_row_blocks(dtype, rows, monkeypatch):
     parameter = torch.nn.Parameter(weight.clone())
     transform._rotate_param_input(parameter, rotation)
     assert torch.equal(parameter.data, want)
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+@pytest.mark.parametrize("size", (16, 64, 1024))
+def test_the_fast_hadamard_product_rotates_like_the_dense_one(dtype, size):
+    """Two products with sqrt(n) x sqrt(n) factors give the same rotated weights and biases."""
+    from auto_quant.algorithms.transforms.rotation import transform
+    from auto_quant.algorithms.transforms.rotation.hadamard import random_hadamard_matrix
+
+    torch.manual_seed(5)
+    rotation = random_hadamard_matrix(size, torch.device("cpu")).to(torch.float64)
+    signs = transform._compact(rotation)
+    assert signs.ndim == 1
+    spread = lambda *shape: (torch.randn(shape) * 10 ** torch.empty(shape).uniform_(-6, 0)).to(dtype)  # noqa: E731
+    reader, writer = torch.nn.Linear(size, 96, dtype=dtype), torch.nn.Linear(96, size, dtype=dtype)
+    into, out_of, bias = spread(96, size), spread(size, 96), spread(size)
+    reader.weight.data, writer.weight.data, writer.bias.data = into.clone(), out_of.clone(), bias.clone()
+    transform._rotate_in_place_input(reader, signs)
+    transform._rotate_in_place_output(writer, signs)
+    assert torch.equal(reader.weight.data, (into.double() @ rotation).to(dtype))
+    assert torch.equal(writer.weight.data, (rotation.T @ out_of.double()).to(dtype))
+    assert torch.equal(writer.bias.data, (rotation.T @ bias.double()).to(dtype))
+    assert reader.weight.data.is_contiguous() and writer.weight.data.is_contiguous()
+
+
+def test_only_an_exact_hadamard_matrix_loses_its_product():
+    """A learned rotation, a size with an irrational scale and a changed entry keep the dense product."""
+    from auto_quant.algorithms.transforms.rotation import transform
+    from auto_quant.algorithms.transforms.rotation.hadamard import random_hadamard_matrix
+
+    torch.manual_seed(5)
+    cpu = torch.device("cpu")
+    learned = torch.linalg.qr(torch.randn(64, 64, dtype=torch.float64)).Q
+    changed = random_hadamard_matrix(64, cpu).to(torch.float64)
+    changed[3, 5] *= -1
+    for matrix in (learned, changed, random_hadamard_matrix(128, cpu).to(torch.float64)):
+        assert transform._compact(matrix) is matrix

@@ -6,6 +6,7 @@
 
 import math
 from pathlib import Path
+from typing import Optional
 
 import torch
 
@@ -61,6 +62,31 @@ def random_hadamard_matrix(size: int, device) -> torch.Tensor:
     Q = Q * 2 - 1
     Q = torch.diag(Q)
     return matmul_hadU(Q).to(device)
+
+
+def random_hadamard_signs(R: torch.Tensor) -> Optional[torch.Tensor]:
+    """Signs ``s`` with ``R == diag(s) @ H / sqrt(n)`` if ``R`` is a :func:`random_hadamard_matrix`, else ``None``.
+
+    Sizes that are no power of 4 are refused: there ``1 / sqrt(n)`` rounds every product, so
+    :func:`times_random_hadamard` could differ from ``X @ R`` in the last bit.
+    """
+    n = R.shape[0]
+    if not is_pow2(n) or n.bit_length() % 2 == 0:
+        return None
+    signs = R[:, 0].sign()
+    return signs if torch.equal(matmul_hadU(torch.diag(signs)), R) else None
+
+
+def times_random_hadamard(X: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
+    """``X @ R`` for the matrix ``R`` of :func:`random_hadamard_signs`.
+
+    ``H_n`` is the Kronecker product of two ``H_r`` with ``r = sqrt(n)``: two small products take
+    ``4 n r`` operations per row instead of ``2 n^2`` (32 times fewer for ``n = 4096``). Every factor
+    is 1, -1 or a power of two, so as with the dense product only sums can round.
+    """
+    root = math.isqrt(signs.numel())
+    H = matmul_hadU(torch.eye(root, dtype=X.dtype, device=X.device)).sign()
+    return ((H @ (X * signs).reshape(-1, root, root) @ H) / root).reshape(X.shape)
 
 
 def hadamard_matrix(size: int, device) -> torch.Tensor:

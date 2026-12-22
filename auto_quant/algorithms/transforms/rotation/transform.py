@@ -160,13 +160,31 @@ def _fuse_layer_norms(analyzer) -> None:
 _ROTATE_ROWS = 16384
 
 
+def _compact(R1):
+    """``R1``, or only its signs where the fast Hadamard product gives the same values."""
+    from auto_quant.algorithms.transforms.rotation.hadamard import random_hadamard_signs
+
+    signs = random_hadamard_signs(R1)
+    return R1 if signs is None else signs
+
+
+def _times_r1(X, R1, *, output=False):
+    """``X @ R1``, with ``output`` ``R1.T @ X``, in float64; ``R1`` is the matrix or its signs (:func:`_compact`)."""
+    from auto_quant.algorithms.transforms.rotation.hadamard import times_random_hadamard
+
+    X = X.double()
+    if R1.ndim == 2:
+        return R1.T @ X if output else X @ R1
+    return times_random_hadamard(X.t(), R1).t() if output else times_random_hadamard(X, R1)
+
+
 def _rotated_input(weight, R1):
     """``weight @ R1`` computed in float64, rounded to the dtype of ``weight``."""
     if weight.shape[0] <= _ROTATE_ROWS:
-        return (weight.double() @ R1).to(weight.dtype)
+        return _times_r1(weight, R1).to(weight.dtype)
     rotated = weight.new_empty(weight.shape)
     for out, rows in zip(rotated.split(_ROTATE_ROWS), weight.split(_ROTATE_ROWS)):
-        out.copy_((rows.double() @ R1).to(weight.dtype))
+        out.copy_(_times_r1(rows, R1).to(weight.dtype))
     return rotated
 
 
@@ -180,12 +198,10 @@ def _rotate_param_input(param, R1) -> None:
 
 
 def _rotate_in_place_output(W, R1) -> None:
-    import torch
-
     dtype = W.weight.dtype
-    W.weight.data = torch.matmul(R1.T, W.weight.data.double()).to(dtype)
+    W.weight.data = _times_r1(W.weight.data, R1, output=True).to(dtype).contiguous()
     if W.bias is not None:
-        W.bias.data = torch.matmul(R1.T, W.bias.data.double()).to(dtype)
+        W.bias.data = _times_r1(W.bias.data, R1, output=True).to(dtype)
 
 
 def _staged(module, device, fn) -> None:
@@ -237,6 +253,7 @@ def _rotate_model(
     else:
         ckpt = None
         R1_cpu = random_hadamard_matrix(hidden, cpu).to(torch.float64)
+    R1_apply = R1_cpu if skip_r1 else _compact(R1_cpu)
 
     layers = analyzer.get_layers()
     can_r2 = config.rotate_attention and is_pow2(head_dim)
@@ -301,7 +318,7 @@ def _rotate_model(
 
     # Pre-block R1 rotation of the (large) embedding + head, staged on ``device``.
     if not skip_r1:
-        R1_primary = R1_cpu.to(device)
+        R1_primary = R1_apply.to(device)
         if config.rotate_embeddings:
             emb = analyzer.get_embed_layer()
             _staged(emb, device, lambda: _rotate_in_place_input(emb, R1_primary))
@@ -313,7 +330,7 @@ def _rotate_model(
 
     if len(gpus) <= 1:
         # Single-GPU (or CPU): stage each block on ``device`` in turn.
-        R1_dev = R1_cpu.to(device)
+        R1_dev = R1_apply.to(device)
         for plan in plans:
             _staged(plan["block"], device, lambda p=plan: _apply_one(p, device, R1_dev))
         return R1_cpu
@@ -323,7 +340,7 @@ def _rotate_model(
     # are read-only per device) then returned to its home device. PyTorch releases
     # the GIL during CUDA copies/kernels, so the GPUs run concurrently.
     logger.info("Rotating %d blocks across %d GPUs: %s", len(plans), len(gpus), [str(g) for g in gpus])
-    R1_by_dev = {g: R1_cpu.to(g) for g in gpus}
+    R1_by_dev = {g: R1_apply.to(g) for g in gpus}
     k = len(gpus)
     errors: list = []
 
@@ -468,6 +485,7 @@ class StreamingRotation:
             else:
                 ckpt = None
                 self.R1 = random_hadamard_matrix(hidden, cpu).to(torch.float64)
+            self._R1_apply = self.R1 if self.skip_r1 else _compact(self.R1)
 
             can_r2 = config.rotate_attention and is_pow2(self.head_dim)
             layer_types = getattr(analyzer.text_config, "layer_types", None)
@@ -518,7 +536,7 @@ class StreamingRotation:
                     norm = analyzer.get_norm_before_head()
                     head_scale = rms_norm_scale(norm).clone()
                     _fuse_ln_linears(norm, [analyzer.get_lm_head()])
-                R1 = self.R1.to(device)
+                R1 = self._R1_apply.to(device)
                 if config.rotate_embeddings:
                     emb = analyzer.get_embed_layer()
                     _staged(emb, device, lambda: _rotate_in_place_input(emb, R1))
@@ -557,7 +575,7 @@ class StreamingRotation:
             if not self.skip_r1 and config.fuse_layer_norms:
                 _fuse_block_layer_norms(analyzer, block)
 
-            R1 = None if self.skip_r1 else self.R1.to(device)
+            R1 = None if self.skip_r1 else self._R1_apply.to(device)
             R2 = self.R2s[idx]
             if R2 is not None:
                 R2 = R2.to(device)
