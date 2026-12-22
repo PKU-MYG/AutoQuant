@@ -249,9 +249,13 @@ def accumulate_hessian_(
         root = token_weight.reshape(1, -1).to(device=hdev, dtype=work).sqrt()
     delta = None
     paired = (dXXT is not None and fp_inp is not None) or bool(row_energy)
+    if paired:
+        # Inputs kept on the host cross in their own dtype and layout. One call for device and dtype
+        # transposes and converts them on the CPU first: 0.3 s per batch, the copy alone takes 0.01 s.
+        fp_inp = fp_inp.to(hdev)
     if paired and _residual_arithmetic == "corrected":
         # The difference of the two streams first: exactly 0 where they agree.
-        delta = fp_inp.to(device=hdev, dtype=work) - inp
+        delta = fp_inp.to(work) - inp
         delta.mul_(scale)
         if root is not None:
             delta.mul_(root)
@@ -262,7 +266,7 @@ def accumulate_hessian_(
     if not paired:
         return n_acc
     if delta is None:  # historical: scale and round both operands, then subtract
-        fp_row = fp_inp.to(device=hdev, dtype=work)
+        fp_row = fp_inp.to(work)
         if root is not None:
             fp_row = fp_row * root
         delta = fp_row * scale - inp
