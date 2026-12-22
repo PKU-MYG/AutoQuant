@@ -61,13 +61,13 @@ class _Block(nn.Module):
 def _captured_requant_hooks(monkeypatch, use_dxxt):
     """Run ``requant_layer``; return its statistics hook and FP-input cache list."""
     captured = []
-    real_register = nn.Module.register_forward_hook
+    real_register = nn.Module.register_forward_pre_hook
 
     def _register(module, hook, *args, **kwargs):
         captured.append(hook)
         return real_register(module, hook, *args, **kwargs)
 
-    monkeypatch.setattr(nn.Module, "register_forward_hook", _register)
+    monkeypatch.setattr(nn.Module, "register_forward_pre_hook", _register)
     block = _Block()
     quantizer = WeightQuantizer()
     quantizer.configure(4, perchannel=True, sym=True)
@@ -90,7 +90,7 @@ def _captured_requant_hooks(monkeypatch, use_dxxt):
         torch.device("cpu"),
         fp_inputs_cache=fp_cache,
     )
-    monkeypatch.setattr(nn.Module, "register_forward_hook", real_register)
+    monkeypatch.setattr(nn.Module, "register_forward_pre_hook", real_register)
     assert len(captured) == 1
     return captured[0], (fp_cache or {}).get("proj")
 
@@ -108,7 +108,7 @@ def test_requant_statistics_hook_accepts_cuda_inputs_with_cpu_hessian(
             fp_list.append(torch.empty(COLS, 6, device="cpu"))
         # The hook mutates its CPU accumulators; a device mismatch would raise
         # FakeTensorDeviceMismatchError (cpu vs cuda:0).
-        hook(None, (x,), None)
+        hook(None, (x,))
 
 
 @pytest.mark.parametrize("cpu_hessians", ["explicit", "heuristic"], indirect=True)

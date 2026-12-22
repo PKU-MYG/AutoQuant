@@ -174,10 +174,12 @@ class SolveDiag:
         self.first = None
 
     # -- called from the row solver ------------------------------------
-    def first_step(self, gain: torch.Tensor, margin: torch.Tensor) -> None:
-        """Best gain and margin of every row before the first move."""
+    def first_step(self, gain: torch.Tensor, margin: torch.Tensor, rows: torch.Tensor) -> None:
+        """Best gain and margin of the rows ``rows`` (one block of the solve) before their first move."""
         if self.first is None:
-            self.first = (gain.to(self.wide).clone(), margin.to(self.wide).clone())
+            self.first = tuple(torch.zeros_like(self.gain_sum) for _ in range(2))
+        for record, value in zip(self.first, (gain, margin)):
+            record[rows] = value.to(self.wide)
 
     def add_gain(self, rows: torch.Tensor, gain: torch.Tensor) -> None:
         self.gain_sum.index_add_(0, rows, gain.to(self.wide))

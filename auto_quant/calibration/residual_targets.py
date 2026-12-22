@@ -213,6 +213,8 @@ class ResidualTargets:
         self._teacher: list = []
         self._cursor = 0
         self._handles: list = []
+        #: Called with the key of every state a forward of that role records.
+        self.on_state: dict = {"teacher": None, "student": None}
         self._mlp = analyzer._mlp(layer)
         self._wrapped = False
         self._norm = None
@@ -261,21 +263,26 @@ class ResidualTargets:
             mlp.experts_forward = experts_forward  # instance attribute over the method
             self._wrapped = True
 
+    def _record_state(self, key: str, value: torch.Tensor) -> None:
+        self._now[key] = value.detach()
+        if self.on_state[self._role] is not None:
+            self.on_state[self._role](key)
+
     def _on_block_input(self, _module, args, kwargs):
         if self._role is not None:
             hidden = _hidden(args[0]) if args else _hidden(kwargs.get("hidden_states"))
             if hidden is not None:
-                self._now["h"] = hidden.detach()
+                self._record_state("h", hidden)
 
     def _on_block_output(self, _module, _args, output):
         if self._role is not None:
             hidden = _hidden(output)
             if hidden is not None:
-                self._now["y"] = hidden.detach()
+                self._record_state("y", hidden)
 
     def _on_norm_input(self, _module, args):
         if self._role is not None and args:
-            self._now["r"] = args[0].detach()
+            self._record_state("r", args[0])
 
     def _on_gate(self, _module, _args, output):
         if self._role is not None:
@@ -314,12 +321,16 @@ class ResidualTargets:
             self._role = None
 
     @contextlib.contextmanager
-    def teacher(self):
-        """Record the reference sums of one reference forward of the block."""
+    def teacher(self, states: Optional[Sequence[str]] = None):
+        """Record the reference sums of one reference forward of the block.
+
+        ``states``: the ones the statistics forward it is paired with reads
+        (:meth:`states_read`); ``None``: all of them.
+        """
         with self._recording("teacher"):
             yield
         entry = {}
-        for key in self._kept_states():
+        for key in self._kept_states() if states is None else sorted(states):
             if key not in self._now:
                 raise RuntimeError(f"reference forward did not expose the residual state {key!r}")
             value = self._now[key]
@@ -343,6 +354,14 @@ class ResidualTargets:
         if self.inputs:
             keys |= {site.start for site in self.sites.values()}
         return sorted(keys)
+
+    def states_read(self, groups: Sequence[Sequence[str]]) -> set:
+        """Reference states that targets and token weights of the sequential groups ``groups`` may read."""
+        keys = set()
+        for names in groups:
+            site = self.site_for(names)
+            keys.add(site.end if site is not None else self.input_state(names) if self.inputs else None)
+        return keys - {None}
 
     def rewind(self) -> None:
         """Pair the next student forward with the first kept reference batch again."""

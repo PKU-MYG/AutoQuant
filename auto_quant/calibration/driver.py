@@ -61,6 +61,8 @@ from auto_quant.kernels.requant import (
     FPInputsCache,
     GPTQReQuant,
     SolverTally,
+    StopAfterRecording,
+    StopStatistics,
     _execute_gptq_phase1_shape_batched,
     _execute_requant_jobs,
     _share_group_statistics,
@@ -2200,14 +2202,6 @@ def _check_paired_statistics(block: _Block, group_states) -> None:
             )
 
 
-class _StopStatistics(BaseException):
-    """Ends a statistics-only block forward once every hooked linear has fired.
-
-    A ``BaseException`` so model code that catches ``Exception`` around a
-    projection (e.g. a kernel fallback) cannot swallow it and repeat the call.
-    """
-
-
 class _StatisticsPass:
     """Statistics hooks and block forwards of one solve step.
 
@@ -2276,7 +2270,7 @@ class _StatisticsPass:
             self._calls[name] += 1
             if self._early_stop and all(self._calls.values()):
                 self._stopped = True
-                raise _StopStatistics
+                raise StopStatistics
 
         return hook
 
@@ -2338,7 +2332,7 @@ class _StatisticsPass:
                 with witness if witness is not None else nullcontext():
                     with recorder.student() if recorder is not None else nullcontext():
                         _run_block(layer, batch, extra_args, kwargs, dev)
-            except _StopStatistics:
+            except StopStatistics:
                 self.early_stopped += 1
             else:
                 if not self._stopped:
@@ -3464,19 +3458,27 @@ class _StreamedReference:
     those replays writes the outputs back.
 
     ``residual`` additionally records the reference residual sums of each
-    batch (the stage refines a projection that writes the residual stream).
+    batch (the stage refines a projection that writes the residual stream),
+    those named in ``states`` (``None``: all). A replay that only records ends
+    behind the last input or state it is run for (:class:`StopAfterRecording`).
     """
 
     def __init__(
         self, session: _Session, block: _Block, fp_weights: dict, groups, *,
-        advance: bool = True, residual: ResidualTargets | None = None,
+        advance: bool = True, residual: ResidualTargets | None = None, states=None,
     ):
         self.session, self.block = session, block
         self.advance = advance
-        self.residual = residual
+        self.residual, self.states = residual, states
         self.cache = FPInputsCache(groups, device=block.dev, names=_fp_cache_names(groups))
         self.cache.recording = False
         self.cache.add_hook(block.linears)
+        read = [] if residual is None else residual._kept_states() if states is None else states
+        self.stop = StopAfterRecording()
+        self.stop.expect([*self.cache.names, *read], eligible=not advance)
+        self.cache.on_record = self.stop.seen
+        if residual is not None:
+            residual.on_state["teacher"] = self.stop.seen
         self.swaps = []
         for name, module in block.linears.items():
             weight = fp_weights.get(_quantizer_key(block.index, name))
@@ -3506,7 +3508,8 @@ class _StreamedReference:
             for quantizer in self.act_quantizers:
                 quantizer.bits = 16
             self.cache.recording = True
-            with self.residual.teacher() if self.residual is not None else nullcontext():
+            recording = self.residual.teacher(self.states) if self.residual is not None else nullcontext()
+            with recording, self.stop.forward():
                 _forward_bank_batch(
                     block.layer, session.fp_inps, indices, session.ctx, block.index, block.dev,
                     update=self.advance,
@@ -3522,6 +3525,8 @@ class _StreamedReference:
     def close(self) -> None:
         self.cache.clear_hook()
         self.cache.clear_cache()
+        if self.residual is not None:
+            self.residual.on_state["teacher"] = None
 
 
 def _rtn_stages(block: _Block, config, last: Sequence[str] = ()) -> list:
@@ -3693,9 +3698,10 @@ def _refine_rtn_block_by_stage(
                 )
             ]
             if groups or sited or weighted:
+                recorded = residual if sited else weight_source if weighted else None
                 reference = _StreamedReference(
                     session, block, fp_weights, groups, advance=(advance_fp and k == advance_at),
-                    residual=residual if sited else weight_source if weighted else None,
+                    residual=recorded, states=None if recorded is None else recorded.states_read(stage),
                 )
                 fp_inputs = reference.inputs
         try:
@@ -3713,6 +3719,7 @@ def _refine_rtn_block_by_stage(
                 before_batch=reference,
                 residual=residual,
                 token_weight_source=weight_source,
+                early_stop=True,
             )
         finally:
             if reference is not None:

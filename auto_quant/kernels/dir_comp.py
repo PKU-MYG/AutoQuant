@@ -322,6 +322,16 @@ def solve_dircomp_rows_parallel_greedy(
     return Q, W_int, n_updates, int(steps)
 
 
+def _to_device(bank: torch.Tensor, rows, dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """``bank[rows]`` on ``dev`` in ``dtype``, sent as it is stored.
+
+    ``tensor.to(dev, dtype)`` of a host tensor converts before it copies: a
+    bfloat16 bank would cross the bus as float32. Widening is exact on either
+    side.
+    """
+    return bank[rows].to(dev).to(dtype)
+
+
 @torch.no_grad()
 def _capture_block_mlp_streams(
     layer: nn.Module,
@@ -335,11 +345,16 @@ def _capture_block_mlp_streams(
     forward_bank_batch: Callable,
     batch_size: int,
     dev: torch.device,
+    *,
+    y_dtype: Optional[torch.dtype] = None,
 ) -> dict[str, torch.Tensor]:
-    """Capture (x_q, x_f, S_q, Y_f, y_0) for this single block on CPU (freed right after block).
+    """Capture (x_q, x_f, Y_f, y_0) of this block, ``[tokens, hidden]`` (freed right after the block).
 
     Attention runs once for teacher and once for student; subsequent SwiGLU
-    feature passes reuse (x_q, x_f, S_q, Y_f) directly with zero extra attention work.
+    feature passes reuse (x_q, x_f, Y_f) directly with zero extra attention work.
+    The teacher forwards write their outputs into ``fp_inps`` (this advances the
+    bank); ``Y_f`` is that bank, not a copy of it, and must not be written.
+    ``y_dtype``: dtype ``y_0`` is stored in (default: the bank's).
     """
     n_win = len(local_rows)
     seqlen = inps.shape[1]
@@ -349,17 +364,10 @@ def _capture_block_mlp_streams(
 
     x_q_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
     x_f_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
-    S_q_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
-    Y_f_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
-    y_0_buf = torch.empty((N, hidden), dtype=dtype, device="cpu")
+    y_0_buf = torch.empty((N, hidden), dtype=y_dtype or dtype, device="cpu")
 
     rec: dict[str, torch.Tensor] = {}
-    post_norm = mlp_info["post_attn_norm"]
     gate_lin = mlp_info["gate"]
-
-    def _on_norm_in(_m, args):
-        if args:
-            rec["S"] = args[0].detach()
 
     def _on_gate_in(_m, args):
         if args:
@@ -369,9 +377,19 @@ def _capture_block_mlp_streams(
         t = out[0] if isinstance(out, (tuple, list)) else out
         rec["y"] = t.detach()
 
-    h1 = post_norm.register_forward_pre_hook(_on_norm_in)
-    h2 = gate_lin.register_forward_pre_hook(_on_gate_in)
-    h3 = layer.register_forward_hook(_on_block_out)
+    def _record(bank, *, update: bool, **buffers) -> None:
+        offset = 0
+        for start in range(0, n_win, batch_size):
+            indices = local_rows[start : start + batch_size]
+            cnt = len(indices) * seqlen
+            rec.clear()
+            forward_bank_batch(layer, bank, indices, update=update)
+            for key, buffer in buffers.items():
+                buffer[offset : offset + cnt].copy_(rec[key].reshape(cnt, hidden))
+            offset += cnt
+
+    h1 = gate_lin.register_forward_pre_hook(_on_gate_in)
+    h2 = layer.register_forward_hook(_on_block_out)
 
     # Prepare FP weight swaps for teacher pass (advancing fp_inps happens outside or via caller)
     swaps = []
@@ -381,47 +399,26 @@ def _capture_block_mlp_streams(
             swaps.append((unwrap_weight_module(mod), w))
 
     try:
-        offset = 0
         # Pass A: Student block forwards (with current matched H-only weights)
-        for start in range(0, n_win, batch_size):
-            indices = local_rows[start : start + batch_size]
-            cnt = len(indices) * seqlen
-            rec.clear()
-            forward_bank_batch(layer, inps, indices, update=False)
-            x_q_buf[offset : offset + cnt].copy_(rec["x"].reshape(cnt, hidden), non_blocking=True)
-            S_q_buf[offset : offset + cnt].copy_(rec["S"].reshape(cnt, hidden), non_blocking=True)
-            y_0_buf[offset : offset + cnt].copy_(rec["y"].reshape(cnt, hidden), non_blocking=True)
-            offset += cnt
+        _record(inps, update=False, x=x_q_buf, y=y_0_buf)
 
         # Pass B: Teacher block forwards (restoring FP weights temporarily, advancing fp_inps!)
         saved_q = [m.weight.data for m, _ in swaps]
         try:
             for m, w_fp in swaps:
                 m.weight.data = w_fp
-            offset = 0
-            for start in range(0, n_win, batch_size):
-                indices = local_rows[start : start + batch_size]
-                cnt = len(indices) * seqlen
-                rec.clear()
-                forward_bank_batch(layer, fp_inps, indices, update=True)
-                x_f_buf[offset : offset + cnt].copy_(rec["x"].reshape(cnt, hidden), non_blocking=True)
-                Y_f_buf[offset : offset + cnt].copy_(rec["y"].reshape(cnt, hidden), non_blocking=True)
-                offset += cnt
+            _record(fp_inps, update=True, x=x_f_buf)
         finally:
             for (m, _), w_q in zip(swaps, saved_q):
                 m.weight.data = w_q
     finally:
         h1.remove()
         h2.remove()
-        h3.remove()
 
-    return {
-        "x_q": x_q_buf,
-        "x_f": x_f_buf,
-        "S_q": S_q_buf,
-        "Y_f": Y_f_buf,
-        "y_0": y_0_buf,
-    }
+    rows = list(local_rows)
+    contiguous = rows == list(range(rows[0], rows[0] + n_win)) if rows else True
+    Y_f = fp_inps[rows[0] : rows[0] + n_win] if rows and contiguous else fp_inps[rows]
+    return {"x_q": x_q_buf, "x_f": x_f_buf, "Y_f": Y_f.reshape(N, hidden), "y_0": y_0_buf}
 
 
 @torch.no_grad()
@@ -473,6 +470,11 @@ def refine_block_direction_aware(
     ``on_after_gate`` (optional callback, used by A8 cross-layer validation):
     invoked right after the gate_proj stage completes so the caller can snapshot
     the gate-only candidate before alternating up_proj updates begin.
+
+    The token streams stay on the host and cross to ``dev`` once per pass, so
+    passes are shared: a chunk's move is added to the refreshed output by the
+    next pass that reads it, and the teacher's pre-activations of the selected
+    features are computed for all chunks in the first one.
     """
     gamma = float(gamma)
     if not (math.isfinite(gamma) and 0.0 <= gamma <= 1.0):
@@ -510,28 +512,68 @@ def refine_block_direction_aware(
     streams = _capture_block_mlp_streams(
         layer, mlp_info, linears, fp_weights, layer_idx,
         inps, fp_inps, local_rows, forward_bank_batch, batch_size, dev,
+        y_dtype=torch.float32 if refresh and get_residual_arithmetic() == "corrected" else None,
     )
     x_q_cpu = streams["x_q"]
     x_f_cpu = streams["x_f"]
     Y_f_cpu = streams["Y_f"]
     y_cur_cpu = streams["y_0"]  # refreshed incrementally as features move!
-    if refresh and get_residual_arithmetic() == "corrected":
-        y_cur_cpu = y_cur_cpu.to(torch.float32)
     N = x_q_cpu.shape[0]
     tok_batch = max(1, batch_size * inps.shape[1])
+    #: The move of the last solved chunk while ``y_cur`` does not hold it yet.
+    pending: list = []
+
+    def _token_batches():
+        """The token batches of one pass; each must read :func:`_current_output` once."""
+        for s0 in range(0, N, tok_batch):
+            yield slice(s0, min(N, s0 + tok_batch))
+        pending.clear()
+
+    def _load(bank: torch.Tensor, rows: slice) -> torch.Tensor:
+        return _to_device(bank, rows, dev, work)
+
+    def _current_output(rows: slice, xb: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Block output of ``rows`` under the current weights (stored back when a move was pending)."""
+        ycb = _load(y_cur_cpu, rows)
+        if not pending:
+            return ycb
+        is_gate, Q_g_c, Q_u_c, dq_c, D_c = pending[0]
+        if xb is None:
+            xb = _load(x_q_cpu, rows)
+        gqb = xb @ Q_g_c.t()
+        uqb = xb @ Q_u_c.t()
+        if is_gate:
+            g_new = gqb + xb @ dq_c.t()
+            dz_inc = uqb * (F.silu(g_new) - F.silu(gqb))
+        else:
+            u_new = uqb + xb @ dq_c.t()
+            dz_inc = F.silu(gqb) * (u_new - uqb)
+        y_new = (ycb + dz_inc @ D_c.t()).to(y_cur_cpu.dtype)
+        y_cur_cpu[rows].copy_(y_new)
+        return y_new.to(work)
 
     W_g_fp = fp_weights[gate_key].to(device=dev, dtype=work)
     W_u_fp = fp_weights[up_key].to(device=dev, dtype=work)
     D_q = down_lin.weight.data.to(device=dev, dtype=work)
 
-    # Precompute reference residual median energy if robust == "mismatch"
+    def _measure_l_norm(on_reference: Optional[Callable[[torch.Tensor], None]] = None) -> float:
+        tot = 0.0
+        for rows in _token_batches():
+            yfb = _load(Y_f_cpu, rows)
+            if on_reference is not None:
+                on_reference(yfb)
+            ycb = _current_output(rows)
+            tot += float((rms_normalize_dir(yfb, eps) - rms_normalize_dir(ycb, eps)).pow(2).sum().item())
+        return tot / N
+
+    # Initial directional loss before dir_comp and, if robust == "mismatch",
+    # the reference residual median energy
     b_res = 0.0
+    ref_ms: list = []
+    l_norm_start = _measure_l_norm(
+        (lambda yfb: ref_ms.append(yfb.pow(2).mean(dim=-1).cpu())) if robust == "mismatch" else None
+    )
     if robust == "mismatch":
-        ref_ms = []
-        for s0 in range(0, N, tok_batch):
-            s1 = min(N, s0 + tok_batch)
-            yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
-            ref_ms.append(yfb.pow(2).mean(dim=-1).cpu())
         energies = torch.cat(ref_ms)
         broken = int((~torch.isfinite(energies)).sum())
         if broken:
@@ -551,18 +593,6 @@ def refine_block_direction_aware(
                 "zero_scale": True, "total_moves": 0, "elapsed_s": round(time.time() - t0, 2), "stages": [],
             }
 
-    # Initial directional loss before dir_comp
-    def _measure_l_norm() -> float:
-        tot = 0.0
-        for s0 in range(0, N, tok_batch):
-            s1 = min(N, s0 + tok_batch)
-            yfb = Y_f_cpu[s0:s1].to(dev)
-            ycb = y_cur_cpu[s0:s1].to(dev)
-            tot += float((rms_normalize_dir(yfb, eps) - rms_normalize_dir(ycb, eps)).pow(2).sum().item())
-        return tot / N
-
-    l_norm_start = _measure_l_norm()
-
     def _run_proj_stage(target_kind: str) -> dict[str, Any]:
         """Score all d_inter features via streaming Pass 1, select top-K, solve in bounded chunks."""
         is_gate = target_kind == "gate"
@@ -570,6 +600,21 @@ def refine_block_direction_aware(
         q_obj = q_gate if is_gate else q_up
         min_int = min_int_g if is_gate else min_int_u
         max_int = max_int_g if is_gate else max_int_u
+        W_fp = W_g_fp if is_gate else W_u_fp
+
+        def _feature_stats(ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c):
+            if is_gate:
+                return vectorless_gate_stats(ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c, eps=eps, gamma=gamma)
+            return vectorless_up_stats(ycb, eb, y2b, yeb, gqb, tfb, uqb, D_c, eps=eps, gamma=gamma)
+
+        def _direction(yfb, ycb, *, wide: bool):
+            """``(e_t, ||y||^2 + d eps, <y, e_t>)`` of a batch; ``e_t`` in float64 when ``wide``."""
+            nu_f = rms_normalize_dir(yfb, eps)
+            nu_c = rms_normalize_dir(ycb, eps)
+            eb = (nu_f - nu_c) if wide else (nu_f - nu_c).to(work)
+            y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
+            yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
+            return eb, y2b, yeb
 
         Q_g_cur = gate_lin.weight.data.to(device=dev, dtype=work)
         Q_u_cur = up_lin.weight.data.to(device=dev, dtype=work)
@@ -579,42 +624,19 @@ def refine_block_direction_aware(
         ell2_all = torch.zeros(d_inter, device=dev, dtype=torch.float64)
         score_chunk = 1024
 
-        for s0 in range(0, N, tok_batch):
-            s1 = min(N, s0 + tok_batch)
-            xb = x_q_cpu[s0:s1].to(dev, dtype=work)
-            xfb = x_f_cpu[s0:s1].to(dev, dtype=work)
-            yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
-            ycb = y_cur_cpu[s0:s1].to(dev, dtype=work)
-
-            nu_f = rms_normalize_dir(yfb, eps)
-            nu_c = rms_normalize_dir(ycb, eps)
-            eb = (nu_f - nu_c).to(work)
-            y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
-            yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
-
+        for rows in _token_batches():
+            xb = _load(x_q_cpu, rows)
+            ycb = _current_output(rows, xb)
+            eb, y2b, yeb = _direction(_load(Y_f_cpu, rows), ycb, wide=False)
             gq = xb @ Q_g_cur.t()
             uq = xb @ Q_u_cur.t()
-            if is_gate:
-                tf = xfb @ W_g_fp.t()
-            else:
-                tf = xfb @ W_u_fp.t()
-
+            tf = _load(x_f_cpu, rows) @ W_fp.t()
             for c0 in range(0, d_inter, score_chunk):
-                c1 = min(d_inter, c0 + score_chunk)
-                if is_gate:
-                    _, _, ell_b, _, _ = vectorless_gate_stats(
-                        ycb, eb, y2b, yeb,
-                        tf[:, c0:c1], gq[:, c0:c1], uq[:, c0:c1], D_q[:, c0:c1],
-                        eps=eps, gamma=gamma,
-                    )
-                else:
-                    _, _, ell_b, _, _ = vectorless_up_stats(
-                        ycb, eb, y2b, yeb,
-                        gq[:, c0:c1], tf[:, c0:c1], uq[:, c0:c1], D_q[:, c0:c1],
-                        eps=eps, gamma=gamma,
-                    )
-                K_all[c0:c1] += ell_b.sum(dim=0)
-                ell2_all[c0:c1] += ell_b.pow(2).sum(dim=0)
+                c = slice(c0, min(d_inter, c0 + score_chunk))
+                _, _, ell_b, _, _ = _feature_stats(ycb, eb, y2b, yeb, tf[:, c], gq[:, c], uq[:, c], D_q[:, c])
+                K_all[c] += ell_b.sum(dim=0)
+                ell2_all[c] += ell_b.pow(2).sum(dim=0)
+        del xb, ycb, eb, y2b, yeb, gq, uq, tf, ell_b, Q_g_cur, Q_u_cur
 
         K_all /= N
         ell2_all /= N
@@ -646,52 +668,51 @@ def refine_block_direction_aware(
 
         # Pass 2: Bounded-memory chunked Hessian accumulation & solve
         c_width = max(1, int(chunk_features))
-        for p0 in range(0, len(selected), c_width):
-            chunk_ids = selected[p0 : p0 + c_width]
-            C = len(chunk_ids)
-            idx_t = torch.tensor(chunk_ids, device=dev, dtype=torch.long)
+        chunks = [
+            torch.tensor(selected[p0 : p0 + c_width], device=dev, dtype=torch.long)
+            for p0 in range(0, len(selected), c_width)
+        ]
+        # The teacher's pre-activations of the selected features do not depend
+        # on any move: the first pass below computes them for every chunk.
+        teacher_pre = [torch.empty((N, idx_t.numel()), dtype=work, device="cpu") for idx_t in chunks]
+        teacher_ready = False
 
+        def _teacher_pre(chunk: int, rows: slice) -> torch.Tensor:
+            if not teacher_ready:
+                xfb = _load(x_f_cpu, rows)
+                for buffer, idx_t in zip(teacher_pre, chunks):
+                    buffer[rows].copy_(xfb @ W_fp[idx_t].t())
+            return teacher_pre[chunk][rows].to(dev)
+
+        for chunk, idx_t in enumerate(chunks):
+            C = idx_t.numel()
+            wide = C <= 64
             D_c = D_q[:, idx_t]                     # [d_in, C]
             Q_g_c = gate_lin.weight.data[idx_t].to(dev, dtype=work)
             Q_u_c = up_lin.weight.data[idx_t].to(dev, dtype=work)
-            W_f_c = (W_g_fp if is_gate else W_u_fp)[idx_t]
 
             # If refreshing y_cur between chunks (or for median_pos), compute exact scale_b on current y_cur
             scale_b: Optional[torch.Tensor] = None
             if robust in ("mean", "rms", "median_pos"):
-                if p0 == 0 and not refresh and robust in ("mean", "rms"):
+                if chunk == 0 and not refresh and robust in ("mean", "rms"):
                     scale_b = K_all[idx_t] if robust == "mean" else ell2_all[idx_t].sqrt()
                 else:
                     # Streaming pass over this tiny chunk to get exact robust scale b against live y_cur
                     ell_sum = torch.zeros(C, device=dev, dtype=torch.float64)
                     ell_sq = torch.zeros(C, device=dev, dtype=torch.float64)
                     ell_buf = [] if robust == "median_pos" else None
-                    for s0 in range(0, N, tok_batch):
-                        s1 = min(N, s0 + tok_batch)
-                        xb = x_q_cpu[s0:s1].to(dev, dtype=work)
-                        xfb = x_f_cpu[s0:s1].to(dev, dtype=work)
-                        yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
-                        ycb = y_cur_cpu[s0:s1].to(dev, dtype=work)
-                        nu_f = rms_normalize_dir(yfb, eps)
-                        nu_c = rms_normalize_dir(ycb, eps)
-                        eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).to(work)
-                        y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
-                        yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
-                        gqb = xb @ Q_g_c.t()
-                        uqb = xb @ Q_u_c.t()
-                        tfb = xfb @ W_f_c.t()
-                        if is_gate:
-                            _, _, ell_b, _, _ = vectorless_gate_stats(
-                                ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c, eps=eps, gamma=gamma
-                            )
-                        else:
-                            _, _, ell_b, _, _ = vectorless_up_stats(
-                                ycb, eb, y2b, yeb, gqb, tfb, uqb, D_c, eps=eps, gamma=gamma
-                            )
+                    for rows in _token_batches():
+                        xb = _load(x_q_cpu, rows)
+                        ycb = _current_output(rows, xb)
+                        eb, y2b, yeb = _direction(_load(Y_f_cpu, rows), ycb, wide=wide)
+                        _, _, ell_b, _, _ = _feature_stats(
+                            ycb, eb, y2b, yeb, _teacher_pre(chunk, rows), xb @ Q_g_c.t(), xb @ Q_u_c.t(), D_c
+                        )
                         ell_sum += ell_b.sum(dim=0)
                         ell_sq += ell_b.pow(2).sum(dim=0)
                         if ell_buf is not None:
                             ell_buf.append(ell_b.to(torch.float32).cpu())
+                    teacher_ready = True
                     if robust == "mean":
                         scale_b = ell_sum / N
                     elif robust == "rms":
@@ -713,30 +734,14 @@ def refine_block_direction_aware(
             ell_eff_samples = []
             grad_mag_samples = []
 
-            for s0 in range(0, N, tok_batch):
-                s1 = min(N, s0 + tok_batch)
-                xb = x_q_cpu[s0:s1].to(dev, dtype=work)
-                xfb = x_f_cpu[s0:s1].to(dev, dtype=work)
-                yfb = Y_f_cpu[s0:s1].to(dev, dtype=work)
-                ycb = y_cur_cpu[s0:s1].to(dev, dtype=work)
-
-                nu_f = rms_normalize_dir(yfb, eps)
-                nu_c = rms_normalize_dir(ycb, eps)
-                eb = (nu_f - nu_c) if C <= 64 else (nu_f - nu_c).to(work)
-                y2b = ycb.to(torch.float64).pow(2).sum(dim=-1) + d_in * float(eps)
-                yeb = (ycb.to(torch.float64) * (nu_f - nu_c)).sum(dim=-1)
-
-                gqb = xb @ Q_g_c.t()
-                uqb = xb @ Q_u_c.t()
-                tfb = xfb @ W_f_c.t()
-                if is_gate:
-                    wb, cb, ell_b, _, _ = vectorless_gate_stats(
-                        ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c, eps=eps, gamma=gamma
-                    )
-                else:
-                    wb, cb, ell_b, _, _ = vectorless_up_stats(
-                        ycb, eb, y2b, yeb, gqb, tfb, uqb, D_c, eps=eps, gamma=gamma
-                    )
+            for rows in _token_batches():
+                xb = _load(x_q_cpu, rows)
+                ycb = _current_output(rows, xb)
+                yfb = _load(Y_f_cpu, rows)
+                eb, y2b, yeb = _direction(yfb, ycb, wide=wide)
+                wb, cb, ell_b, _, _ = _feature_stats(
+                    ycb, eb, y2b, yeb, _teacher_pre(chunk, rows), xb @ Q_g_c.t(), xb @ Q_u_c.t(), D_c
+                )
 
                 mismatch_w = None
                 if robust == "mismatch":
@@ -759,6 +764,7 @@ def refine_block_direction_aware(
                 for j in range(C):
                     xw = xb * sw[:, j : j + 1]
                     H_chunk[j] += (xw.t() @ xw).to(torch.float64)
+            teacher_ready = True
 
             H_chunk.mul_(2.0 / N)
             h_chunk.mul_(2.0 / N)
@@ -792,21 +798,9 @@ def refine_block_direction_aware(
                 Q_c_new_stored = Q_c_new.to(weight_dtype)
                 dq_c = Q_c_new_stored.to(work) - mod_lin.weight.data[idx_t].to(dev, dtype=work)
                 mod_lin.weight.data[idx_t] = Q_c_new_stored.to(mod_lin.weight.device)
-                # Refresh y_cur incrementally for moved features!
+                # Refresh y_cur incrementally for moved features (in the next pass that reads it)!
                 if refresh:
-                    for s0 in range(0, N, tok_batch):
-                        s1 = min(N, s0 + tok_batch)
-                        xb = x_q_cpu[s0:s1].to(dev, dtype=work)
-                        gqb = xb @ Q_g_c.t()
-                        uqb = xb @ Q_u_c.t()
-                        if is_gate:
-                            g_new = gqb + xb @ dq_c.t()
-                            dz_inc = uqb * (F.silu(g_new) - F.silu(gqb))
-                        else:
-                            u_new = uqb + xb @ dq_c.t()
-                            dz_inc = F.silu(gqb) * (u_new - uqb)
-                        y_new = y_cur_cpu[s0:s1].to(dev, dtype=work) + dz_inc @ D_c.t()
-                        y_cur_cpu[s0:s1].copy_(y_new.to(y_cur_cpu.dtype), non_blocking=True)
+                    pending.append((is_gate, Q_g_c, Q_u_c, dq_c, D_c))
 
             del H_chunk, h_chunk, K_chunk, e_all_c, g_all_c
 
@@ -846,7 +840,7 @@ def refine_block_direction_aware(
             if g_stats["moves"] == 0 and u_stats["moves"] == 0:
                 break
 
-    l_norm_end = _measure_l_norm()
+    l_norm_end = stage_logs[-1]["l_norm_after"]
     elapsed = time.time() - t0
     tot_moves = sum(s["moves"] for s in stage_logs)
     summary = {
@@ -867,3 +861,4 @@ def refine_block_direction_aware(
     )
     del streams, x_q_cpu, x_f_cpu, Y_f_cpu, y_cur_cpu
     return summary
+

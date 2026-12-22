@@ -135,6 +135,8 @@ class FPInputsCache:
         )
         self.fp_cache = {n: [] for n in self.names}
         self.handles = []
+        #: Called with the name of every recorded input.
+        self.on_record: Optional[Callable[[str], None]] = None
         # Default CPU: unfused MoE has hundreds of linears; GPU cache can OOM.
         # Override via ``acts_device`` (driver passes ``plan.inps_device``).
         self.device = torch.device("cpu") if device is None else torch.device(device)
@@ -149,6 +151,8 @@ class FPInputsCache:
         if x.dim() == 3:
             x = x.reshape(-1, x.shape[-1])
         self.fp_cache[name].append(x.t())
+        if self.on_record is not None:
+            self.on_record(name)
 
     def add_hook(self, full):
         for name in self.names:
@@ -709,12 +713,10 @@ def _chunk_peak_bytes(jobs: Sequence[_RequantJob], device: Optional[torch.device
 
     Plus a few ``[B, out]`` / ``[B, in]`` vectors. ``device=None`` treats
     every original as resident. Allocator rounding and fragmentation are not
-    included. ``parallel_greedy`` replaces the column-sweep phase with its own
-    working set (``den``, int8 step bounds, compaction copies and chunked
-    evaluation temporaries). A weight dtype coarser than the solve
-    (:func:`stored_weight_dtype`) adds the decoded candidates to the
-    per-column temporaries; its greedy evaluation runs on half-size chunks
-    with about twice the temporaries, the same total.
+    included. ``parallel_greedy`` replaces the column-sweep phase with the
+    buffers of one row block (:data:`_GREEDY_BLOCK_ELEMENTS`). A weight dtype
+    coarser than the solve (:func:`stored_weight_dtype`) adds the decoded
+    candidates to the per-column temporaries and to the block's buffers.
     """
     if not jobs:
         return 0
@@ -738,14 +740,17 @@ def _chunk_peak_bytes(jobs: Sequence[_RequantJob], device: Optional[torch.device
     cross = jobs[0].dXXT is not None or jobs[0].cross is not None
     init = stacked + (3 + cross) * element * batch
     if cfg.strategy == "parallel_greedy":
-        # ``G`` replaces ``W_orig``; plus ``den`` and the int8 step bounds, a
-        # compaction's copies of the surviving half of the working buffers,
-        # and the evaluation / gradient-update chunk temporaries.
-        bounds = rows * cols * 2 * (1 if int(cfg.num_candidates) <= 127 else 4) * batch
-        work = element * batch + bounds
-        compaction = (3 * element * batch + bounds) // 2
-        chunk = min(rows * batch, max(1, _GREEDY_EVAL_ELEMENTS // cols)) * cols * itemsize
-        sweep = stacked - element * batch + work + compaction + 4 * chunk
+        # ``G`` replaces ``W_orig``; plus the buffers of one row block: for a
+        # stored dtype the displacement, pull and gain of every candidate and
+        # what decoding one candidate takes, otherwise ``S``, ``den``, the step
+        # bounds and the evaluation temporaries.
+        block = min(rows * batch, max(1, _GREEDY_BLOCK_ELEMENTS // cols)) * cols
+        candidates = 2 * int(cfg.num_candidates)
+        if stored_weight_dtype(jobs[0].weight_dtype, dtype) is not None:
+            work = (3 * candidates + 5) * block * itemsize
+        else:
+            work = 6 * block * itemsize + 2 * block * (1 if candidates <= 254 else 4)
+        sweep = stacked + work
     else:
         candidates = 2 * int(cfg.num_candidates)
         sweep = stacked - element * batch + (float(cfg.lambda_anchor) > 0) * element * batch
@@ -1420,13 +1425,11 @@ def requant_from_config_batched(
 # accepted move lowers its row's objective by ``-dL > eps_row``. ``G`` then
 # changes by one gathered ``H`` row per moved row. A row whose best move is
 # rejected never changes again (its gradient, loss and threshold stay fixed),
-# so it is retired and the working set compacted as it shrinks.
+# so it is retired and leaves the working set.
 
-_GREEDY_EVAL_ELEMENTS = 1 << 24
-"""Elements per evaluation chunk (bounds the ``[rows, in]`` temporaries)."""
-
-_GREEDY_COMPACT_FRACTION = 0.5
-"""Compact the working rows once at most this fraction of them still moves."""
+_GREEDY_BLOCK_ELEMENTS = 1 << 24
+"""Elements (``rows * in``) solved at a time: rows are independent, so blocks of
+them run one after another and bound the working memory of a solve."""
 
 
 def requant_objective(
@@ -1495,67 +1498,85 @@ def _greedy_best_moves_chunk(G, S, den, lo, hi, K: int, den_positive: bool):
     return best_gain, col, step.gather(1, col.unsqueeze(1)).squeeze(1)
 
 
-def _greedy_best_moves(G, S, den, lo, hi, *, K: int, den_positive: bool, chunk_rows: int):
-    """Best move of every row as ``(gain, column, integer step)``; ``gain >= 0``: none improves."""
-    rows = G.shape[0]
-    if rows <= chunk_rows:
-        return _greedy_best_moves_chunk(G, S, den, lo, hi, K, den_positive)
-    parts = [
-        _greedy_best_moves_chunk(
-            G[i:i + chunk_rows], S[i:i + chunk_rows], den[i:i + chunk_rows],
-            lo[i:i + chunk_rows], hi[i:i + chunk_rows], K, den_positive,
+class _UniformMoves:
+    """Best step of each working row while weights are stored as finely as solved.
+
+    Every step ``k`` moves the weight by exactly ``k * scale``, so the closed form
+    above applies at a cost independent of the candidate count. ``tensors`` are
+    indexed by working row and may be rearranged by the solver; :meth:`best`
+    reads the leading ``len(G)`` rows.
+    """
+
+    def __init__(self, Q, Z, Zero, S, curv, bounds, K: int):
+        self._bounds, self.K = bounds, K
+        self.S = S.clone()
+        self.den = (S * S).mul_(curv)
+        self.lo, self.hi = bounds(Z)
+        self.den_positive = bool((self.den > 0).all())
+        self.tensors = (self.S, self.den, self.lo, self.hi)
+
+    def best(self, G):
+        """``(gain, column, integer step)`` per row; ``gain >= 0``: none improves."""
+        n = G.shape[0]
+        return _greedy_best_moves_chunk(
+            G, self.S[:n], self.den[:n], self.lo[:n], self.hi[:n], self.K, self.den_positive
         )
-        for i in range(0, rows, chunk_rows)
-    ]
-    return tuple(torch.cat(p) for p in zip(*parts))
+
+    def refresh(self, r, col, z, zero, s, q, h) -> None:
+        """The codes at ``(r, col)`` are now ``z``."""
+        self.lo[r, col], self.hi[r, col] = self._bounds(z)
 
 
-def _greedy_best_moves_stored(G, S, curv, lo, hi, Q, Z, Zero, *, K: int, store, chunk_rows: int):
-    """:func:`_greedy_best_moves` for weights stored in a coarser dtype (``store``).
+class _StoredMoves:
+    """:class:`_UniformMoves` for weights stored in a coarser dtype (``store``).
 
     The decoded steps of such a weight are not multiples of its scale, so the
     closed form does not apply: every legal step ``k`` is decoded as it would
-    be written and scored with its actual displacement ``dq = stored(z + k) - Q``,
-    ``dL = dq * (dq * curv - 2 G)``. Candidates are visited in the cyclic
-    order (``-K .. -1, 1 .. K``) and the first of equal gains is kept. A row
-    without a legal step returns ``gain = +inf``.
+    be written and scored with its actual displacement
+    ``shift = stored(z + k) - Q``, ``dL = shift * (shift * curv - 2 G)``.
+
+    ``shift`` and ``pull = shift * curv`` change only where a code moves. They
+    are kept for all ``2 K`` steps and refreshed there, so a solver step costs
+    one subtraction and one product per candidate instead of decoding every
+    candidate of every code again; the gains are the same bits. An illegal
+    step scores ``+inf``. Candidates lie behind their column in the cyclic
+    order (``-K .. -1, 1 .. K``): ``min`` returns the first of equal gains, so
+    ties go to the lowest column and there to the first step of that order.
     """
-    rows = G.shape[0]
-    parts = []
-    for i in range(0, rows, chunk_rows):
-        sl = slice(i, min(rows, i + chunk_rows))
-        g, s, h, q = G[sl], S[sl], curv[sl], Q[sl]
-        code = Z[sl] - Zero[sl]
-        best_gain = best_step = None
-        for k in (*range(-K, 0), *range(1, K + 1)):
-            dq = _as_stored((code + k) * s, store).sub_(q)
-            gain = (dq * h).sub_(g, alpha=2.0).mul_(dq)
-            gain.masked_fill_((lo[sl] > k) | (hi[sl] < k), float("inf"))
-            if best_gain is None:
-                best_gain, best_step = gain, torch.full_like(gain, k)
-            else:
-                better = gain < best_gain
-                best_gain = torch.where(better, gain, best_gain)
-                best_step.masked_fill_(better, k)
-        row_gain, col = best_gain.min(dim=1)
-        parts.append((row_gain, col, best_step.gather(1, col.unsqueeze(1)).squeeze(1)))
-    return parts[0] if len(parts) == 1 else tuple(torch.cat(p) for p in zip(*parts))
 
+    def __init__(self, Q, Z, Zero, S, curv, bounds, K: int, store: torch.dtype):
+        self._bounds, self._store = bounds, store
+        candidates = (*range(-K, 0), *range(1, K + 1))
+        self.steps = torch.tensor(candidates, dtype=Q.dtype, device=Q.device)
+        self.shift = torch.empty((*Q.shape, len(candidates)), dtype=Q.dtype, device=Q.device)
+        self.pull = torch.empty_like(self.shift)
+        code = Z - Zero
+        lo, hi = bounds(Z)
+        for i, k in enumerate(candidates):
+            shift = _as_stored((code + k) * S, store).sub_(Q)
+            pull = shift * curv
+            illegal = (lo > k) | (hi < k)
+            self.shift[..., i] = shift.masked_fill_(illegal, 1.0)
+            self.pull[..., i] = pull.masked_fill_(illegal, float("inf"))
+        del code, lo, hi, shift, pull, illegal
+        self._gain = torch.empty_like(self.shift)
+        self.tensors = (self.shift, self.pull)
 
-def _greedy_apply_gradient(G, local, H_flat, h_rows, dq, chunk_rows: int) -> None:
-    """``G[local] -= dq[:, None] * H_flat[h_rows]`` (``local=None``: every row of ``G``).
+    def best(self, G):
+        n = G.shape[0]
+        gain = torch.sub(self.pull[:n], G.unsqueeze(-1), alpha=2.0, out=self._gain[:n])
+        gain, index = gain.mul_(self.shift[:n]).flatten(1).min(dim=1)
+        count = self.steps.numel()
+        return gain, index.div(count, rounding_mode="floor"), self.steps[index % count]
 
-    Both forms round the update identically, so a row's trajectory does not
-    depend on which other rows share its working set (batched == serial).
-    """
-    n = dq.shape[0]
-    for i in range(0, n, chunk_rows):
-        j = min(n, i + chunk_rows)
-        update = H_flat.index_select(0, h_rows[i:j]).mul_(dq[i:j, None])
-        if local is None:
-            G[i:j].sub_(update)
-        else:
-            G.index_add_(0, local[i:j], update, alpha=-1.0)
+    def refresh(self, r, col, z, zero, s, q, h) -> None:
+        lo, hi = self._bounds(z)
+        code = (z.to(q.dtype) - zero).unsqueeze(1)
+        shift = _as_stored((code + self.steps) * s.unsqueeze(1), self._store).sub_(q.unsqueeze(1))
+        pull = shift * h.unsqueeze(1)
+        illegal = (lo.unsqueeze(1) > self.steps) | (hi.unsqueeze(1) < self.steps)
+        self.shift[r, col] = shift.masked_fill_(illegal, 1.0)
+        self.pull[r, col] = pull.masked_fill_(illegal, float("inf"))
 
 
 @torch.no_grad()
@@ -1590,15 +1611,22 @@ def _parallel_greedy_rows(
 
     ``Q`` / ``W_int`` are written in place at accepted moves. ``G`` (half
     gradient) and ``L_row`` (tracked row objective) are consumed as
-    workspaces. ``H`` is ``[U, in, in]``; row ``r`` uses ``H[row_h[r]]``
-    (``row_h=None`` when ``U == 1``). Runs until no row has a move beating its
-    threshold, or ``num_sweeps * in`` steps (each row moves at most once per
-    step, so at most as often as ``num_sweeps`` cyclic sweeps could move it).
-    Returns ``(n_updates[R], steps)``.
+    workspaces: their rows are rearranged. ``H`` is ``[U, in, in]``; row ``r``
+    uses ``H[row_h[r]]`` (``row_h=None`` when ``U == 1``). A row runs until it
+    has no move beating its threshold, or for ``num_sweeps * in`` steps (it
+    moves once per step, so at most as often as ``num_sweeps`` cyclic sweeps
+    could move it). Returns ``(n_updates[R], steps)`` with the steps of the
+    row that took most.
 
     ``store`` (:func:`stored_weight_dtype`): ``Q`` holds weights as stored in
-    that dtype; moves are found by :func:`_greedy_best_moves_stored` and
-    applied with their actual displacement.
+    that dtype; moves are found by :class:`_StoredMoves` and applied with
+    their actual displacement.
+
+    The rows are solved in blocks (:data:`_GREEDY_BLOCK_ELEMENTS`). Inside a
+    block the rows that still move fill the leading ``n`` slots of every
+    working buffer: a rejected row is overwritten by a moving one from the
+    tail, so no pass touches a finished row. Neither changes a trajectory: a
+    row reads only its own slots.
     """
     R, d = G.shape
     dev, rdtype = G.device, G.dtype
@@ -1611,114 +1639,94 @@ def _parallel_greedy_rows(
         return n_updates, 0
     lam = float(cfg.lambda_anchor)
     min_gain_eps = float(cfg.min_gain_eps)
-    chunk_rows = max(1, _GREEDY_EVAL_ELEMENTS // d)
-    bound_dtype = torch.int8 if K <= 127 else torch.int32
-
+    bounds = functools.partial(
+        _greedy_move_bounds, min_int=min_int, max_int=max_int, K=K,
+        dtype=torch.int8 if K <= 127 else torch.int32,
+    )
     H_flat = H.reshape(-1, d)
     h_eff = H.diagonal(dim1=-2, dim2=-1)
     if lam > 0:
         # Anchor penalty lambda*|Q - Q_anchor|^2 (zero at the start): adds
         # lambda to the curvature and -lambda*(Q - Q_anchor) to G, kept in G.
         h_eff = h_eff + lam
+    h_diag = h_eff.reshape(-1)
 
-    # Working set: global row ids still descending and their buffers.
-    rows = torch.arange(R, device=dev)
-    h_base = None if row_h is None else row_h * d
-    S = Scale
-    den = torch.empty((R, d), dtype=rdtype, device=dev)
-    lo = torch.empty((R, d), dtype=bound_dtype, device=dev)
-    hi = torch.empty_like(lo)
-    for i in range(0, R, chunk_rows):
-        j = min(R, i + chunk_rows)
-        h = h_eff[0] if row_h is None else h_eff[row_h[i:j]]
-        if store is None:
-            torch.mul(S[i:j], S[i:j], out=den[i:j])
-            den[i:j].mul_(h)
-        else:
-            den[i:j] = h  # curvature only: the steps are decoded, not multiples of S
-        lo[i:j], hi[i:j] = _greedy_move_bounds(W_int[i:j], min_int, max_int, K, bound_dtype)
-    den_positive = store is None and bool((den > 0).all())
-
-    steps = compactions = 0
-    converged = False
     tally = _ACTIVE_TALLY
     if tally is not None:
         sum_dtype = torch.float32 if dev.type == "mps" else torch.float64
         loss_start = L_row.sum(dtype=sum_dtype)
         loss_change = torch.zeros((), dtype=sum_dtype, device=dev)
-    while steps < budget:
-        if store is None:
-            gain, col, step = _greedy_best_moves(
-                G, S, den, lo, hi, K=K, den_positive=den_positive, chunk_rows=chunk_rows
-            )
-        else:
-            work = (Q, W_int, W_zero) if compactions == 0 else (
-                t.index_select(0, rows) for t in (Q, W_int, W_zero)
-            )
-            gain, col, step = _greedy_best_moves_stored(
-                G, S, den, lo, hi, *work, K=K, store=store, chunk_rows=max(1, chunk_rows // 2)
-            )
-        if ref_row is None:
-            margin = min_gain_eps * (L_row / d)
-        else:
-            margin = min_gain_eps * (ref_row / d)
-        accept = gain < -margin
-        if diag is not None and steps == 0:
-            diag.first_step(gain, margin)
-        moved = accept.nonzero().squeeze(1)
-        n_moved = int(moved.numel())
-        if n_moved == 0:
-            converged = True
-            break
-        steps += 1
-        n_work = int(rows.numel())
-        if n_moved < n_work:
-            local = moved
-            col, step, gain = col[moved], step[moved], gain[moved]
-            g_rows = rows[moved]
-        else:
-            local, g_rows = None, rows
-        if tally is not None:
-            loss_change += gain.sum(dtype=sum_dtype)
-        if diag is not None:
-            diag.add_gain(g_rows, gain)
+    block_rows = max(1, _GREEDY_BLOCK_ELEMENTS // d)
+    slots = torch.arange(min(R, block_rows), device=dev)
+    steps = capped_rows = 0
+    moves = None
+    for start in range(0, R, block_rows):
+        part = slice(start, min(R, start + block_rows))
+        n = part.stop - start
+        # Working set: the global row of every slot and the slot's buffers.
+        rows = slots[:n] + start
+        g, loss = G[part], L_row[part]
+        ref = loss if ref_row is None else ref_row[part]
+        h_base = None if row_h is None else row_h[part] * d
+        curv = h_eff[0] if row_h is None else h_eff[row_h[part]]
+        moves = None  # the previous block's buffers go first
+        inputs = (Q[part], W_int[part], W_zero[part], Scale[part], curv, bounds, K)
+        moves = _UniformMoves(*inputs) if store is None else _StoredMoves(*inputs, store)
+        del curv, inputs
+        buffers = [rows, g, loss, *moves.tensors]
+        buffers += [t for t in (None if ref_row is None else ref, h_base) if t is not None]
+        for step_index in range(budget):
+            gain, col, step = moves.best(g[:n])
+            margin = min_gain_eps * (ref[:n] / d)
+            accept = gain < -margin
+            if diag is not None and step_index == 0:
+                diag.first_step(gain, margin, rows)
+            moved = accept.nonzero().squeeze(1)
+            n_moved = int(moved.numel())
+            if n_moved == 0:
+                break
+            steps = max(steps, step_index + 1)
+            if n_moved < n:
+                # A rejected row never changes again (its gradient, loss and
+                # threshold are final): the last moving rows take these slots.
+                free = accept[:n_moved].logical_not().nonzero().squeeze(1)
+                if free.numel():
+                    last = moved[n_moved - free.numel():]
+                    for t in (*buffers, gain, col, step):
+                        t[free] = t[last]
+                n = n_moved
+                gain, col, step = gain[:n], col[:n], step[:n]
+            r, g_rows = slots[:n], rows[:n]
+            if tally is not None:
+                loss_change += gain.sum(dtype=sum_dtype)
+            if diag is not None:
+                diag.add_gain(g_rows, gain)
 
-        s_sel = Scale[g_rows, col]
-        z = W_int[g_rows, col] + step.to(W_int.dtype)
-        W_int[g_rows, col] = z
-        q_sel = (z.to(rdtype) - W_zero[g_rows, col].to(rdtype)) * s_sel
-        if store is None:
-            dq = step * s_sel
-        else:
-            q_sel = _as_stored(q_sel, store)
-            dq = q_sel - Q[g_rows, col]
-        Q[g_rows, col] = q_sel
-        if h_base is None:
-            h_rows = col
-        else:
-            h_rows = (h_base if local is None else h_base[local]) + col
-        _greedy_apply_gradient(G, local, H_flat, h_rows, dq, chunk_rows)
-        r = torch.arange(n_work, device=dev) if local is None else local
-        if lam > 0:
-            G[r, col] -= lam * dq
-        lo[r, col], hi[r, col] = _greedy_move_bounds(z, min_int, max_int, K, bound_dtype)
-        L_row[r] = (L_row[r] + gain).clamp_min_(1e-12)
-        if ref_row is not None and ref_tracks:
-            ref_row[r] = (ref_row[r] + gain).clamp_min_(1e-12)
-        n_updates[g_rows] += 1
-
-        if local is not None and n_moved <= _GREEDY_COMPACT_FRACTION * n_work:
-            rows, G, S, den, lo, hi, L_row = (
-                t[local] for t in (rows, G, S, den, lo, hi, L_row)
-            )
-            if ref_row is not None:
-                ref_row = ref_row[local]
-            if h_base is not None:
-                h_base = h_base[local]
-            compactions += 1
+            s_sel = Scale[g_rows, col]
+            zero_sel = W_zero[g_rows, col].to(rdtype)
+            z = W_int[g_rows, col] + step.to(W_int.dtype)
+            W_int[g_rows, col] = z
+            q_sel = (z.to(rdtype) - zero_sel) * s_sel
+            if store is None:
+                dq = step * s_sel
+            else:
+                q_sel = _as_stored(q_sel, store)
+                dq = q_sel - Q[g_rows, col]
+            Q[g_rows, col] = q_sel
+            h_rows = col if h_base is None else h_base[:n] + col
+            g[:n].sub_(H_flat.index_select(0, h_rows).mul_(dq[:, None]))
+            if lam > 0:
+                g[r, col] -= lam * dq
+            moves.refresh(r, col, z, zero_sel, s_sel, q_sel, h_diag[h_rows])
+            loss[:n].add_(gain).clamp_min_(1e-12)
+            if ref_row is not None and ref_tracks:
+                ref[:n].add_(gain).clamp_min_(1e-12)
+            n_updates[g_rows] += 1
+        else:  # the budget ran out while ``n`` rows still moved
+            capped_rows += n
 
     if stats is not None:
-        stats.update(steps=steps, converged=converged, compactions=compactions)
+        stats.update(steps=steps, converged=capped_rows == 0)
     if tally is not None:
         tally.loss_start += float(loss_start)
         tally.loss_end += float(loss_start + loss_change)
@@ -1727,9 +1735,9 @@ def _parallel_greedy_rows(
         tally.moves += int(n_updates.sum().item())
         tally.steps += steps
         tally.max_step_fraction = max(tally.max_step_fraction, steps / budget)
-        if not converged:
+        if capped_rows:
             tally.capped += 1
-            tally.capped_rows += n_moved
+            tally.capped_rows += capped_rows
     return n_updates, steps
 
 
@@ -3083,8 +3091,59 @@ def _recover_w_int(Q: torch.Tensor, quantizer) -> torch.Tensor:
     return torch.clamp(torch.round(Qf / scale) + zero, 0, maxq)
 
 
+class StopStatistics(BaseException):
+    """Ends a statistics-only block forward once everything it is run for was recorded.
+
+    A ``BaseException`` so model code that catches ``Exception`` around a
+    projection (e.g. a kernel fallback) cannot swallow it and repeat the call.
+    """
+
+
+class StopAfterRecording:
+    """Decides where the forwards of one collection pass may end.
+
+    A pass runs the block only to record a fixed set of events (inputs of
+    projections, residual states: :meth:`expect`). The first forward is always
+    complete; if each event happened exactly once in it, later forwards raise
+    :class:`StopStatistics` at the last one: nothing the block computes after
+    it is read, and what was recorded is the same.
+    """
+
+    def __init__(self):
+        self._counts: dict = {}
+        self._eligible = self._armed = False
+        self.forwards = self.stopped = 0
+
+    def expect(self, events, *, eligible: bool = True) -> None:
+        """What a forward records. ``eligible=False``: never stop (the number of
+        events depends on the data, or the block's outputs are written back)."""
+        self._counts = dict.fromkeys(events, 0)
+        self._eligible = eligible and bool(self._counts)
+
+    def seen(self, event) -> None:
+        """``event`` was recorded by the running forward (others are ignored)."""
+        if event not in self._counts:
+            return
+        self._counts[event] += 1
+        if self._armed and all(self._counts.values()):
+            raise StopStatistics
+
+    @contextlib.contextmanager
+    def forward(self):
+        """Around one block forward: ends it silently where it was stopped."""
+        self._counts = dict.fromkeys(self._counts, 0)
+        self.forwards += 1
+        try:
+            yield
+        except StopStatistics:
+            self.stopped += 1
+            return
+        if self.forwards == 1:
+            self._armed = self._eligible and all(count == 1 for count in self._counts.values())
+
+
 class _GroupStatsHook:
-    """Forward hook accumulating one sequential group's ``H`` (and ``dXXT``).
+    """Forward pre-hook accumulating one sequential group's ``H`` (and ``dXXT``).
 
     ``state`` holds the accumulators, the token count and, for ``dXXT``, the
     FP input cache consumed one entry per forward. Accumulation follows the
@@ -3092,17 +3151,26 @@ class _GroupStatsHook:
     CUDA block forwards may feed CPU Hessians.
     """
 
-    def __init__(self, state: dict, layer_idx: int, gate: Optional[dict] = None):
+    def __init__(
+        self, state: dict, layer_idx: int, gate: Optional[dict] = None,
+        stop: Optional[StopAfterRecording] = None,
+    ):
         self.state = state
         self.layer_idx = layer_idx
         #: ``{"on": bool}`` shared by the hooks of one collection pass: forwards
         #: that are not statistics forwards (a streamed reference forward
         #: through the same modules) switch it off.
         self.gate = gate
+        self.stop = stop
 
-    def __call__(self, _module, inp, _out):
+    def __call__(self, _module, inp, _out=None):
         if self.gate is not None and not self.gate["on"]:
             return
+        self._record(inp)
+        if self.stop is not None:
+            self.stop.seen(self.state["names"][0])
+
+    def _record(self, inp) -> None:
         st = self.state
         if st.get("site") is not None:
             if "pending" in st:
@@ -3303,6 +3371,7 @@ def requant_layer(
     forward_batch: Optional[Callable[[Sequence[int]], None]] = None,
     residual: Optional[Any] = None,
     token_weight_source: Optional[Any] = None,
+    early_stop: bool = False,
 ):
     """Collect H/dXXT on a quantised block and run ``requant_from_config``.
 
@@ -3342,6 +3411,11 @@ def requant_layer(
     built after each statistics forward from the states ``residual`` recorded
     in it and in the matching reference forward (``before_batch``, or the
     batches ``residual`` kept).
+
+    ``early_stop``: the statistics forwards write nothing back, so after a
+    first complete one they may end at the last hooked projection's input
+    (:class:`StopAfterRecording`). Passes with routed experts, and those with a
+    residual sum other branches add to, always run the whole block.
 
     Routed MoE experts (``.experts.`` in the name) are always H-only: the two
     streams route different token subsets, so their inputs cannot be paired.
@@ -3438,6 +3512,7 @@ def requant_layer(
     group_states: list = []
     handles = []
     gate = {"on": True}
+    stop = StopAfterRecording()
     #: Linears without a reference scale (solved H-only) and the reference
     #: inputs recorded for them, which nobody reads.
     zero_scale_names: list = []
@@ -3621,7 +3696,7 @@ def requant_layer(
             state["energy"], state["row_energy"] = energy, pairs
         group_states.append(state)
 
-        handles.append(first_mod.register_forward_hook(_GroupStatsHook(state, layer_idx, gate)))
+        handles.append(first_mod.register_forward_pre_hook(_GroupStatsHook(state, layer_idx, gate, stop)))
 
     sample_indices = list(sample_indices)
     sited = any(state is not None and state["site"] is not None for state in group_states)
@@ -3651,6 +3726,16 @@ def requant_layer(
     ]
     # The object whose hooks record the quantized stream's residual states.
     recorder = residual if sited else stream_source if deferred or reader_weighted else None
+    events = [state["names"][0] for state in group_states if state is not None]
+    eligible = early_stop and not any(state is not None and state["routed"] for state in group_states)
+    if recorder is not None:
+        # The states the targets and weights of this pass start from.
+        sites = [recorder.site_for(state["names"]) for state in group_states if state is not None]
+        events += sorted({site.start for site in sites if site is not None})
+        # Parallel branches add to the sum of such a site after its projection ran.
+        eligible = eligible and not any(site is not None and (site.parallel or site.gated) for site in sites)
+        recorder.on_state["student"] = stop.seen
+    stop.expect(events, eligible=eligible)
     if before_batch is None:
         # Complete caches are checked before any statistics forward: one entry
         # per forward, no more and no fewer.
@@ -3680,7 +3765,7 @@ def requant_layer(
                     gate["on"] = True
             for cache in unread_caches:
                 cache.clear()
-            with recorder.student() if recorder is not None else contextlib.nullcontext():
+            with recorder.student() if recorder is not None else contextlib.nullcontext(), stop.forward():
                 if forward_batch is not None:
                     forward_batch(indices)
                 else:
@@ -3710,6 +3795,8 @@ def requant_layer(
         stats_products.close()
         for h in handles:
             h.remove()
+        if recorder is not None:
+            recorder.on_state["student"] = None
     for state in group_states:
         if state is not None and state["use_dxxt"] and state["cache_pos"] != len(state["fp_cache"]):
             raise RuntimeError(

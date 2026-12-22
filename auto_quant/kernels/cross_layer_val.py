@@ -17,6 +17,7 @@ Validation windows are strictly disjoint from the final test set.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -46,23 +47,64 @@ def restore_block_weights(linears: Mapping[str, nn.Module], snap: Mapping[str, t
         mod.weight.data.copy_(w_cpu.to(device=mod.weight.device, dtype=mod.weight.dtype))
 
 
+#: Most tokens whose float64 rows are alive at once in :func:`directional_gains`.
+_METRIC_TOKENS = 512
+
+
+def _token_gains(nu_f: torch.Tensor, nu_0: torch.Tensor, nu_c: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """Per token: the loss of Q0, the loss of QC and the gain of QC over Q0."""
+    e_next = nu_f - nu_0
+    s_next = nu_c - nu_0
+    return (
+        e_next.pow(2).sum(dim=-1),
+        (nu_f - nu_c).pow(2).sum(dim=-1),
+        2.0 * (e_next * s_next).sum(dim=-1) - s_next.pow(2).sum(dim=-1),
+    )
+
+
+def _mean_gain(loss_0: torch.Tensor, loss_c: torch.Tensor, gain: torch.Tensor) -> dict[str, float]:
+    mean_0, mean_c = float(loss_0.mean().item()), float(loss_c.mean().item())
+    return {
+        "loss_0": mean_0,
+        "loss_c": mean_c,
+        "gain_formula": float(gain.mean().item()),
+        "gain_direct": mean_0 - mean_c,
+    }
+
+
 def compute_cross_layer_gain(
     nu_f: torch.Tensor,  # [T, d] float64
     nu_0: torch.Tensor,  # [T, d] float64
     nu_c: torch.Tensor,  # [T, d] float64
 ) -> dict[str, float]:
     """Compute exact Section 5.6 L_next(Q0), L_next(QC), and Gain_next(C)."""
-    e_next = nu_f - nu_0
-    s_next = nu_c - nu_0
-    loss_0 = float(e_next.pow(2).sum(dim=-1).mean().item())
-    loss_c = float((nu_f - nu_c).pow(2).sum(dim=-1).mean().item())
-    gain_formula = float((2.0 * (e_next * s_next).sum(dim=-1) - s_next.pow(2).sum(dim=-1)).mean().item())
-    return {
-        "loss_0": loss_0,
-        "loss_c": loss_c,
-        "gain_formula": gain_formula,
-        "gain_direct": loss_0 - loss_c,
-    }
+    return _mean_gain(*_token_gains(nu_f, nu_0, nu_c))
+
+
+def directional_gains(
+    teacher: torch.Tensor, outputs: Mapping[str, torch.Tensor], fallback: str, eps: float
+) -> dict[str, dict[str, float]]:
+    """:func:`compute_cross_layer_gain` of every block output ``[..., d]`` against ``fallback``.
+
+    The float64 directions of at most ``_METRIC_TOKENS`` tokens exist at a time;
+    those of a whole validation set are 4.3 GB per output (64 windows of 2,048
+    tokens, 4,096 features). The per-token values, and the means taken over
+    all of them together, are bit for bit those of one pass.
+    """
+    d = teacher.shape[-1]
+    teacher = teacher.reshape(-1, d)
+    outputs = {name: y.reshape(-1, d) for name, y in outputs.items()}
+    tokens = teacher.shape[0]
+    count = max(1, math.ceil(tokens / _METRIC_TOKENS))
+    edges = [tokens * k // count for k in range(count + 1)]
+    parts: dict[str, list] = {name: [] for name in outputs}
+    for a, b in zip(edges, edges[1:]):
+        nu_f = rms_normalize_dir(teacher[a:b], eps)
+        nu_0 = rms_normalize_dir(outputs[fallback][a:b], eps)
+        for name, y in outputs.items():
+            nu_c = nu_0 if name == fallback else rms_normalize_dir(y[a:b], eps)
+            parts[name].append(_token_gains(nu_f, nu_0, nu_c))
+    return {name: _mean_gain(*(torch.cat(column) for column in zip(*rows))) for name, rows in parts.items()}
 
 
 class CrossLayerValidator:
@@ -96,7 +138,7 @@ class CrossLayerValidator:
             s1 = min(self.n_samples, s0 + self.batch_size)
             extra_args, kwargs = self.val_ctx.resized(layer_idx, s1 - s0)
             out = _run_block(block, inps_cpu[s0:s1], extra_args, kwargs, dev)
-            out_cpu[s0:s1].copy_(out.to("cpu"))
+            out_cpu[s0:s1].copy_(out)
         return out_cpu
 
     @torch.no_grad()
@@ -140,35 +182,22 @@ class CrossLayerValidator:
             Y_cands[cname] = self._run_through_block(layer, self.val_inps, layer_idx, dev)
 
         # 3. Compute local directional gains on validation windows
-        nu_f_loc = rms_normalize_dir(Y_f.reshape(-1, Y_f.shape[-1]), eps_local)
-        nu_0_loc = rms_normalize_dir(Y_cands[fallback_name].reshape(-1, Y_f.shape[-1]), eps_local)
-        local_metrics: dict[str, dict[str, float]] = {}
-        for cname, Y_c in Y_cands.items():
-            nu_c_loc = rms_normalize_dir(Y_c.reshape(-1, Y_c.shape[-1]), eps_local)
-            local_metrics[cname] = compute_cross_layer_gain(nu_f_loc, nu_0_loc, nu_c_loc)
+        local_metrics = directional_gains(Y_f, Y_cands, fallback_name, eps_local)
 
         # 4. Forward Y_f and Y_cands through the SAME frozen subsequent block F_next
         if next_layer is not None:
             orig_dev = next(iter(next_layer.parameters())).device
             if orig_dev != dev:
                 next_layer.to(dev)
+            order = [fallback_name] + [cname for cname in Y_cands if cname != fallback_name]
             try:
                 Z_f = self._run_through_block(next_layer, Y_f, layer_idx + 1, dev)
-                Z_0 = self._run_through_block(next_layer, Y_cands[fallback_name], layer_idx + 1, dev)
-                nu_f_nxt = rms_normalize_dir(Z_f.reshape(-1, Z_f.shape[-1]), eps_next)
-                nu_0_nxt = rms_normalize_dir(Z_0.reshape(-1, Z_0.shape[-1]), eps_next)
-                next_metrics: dict[str, dict[str, float]] = {
-                    fallback_name: compute_cross_layer_gain(nu_f_nxt, nu_0_nxt, nu_0_nxt)
-                }
-                for cname, Y_c in Y_cands.items():
-                    if cname == fallback_name:
-                        continue
-                    Z_c = self._run_through_block(next_layer, Y_c, layer_idx + 1, dev)
-                    nu_c_nxt = rms_normalize_dir(Z_c.reshape(-1, Z_c.shape[-1]), eps_next)
-                    next_metrics[cname] = compute_cross_layer_gain(nu_f_nxt, nu_0_nxt, nu_c_nxt)
+                Z_cands = {c: self._run_through_block(next_layer, Y_cands[c], layer_idx + 1, dev) for c in order}
             finally:
                 if orig_dev != dev:
                     next_layer.to(orig_dev)
+            next_metrics = directional_gains(Z_f, Z_cands, fallback_name, eps_next)
+            del Z_f, Z_cands
         else:
             # Final layer: F_next = Id (normalized output feeds final RMSNorm + LM head)
             next_metrics = {k: dict(v) for k, v in local_metrics.items()}

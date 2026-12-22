@@ -26,6 +26,7 @@ Every loss asserted here is recomputed from the samples in float64.
 from __future__ import annotations
 
 import copy
+import functools
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -52,7 +53,7 @@ from auto_quant.kernels.quant_primitives import WeightQuantizer
 from auto_quant.kernels.requant import (
     GPTQReQuant,
     ReQuantConfig,
-    _greedy_best_moves_stored,
+    _StoredMoves,
     requant_from_config,
     requant_from_config_batched,
     requant_layer,
@@ -349,8 +350,8 @@ def test_greedy_stored_search_equals_exhaustive_evaluation(dtype):
     S[4], Z[4] = 0.125, 0.0  # ... on an exactly representable grid: ties across columns
     Q[4] = 0.0
     curv = torch.ones(R, d)
-    lo, hi = kernel._greedy_move_bounds(Z, -8, 7, K, torch.int8)
-    gain, col, step = _greedy_best_moves_stored(G, S, curv, lo, hi, Q, Z, Zero, K=K, store=dtype, chunk_rows=4)
+    bounds = functools.partial(kernel._greedy_move_bounds, min_int=-8, max_int=7, K=K, dtype=torch.int8)
+    gain, col, step = _StoredMoves(Q, Z, Zero, S, curv, bounds, K, dtype).best(G)
     for r in range(R):
         best = (float("inf"), 0, 0.0)
         for j in range(d):
