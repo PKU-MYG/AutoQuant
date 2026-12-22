@@ -155,15 +155,28 @@ def _fuse_layer_norms(analyzer) -> None:
     _fuse_ln_linears(analyzer.get_norm_before_head(), [analyzer.get_lm_head()])
 
 
+#: Rows rotated together. An embedding and its product in float64 at once took
+#: 9.3 GiB on Qwen3-8B, more than anything after it.
+_ROTATE_ROWS = 16384
+
+
+def _rotated_input(weight, R1):
+    """``weight @ R1`` computed in float64, rounded to the dtype of ``weight``."""
+    if weight.shape[0] <= _ROTATE_ROWS:
+        return (weight.double() @ R1).to(weight.dtype)
+    rotated = weight.new_empty(weight.shape)
+    for out, rows in zip(rotated.split(_ROTATE_ROWS), weight.split(_ROTATE_ROWS)):
+        out.copy_((rows.double() @ R1).to(weight.dtype))
+    return rotated
+
+
 def _rotate_in_place_input(W, R1) -> None:
-    dtype = W.weight.dtype
-    W.weight.data = (W.weight.data.double() @ R1).to(dtype)
+    W.weight.data = _rotated_input(W.weight.data, R1)
 
 
 def _rotate_param_input(param, R1) -> None:
     """R1-rotate a bare residual-reading Parameter (e.g. an MoE router weight)."""
-    dtype = param.dtype
-    param.data = (param.data.double() @ R1).to(dtype)
+    param.data = _rotated_input(param.data, R1)
 
 
 def _rotate_in_place_output(W, R1) -> None:

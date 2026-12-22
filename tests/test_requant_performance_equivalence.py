@@ -482,3 +482,24 @@ def test_cached_and_streamed_reference_agree_on_a_gpu(options, monkeypatch):
         runs[reference] = {name: value.detach().cpu() for name, value in model.state_dict().items()}
     for name, value in runs["stream"].items():
         assert torch.equal(value, runs["cache"][name]), name
+
+
+@pytest.mark.parametrize("dtype", (torch.bfloat16, torch.float32))
+@pytest.mark.parametrize("rows", (1, 37, 128, 200))
+def test_a_large_weight_is_rotated_in_row_blocks(dtype, rows, monkeypatch):
+    """An embedding never lies on the GPU in float64 as a whole; its rotated values do not change."""
+    from auto_quant.algorithms.transforms.rotation import transform
+    from auto_quant.algorithms.transforms.rotation.hadamard import random_hadamard_matrix
+
+    torch.manual_seed(3)
+    rotation = random_hadamard_matrix(64, torch.device("cpu")).to(torch.float64)
+    weight = torch.randn(200, 64, dtype=torch.float32).to(dtype)
+    want = (weight.double() @ rotation).to(dtype)
+    monkeypatch.setattr(transform, "_ROTATE_ROWS", rows)
+    embedding = torch.nn.Embedding(200, 64, dtype=dtype)
+    embedding.weight.data = weight.clone()
+    transform._rotate_in_place_input(embedding, rotation)
+    assert embedding.weight.dtype == dtype and torch.equal(embedding.weight.data, want)
+    parameter = torch.nn.Parameter(weight.clone())
+    transform._rotate_param_input(parameter, rotation)
+    assert torch.equal(parameter.data, want)
