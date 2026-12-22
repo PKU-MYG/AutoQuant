@@ -30,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.algorithms.quantization.act import act_quant_disabled, unwrap_weight_module
 from auto_quant.kernels.hessian import get_residual_arithmetic
 from auto_quant.kernels.requant import (
     ReQuantConfig,
@@ -402,12 +402,13 @@ def _capture_block_mlp_streams(
         # Pass A: Student block forwards (with current matched H-only weights)
         _record(inps, update=False, x=x_q_buf, y=y_0_buf)
 
-        # Pass B: Teacher block forwards (restoring FP weights temporarily, advancing fp_inps!)
+        # Pass B: Teacher block forwards (restoring FP weights and activations temporarily, advancing fp_inps!)
         saved_q = [m.weight.data for m, _ in swaps]
         try:
             for m, w_fp in swaps:
                 m.weight.data = w_fp
-            _record(fp_inps, update=True, x=x_f_buf)
+            with act_quant_disabled(layer):
+                _record(fp_inps, update=True, x=x_f_buf)
         finally:
             for (m, _), w_q in zip(swaps, saved_q):
                 m.weight.data = w_q

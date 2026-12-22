@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from auto_quant import GPTQConfig
+from auto_quant.algorithms.quantization.act import ActQuantWrapper
 from auto_quant.calibration import driver
 from auto_quant.calibration.driver import (
     _checkpoint_run_identity,
@@ -34,6 +35,7 @@ from auto_quant.calibration.residual_targets import ResidualTargets
 from auto_quant.config import QuantConfig, ReQuantHParams, resolve_requant_policy
 from auto_quant.exceptions import AutoQuantConfigurationError
 from auto_quant.kernels import dir_comp
+from auto_quant.kernels.cross_layer_val import CrossLayerValidator
 from auto_quant.kernels.hessian import (
     accumulate_hessian_,
     accumulate_target_,
@@ -443,6 +445,62 @@ def test_high_precision_forms_targets_and_weights_in_float64(tiny, monkeypatch):
         seen.clear()
         _refined(_greedy(token_weight="mismatch", **options), base, batches)
         assert seen == {("target", F32, F32), ("weights", F32)}
+
+
+# -- the reference streams ----------------------------------------------------------------
+
+@pytest.mark.parametrize("requant,held_out", [
+    (dict(mismatch="none", dir_comp="gate_up", dir_comp_top_features=4, dir_comp_chunk_features=2), False),
+    (dict(mismatch="none", dir_comp="gate", dir_comp_top_features=4, dir_comp_chunk_features=2,
+          cross_layer_val="dir_comp"), True),
+    (dict(cross_layer_val="existing"), True),
+])
+def test_reference_streams_carry_no_activation_quantization(tiny, monkeypatch, requant, held_out):
+    """``a_bits=4``: directional errors and candidates are measured against the original model.
+
+    The block's activation quantizers belong to the quantized stream; they are on again afterwards.
+    """
+    base, batches = tiny
+    seen, expected = {}, {}
+    capture, select = dir_comp._capture_block_mlp_streams, CrossLayerValidator.select_candidate
+
+    def bits(layer):
+        return {module.quantizer.bits for module in layer.modules() if isinstance(module, ActQuantWrapper)}
+
+    def spy_capture(layer, info, linears, weights, index, *args, **kwargs):
+        out = capture(layer, info, linears, weights, index, *args, **kwargs)
+        seen["calibration", index] = out["Y_f"].clone()
+        assert bits(layer) == {4}
+        return out
+
+    def spy_select(self, *, layer_idx, layer, **kwargs):
+        out = select(self, layer_idx=layer_idx, layer=layer, **kwargs)
+        seen["validation", layer_idx] = self.val_fp_inps.clone()
+        assert bits(layer) == {4}
+        return out
+
+    monkeypatch.setattr(dir_comp, "_capture_block_mlp_streams", spy_capture)
+    monkeypatch.setattr(CrossLayerValidator, "select_candidate", spy_select)
+    held_out = {"cross_layer_val_batches": batches[:2]} if held_out else {}
+    run_rtn(copy.deepcopy(base), _greedy(**requant).update_with(a_bits=4), batches, device="cpu", seqlen=16, **held_out)
+
+    hooks = [
+        layer.register_forward_hook(
+            lambda _m, _a, out, index=index: expected.setdefault(index, []).append(out[0] if isinstance(out, tuple) else out)
+        )
+        for index, layer in enumerate(base.model.layers)
+    ]
+    with torch.no_grad():
+        for batch in batches:
+            base(batch)
+    for hook in hooks:
+        hook.remove()
+    assert {stream for stream, _ in seen} == (
+        ({"validation"} if held_out else set()) | ({"calibration"} if "dir_comp" in requant else set())
+    )
+    for (stream, index), states in seen.items():
+        want = torch.cat(expected[index][: 2 if stream == "validation" else None])
+        assert torch.equal(states.reshape(want.shape), want), (stream, index)
 
 
 # -- the incoming stream error alone ------------------------------------------------------

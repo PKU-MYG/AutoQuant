@@ -22,6 +22,7 @@ identity. Whether a ReQuant run quantizes the calibration stream is
 
 from __future__ import annotations
 
+import contextlib
 import logging
 
 import torch
@@ -301,6 +302,16 @@ def enable_act_quant(module: nn.Module, bits_config: dict) -> None:
             m.quantizer.bits = bits_config[name]
             if name + "out" in bits_config:
                 m.out_quantizer.bits = bits_config[name + "out"]
+
+
+@contextlib.contextmanager
+def act_quant_disabled(module: nn.Module):
+    """Run the enclosed forwards of ``module`` without activation fake-quant (those of a reference stream)."""
+    bits_config = disable_act_quant(module)
+    try:
+        yield
+    finally:
+        enable_act_quant(module, bits_config)
 
 
 def wrap_actquant_for_inference(model: nn.Module, aq_cfg) -> int:

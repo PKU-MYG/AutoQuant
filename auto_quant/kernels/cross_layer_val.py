@@ -24,7 +24,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 import torch
 import torch.nn as nn
 
-from auto_quant.algorithms.quantization.act import unwrap_weight_module
+from auto_quant.algorithms.quantization.act import act_quant_disabled, unwrap_weight_module
 from auto_quant.kernels.dir_comp import get_block_rms_norm_eps, rms_normalize_dir
 from auto_quant.modeling.block_replay import run_block as _run_block
 
@@ -166,14 +166,15 @@ class CrossLayerValidator:
         eps_local = get_block_rms_norm_eps(analyzer, layer)
         eps_next = get_block_rms_norm_eps(analyzer, next_layer) if next_layer is not None else eps_local
 
-        # 1. Forward teacher validation stream through original FP weights of block l
+        # 1. Forward teacher validation stream through original FP weights (and activations) of block l
         fp_snap = {
             name: fp_weights[f"model.layers.{layer_idx}.{name}"]
             for name in linears
             if f"model.layers.{layer_idx}.{name}" in fp_weights
         }
         restore_block_weights(linears, fp_snap)
-        Y_f = self._run_through_block(layer, self.val_fp_inps, layer_idx, dev)
+        with act_quant_disabled(layer):
+            Y_f = self._run_through_block(layer, self.val_fp_inps, layer_idx, dev)
 
         # 2. Forward each candidate through block l on current student val_inps
         Y_cands: dict[str, torch.Tensor] = {}
