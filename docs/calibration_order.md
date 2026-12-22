@@ -168,7 +168,8 @@ Differences kept on purpose:
   writes its outputs back, or one plain reference forward when no stage needs
   it; `cache`, used with expert-parallel solve: the reference inputs and
   residual states are captured once, before RTN). Both modes give the same
-  statistics;
+  statistics. Direction-aware compensation and cross-layer validation replay
+  the reference themselves and always stream it;
 - with `mismatch: none` no reference forward runs and no reference bank
   exists.
 
@@ -300,8 +301,13 @@ Per block, RTN + ReQuant runs:
 - with `mismatch: paired`, one probe forward of one batch;
 - the final replay that advances the quantized activation bank.
 
-`mismatch: paired` keeps a second activation bank. `mismatch: none` runs no
-reference forward and no probe, and keeps no reference bank.
+`mismatch: paired` keeps a second activation bank. In cached mode it also keeps,
+for the block being solved, the reference inputs of every group that reads them
+(on a dense block `q/k/v` and `gate/up`) and the two reference residual sums:
+four more banks, 34 GB for Qwen3-8B with 512 windows of 2,048 tokens. That
+buys one reference forward per block instead of one per stage and one for the
+token-energy medians. `mismatch: none` runs no reference forward and no probe,
+and keeps no reference bank.
 
 ## Tests
 
