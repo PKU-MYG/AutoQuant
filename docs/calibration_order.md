@@ -306,7 +306,9 @@ for the block being solved, the reference inputs of every group that reads them
 (on a dense block `q/k/v` and `gate/up`) and the two reference residual sums:
 four more banks, 34 GB for Qwen3-8B with 512 windows of 2,048 tokens. That
 buys one reference forward per block instead of one per stage and one for the
-token-energy medians. `mismatch: none` runs no reference forward and no probe,
+token-energy medians. On one RTX 4090 that was no faster (Qwen3-8B: 61 to 67 s
+per layer, against 55 to 63 s streamed): filling and reading the banks takes as
+long as the forwards it saves. `mismatch: none` runs no reference forward and no probe,
 and keeps no reference bank.
 
 ## Tests
