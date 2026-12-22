@@ -301,12 +301,12 @@ def test_direction_aware_passes_read_the_teacher_inputs_twice_per_projection(mon
     model = _make_tiny_model(seed=11).to(torch.bfloat16)
     torch.manual_seed(7)
     batches = [torch.randint(0, 64, (2, 16)) for _ in range(3)]
-    banks, reads = [], []
+    banks, reads = [], []  # ``banks`` keeps every bank alive: ``reads`` names them by id
     capture, load = dir_comp._capture_block_mlp_streams, dir_comp._to_device
 
     def keep(*args, **kwargs):
         streams = capture(*args, **kwargs)
-        banks.append((streams["x_f"], streams["x_q"]))
+        banks.append(dict(streams))
         return streams
 
     def count(bank, rows, dev, dtype):
@@ -323,7 +323,8 @@ def test_direction_aware_passes_read_the_teacher_inputs_twice_per_projection(mon
         _quantized(model, batches, dir_comp_chunk_features=chunk, **options)
         assert banks
         passes = [
-            tuple(sum(n for owner, n in reads if owner == id(bank)) / bank.shape[0] for bank in pair) for pair in banks
+            tuple(sum(n for owner, n in reads if owner == id(held[key])) / held[key].shape[0] for key in ("x_f", "x_q"))
+            for held in banks
         ]
         assert {teacher for teacher, _student in passes} == {4 if mode == "gate_up" else 2}
         student[chunk] = sum(count for _teacher, count in passes)
