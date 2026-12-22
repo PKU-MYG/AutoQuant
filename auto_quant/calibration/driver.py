@@ -3929,6 +3929,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
 
                     rtn_snap = snapshot_block_weights(full)
                     cands = {}
+                    solved = {}  # candidate -> its Phase-2 jobs by objective
                     # Candidate 0: matched H-only fallback
                     h_rq_args = SimpleNamespace(**vars(policy.rq_args))
                     h_rq_args.requant_token_weight = "none"
@@ -3937,8 +3938,8 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                         policy, paired=False, reference="none", rq_args=h_rq_args,
                         token_weight="none", reader_weight="none",
                     )
-                    block.objectives.update(
-                        _refine_rtn_block_by_stage(session, h_policy, block, fp_weights, times, None, None)
+                    solved["h_only"] = _refine_rtn_block_by_stage(
+                        session, h_policy, block, fp_weights, times, None, None
                     )
                     cands["h_only"] = snapshot_block_weights(full)
                     # Candidate 1: Original ReQuant (paired, unweighted; do NOT advance fp_inps yet)
@@ -3956,7 +3957,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                         work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                     )
                     try:
-                        _refine_rtn_block_by_stage(
+                        solved["orig_requant"] = _refine_rtn_block_by_stage(
                             session, orig_policy, block, fp_weights, times, res_orig, None, advance_fp=False,
                         )
                     finally:
@@ -3977,7 +3978,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                         work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                     )
                     try:
-                        _refine_rtn_block_by_stage(
+                        solved["mismatch"] = _refine_rtn_block_by_stage(
                             session, mm_policy, block, fp_weights, times, res_mm, res_mm, advance_fp=True,
                         )
                     finally:
@@ -3985,11 +3986,12 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     cands["mismatch"] = snapshot_block_weights(full)
                     validator = getattr(session, "cross_layer_validator", None)
                     next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
-                    validator.select_candidate(
+                    winner, _ = validator.select_candidate(
                         layer_idx=i, layer=layer, next_layer=next_layer,
                         analyzer=session.analyzer, linears=full, fp_weights=fp_weights,
                         candidates=cands, dev=dev, fallback_name="h_only",
                     )
+                    block.objectives.update(solved[winner])
             times["requant"] = time.time() - _t
             times["solver"] = tally
     finally:

@@ -347,6 +347,27 @@ def test_cross_layer_validator_falls_back_to_h_only_when_worse():
         assert torch.equal(mod.weight.data.detach().cpu(), h_only_snap[name])
 
 
+def test_the_log_counts_the_jobs_of_the_candidate_that_was_kept(caplog):
+    """``cross_layer_val=existing``: a block that keeps a paired candidate is not reported as H-only."""
+    import logging
+    import re
+
+    torch.manual_seed(5)
+    model = _make_tiny_model(seed=5, dtype=torch.float32, n_layers=3)
+    batches = [torch.randint(0, 64, (4, 16)) for _ in range(4)]
+    config = QuantConfig(
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        requant=ReQuantHParams(strategy="parallel_greedy", num_sweeps=2, cross_layer_val="existing"),
+    )
+    with caplog.at_level(logging.INFO, logger="auto_quant"):
+        run_rtn(model, config, batches, device="cpu", seqlen=16, cross_layer_val_batches=batches[:2])
+    winners = re.findall(r"cross_layer_val winner=(\w+)", caplog.text)
+    counts = re.findall(r"phase2 jobs: paired=(\d+) residual=(\d+) h_only=(\d+)", caplog.text)
+    assert len(winners) == 3 and set(winners) != {"h_only"}, winners
+    for winner, (paired, residual, h_only) in zip(winners, counts):
+        assert (int(paired) + int(residual) > 0) == (winner != "h_only"), (winner, paired, residual, h_only)
+
+
 def test_norm_residual_target_bounded_under_massive_outliers():
     from auto_quant.calibration.residual_targets import ResidualSite, ResidualTargets
 
