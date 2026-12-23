@@ -2445,6 +2445,15 @@ def _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, dev) -> No
             wrappers[name].global_samples = dpc.merge_hessian_(
                 wrappers[name].H, None, wrappers[name].nsamples, device=dev
             )
+    for name in names:
+        w = wrappers[name]
+        if getattr(w, "residual_cross", None) is not None:
+            n_res = float(getattr(w, "residual_n_acc", 0))
+            dpc.merge_hessian_(w.residual_cross, None, n_res, device=dev)
+            if getattr(w, "residual_energy", None) is not None:
+                dpc.merge_hessian_(w.residual_energy, None, n_res, device=dev)
+            if getattr(w, "residual_H", None) is not None:
+                dpc.merge_hessian_(w.residual_H, None, n_res, device=dev)
 
 
 def _merge_stage_hessians(dpc, group_states, dev) -> None:
@@ -2623,8 +2632,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             w_obj.residual_energy = torch.zeros(W_orig_ref.shape[0], device=hdev)
             w_obj.residual_n_acc = 0
             H_unused = torch.zeros_like(w_obj.H)
-            if policy.token_weight != "none":
-                # The weighted problem's own H, kept for Phase-2 (Phase-1 statistics unchanged).
+            if policy.token_weight != "none" or res_site.gated:
+                # The weighted or gated residual target's own H, kept for Phase-2
+                # (Phase-1 GPTQ/GPTAQ statistics stay unweighted and ungated).
                 w_obj.residual_H = H_unused
             # ``T - W D`` once for the weights and the statistics (the historical
             # control lets each form its own).
@@ -2908,8 +2918,9 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
         residual = ResidualTargets(
             session.analyzer, block.layer, block.linears,
             [n for g in block.groups for n in g],
-            keep=True, store_device=session.plan.inps_device,
+            keep=True, store_device=session.plan.inps_device, compute_device=block.dev,
             inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
+            label=f"layer {block.index}: ",
         )
     if policy.needs_fp:
         with timer.stage("fp"):
@@ -3004,7 +3015,14 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
                 residual=residual,
             )
     else:
-        for kind, groups in _partition_sequential_groups(block.groups):
+        solve_groups = block.groups
+        if residual is not None and residual.sites:
+            parallel_names = {name for name, site in residual.sites.items() if site.parallel}
+            if parallel_names:
+                head = [g for g in solve_groups if not any(n in parallel_names for n in g)]
+                tail = [g for g in solve_groups if any(n in parallel_names for n in g)]
+                solve_groups = head + tail
+        for kind, groups in _partition_sequential_groups(solve_groups):
             if kind == "serial":
                 _solve_serial_group(session, policy, block, groups[0])
             else:
