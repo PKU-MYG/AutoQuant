@@ -25,6 +25,21 @@ no skip is subtracted twice. The statistics collected here describe that full
 target; the solve compensates the share ``requant.compensation`` of it and
 fits ``W D + compensation (T - W D)`` (:mod:`auto_quant.config`).
 
+Under hyper-connections (Qwen4) the stream holds several copies ``b`` of the
+hidden size, and an output ``o`` is added to each of them with a weight of its
+own per token, ``end_b = start_b + a_b o``. The weights are computed from the
+stream before the branch runs, so for a writer they are constants of the
+quantized stream, and the summed error of all copies is again a least-squares
+problem of one projection:
+
+    sum_b |a_b_hat Q V - (end_b - start_b_hat)|^2
+        = | Q (V |a_hat|) - sum_b u_b (end_b - start_b_hat) |^2 + const,   u = a_hat / |a_hat|.
+
+It is the table above with ``D`` scaled by ``|a_hat|``, the difference of the
+states taken along ``u``, and ``Z_hat`` scaled by ``|a_hat|``. The constant is
+the part of the difference that no output of the writer can reach. ``h`` and
+``r`` are what the two hyper-connections of the block read.
+
 Nothing here assumes the table: a site is used only after one forward of the
 block confirmed the identity ``end = start + gate * output (+ parallel)`` on
 real tensors (:meth:`ResidualTargets.probe`). A site that fails it (an output
@@ -35,6 +50,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import logging
 import os
 from typing import Callable, Mapping, Optional, Sequence
@@ -68,11 +84,20 @@ class ResidualSite:
     gated: bool = False
     #: A parallel branch (the weighted routed sum) lands in the same sum.
     parallel: bool = False
+    #: Hyper-connections: the state holding the per-token weights the output is added to the copies of the
+    #: stream with (``"a"`` attention, ``"m"`` MLP); ``None`` for a plain residual stream.
+    inject: Optional[str] = None
+
+    @property
+    def scaled(self) -> bool:
+        """The output enters the sum times a per-token scalar: the solve has a Hessian of its own."""
+        return self.gated or self.inject is not None
 
     @property
     def target(self) -> str:
         text = f"{self.end} - {self.start}_hat"
-        return text + " - Z_hat" if self.parallel else text
+        text = text + " - Z_hat" if self.parallel else text
+        return text if self.inject is None else f"{text} (hyper-connections)"
 
 
 #: Diagnostic control of the reader weights (experimental): ``AQ_EXP_READER_WEIGHT_CLASS=<factor>`` replaces
@@ -108,16 +133,19 @@ def _child_name(parent: nn.Module, child: Optional[nn.Module]) -> Optional[str]:
 def find_residual_sites(analyzer, layer: nn.Module, names: Sequence[str]) -> dict:
     """Candidate sites among the refined linears ``names`` of ``layer`` (unverified).
 
-    Needs the post-attention norm (its input is the stored attention sum). An
-    attention branch or dense MLP contributes its single output projection;
+    Needs the post-attention norm (its input is the stored attention sum) or
+    the block's two hyper-connections. An attention branch or dense MLP
+    contributes its single output projection;
     a sparse MoE block with a gated shared expert (``shared_expert``,
     ``shared_expert_gate``, ``experts_forward``) contributes the shared
     expert's ``down_proj``. Routed experts never are sites: their token
     subsets differ between the streams.
     """
     norms = analyzer.get_layernorms(layer)
-    if len(norms) < 2 or norms[1] is None:
+    hyper = analyzer.get_hyper_connections(layer) is not None
+    if not hyper and (len(norms) < 2 or norms[1] is None):
         return {}
+    attn_inject, mlp_inject = ("a", "m") if hyper else (None, None)
     sites: dict = {}
     by_branch: dict = {}
     for name in names:
@@ -127,7 +155,7 @@ def find_residual_sites(analyzer, layer: nn.Module, names: Sequence[str]) -> dic
     attn_attr, attn = analyzer.get_attn_module(layer)
     if attn is not None and len(by_branch.get(attn_attr, ())) == 1:
         name = by_branch[attn_attr][0]
-        sites[name] = ResidualSite(name, "attention", "h", "r")
+        sites[name] = ResidualSite(name, "attention", "h", "r", inject=attn_inject)
     mlp = analyzer._mlp(layer)
     mlp_attr = _child_name(layer, mlp) if mlp is not None else None
     if mlp_attr is None:
@@ -140,10 +168,10 @@ def find_residual_sites(analyzer, layer: nn.Module, names: Sequence[str]) -> dic
     ):
         if len(by_branch.get(shared, ())) == 1:
             name = by_branch[shared][0]
-            sites[name] = ResidualSite(name, "shared_expert", "r", "y", gated=True, parallel=True)
+            sites[name] = ResidualSite(name, "shared_expert", "r", "y", gated=True, parallel=True, inject=mlp_inject)
     elif len(by_branch.get(mlp_attr, ())) == 1:
         name = by_branch[mlp_attr][0]
-        sites[name] = ResidualSite(name, "mlp", "r", "y")
+        sites[name] = ResidualSite(name, "mlp", "r", "y", inject=mlp_inject)
     return sites
 
 
@@ -235,6 +263,11 @@ class ResidualTargets:
         #: Called with the key of every state a forward of that role records.
         self.on_state: dict = {"teacher": None, "student": None}
         self._mlp = analyzer._mlp(layer)
+        self._hyper = analyzer.get_hyper_connections(layer) if self.sites else None
+        if self._hyper is not None and (self.inputs or self.stream_only):
+            raise NotImplementedError(
+                f"{label}reader weights and stream-only targets are not defined for hyper-connections."
+            )
         self._wrapped = False
         self._norm = None
         self.norm_eps: float = 1e-6
@@ -264,9 +297,14 @@ class ResidualTargets:
     # -- hooks ---------------------------------------------------------
     def _attach(self) -> None:
         layer = self.layer
-        self._handles.append(layer.register_forward_pre_hook(self._on_block_input, with_kwargs=True))
         self._handles.append(layer.register_forward_hook(self._on_block_output))
-        self._handles.append(self._norm.register_forward_pre_hook(self._on_norm_input))
+        if self._hyper is None:
+            self._handles.append(layer.register_forward_pre_hook(self._on_block_input, with_kwargs=True))
+            self._handles.append(self._norm.register_forward_pre_hook(self._on_norm_input))
+        else:
+            for module, state, inject in zip(self._hyper, ("h", "r"), ("a", "m")):
+                self._handles.append(module.register_forward_pre_hook(functools.partial(self._on_stream, state)))
+                self._handles.append(module.register_forward_hook(functools.partial(self._on_injection, inject)))
         if any(site.parallel or site.gated for site in self.sites.values()):
             mlp = self._mlp
             self._handles.append(mlp.shared_expert_gate.register_forward_hook(self._on_gate))
@@ -304,6 +342,15 @@ class ResidualTargets:
     def _on_norm_input(self, _module, args):
         if self._role is not None and args:
             self._record_state("r", args[0])
+
+    def _on_stream(self, key, _module, args):
+        if self._role is not None:
+            self._record_state(key, args[0])
+
+    def _on_injection(self, key, _module, _args, output):
+        # The weights of the quantized stream scale the problem; the reference's are not read.
+        if self._role == "student":
+            self._record_state(key, output[2])
 
     def _on_gate(self, _module, _args, output):
         if self._role is not None:
@@ -450,6 +497,15 @@ class ResidualTargets:
             raise ValueError(f"{site.name}: gate shaped {tuple(gate.shape)}, expected ({tokens}, 1)")
         return gate.to(self.work_dtype)
 
+    def _injection(self, site: ResidualSite) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(|a|, a / |a|)`` per token (``[tokens, 1]``, ``[tokens, copies]``) of the injection weights ``a``."""
+        weights = self._student.get(site.inject)
+        if weights is None:
+            raise RuntimeError(f"{site.name}: the statistics forward did not run its hyper-connection")
+        weights = weights.reshape(-1, weights.shape[-1]).to(self.work_dtype)
+        size = weights.norm(dim=-1, keepdim=True)
+        return size, weights / size.clamp_min(torch.finfo(size.dtype).tiny)
+
     def target(self, site: ResidualSite, feat: torch.Tensor):
         """``(D, T)`` of ``site`` for the last student forward (``[tokens, in]`` / ``[tokens, out]``).
 
@@ -462,7 +518,12 @@ class ResidualTargets:
             raise RuntimeError(f"{site.name}: the statistics forward did not expose {site.start!r}")
         start = student[site.start]
         target = self._reference(site.end, start).to(work) - start.to(work)
-        target = target.reshape(-1, target.shape[-1])
+        size = None
+        if site.inject is None:
+            target = target.reshape(-1, target.shape[-1])
+        else:
+            size, unit = self._injection(site)
+            target = (target.reshape(*unit.shape, -1) * unit.unsqueeze(-1)).sum(dim=1)
         feat = feat.reshape(-1, feat.shape[-1]).to(work)
         if feat.shape[0] != target.shape[0]:
             raise ValueError(
@@ -472,8 +533,11 @@ class ResidualTargets:
             routed = student.get("Z")
             if routed is None:
                 raise RuntimeError(f"{site.name}: the statistics forward did not run the routed experts")
-            target = target - routed.reshape(-1, routed.shape[-1]).to(work)
+            routed = routed.reshape(-1, routed.shape[-1]).to(work)
+            target = target - (routed if size is None else size * routed)
         gate = self._gate(site, feat.shape[0])
+        if size is not None:
+            gate = size if gate is None else size * gate
         if gate is not None:
             feat = feat * gate
         bias = getattr(unwrap_weight_module(self._module(site)), "bias", None)
@@ -868,6 +932,11 @@ class ResidualTargets:
                     inner = student["Z"].reshape(-1, inner.shape[-1]) + inner
                 if (site.gated and "g" not in student) or (site.parallel and "Z" not in student):
                     inner = None
+                if inner is not None and site.inject is not None:
+                    weights = student.get(site.inject)
+                    inner = None if weights is None else (
+                        inner.unsqueeze(-2) * weights.reshape(inner.shape[0], -1, 1).to(inner.dtype)
+                    ).flatten(-2)
                 if inner is not None and inner.numel() == end.numel():
                     rebuilt = start + inner.reshape(start.shape)
                     scale = float(end.float().norm())

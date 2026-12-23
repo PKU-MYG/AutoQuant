@@ -137,7 +137,7 @@ class CrossLayerValidator:
         out_cpu = host_bank(inps_cpu.shape, inps_cpu.dtype)
         for s0 in range(0, self.n_samples, self.batch_size):
             s1 = min(self.n_samples, s0 + self.batch_size)
-            extra_args, kwargs = self.val_ctx.resized(layer_idx, s1 - s0)
+            extra_args, kwargs = self.val_ctx.resized(layer_idx, s1 - s0, range(s0, s1))
             out = _run_block(block, inps_cpu[s0:s1], extra_args, kwargs, dev)
             out_cpu[s0:s1].copy_(out)
         return out_cpu

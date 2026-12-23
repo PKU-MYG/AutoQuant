@@ -11,6 +11,7 @@ from typing import Any
 import torch
 from transformers import AutoModelForCausalLM
 
+from auto_quant.modeling.ngram_embedding import pin_ngram_tables_
 from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config
 
 logger = logging.getLogger("auto_quant.eval")
@@ -128,6 +129,7 @@ def load_eval_model(
         trust_remote_code=True,
     )
     model.eval()
+    pin_ngram_tables_(model)
     _restore_rotation_wrappers(model, ckpt_cfg)
     _restore_act_quant(model, ckpt_cfg, root)
     return model, ckpt_cfg

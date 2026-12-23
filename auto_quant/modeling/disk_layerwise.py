@@ -283,12 +283,15 @@ def hydrate_module_(
     fused_cache.clear()
 
     for name, buf in list(module.named_buffers()):
-        if not buf.is_meta:
+        owner, leaf = _owner_and_leaf(module, name)
+        if not buf.is_meta and leaf in owner._non_persistent_buffers_set:
             continue
+        # A persistent buffer the model computed itself is still the checkpoint's to define.
         ckpt_key = loader.resolve(prefix + name)
-        if ckpt_key is None:
+        if ckpt_key is not None:
+            _set_buffer(module, name, loader.load(ckpt_key, device=device))
+        elif buf.is_meta:
             raise KeyError(f"Cannot hydrate meta buffer '{prefix + name}': not in checkpoint.")
-        _set_buffer(module, name, loader.load(ckpt_key, device=device))
 
 
 @torch.no_grad()
@@ -444,10 +447,12 @@ class DiskLayerwiseContext:
         stage_bytes: int | None = None,
     ):
         from auto_quant.modeling.analyzer import ModelAnalyzer
+        from auto_quant.modeling.ngram_embedding import stream_ngram_tables_
 
         self.model_path = Path(model_path)
         self.loader = ShardedSafetensorsLoader(model_path)
         self.block_prefix = ModelAnalyzer(model).block_path
+        stream_ngram_tables_(model, self.loader)
         self.save_dir = Path(save_dir) if save_dir is not None else None
         self.act_dir = (self.save_dir.parent / "activations") if self.save_dir is not None else None
         self.dtype = dtype
@@ -1239,7 +1244,8 @@ def assemble_hf_checkpoint(
     quantized blocks come from ``layers/layer_XXXX.pt`` (per-expert weights
     re-fused into the checkpoint's stacked format); every other tensor
     (embeddings, norm, lm_head, vision / MTP towers of multimodal
-    checkpoints, block tensors the in-memory model never held, ...) is copied
+    checkpoints, block tensors the in-memory model never held such as Qwen4's
+    n-gram table shards, ...) is copied
     from ``non_block.pt`` when present (rotated embed/head, adapted MTP head),
     otherwise verbatim from the source shards. An MTP head saved in
     ``non_block.pt`` is never refilled from the source. Aux files

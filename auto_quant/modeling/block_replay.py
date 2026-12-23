@@ -7,6 +7,9 @@ model passes to its decoder blocks and replay one block at a time:
   a tuple whose first entry is the tensor, or a ``ModelOutput``) and validates
   its ``[batch, seq, hidden]`` shape, so a tensor-returning block can never be
   indexed into its first sample by accident.
+* :class:`ContextRecorder` collects the forward arguments over all calibration
+  batches: one batch's arguments stand for every window, except a tensor whose
+  values differ between windows, which is kept per window (:class:`WindowTensor`).
 * :class:`BlockContext` holds the captured forward kwargs, swapping the
   per-layer-type ``attention_mask`` for hybrid decoders.
 * :func:`capture_per_type_kwargs` discovers those per-type kwargs without
@@ -124,26 +127,159 @@ def run_block(layer, hidden, extra_args, kwargs, dev) -> torch.Tensor:
     return block_hidden_states(output, hidden.shape)
 
 
-def resize_batch_context(value, source_batch_size: int, batch_size: int):
-    """Slice captured per-batch forward context for a smaller final batch."""
+class WindowTensor:
+    """A forward argument that differs between calibration windows: row ``k`` belongs to window ``k``.
+
+    It stands where the argument was in the captured context until the rows of
+    the replayed windows are taken (:func:`resize_batch_context`).
+    """
+
+    __slots__ = ("bank",)
+
+    def __init__(self, bank: torch.Tensor):
+        self.bank = bank
+
+
+def has_window_tensor(value) -> bool:
+    """Whether captured context contains a :class:`WindowTensor`."""
+    if isinstance(value, WindowTensor):
+        return True
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, (tuple, list)):
+        return False
+    return any(has_window_tensor(item) for item in value)
+
+
+def keep_window_tensors(context: dict, recorded: dict) -> dict:
+    """``context`` (one batch's kwargs) with every per-window argument taken from ``recorded``."""
+    return {key: recorded[key] if has_window_tensor(recorded.get(key)) else value for key, value in context.items()}
+
+
+def resize_batch_context(value, source_batch_size: int, batch_size: int, rows=None):
+    """Captured forward context for ``batch_size`` windows.
+
+    Shared tensors are sliced for a smaller final batch. ``rows`` (the windows
+    to replay) selects from arguments kept per window; without it they cannot
+    be resolved, and replaying another window's value would be wrong.
+    """
     if torch.is_tensor(value):
         if value.ndim > 0 and value.shape[0] == source_batch_size:
             return value[:batch_size]
         return value
+    if isinstance(value, WindowTensor):
+        if rows is None:
+            raise RuntimeError(
+                "this model passes its decoder blocks an argument that differs between calibration windows; "
+                "the replay has to say which windows it runs."
+            )
+        return value.bank[list(rows)]
     if isinstance(value, tuple):
         return tuple(
-            resize_batch_context(item, source_batch_size, batch_size) for item in value
+            resize_batch_context(item, source_batch_size, batch_size, rows) for item in value
         )
     if isinstance(value, list):
         return [
-            resize_batch_context(item, source_batch_size, batch_size) for item in value
+            resize_batch_context(item, source_batch_size, batch_size, rows) for item in value
         ]
     if isinstance(value, dict):
         return {
-            key: resize_batch_context(item, source_batch_size, batch_size)
+            key: resize_batch_context(item, source_batch_size, batch_size, rows)
             for key, item in value.items()
         }
     return value
+
+
+def _tensor_leaves(value, path=()):
+    """``(path, tensor)`` of every tensor in nested tuples, lists and dicts."""
+    if torch.is_tensor(value):
+        yield path, value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield from _tensor_leaves(item, (*path, key))
+    elif isinstance(value, (tuple, list)):
+        for index, item in enumerate(value):
+            yield from _tensor_leaves(item, (*path, index))
+
+
+def _replace_leaves(value, banks: dict, path=()):
+    """``value`` with the tensors at the paths of ``banks`` replaced by :class:`WindowTensor`."""
+    if path in banks:
+        return WindowTensor(banks[path])
+    if isinstance(value, dict):
+        return {key: _replace_leaves(item, banks, (*path, key)) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        items = [_replace_leaves(item, banks, (*path, index)) for index, item in enumerate(value)]
+        return items if isinstance(value, list) else tuple(items)
+    return value
+
+
+def _same_context(value: torch.Tensor, first: torch.Tensor) -> bool:
+    """Equal, where a smaller final batch is compared with the leading part of the first one."""
+    if value is first:
+        return True
+    if value.dim() != first.dim() or any(n > m for n, m in zip(value.shape, first.shape)):
+        return False
+    return torch.equal(value, first[tuple(slice(n) for n in value.shape)])
+
+
+class ContextRecorder:
+    """Forward arguments of the first decoder block over all calibration batches.
+
+    The first batch's arguments are replayed for every window: masks, positions
+    and rotary embeddings of full windows do not depend on the tokens. A tensor
+    that does change between batches (the token ids Qwen4's per-layer embedding
+    reads) is kept for all ``windows`` instead. Its leading dimension must count
+    the windows of a batch; any other change is refused.
+    """
+
+    def __init__(self, windows: int):
+        self.windows = windows
+        self._first = None
+        self._leaves: dict = {}
+        self._size = 0
+        self._kept: list = []  # rows of the batches seen so far
+        self._banks: dict = {}
+
+    @property
+    def captured(self) -> bool:
+        return self._first is not None
+
+    def observe(self, args: tuple, kwargs: dict, size: int, rows=None) -> None:
+        """Record one batch of ``size`` windows; ``rows = (batch rows, bank rows)`` of the kept ones."""
+        leaves = dict(_tensor_leaves((args, kwargs)))
+        if not self.captured:
+            self._first, self._leaves, self._size = (args, kwargs), leaves, size
+        elif leaves.keys() != self._leaves.keys():
+            raise RuntimeError("the decoder blocks are called with different arguments for different windows.")
+        else:
+            for path, first in self._leaves.items():
+                if path not in self._banks and not _same_context(leaves[path], first):
+                    self._banks[path] = self._open_bank(path, first, leaves[path], size)
+            if rows is not None:
+                for path, bank in self._banks.items():
+                    bank[rows[1]] = leaves[path][rows[0]].to(bank.device)
+        if rows is not None:
+            self._kept.append(rows)
+
+    def _open_bank(self, path, first: torch.Tensor, value: torch.Tensor, size: int) -> torch.Tensor:
+        counted = value.dim() > 0 and value.shape[0] == size and first.shape[0] == self._size
+        if not counted or value.shape[1:] != first.shape[1:]:
+            raise RuntimeError(
+                f"the decoder-block argument {'.'.join(map(str, path[1:]))!r} differs between calibration "
+                f"windows but its shape {tuple(value.shape)} does not start with the {size} window(s) of the "
+                "batch, so it cannot be replayed window by window."
+            )
+        bank = torch.empty((self.windows, *first.shape[1:]), dtype=first.dtype)
+        for batch_rows, bank_rows in self._kept:
+            bank[bank_rows] = first[batch_rows].to(bank.device)
+        return bank
+
+    def context(self) -> tuple[tuple, dict]:
+        """``(args, kwargs)`` to replay."""
+        if self._first is None:
+            return (), {}
+        return _replace_leaves(self._first, self._banks) if self._banks else self._first
 
 
 class BlockContext:
@@ -157,6 +293,8 @@ class BlockContext:
 
     ``batch_size`` is the number of windows the context was captured with; a
     smaller final batch gets every tensor whose leading dim equals it sliced.
+    Arguments kept per window (:class:`WindowTensor`) are resolved by the
+    ``rows`` given to :meth:`resized`.
     """
 
     def __init__(
@@ -181,10 +319,11 @@ class BlockContext:
         kw["attention_mask"] = self._per_type.get(self._layer_types[i])
         return kw
 
-    def resized(self, i, batch_size):
+    def resized(self, i, batch_size, rows=None):
+        """``(args, kwargs)`` of block ``i`` for ``batch_size`` windows, the bank rows ``rows``."""
         return (
-            resize_batch_context(self.extra_args, self.batch_size, batch_size),
-            resize_batch_context(self.kwargs(i), self.batch_size, batch_size),
+            resize_batch_context(self.extra_args, self.batch_size, batch_size, rows),
+            resize_batch_context(self.kwargs(i), self.batch_size, batch_size, rows),
         )
 
 

@@ -81,14 +81,18 @@ from auto_quant.modeling.dependency import (
 # the private aliases keep existing imports from this module working.
 from auto_quant.modeling.block_replay import (
     BlockContext as _BlockContext,
+    ContextRecorder,
     ModulePlacement,
     StopForward as _StopForward,
     block_layer_types as _block_layer_types,
     capture_per_type_kwargs as _capture_per_type_kwargs,
+    has_window_tensor,
     hybrid_reason as _hybrid_reason,
+    keep_window_tensors,
     run_block as _run_block,
     to_device as _to_dev,
 )
+from auto_quant.modeling.ngram_embedding import pin_ngram_tables_
 from auto_quant.modeling.resume_checkpoints import (
     ActivationCheckpoint,
     ManifestError,
@@ -270,6 +274,8 @@ def _build_block_context(
         return _BlockContext(extra_args, kwargs, batch_size=batch_size)
 
     layer_types = _block_layer_types(analyzer)
+    if has_window_tensor(kwargs.get("attention_mask")):
+        raise RuntimeError("attention masks that differ between calibration windows are not supported in a hybrid decoder.")
     per_type, shared_kwargs, captured_args = _capture_per_type_kwargs(
         model,
         analyzer,
@@ -277,6 +283,9 @@ def _build_block_context(
         device,
         layer_types,
     )
+    shared_kwargs = keep_window_tensors(shared_kwargs, kwargs)
+    if has_window_tensor(extra_args):
+        captured_args = extra_args
     logger.info(
         "Hybrid decoder detected (%s); using per-layer-type calibration "
         "kwargs (types: %s).",
@@ -313,6 +322,11 @@ def _warn_fused_experts(analyzer) -> None:
         )
 
 
+_QWEN4_CONTROL_MODULES = frozenset(
+    {"attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer", "ple", "index_qk_proj"}
+)
+
+
 def _skip(name: str, config) -> bool:
     if "lm_head" in name:
         return True
@@ -324,6 +338,11 @@ def _skip(name: str, config) -> bool:
     # them in full precision like the reference recipes do.
     leaf = name.rsplit(".", 1)[-1]
     if leaf in ("gate", "router", "shared_expert_gate"):
+        return True
+    # Qwen4: the linears that mix and weight the copies of the residual stream, the
+    # projections of the n-gram embedding and the sparse-attention index. They gate or
+    # route, hold about 1% of the backbone and stay in full precision, as in the vendor's build.
+    if not _QWEN4_CONTROL_MODULES.isdisjoint(name.split(".")):
         return True
     return any(skip in name for skip in getattr(config, "ignore_layers", ()))
 
@@ -461,14 +480,13 @@ class _Catcher(nn.Module):
         else:
             hidden = kwargs.pop("hidden_states")
             rest = ()
-        rows = self._store["rows"]
+        store, rows = self._store, self._store["rows"]
+        if store["inps"] is None:
+            store["inps"] = store["bank"](hidden.shape[-1])
         if rows is not None:
             batch_rows, bank_rows = rows
-            self._store["inps"][bank_rows] = hidden[batch_rows].to(self._store["dst"])
-        if not self._store["context_captured"]:
-            self._store["args"] = rest
-            self._store["kwargs"] = kwargs
-            self._store["context_captured"] = True
+            store["inps"][bank_rows] = hidden[batch_rows].to(store["dst"])
+        store["context"].observe(rest, kwargs, hidden.shape[0], rows)
         raise _StopForward
 
 
@@ -493,10 +511,14 @@ def _capture_block_inputs(
 
     ``sample_ids`` is the contiguous range of global window ids this rank owns
     (default: every window). The bank holds only those rows, in order, so a
-    data-parallel rank never allocates the global bank. Batches without owned
-    windows are skipped, except the first batch, which always runs so every
-    rank captures the same forward context. The capture wrapper and every
-    module's placement are restored even when a forward fails.
+    data-parallel rank never allocates the global bank; its width is that of
+    the stream the blocks pass on (several hidden sizes under
+    hyper-connections). Batches without owned windows are skipped, except the
+    first batch, which always runs so every rank captures the same forward
+    context; arguments that differ between windows are returned per owned
+    window (:class:`~auto_quant.modeling.block_replay.ContextRecorder`). The
+    capture wrapper and every module's placement are restored even when a
+    forward fails.
     """
     if inps_device is None:
         inps_device = dev
@@ -506,15 +528,12 @@ def _capture_block_inputs(
     lo, hi = _contiguous_range(sample_ids)
     layers = analyzer.get_layers()
     dtype = next(iter(model.parameters())).dtype
-    hidden_size = analyzer.hidden_size
-    inps = host_bank((hi - lo, seqlen, hidden_size), dtype, inps_device).zero_()
     store = {
         "rows": None,
-        "inps": inps,
-        "args": (),
-        "kwargs": {},
+        "inps": None,
+        "bank": lambda width: host_bank((hi - lo, seqlen, width), dtype, inps_device).zero_(),
         "dst": inps_device,
-        "context_captured": False,
+        "context": ContextRecorder(hi - lo),
     }
 
     block0 = layers[0]
@@ -527,7 +546,7 @@ def _capture_block_inputs(
             stop = start + batch.shape[0]
             first, last = max(start, lo), min(stop, hi)
             owned = first < last
-            if owned or not store["context_captured"]:
+            if owned or not store["context"].captured:
                 store["rows"] = (
                     (slice(first - start, last - start), slice(first - lo, last - lo))
                     if owned
@@ -542,7 +561,8 @@ def _capture_block_inputs(
         layers[0] = block0
         placement.restore()
         cleanup_memory()
-    return inps, store["args"], store["kwargs"]
+    inps = store["inps"] if store["inps"] is not None else store["bank"](analyzer.hidden_size)
+    return (inps, *store["context"].context())
 
 
 
@@ -591,7 +611,7 @@ def _forward_calibration_batches(
 
 def _forward_bank_batch(layer, activations, indices, ctx, layer_idx, dev, *, update=False) -> None:
     """Forward the bank rows ``indices`` through ``layer`` (writing the outputs back with ``update``)."""
-    extra_args, kwargs = ctx.resized(layer_idx, len(indices))
+    extra_args, kwargs = ctx.resized(layer_idx, len(indices), indices)
     rows = _bank_rows(indices)
     output = _run_block(layer, _bank_batch(activations, rows, dev), extra_args, kwargs, dev)
     if update:
@@ -1950,6 +1970,32 @@ def _add_objectives(total: dict, counts) -> None:
         total[key] = total.get(key, 0) + count
 
 
+def _check_hyper_connections(analyzer, config) -> None:
+    """Refuse the options that are defined for a plain residual stream only (Qwen4 has gated copies of it)."""
+    layers = analyzer.get_layers()
+    if not len(layers) or analyzer.get_hyper_connections(layers[0]) is None:
+        return
+    policy = resolve_requant_policy(config)
+    refused = []
+    if getattr(getattr(config, "rotation", None), "enabled", False):
+        refused.append(
+            "rotation (every coordinate of the stream has a gate of its own, so no rotation of it can be folded "
+            "into the weights without changing the model)"
+        )
+    if policy.enabled:
+        refused += [
+            f"requant.{name}={value}"
+            for name in ("token_weight", "reader_weight", "dir_comp", "cross_layer_val")
+            if (value := getattr(policy, name)) != "none"
+        ]
+        if policy.paired and _ablation_arm() in ("R", "RP"):
+            refused.append("reference targets of the incoming stream error (requant.reference_scope, AQ_ABLATION_ARM)")
+        if joint_qk_requested(config):
+            refused.append("requant.qk.mode=alternating (its attention scores do not model the token index)")
+    if refused:
+        raise AutoQuantConfigurationError("not available for a model with hyper-connections: " + "; ".join(refused) + ".")
+
+
 def _open_session(
     model,
     config,
@@ -1970,6 +2016,9 @@ def _open_session(
     configure_hessian_device(hessian_device)
     configure_residual_arithmetic(resolve_requant_policy(config).effective_arithmetic)
     analyzer = ModelAnalyzer(model)
+    _check_hyper_connections(analyzer, config)
+    if disk_ctx is None:
+        pin_ngram_tables_(model)
     layers = analyzer.get_layers()
     plan = _plan_placement(len(layers), device, device_map, acts_device=acts_device)
     dpc = dp.DPContext.current()
@@ -2439,7 +2488,7 @@ class _StatisticsPass:
             self._member_calls.clear()
             self._rounds.clear()
             self._stopped = False
-            extra_args, kwargs = ctx.resized(layer_idx, len(indices))
+            extra_args, kwargs = ctx.resized(layer_idx, len(indices), indices)
             batch = _bank_batch(activations, _bank_rows(indices), dev)
             self.forwards += 1
             witness = self._witness if not self._probed else None
@@ -2689,7 +2738,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
         )
         else None
     )
-    if paired_site and res_site is not None and (res_site.gated or res_site.parallel):
+    if paired_site and res_site is not None and (res_site.scaled or res_site.parallel):
         raise AutoQuantConfigurationError(
             f"layer {block.index} {names[0]}: two-stream token weights of a paired-only GPTQ / GPTAQ "
             "solve are implemented for ungated residual writers only (experimental)."
@@ -2739,9 +2788,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             w_obj.residual_energy = torch.zeros(W_orig_ref.shape[0], device=hdev)
             w_obj.residual_n_acc = 0
             H_target = torch.zeros_like(w_obj.H)
-            if policy.token_weight != "none" or res_site.gated:
-                # The H of weighted tokens, or of the features behind a shared expert's gate,
-                # is another one than Phase-1's: Phase-2 gets its own.
+            if policy.token_weight != "none" or res_site.scaled:
+                # The H of weighted tokens, or of features scaled by a shared expert's gate or
+                # the stream's injection weights, is another one than Phase-1's: Phase-2 gets its own.
                 w_obj.residual_H = H_target
             # ``T - W D`` once for the weights and the statistics (the historical
             # control lets each form its own).
@@ -2774,7 +2823,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                         stats_pass._member_calls.clear()
                         stats_pass._rounds.clear()
                         stats_pass._stopped = False
-                        extra_args, kwargs = session.ctx.resized(block.index, len(indices))
+                        extra_args, kwargs = session.ctx.resized(block.index, len(indices), indices)
                         batch = _bank_batch(session.inps, _bank_rows(indices), block.dev)
                         stats_pass.forwards += 1
                         with res_obj.student():

@@ -1,6 +1,6 @@
 # AutoQuant
 
-Standalone **weight-only post-training quantization (PTQ)** for causal LMs, with first-class support for **MoE** and **Qwen3.5 hybrid decoders** (linear attention + full attention).
+Standalone **weight-only post-training quantization (PTQ)** for causal LMs, with first-class support for **MoE** and the **Qwen3.5 / Qwen4 hybrid decoders** (linear attention + full attention).
 
 This repository extends [AutoQuant](https://github.com/PKU-MYG/AutoQuant) with:
 
@@ -147,8 +147,9 @@ Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, f
 | --- | --- |
 | **Algorithms** | RTN, GPTQ, GPTAQ — each optionally `+ ReQuant` |
 | **Rotation** | QuaRot / SpinQuant-style Hadamard; **disk-layerwise uses streaming rotate-on-hydrate** |
-| **MoE** | Qwen3.5 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
-| **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 linear / full attention mix) |
+| **MoE** | Qwen3.5 / Qwen4 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
+| **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 / Qwen4 mix of linear and full attention) |
+| **Hyper-connections** | Qwen4's four gated copies of the residual stream: activation banks of their width, residual-sum targets over all copies ([details](#what-gets-quantized-qwen4-moe)) |
 | **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards solves by expert; `solve_intra_parallel` runs owned experts concurrently per rank |
 | **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
 | **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
@@ -437,7 +438,7 @@ pip install -e ".[eval-vllm]"  # lm-eval's vLLM adapter (--qa-backend vllm); may
 
 `pip install -e .` is required so `torchrun` workers can import `auto_quant` without setting `PYTHONPATH`.
 
-**Dependencies:** PyTorch, Transformers ≥ 4.38, safetensors. Calibration loaders are in-tree. Offline mirrors default to ``~/dataset`` (e.g. `/home/mayongge/dataset`); models used by configs live under ``~/models``.
+**Dependencies:** PyTorch, Transformers ≥ 4.38, safetensors. Qwen4 needs Transformers ≥ 5.26 (Python ≥ 3.11) and `tiktoken`. Calibration loaders are in-tree. Offline mirrors default to ``~/dataset`` (e.g. `/home/mayongge/dataset`); models used by configs live under ``~/models``.
 
 ---
 
@@ -502,6 +503,17 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
 ```
 
 Under `torchrun`, each rank uses `cuda:{LOCAL_RANK}`, shards calibration samples, and saves its own activation shard. Rank 0 writes layer checkpoints. With `expert_parallel_solve: auto` (Qwen3.5 configs), RTN/ReQuant linears and GPTQ/GPTAQ sequential groups are sharded by expert id (`e % world_size`); weights and quantizer state are broadcast so every rank stays in sync — see `docs/todo_expert_parallel_solve.md`.
+
+### Qwen4-35B-A3B (disk-layerwise)
+
+```bash
+export AUTOQUANT_ACT_EVERY=5   # one resume boundary is 34 GB with mismatch: paired
+
+python scripts/run_quantization.py --config configs/qwen4/qwen4-35b-a3b-rtn-requant-w4.yaml \
+  --pretrained-model /path/to/Qwen4-35B-A3B --quantized-model-dir outputs/qwen4-w4 --batch-size 8
+```
+
+`torchrun --nproc_per_node=N` shards the calibration windows and the experts as for Qwen3.5. The host needs memory for the activation banks (17.2 GB each for 512 windows of 2,048 tokens, divided by the number of ranks) and page cache for the n-gram table (41 GB, once per host).
 
 ### Resume from checkpoint
 
@@ -737,6 +749,7 @@ Research switches (unset by default; the first four are part of the run identity
 configs/
   qwen3/          # Qwen3-0.6B (GPTQ + ReQuant + rotation)
   qwen3.5/        # Qwen3.5-35B-A3B (RTN+ReQuant, with/without rotation)
+  qwen4/          # Qwen4-35B-A3B (RTN+ReQuant, W4 g128)
   w4a16/          # generic W4 ablations
 ```
 
@@ -804,6 +817,18 @@ calibration:
 
 ---
 
+## What gets quantized (Qwen4-MoE)
+
+The same projections as in Qwen3.5-MoE: attention, linear attention, the shared expert and every routed expert (`qwen4_moe` and its preview name `qwen4_exp`).
+
+**Kept in full precision as well:** the projections of the hyper-connections (`attn_hyper_connection`, `mlp_hyper_connection`, `hyper_connection_mixer`), of the n-gram embedding (`ple`) and of the sparse-attention index (`index_qk_proj`). They gate, inject or select, and hold about 1% of the parameters outside the n-gram table. (The vendor's FP8 build keeps these too, and quantizes the routed experts only.)
+
+- **Residual stream.** Blocks pass on `hc_count` = 4 copies `S_b` of the hidden state, and a branch output `o` enters copy `b` as `α_b·o`, with weights `α` per token. A projection that writes the stream is therefore refined against the summed error of all copies. With `a = |α̂|` and `u = α̂ / a` of the quantized stream, `Σ_b |α̂_b Q V − (S_b − r̂_b)|² = |a Q V − Σ_b u_b (S_b − r̂_b)|² + const`, so the statistics are those of a plain stream with the tokens scaled by `a` and the stream difference projected on `u`.
+- **N-gram table** (41 GB, second block). It stays on the host and its rows are looked up there: quantization maps the shards of the source checkpoint and reads them once in order (page cache, shared by the ranks), evaluation loads the table into memory. The export copies its shards, the vision tower and the MTP head bit for bit, which is why Qwen4 runs only with `--disk-layerwise`.
+- **Refused:** rotation (each coordinate of the stream has a gate of its own, so a rotation cannot be folded into the weights), and the Phase-2 options defined on a plain stream (`token_weight`, `reader_weight`, `dir_comp`, `cross_layer_val`, stream-only `reference_scope`, `qk.mode: alternating`).
+
+---
+
 ## Project layout
 
 ```
@@ -817,7 +842,7 @@ auto_quant/
   modeling/
     analyzer.py     # block / linear discovery, MoE grouping
     disk_layerwise.py
-    fused_moe/      # Qwen3.5 MoE unfuse / refuse
+    fused_moe/      # Qwen3.5 / Qwen4 MoE unfuse / refuse
   export/           # HF export, int4 pack / runtime
 scripts/
   run_quantization.py
@@ -861,6 +886,10 @@ PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_calibration_dependency
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_requant_acceptance_margin.py \
   tests/test_requant_stored_weights_and_threshold.py
 
+# Qwen4: hyper-connection targets, per-window block arguments, n-gram table; quantization, export and resume of a
+# tiny random model (skipped without the Qwen4 classes of transformers >= 5.26) (CPU)
+PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_qwen4.py
+
 # QuaRot / Qwen3.5 rotation
 PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
 # Dense + MoE SpinQuant
@@ -879,6 +908,7 @@ PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 - A16W4 fake-quant for accuracy; int4 pack is a separate export step
 - lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'`` (``[eval-vllm]`` for the vLLM backend)
 - vLLM accuracy cannot evaluate checkpoints that need online rotation / activation-quantization wrappers
+- Qwen4: no rotation, no in-memory (non-`--disk-layerwise`) runs, vision and MTP modules are not quantized
 - Resume: requires identical DP world size and calibration settings
 - Calibration order is declared by projection name (`auto_quant/modeling/dependency.py`); a model with unknown projection names registered against its forward order is refused by the forward-order check rather than reordered
 - RTN + ReQuant replays the block once per dependency stage (4 stages on dense blocks, 5 on sparse-MoE blocks), plus reference replays with `mismatch: paired`; descending each stage's objective on the calibration set is not a perplexity guarantee

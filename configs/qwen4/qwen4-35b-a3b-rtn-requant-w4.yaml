@@ -1,0 +1,39 @@
+# Qwen4-35B-A3B, W4A16, symmetric g128, RTN + ReQuant with clip-scale search, 512 x 2048 WikiText-2 windows.
+# Needs transformers >= 5.26 (Python >= 3.11) and tiktoken.
+run_name: qwen4-35b-a3b-rtn-requant-w4
+pretrained_model: /share/models/Qwen4-35B-A3B
+dataset_root: /home/mayongge/dataset
+output_dir: outputs/qwen4-35b-a3b-rtn-requant-w4
+backend: standalone
+device_map: "0"
+# One activation bank is n x seq x 8192 values (17.2 GB here), and mismatch: paired keeps two of them.
+acts_device: cpu
+hessian_device: cuda
+expert_parallel_solve: auto
+solve_intra_parallel: 0
+# Required: the n-gram table, the vision tower and the MTP head are copied from the source checkpoint.
+disk_layerwise: true
+eval_ppl: true
+eval_seqlen: 2048
+
+quant:
+  algorithm: requant
+  bits: 4
+  group_size: 128
+  sym: true
+  clip_scale_search: true
+  clip_scale_search_chunk: 16
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+    strategy: parallel_greedy
+    mismatch: paired
+    min_gain_eps: 0.2
+  rotation:
+    enabled: false
+
+calibration:
+  dataset: wikitext2
+  nsamples: 512
+  seqlen: 2048

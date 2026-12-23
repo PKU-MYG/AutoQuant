@@ -46,6 +46,10 @@ _EMBED_PATHS = ("model.embed_tokens", "model.language_model.embed_tokens",
 _NORM_PATHS = ("model.norm", "model.language_model.norm",
                "language_model.model.norm", "language_model.norm")
 _LM_HEAD_PATHS = ("lm_head", "model.lm_head", "language_model.lm_head")
+# What a hyper-connection model has instead of a final norm: it mixes the copies of
+# the residual stream into the input of the head.
+_FINAL_MIXER_PATHS = ("model.hyper_connection_mixer", "model.language_model.hyper_connection_mixer",
+                      "language_model.model.hyper_connection_mixer", "language_model.hyper_connection_mixer")
 
 
 class ModelAnalyzer:
@@ -171,6 +175,11 @@ class ModelAnalyzer:
         return self.text_config.hidden_size
 
     @property
+    def stream_size(self) -> int:
+        """Width of what the decoder blocks pass on: under hyper-connections ``hc_count`` copies of the hidden size."""
+        return self.hidden_size * int(getattr(self.text_config, "hc_count", None) or 1)
+
+    @property
     def num_attention_heads(self) -> int:
         return self.text_config.num_attention_heads
 
@@ -207,6 +216,20 @@ class ModelAnalyzer:
 
     def get_norm_before_head(self):
         return self._first_maybe(self.model, _NORM_PATHS)
+
+    def get_final_module(self):
+        """The module between the last block and the head: the final norm, or the mixer of a hyper-connection model."""
+        return self._first_maybe(self.model, (*_NORM_PATHS, *_FINAL_MIXER_PATHS))
+
+    def get_hyper_connections(self, block: nn.Module) -> Optional[tuple[nn.Module, nn.Module]]:
+        """``(attention, mlp)`` hyper-connections of ``block``, or ``None`` for a plain residual stream.
+
+        Each reads the wide stream and returns the sub-block's input, the stream
+        itself and, per token, the weights the sub-block's output is added to
+        the copies of the stream with (Qwen4).
+        """
+        pair = (self._maybe(block, "attn_hyper_connection"), self._maybe(block, "mlp_hyper_connection"))
+        return pair if all(isinstance(module, nn.Module) for module in pair) else None
 
     def get_layernorms(self, block: nn.Module) -> list:
         return [

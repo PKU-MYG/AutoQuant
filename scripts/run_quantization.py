@@ -1133,6 +1133,19 @@ def _model_dtype(disk_layerwise: bool):
     return getattr(torch, name)
 
 
+def _require_streaming_for_qwen4(model_path) -> None:
+    """Qwen4 is exported by ``--disk-layerwise`` runs only."""
+    from transformers import AutoConfig
+
+    from auto_quant.modeling.fused_moe.replace_modules import QWEN4_MOE_TYPES
+
+    if AutoConfig.from_pretrained(model_path, trust_remote_code=True).model_type in QWEN4_MOE_TYPES:
+        raise SystemExit(
+            "Qwen4 needs --disk-layerwise: its n-gram table, vision tower and MTP head are copied from the "
+            "source checkpoint, and an in-memory export would drop them."
+        )
+
+
 def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, cache_path) -> dict:
     import inspect
 
@@ -1180,6 +1193,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         )
         hydrate_non_block_modules_(model, disk_ctx.loader, device="cpu", dtype=torch.bfloat16)
     else:
+        _require_streaming_for_qwen4(args.pretrained_model)
         moe_patched = patch_fused_moe_loading(args.pretrained_model)
         if load_dtype != torch.bfloat16:
             print(f"[Info] experimental model dtype: {load_dtype}")

@@ -3812,7 +3812,7 @@ def requant_layer(
     if recorder is not None:
         # The states the targets and weights of this pass start from.
         sites = [recorder.site_for(state["names"]) for state in group_states if state is not None]
-        events += sorted({site.start for site in sites if site is not None})
+        events += sorted({key for site in sites if site is not None for key in (site.start, site.inject) if key})
         # Parallel branches add to the sum of such a site after its projection ran.
         eligible = eligible and not any(site is not None and (site.parallel or site.gated) for site in sites)
         recorder.on_state["student"] = stop.seen

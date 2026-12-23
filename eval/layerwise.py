@@ -21,10 +21,12 @@ from tqdm import tqdm
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.block_replay import (
     BlockContext,
+    ContextRecorder,
     ModulePlacement,
     block_hidden_states,
     block_layer_types,
     capture_per_type_kwargs,
+    has_window_tensor,
     hybrid_reason,
 )
 from eval.distribute import cleanup_memory
@@ -102,7 +104,7 @@ def get_hidden_states(
         n = int(windows.shape[0])
 
     analyzer = ModelAnalyzer(model)
-    norm = analyzer.get_norm_before_head()
+    norm = analyzer.get_final_module()
     if norm is None:
         raise RuntimeError("Could not locate final RMSNorm for layer-wise eval")
     use_cache = getattr(model.config, "use_cache", False)
@@ -121,7 +123,7 @@ def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Te
     model.eval()
 
     dtype = next(model.parameters()).dtype
-    hidden_size = analyzer.hidden_size
+    hidden_size = analyzer.stream_size
     act_device = _pick_act_device(
         preferred=device, n=n, seq_len=seq_len, hidden_size=hidden_size, dtype=dtype
     )
@@ -140,6 +142,7 @@ def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Te
     # FlexRound / ReQuant: corpus activations on compute device when VRAM allows.
     inps = torch.zeros((n, seq_len, hidden_size), dtype=dtype, device=act_device)
     cache: dict[str, Any] = {"i": 0}
+    recorder = ContextRecorder(n)
 
     class Catcher(nn.Module):
         def __init__(self, module):
@@ -149,11 +152,15 @@ def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Te
                 self.attention_type = module.attention_type
 
         def forward(self, inp, **kwargs):
-            inps[cache["i"]] = inp.detach().to(act_device)
+            i = cache["i"]
+            inps[i] = inp.detach().to(act_device)
             cache["i"] += 1
-            for k in _REPLAY_KWARGS:
-                if k in kwargs:
-                    cache[k] = _detach_to(kwargs[k], act_device)
+            recorder.observe(
+                (),
+                {k: _detach_to(v, act_device) for k, v in kwargs.items() if k in _REPLAY_KWARGS or torch.is_tensor(v)},
+                1,
+                (slice(0, 1), slice(i, i + 1)),
+            )
             raise _CaptureDone
 
     block0 = layers[0]
@@ -172,7 +179,10 @@ def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Te
         cleanup_memory()
 
     outs = torch.zeros_like(inps)
-    layer_kwargs = {k: cache[k] for k in _REPLAY_KWARGS if k in cache}
+    # Other arguments than the known ones matter only if they change with the window (Qwen4's PLE token ids).
+    layer_kwargs = {
+        k: v for k, v in recorder.context()[1].items() if k in _REPLAY_KWARGS or has_window_tensor(v)
+    }
     ctx = BlockContext((), layer_kwargs)
     reason = hybrid_reason(analyzer)
     if reason is not None:
@@ -181,6 +191,8 @@ def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Te
         # replayed everywhere. Reuse the calibration per-type capture, which
         # records kwargs without materializing any decoder block.
         layer_types = block_layer_types(analyzer)
+        if has_window_tensor(layer_kwargs.get("attention_mask")):
+            raise RuntimeError("attention masks that differ between windows are not supported in a hybrid decoder.")
         per_type, _, _ = capture_per_type_kwargs(
             model, analyzer, windows[:1], compute, layer_types
         )
@@ -196,8 +208,8 @@ def _layerwise_hidden_states(model, analyzer, norm, windows, device) -> torch.Te
     for i in tqdm(range(len(layers)), ncols=80, desc="Forwarding layers"):
         layer = layers[i].to(compute)
         try:
-            block_kwargs = ctx.kwargs(i)
             for j in range(n):
+                _, block_kwargs = ctx.resized(i, 1, [j])
                 kw = {
                     k: (v.to(compute) if torch.is_tensor(v) else v)
                     if not isinstance(v, (tuple, list))

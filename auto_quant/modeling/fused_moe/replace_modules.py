@@ -13,6 +13,7 @@ from tqdm import tqdm
 logger = logging.getLogger("auto_quant")
 
 QWEN35_MOE_TYPES = frozenset({"qwen3_5_moe", "qwen3_5_moe_text"})
+QWEN4_MOE_TYPES = frozenset({"qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"})
 
 
 class ReplacementModuleBase(ABC, torch.nn.Module):
@@ -71,11 +72,11 @@ class ReplacementModuleBase(ABC, torch.nn.Module):
 
 def is_custom_model(model: torch.nn.Module) -> bool:
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    return model_type in QWEN35_MOE_TYPES
+    return model_type in QWEN35_MOE_TYPES | QWEN4_MOE_TYPES
 
 
-def _import_qwen35_replacements() -> None:
-    from auto_quant.modeling.fused_moe import qwen3_5_moe  # noqa: F401
+def _import_replacements() -> None:
+    from auto_quant.modeling.fused_moe import qwen3_5_moe, qwen4_moe  # noqa: F401
 
 
 def _log_first_moe_block(model: torch.nn.Module, label: str) -> bool:
@@ -108,7 +109,7 @@ def apply_replacements(model: torch.nn.Module, auto_detect_moe: bool = True) -> 
     if not is_custom_model(model):
         return model
 
-    _import_qwen35_replacements()
+    _import_replacements()
     logged = _log_first_moe_block(model, "before replacement")
 
     modules_to_replace = []
