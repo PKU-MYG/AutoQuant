@@ -411,6 +411,18 @@ def test_quantized_export_changes_the_quantized_projections_only(source, tmp_pat
         assert all(len(row.unique()) <= 16 for row in groups[:64])
 
 
+@pytest.mark.parametrize("name", ["rtn", "paired"])
+def test_int4_packs_reproduce_the_export(source, tmp_path, name):
+    from auto_quant.export.int4_runtime import apply_int4_dir_to_model, pack_model_from_layer_dir
+
+    quantizers = _quantize(source, tmp_path, requant=REQUANT[name])
+    packs = pack_model_from_layer_dir(tmp_path, tmp_path / "int4")
+    model, export = (_official().AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16) for path in (source, tmp_path))
+    assert apply_int4_dir_to_model(model, packs) == len(quantizers)
+    export = export.state_dict()
+    assert all(torch.equal(value, export[key]) for key, value in model.state_dict().items())
+
+
 def test_refinement_lowers_the_divergence_from_the_original(source, tmp_path):
     reference = _official_logits(source).log_softmax(-1)
 
