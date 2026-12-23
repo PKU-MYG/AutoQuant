@@ -253,6 +253,9 @@ RANK_CASES = {
     "gptq-writers_stream": ("gptq", "moe", dict(reference_scope="writers_stream")),
     "gptaq-stream_and_readers": ("gptaq", "dense", dict(reference_scope="stream_and_readers")),
     "gptq-token_weight": ("gptq", "dense", dict(reference_scope="writers_stream", token_weight="mismatch")),
+    # One window: the other rank has nothing to find out with that the MLP output is not added as it is.
+    "rtn-one_window": ("rtn", "scaled", {}),
+    "gptq-one_window": ("gptq", "scaled", dict(reference_scope="writers_stream")),
 }
 SEED = 10  # of a model whose first block a paired candidate of cross_layer_val wins
 SHARDED = calibration_batches(windows=8, batch=1, seed=5)
@@ -261,11 +264,16 @@ SHARDED = calibration_batches(windows=8, batch=1, seed=5)
 def _rank_case(case, expert_parallel="false"):
     """Final weights, the statistics of the residual writers and the leftovers of a run on this rank."""
     algorithm, mlp, options = RANK_CASES[case]
-    model, extra = _native(mlp=mlp, seed=SEED), dict(expert_parallel_solve=expert_parallel)
+    model, batches = _native(mlp="moe" if mlp == "moe" else "dense", seed=SEED), SHARDED
+    if mlp == "scaled":
+        batches = SHARDED[:1]
+        for block in model.model.layers:
+            block.__class__ = _ScaledBlock
+    extra = dict(expert_parallel_solve=expert_parallel)
     if options is EXISTING:
         extra["cross_layer_val_batches"] = calibration_batches(windows=4, batch=1, seed=9)
     with _recorded_jobs(model) as jobs:
-        weights = _run(model, _config(algorithm, **options), SHARDED, **extra)
+        weights = _run(model, _config(algorithm, **options), batches, **extra)
     return weights, {key: job for key, job in jobs.items() if job["cross"] is not None}, _leftovers(model)
 
 

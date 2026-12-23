@@ -3073,13 +3073,7 @@ def _solve_gptq_block(
             finally:
                 if bits_config is not None:
                     enable_act_quant(block.layer, bits_config)
-    if residual is not None and residual.sites:
-        first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
-        if first is not None:
-            residual.probe(
-                lambda: _forward_bank_batch(block.layer, session.inps, first, session.ctx, block.index, block.dev),
-                label=f"layer {block.index}: ",
-            )
+    _probe_sites(session, block, residual)
 
     # ``block.groups`` is in dependency order (see ``ModelAnalyzer.
     # get_sequential_groups``): every step collects its statistics after the
@@ -3581,7 +3575,11 @@ def _reads_reference_inputs(names, residual: ResidualTargets | None) -> bool:
 
 
 def _probe_sites(session: _Session, block: _Block, residual: ResidualTargets | None) -> None:
-    """Verify the residual writers of ``residual`` on the block's first batch, once per block."""
+    """Verify the residual writers of ``residual`` on the block's first batch, once per block.
+
+    Every rank checks its own first batch, and a writer that fails on one is dropped on all: its statistics are
+    merged across ranks, and a rank without windows has nothing to check it with.
+    """
     if residual is None or residual.probed or not residual.sites:
         return
     first = next(iter(_iter_index_batches(session.local_rows, session.ctx.batch_size)), None)
@@ -3590,6 +3588,11 @@ def _probe_sites(session: _Session, block: _Block, residual: ResidualTargets | N
             lambda: _forward_bank_batch(block.layer, session.inps, first, session.ctx, block.index, block.dev),
             label=f"layer {block.index}: ",
         )
+    residual.probed = True
+    for failed in dp.all_gather_objects(dict(residual.dropped)):
+        for name, error in failed.items():
+            if residual.sites.pop(name, None) is not None:
+                residual.dropped[name] = error
 
 
 class _StreamedReference:
