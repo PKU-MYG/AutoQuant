@@ -3189,18 +3189,24 @@ class StopAfterRecording:
         if self._armed and all(self._counts.values()):
             raise StopStatistics
 
-    @contextlib.contextmanager
-    def forward(self):
-        """Around one block forward: ends it silently where it was stopped."""
+    def forward(self) -> "StopAfterRecording":
+        """Context of one block forward: ends it silently where it was stopped."""
         self._counts = dict.fromkeys(self._counts, 0)
         self.forwards += 1
-        try:
-            yield
-        except StopStatistics:
+        return self
+
+    def __enter__(self) -> "StopAfterRecording":
+        return self
+
+    def __exit__(self, kind, _value, _traceback) -> bool:
+        # Not a generator (contextlib.contextmanager): from Python 3.12 on an exception that one swallows stays in a
+        # reference cycle, and with it every tensor of the stopped forward until the garbage collector runs.
+        if kind is StopStatistics:
             self.stopped += 1
-            return
-        if self.forwards == 1:
+            return True
+        if kind is None and self.forwards == 1:
             self._armed = self._eligible and all(count == 1 for count in self._counts.values())
+        return False
 
 
 class _GroupStatsHook:

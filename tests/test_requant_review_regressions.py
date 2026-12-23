@@ -10,9 +10,11 @@ import copy
 import dataclasses
 import datetime
 import functools
+import gc
 import importlib.util
 import re
 import traceback
+import weakref
 from pathlib import Path
 from unittest.mock import patch
 
@@ -392,6 +394,27 @@ def test_the_stale_statistics_arms_count_their_jobs(arm, monkeypatch, caplog):
     assert paired and bool(residual) == (arm == "S-UR") and paired + residual == len(jobs)
     total = re.findall(r"phase2 jobs: paired=(\d+) residual=(\d+) h_only=(\d+)", caplog.text)[-1]
     assert tuple(map(int, total)) == (paired, residual, 0)
+
+
+def test_a_stopped_replay_keeps_nothing_alive(monkeypatch):
+    """From Python 3.12 on, what it held stayed until the garbage collector ran."""
+    model, stops, inputs, alive = _native(), [], [], []
+    real = requant.StopAfterRecording.__init__
+    monkeypatch.setattr(requant.StopAfterRecording, "__init__", lambda self: stops.append(self) or real(self))
+
+    def before(_block, args, kwargs):
+        alive.append(sum(reference() is not None for reference in inputs))
+        inputs.append(weakref.ref(args[0] if args else kwargs["hidden_states"]))
+
+    for block in model.model.layers:
+        block.register_forward_pre_hook(before, with_kwargs=True)
+    gc.collect()
+    gc.disable()
+    try:
+        _run(model, _config())
+    finally:
+        gc.enable()
+    assert sum(stop.stopped for stop in stops) > 8 and not any(alive)
 
 
 # -- Solves and searches --
