@@ -86,6 +86,28 @@ def test_same_bits_as_the_tensor_solver(dtype, store):
             case += 1
 
 
+def _transposed(x):
+    """The same matrix, stored column by column (as a rotated ``v_proj`` weight is)."""
+    out = x.t().contiguous().t()
+    assert torch.equal(out, x) and not out.is_contiguous()
+    return out
+
+
+@needs_kernel
+@pytest.mark.parametrize("dtype, store", [(F32, BF16), (F32, None), (F64, F32)])
+@pytest.mark.parametrize("names", [("W_int",), ("Q", "W_int", "Scale", "W_zero", "G")])
+def test_the_memory_layout_of_the_operands_does_not_matter(dtype, store, names):
+    problem = _problem(48, 512, 1, dtype, store, seed=21, zero=True, loss_scale=8.0)
+    options = dict(K=2, eps=0.2, budget=4 * 512, store=store)
+    want = _solve(_tensor, problem, None, **options)
+    assert int(want[2].sum()) > 0
+    p = {k: v.clone() if torch.is_tensor(v) else v for k, v in problem.items()}
+    p.update({name: _transposed(p[name]) for name in names})
+    moves = _kernel(p, None, **options)
+    for name, a, b in zip(("weights", "codes", "moves"), want, (p["Q"], p["W_int"], moves)):
+        assert torch.equal(a, b), name
+
+
 @needs_kernel
 def test_the_entry_point_checks_once_and_reports_the_same_solve(monkeypatch):
     problem = _problem(200, 640, 1, F32, BF16, seed=11, loss_scale=8.0)

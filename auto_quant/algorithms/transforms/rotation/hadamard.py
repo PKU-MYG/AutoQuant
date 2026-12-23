@@ -82,7 +82,9 @@ def times_random_hadamard(X: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
 
     ``H_n`` is the Kronecker product of two ``H_r`` with ``r = sqrt(n)``: two small products take
     ``4 n r`` operations per row instead of ``2 n^2`` (32 times fewer for ``n = 4096``). Every factor
-    is 1, -1 or a power of two, so as with the dense product only sums can round.
+    is 1, -1 or a power of two, so as with the dense product only sums can round. In float64 both
+    give the same values for rows of float32 / bfloat16 weights of ordinary spread; for a row whose
+    entries span more than about ten orders of magnitude the two may round a sum differently.
     """
     root = math.isqrt(signs.numel())
     H = matmul_hadU(torch.eye(root, dtype=X.dtype, device=X.device)).sign()

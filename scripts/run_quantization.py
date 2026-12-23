@@ -64,6 +64,7 @@ from auto_quant.calibration.data import (
 )
 from auto_quant.config import (
     REMOVED_REQUANT_OPTIONS,
+    REQUANT_COMPENSATION,
     parse_calib_act_quant,
     resolve_requant_policy,
     resolve_requant_selector,
@@ -398,9 +399,10 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--requant-compensation",
         type=float,
-        default=0.5,
-        help="Experimental compensation coefficient gamma in [0, 1] (default 0.5; 0 keeps weighted H with zero cross term). "
-        "Also the coefficient of the directional step of --requant-dir-comp.",
+        default=REQUANT_COMPENSATION,
+        help="Share gamma of the mismatch a paired solve compensates, in [0, 1]: it fits W D + gamma (T - W D). "
+        "1: the full reference target; 0: weighted H with zero cross term. Also the coefficient of the "
+        "directional step of --requant-dir-comp. Default: %(default)s; other values are experimental.",
     )
     parser.add_argument(
         "--requant-compensation-bound",
@@ -453,17 +455,20 @@ def get_args() -> argparse.Namespace:
         "--requant-dir-comp",
         choices=("none", "gate", "gate_up"),
         default="none",
-        help="Experimental Section 5.3/5.4 direction-aware SwiGLU compensation starting from H-only.",
+        help="Experimental, RTN + ReQuant. Refine the gate ('gate') or the gate and up ('gate_up') features of a SwiGLU "
+        "MLP along the direction in which they change the next RMSNorm's output, starting from an H-only block.",
     )
     parser.add_argument(
         "--requant-dir-comp-robust",
         choices=("none", "mean", "rms", "median_pos", "mismatch"),
         default="none",
-        help="Experimental Section 5.5 robust token weighting for direction-aware compensation.",
+        help="Experimental. Robust token weights b / (b + ell_t) of --requant-dir-comp; names the scale b.",
     )
-    parser.add_argument("--requant-dir-comp-top-features", type=int, default=32)
-    parser.add_argument("--requant-dir-comp-chunk-features", type=int, default=8)
-    parser.add_argument("--requant-dir-comp-rounds", type=int, default=1)
+    parser.add_argument("--requant-dir-comp-top-features", type=int, default=32,
+                        help="Intermediate features refined per block.")
+    parser.add_argument("--requant-dir-comp-chunk-features", type=int, default=8,
+                        help="Features whose statistics are held at once.")
+    parser.add_argument("--requant-dir-comp-rounds", type=int, default=1, help="Gate / up rounds of 'gate_up'.")
     parser.add_argument(
         "--requant-dir-comp-refresh",
         action=argparse.BooleanOptionalAction,
@@ -474,10 +479,14 @@ def get_args() -> argparse.Namespace:
         "--requant-cross-layer-val",
         choices=("none", "dir_comp", "existing"),
         default="none",
-        help="Experimental Section 5.6 cross-layer validation candidate selection.",
+        help="Experimental, RTN + ReQuant, not with --disk-layerwise. Keep, per block, the candidate with the smallest "
+        "error after the next block on the windows of --requant-cross-layer-val-tokens: H-only against "
+        "--requant-dir-comp ('dir_comp') or against the paired objective ('existing').",
     )
-    parser.add_argument("--requant-cross-layer-val-tokens", type=str, default="")
-    parser.add_argument("--requant-cross-layer-val-samples", type=int, default=64)
+    parser.add_argument("--requant-cross-layer-val-tokens", type=str, default="",
+                        help="Saved token windows of the validation (torch file); never the test set.")
+    parser.add_argument("--requant-cross-layer-val-samples", type=int, default=64,
+                        help="Number of validation windows used.")
     parser.add_argument(
         "--requant-precision",
         choices=("default", "high", "mixed"),
@@ -736,7 +745,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         ],
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
         "requant_threshold": str(getattr(e.quant.requant, "threshold", "exact")),
-        "requant_compensation": float(getattr(e.quant.requant, "compensation", 0.5)),
+        "requant_compensation": e.quant.requant.compensation,
         "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
         "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
@@ -748,7 +757,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_dir_comp_top_features": int(getattr(e.quant.requant, "dir_comp_top_features", 32)),
         "requant_dir_comp_chunk_features": int(getattr(e.quant.requant, "dir_comp_chunk_features", 8)),
         "requant_dir_comp_rounds": int(getattr(e.quant.requant, "dir_comp_rounds", 1)),
-        "requant_dir_comp_refresh": bool(getattr(e.quant.requant, "dir_comp_refresh", True)),
+        "requant_dir_comp_refresh": e.quant.requant.dir_comp_refresh,
         "requant_cross_layer_val": str(getattr(e.quant.requant, "cross_layer_val", "none")),
         "requant_cross_layer_val_tokens": str(getattr(e.quant.requant, "cross_layer_val_tokens", "")),
         "requant_cross_layer_val_samples": int(getattr(e.quant.requant, "cross_layer_val_samples", 64)),
@@ -861,7 +870,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "calib_act_quant": _calib_act_quant_value(args),
             "min_gain_eps": args.requant_min_gain_eps,
             "threshold": getattr(args, "requant_threshold", "exact"),
-            "compensation": float(getattr(args, "requant_compensation", 0.5)),
+            "compensation": getattr(args, "requant_compensation", REQUANT_COMPENSATION),
             "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
             "token_weight": getattr(args, "requant_token_weight", "none"),
             "precision": getattr(args, "requant_precision", "default"),
@@ -873,7 +882,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "dir_comp_top_features": int(getattr(args, "requant_dir_comp_top_features", 32)),
             "dir_comp_chunk_features": int(getattr(args, "requant_dir_comp_chunk_features", 8)),
             "dir_comp_rounds": int(getattr(args, "requant_dir_comp_rounds", 1)),
-            "dir_comp_refresh": bool(getattr(args, "requant_dir_comp_refresh", True)),
+            "dir_comp_refresh": getattr(args, "requant_dir_comp_refresh", True),
             "cross_layer_val": getattr(args, "requant_cross_layer_val", "none"),
             "cross_layer_val_tokens": str(getattr(args, "requant_cross_layer_val_tokens", "") or ""),
             "cross_layer_val_samples": int(getattr(args, "requant_cross_layer_val_samples", 64)),
@@ -1111,6 +1120,19 @@ def _standalone_device_map(args: argparse.Namespace):
     return None
 
 
+def _model_dtype(disk_layerwise: bool):
+    """Data type a model is loaded, rotated, run and stored in: bfloat16.
+
+    ``AQ_EXP_MODEL_DTYPE=float32`` is an experimental precision control.
+    """
+    name = os.environ.get("AQ_EXP_MODEL_DTYPE", "").strip() or "bfloat16"
+    if name not in ("bfloat16", "float32"):
+        raise SystemExit(f"AQ_EXP_MODEL_DTYPE must be bfloat16 or float32, got {name!r}.")
+    if name == "float32" and disk_layerwise:
+        raise SystemExit("AQ_EXP_MODEL_DTYPE=float32 is not implemented with --disk-layerwise, which streams bfloat16.")
+    return getattr(torch, name)
+
+
 def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, cache_path) -> dict:
     import inspect
 
@@ -1136,6 +1158,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     layers_dir = run_dir / "layers"
     if resume_from and not disk_layerwise:
         raise RuntimeError("--resume-from requires --disk-layerwise.")
+    load_dtype = _model_dtype(disk_layerwise)
     if disk_layerwise:
         from auto_quant.modeling.disk_layerwise import (
             DiskLayerwiseContext,
@@ -1158,11 +1181,6 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         hydrate_non_block_modules_(model, disk_ctx.loader, device="cpu", dtype=torch.bfloat16)
     else:
         moe_patched = patch_fused_moe_loading(args.pretrained_model)
-        # Experimental precision control (AQ_EXP_MODEL_DTYPE=float32): load, rotate,
-        # forward, capture and store in float32 instead of bfloat16. Default unchanged.
-        load_dtype = getattr(torch, os.environ.get("AQ_EXP_MODEL_DTYPE", "bfloat16"))
-        if load_dtype not in (torch.bfloat16, torch.float32):
-            raise SystemExit("AQ_EXP_MODEL_DTYPE must be bfloat16 or float32.")
         if load_dtype != torch.bfloat16:
             print(f"[Info] experimental model dtype: {load_dtype}")
         model = AutoModelForCausalLM.from_pretrained(

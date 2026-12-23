@@ -54,6 +54,7 @@ from auto_quant.calibration.qk_phase2 import (
     side_on_grid,
 )
 from auto_quant.calibration.qk_phase2 import attention_output as _chunked_output
+from auto_quant.config import REQUANT_COMPENSATION
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import (
     DEFAULT_QK_OBJECTIVE,
@@ -116,6 +117,8 @@ class QKRefineSettings:
     near_zero: float = 1e-10
     accept_atol: float = 1e-12
     calibration_file: Optional[str] = None
+    compensation: float = REQUANT_COMPENSATION
+    """``independent`` only: share of the paired mismatch the solves compensate (``requant.compensation``)."""
 
 
 def token_windows_sha256(windows) -> str:
@@ -403,7 +406,7 @@ def _independent_requant(side: QKSide, W_fp, H, dXXT, bounds, s: QKRefineSetting
             dX = dX[perm][:, perm]
         invperm = torch.argsort(perm)
     cfg = ReQuantConfig(num_sweeps=s.rounds, num_candidates=s.radius,
-                        min_gain_eps=s.min_gain_eps, quiet=True)
+                        min_gain_eps=s.min_gain_eps, compensation=s.compensation, quiet=True)
     _, W_int, n = requant_from_config(
         W_orig, Q, W_int, scale, zero, H, dX, bounds[0], bounds[1], cfg, weight_dtype=side.storage_dtype
     )

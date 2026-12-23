@@ -50,7 +50,6 @@ from auto_quant.kernels.hessian import (
     residual_arithmetic,
     target_residual,
 )
-from auto_quant.kernels.requant import _ablation_arm, reference_scope_arm
 from auto_quant.kernels import requant_diag
 from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
@@ -63,9 +62,11 @@ from auto_quant.kernels.requant import (
     SolverTally,
     StopAfterRecording,
     StopStatistics,
+    _ablation_arm,
     _execute_gptq_phase1_shape_batched,
     _execute_requant_jobs,
     _share_group_statistics,
+    reference_scope_arm,
     requant_layer,
     solver_tally,
     stored_weight_dtype,
@@ -637,7 +638,7 @@ def _fasterquant(
         static_groups=_static_groups(config),
     )
     if isinstance(wrapper, GPTQReQuant):
-        rq = config.requant
+        rq, policy = config.requant, resolve_requant_policy(config)
         wrapper.fasterquant(
             **common,
             alpha=getattr(config, "alpha", 0.25),
@@ -650,11 +651,9 @@ def _fasterquant(
             linear_name=linear_name,
             requant_strategy=str(getattr(rq, "strategy", "cyclic")),
             requant_threshold=str(getattr(rq, "threshold", "surrogate")),
-            requant_compensation=float(getattr(rq, "compensation", REQUANT_COMPENSATION)),
-            requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
-            requant_solve_dtype=(
-                "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
-            ),
+            requant_compensation=policy.compensation,
+            requant_compensation_bound=policy.compensation_bound,
+            requant_solve_dtype="float64" if policy.precision in ("high", "mixed") else "float32",
         )
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
@@ -934,15 +933,17 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
 # objective uses residual-sum targets, and RTN + ReQuant always collects by
 # dependency stage. Checkpoints of earlier versions are not resumed
 # (:func:`_pre_coefficient_free_resume_problem`).
-# v8: the paired objective compensates a fixed ``REQUANT_COMPENSATION`` (0.5)
-# of the mismatch, recorded as ``requant_objective["compensation"]``; v7
-# checkpoints that refined paired linears fitted the full reference targets
-# and are not resumed (:func:`_full_compensation_resume_problem`). Runs that
-# never read the reference stream compute what they did and still resume.
+# v8: the paired objective compensates ``requant.compensation`` (by default
+# ``REQUANT_COMPENSATION``, 0.5) of the mismatch, recorded as
+# ``requant_objective["compensation"]``; v7 checkpoints that refined paired
+# linears fitted the full reference targets and are resumed only by a run
+# that computes the same (:func:`_coefficient_free_identity`), otherwise
+# refused (:func:`_full_compensation_resume_problem`). Runs that never read
+# the reference stream compute what they did and still resume.
 _RUN_IDENTITY_VERSION = 8
 #: First identity version without the ReQuant compensation coefficient.
 _COEFFICIENT_FREE_IDENTITY_VERSION = 7
-#: First identity version whose paired objective compensates ``REQUANT_COMPENSATION``.
+#: First identity version that records the compensation of its paired objective.
 _FIXED_COMPENSATION_IDENTITY_VERSION = 8
 
 #: ``calibration_order`` of a GPTQ / GPTAQ run on a model whose dependency
@@ -988,9 +989,34 @@ _PRE_FIX_RESUME_ENV = "AUTOQUANT_RESUME_PRE_PHASE2_FIX"
 _PHASE2_RESIDUALS = "subtract_before_scaling"
 
 
+#: Research switches a run reads from the environment and that change what it computes.
+_RESEARCH_SWITCHES = (
+    "AQ_ABLATION_ARM", "AQ_EXP_DROP_MISMATCH", "AQ_EXP_DROP_MISMATCH_AT", "AQ_EXP_READER_WEIGHT_CLASS",
+)
+
+
+def _research_environment(policy) -> dict:
+    """The research switches in force, recorded in the run identity (empty for every ordinary run).
+
+    ``requant.reference_scope`` sets the arm itself for the duration of the
+    run and is recorded as the option it is.
+    """
+    if not policy.enabled:
+        return {}
+    switches = {name: os.environ.get(name, "").strip() for name in _RESEARCH_SWITCHES}
+    if policy.reference_scope != "default":
+        del switches["AQ_ABLATION_ARM"]
+    if switches["AQ_EXP_DROP_MISMATCH"] != "1":
+        del switches["AQ_EXP_DROP_MISMATCH"]
+    return {name: value for name, value in switches.items() if value}
+
+
+def _payload_digest(payload: dict) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def _config_fingerprint(config) -> str:
-    blob = json.dumps(_fingerprint_payload(config), sort_keys=True, default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return _payload_digest(_fingerprint_payload(config))
 
 
 def _effective_config_fingerprint(config) -> str:
@@ -1002,6 +1028,10 @@ def _effective_config_fingerprint(config) -> str:
     read are canonical: the effective ``mismatch`` and calibration policy, and
     no ``alpha`` outside GPTAQ.
     """
+    return _payload_digest(_effective_fingerprint_payload(config))
+
+
+def _effective_fingerprint_payload(config) -> dict:
     payload = _fingerprint_payload(config)
     policy = resolve_requant_policy(config)
     requant = payload.get("requant")
@@ -1024,8 +1054,7 @@ def _effective_config_fingerprint(config) -> str:
                 requant.pop(key, None)
     if policy.algorithm != "gptaq":
         payload.pop("alpha", None)
-    blob = json.dumps(payload, sort_keys=True, default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return payload
 
 
 def _plain(value):
@@ -1057,7 +1086,7 @@ def _fingerprint_payload(config) -> dict:
     if isinstance(requant, dict):
         # Experimental controls, added after checkpoints existed: at their
         # defaults the fingerprint is what it was.
-        if "compensation" in requant and float(requant["compensation"]) == REQUANT_COMPENSATION:
+        if requant.get("compensation") is None or float(requant["compensation"]) == REQUANT_COMPENSATION:
             requant.pop("compensation", None)
         for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
                              ("reference_scope", "default"), ("reader_weight", "none"),
@@ -1259,11 +1288,11 @@ _UNIDENTIFIED_ORDER_RESUME = (
 )
 
 #: The same for any other run that refines with ReQuant: its objective changed with the
-#: removal of ``requant.beta`` and again with the fixed compensation, and an unidentified
+#: removal of ``requant.beta`` and again with the default compensation, and an unidentified
 #: directory cannot be told apart.
 _UNIDENTIFIED_OBJECTIVE_RESUME = (
     "this run refines with ReQuant, whose objective changed when the compensation coefficient "
-    "requant.beta was removed and again when the compensation was fixed at "
+    "requant.beta was removed and again when the default compensation became "
     f"{REQUANT_COMPENSATION:g}, and nothing tells which objective wrote these checkpoints. "
     "Start from an empty checkpoint directory."
 )
@@ -1296,6 +1325,14 @@ def _stale_order_resume_problem(saved: dict | None, current: dict | None) -> str
     )
 
 
+def _identity_version(identity: dict) -> int:
+    """Version of a run identity; 1 when it was written before versions existed."""
+    try:
+        return int(identity.get("version", 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _pre_coefficient_free_resume_problem(saved: dict | None, current: dict | None) -> str | None:
     """Why a checkpoint written before ``requant.beta`` was removed is not resumed.
 
@@ -1306,18 +1343,16 @@ def _pre_coefficient_free_resume_problem(saved: dict | None, current: dict | Non
     """
     if not saved or not current:
         return None
-    try:
-        version = int(saved.get("version", 1))
-    except (TypeError, ValueError):
-        version = 1
+    version = _identity_version(saved)
     if version >= _COEFFICIENT_FREE_IDENTITY_VERSION:
         return None
     return (
         f"it was written by an earlier release (run identity v{version}) whose configuration "
         "still had the ReQuant compensation coefficient requant.beta. The option was removed "
-        f"(Phase-2 now compensates a fixed {REQUANT_COMPENSATION:g} of the mismatch, not "
-        "configurable), so its fingerprint cannot be matched to this release and its layers are "
-        "not mixed with new ones. Start from an empty checkpoint directory"
+        f"(Phase-2 now compensates {REQUANT_COMPENSATION:g} of the mismatch unless "
+        "requant.compensation says otherwise), so its fingerprint cannot be matched to this "
+        "release and its layers are not mixed with new ones. Start from an empty checkpoint "
+        "directory"
     )
 
 
@@ -1325,26 +1360,62 @@ def _full_compensation_resume_problem(saved: dict | None, current: dict | None) 
     """Why a coefficient-free (v7) checkpoint that refined paired linears is not resumed.
 
     It fitted every paired linear to its full reference target; this release
-    fits ``W D + REQUANT_COMPENSATION (T - W D)``. A v7 run that never read
-    the reference stream (no refinement, ``mismatch=none``) computed what
-    this release computes and is not concerned.
+    fits ``W D + requant.compensation (T - W D)``, by default with 0.5. A v7
+    run that never read the reference stream (no refinement,
+    ``mismatch=none``) computed what this release computes and is not
+    concerned, nor is a run that adopted the v7 identity because it computes
+    the full target the same way (:func:`_coefficient_free_identity`).
     """
     if not saved or not current:
         return None
-    try:
-        version = int(saved.get("version", 1))
-    except (TypeError, ValueError):
-        version = 1
+    version = _identity_version(saved)
     if not _COEFFICIENT_FREE_IDENTITY_VERSION <= version < _FIXED_COMPENSATION_IDENTITY_VERSION:
+        return None
+    if _identity_version(current) < _FIXED_COMPENSATION_IDENTITY_VERSION:
         return None
     objective = saved.get("requant_objective") or {}
     if objective.get("mismatch") != "paired" or not objective.get("enabled", True):
         return None
     return (
         f"it was written by the coefficient-free release (run identity v{version}), which fitted "
-        "every paired linear to its full reference target; this release compensates a fixed "
-        f"{REQUANT_COMPENSATION:g} of the mismatch, so its layers are not mixed with new ones. "
-        "Start from an empty checkpoint directory"
+        "every paired linear to its full reference target; this release compensates "
+        f"{REQUANT_COMPENSATION:g} of the mismatch by default, so its layers are not mixed with new "
+        "ones. Set requant.compensation=1 and requant.arithmetic=historical (--requant-compensation 1 "
+        "--requant-arithmetic historical) to compute what that release did and continue the "
+        "checkpoint, or start from an empty checkpoint directory"
+    )
+
+
+def _coefficient_free_identity(identity: dict, config) -> dict | None:
+    """``identity`` as the coefficient-free release (v7) recorded the same computation, if it had it.
+
+    That release fitted the full reference target of every paired linear, and scaled both streams
+    before subtracting them. ``requant.compensation=1`` with ``requant.arithmetic=historical`` is
+    the same computation, bit for bit; ``None`` for every other run.
+    """
+    policy = resolve_requant_policy(config)
+    if (
+        not policy.paired
+        or policy.compensation != 1.0
+        or policy.effective_arithmetic != "historical"
+        or set(policy.experimental()) != {"compensation"}
+        or _research_environment(policy)
+    ):
+        return None
+    configured, effective = _fingerprint_payload(config), _effective_fingerprint_payload(config)
+    if not isinstance(configured.get("requant"), dict):
+        return None  # a namespace: its fingerprint does not list the fields
+    for payload in (configured, effective):
+        payload["requant"].pop("compensation", None)
+    return dict(
+        identity,
+        version=_COEFFICIENT_FREE_IDENTITY_VERSION,
+        config=_payload_digest(configured),
+        config_effective=_payload_digest(effective),
+        requant_objective={
+            key: value for key, value in identity["requant_objective"].items()
+            if key not in ("compensation", "experimental")
+        },
     )
 
 
@@ -1360,9 +1431,12 @@ def _saved_run_identity(disk_ctx) -> dict | None:
     return manifest.run_identity if manifest is not None else None
 
 
-def _reconcile_resume_identity(disk_ctx, identity: dict) -> dict:
+def _reconcile_resume_identity(disk_ctx, identity: dict, coefficient_free: dict | None = None) -> dict:
     """Check ``identity`` against the manifest on disk before the generic comparison.
 
+    * A checkpoint of the coefficient-free release is continued under its own
+      identity by a run that computes the same (``coefficient_free``, from
+      :func:`_coefficient_free_identity`).
     * A checkpoint written before the calibration order was recorded is refused
       by a run whose order differs from the historical one
       (:func:`_stale_order_resume_problem`).
@@ -1376,6 +1450,13 @@ def _reconcile_resume_identity(disk_ctx, identity: dict) -> dict:
     saved = _saved_run_identity(disk_ctx)
     if not saved:
         return identity
+    if coefficient_free is not None and _full_compensation_resume_problem(saved, identity):
+        if dp.is_main():
+            logger.info(
+                "disk-layerwise resume: the checkpoint was written by the coefficient-free release; "
+                "requant.compensation=1 with requant.arithmetic=historical computes the same, continuing it."
+            )
+        identity = coefficient_free
     problem = _pre_coefficient_free_resume_problem(saved, identity) or _full_compensation_resume_problem(
         saved, identity
     )
@@ -1443,8 +1524,17 @@ def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
         return (
             " The arithmetic of the reference-stream statistics differs: the checkpoint "
             + _describe_residuals(saved) + ", this run " + _describe_residuals(current)
-            + ". The two are not mixed. Set requant.arithmetic=historical (--requant-arithmetic historical) "
-            "to continue a checkpoint of the first kind, or start from an empty checkpoint directory."
+            + ". The two are not mixed. Set requant.arithmetic="
+            + ("corrected" if saved.get("phase2_residuals") == _PHASE2_RESIDUALS else "historical")
+            + " (--requant-arithmetic) to continue the checkpoint, or start from an empty checkpoint directory."
+        )
+    if "research_environment" in changed:
+        describe = lambda identity: ", ".join(  # noqa: E731
+            f"{name}={value}" for name, value in (identity.get("research_environment") or {}).items()
+        ) or "none"
+        return (
+            " The research switches of the environment differ: the checkpoint was written with "
+            f"[{describe(saved)}], this run has [{describe(current)}]."
         )
     problem = _pre_coefficient_free_resume_problem(saved, current) or _full_compensation_resume_problem(
         saved, current
@@ -1473,6 +1563,8 @@ def _checkpoint_run_identity(
     for batch in batches or ():
         tokens.update(batch.detach().to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes())
     model_config = getattr(model, "config", None)
+    policy = resolve_requant_policy(config)
+    research = _research_environment(policy)
     return {
         "version": _RUN_IDENTITY_VERSION,
         "model": str(getattr(model_config, "_name_or_path", "") or ""),
@@ -1480,12 +1572,10 @@ def _checkpoint_run_identity(
         "config": _config_fingerprint(config),
         "config_effective": _effective_config_fingerprint(config),
         "requant_objective": _requant_objective_identity(config),
-        "phase2_statistics": (
-            _PHASE2_STATISTICS_REVISION if resolve_requant_policy(config).enabled else None
-        ),
+        "phase2_statistics": _PHASE2_STATISTICS_REVISION if policy.enabled else None,
         "phase2_stored_weights": (
             _PHASE2_STORED_WEIGHTS
-            if resolve_requant_policy(config).enabled
+            if policy.enabled
             and dtype is not None
             and stored_weight_dtype(dtype, torch.float32) is not None
             else None
@@ -1498,10 +1588,8 @@ def _checkpoint_run_identity(
         "model_semantics": model_semantics(model),
         "dtype": str(dtype) if dtype is not None else None,
         "calibration_order": calibration_order,
-        **(
-            {"phase2_residuals": _PHASE2_RESIDUALS}
-            if resolve_requant_policy(config).effective_arithmetic == "corrected" else {}
-        ),
+        **({"phase2_residuals": _PHASE2_RESIDUALS} if policy.effective_arithmetic == "corrected" else {}),
+        **({"research_environment": research} if research else {}),
     }
 
 
@@ -1752,6 +1840,10 @@ class _Session:
     #: Bank rows iterated by block forwards.
     local_rows: list | None = None
     start_layer: int = 0
+    #: Candidate selection of ``requant.cross_layer_val`` with its validation streams.
+    cross_layer_validator: object = None
+    #: One record per block refined by ``requant.dir_comp``.
+    dir_comp_logs: list = dataclasses.field(default_factory=list)
 
     @property
     def n_layers(self) -> int:
@@ -1943,18 +2035,18 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
         disk_ctx.requires_identity = _UNIDENTIFIED_ORDER_RESUME
     elif resolve_requant_policy(session.config).enabled:
         disk_ctx.requires_identity = _UNIDENTIFIED_OBJECTIVE_RESUME
+    identity = _checkpoint_run_identity(
+        session.model,
+        session.config,
+        batches if needs_activations else None,
+        seqlen,
+        session.dpc.world_size,
+        source=disk_ctx.source_identity(),
+        dtype=disk_ctx.dtype,
+        calibration_order=calibration_order,
+    )
     disk_ctx.run_identity = _reconcile_resume_identity(
-        disk_ctx,
-        _checkpoint_run_identity(
-            session.model,
-            session.config,
-            batches if needs_activations else None,
-            seqlen,
-            session.dpc.world_size,
-            source=disk_ctx.source_identity(),
-            dtype=disk_ctx.dtype,
-            calibration_order=calibration_order,
-        ),
+        disk_ctx, identity, _coefficient_free_identity(identity, session.config)
     )
     validate = None
     if needs_activations:
@@ -2426,6 +2518,12 @@ def _merge_group_hessians(dpc, names, wrappers, shared, collect_dxxt, dev) -> No
     an unobserved linear from one this rank merely has no tokens for.
     """
     first = names[0]
+    if getattr(wrappers[first], "residual_cross", None) is not None:
+        # The residual-target problem of a writer of the residual stream.
+        writer = wrappers[first]
+        for acc in (writer.residual_cross, writer.residual_energy, writer.residual_H):
+            if acc is not None:
+                dpc.merge_hessian_(acc, None, float(writer.residual_n_acc), device=dev)
     if shared:
         _merge_row_energy(dpc, wrappers[first], dev)
         wrappers[first].global_samples = dpc.merge_hessian_(
@@ -2622,10 +2720,11 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             w_obj.residual_cross = torch.zeros(W_orig_ref.shape[0], W_orig_ref.shape[1], device=hdev)
             w_obj.residual_energy = torch.zeros(W_orig_ref.shape[0], device=hdev)
             w_obj.residual_n_acc = 0
-            H_unused = torch.zeros_like(w_obj.H)
-            if policy.token_weight != "none":
-                # The weighted problem's own H, kept for Phase-2 (Phase-1 statistics unchanged).
-                w_obj.residual_H = H_unused
+            H_target = torch.zeros_like(w_obj.H)
+            if policy.token_weight != "none" or res_site.gated:
+                # The H of weighted tokens, or of the features behind a shared expert's gate,
+                # is another one than Phase-1's: Phase-2 gets its own.
+                w_obj.residual_H = H_target
             # ``T - W D`` once for the weights and the statistics (the historical
             # control lets each form its own).
             corrected = get_residual_arithmetic() == "corrected"
@@ -2704,7 +2803,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                                 ref_end=ref_end, student_start=student_start, token_weight=token_weight,
                             )
                         w_obj.residual_n_acc = accumulate_target_(
-                            H_unused, w_obj.residual_cross, w_obj.residual_energy,
+                            H_target, w_obj.residual_cross, w_obj.residual_energy,
                             w_obj.residual_n_acc, feat, target, W_orig_ref,
                             **({} if token_weight is None else {"token_weight": token_weight}),
                             **({} if radial is None else {"radial": radial}),
@@ -2716,7 +2815,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                     block.timer.forwards += stats_pass.forwards
             finally:
                 h_res.remove()
-                del H_unused
+                del H_target
         else:
             with joint.capture_student() if joint is not None else nullcontext():
                 _collect_statistics(
@@ -2878,13 +2977,13 @@ def _weighted_paired_sites(policy, arm: str) -> bool:
         and ResidualTargets.weight_base(mode) is not None
         and ResidualTargets.reads_student(mode)
         and not ResidualTargets.projects(mode)
+        and not ResidualTargets.is_norm_residual(mode)
     )
 
 
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
     requant_diag.set_layer(block.index)
-    timer = block.timer
     arm = _ablation_arm()
     use_res = bool(
         policy.use_requant and policy.use_phase2_dxxt
@@ -2893,14 +2992,9 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             or policy.reader_weight != "none"
         )
     )
-    stale_p2 = bool(policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"))
-    if stale_p2 and policy.reader_weight != "none":
-        raise AutoQuantConfigurationError(
-            "requant.reader_weight is not implemented for the stale-statistics research arms (S-U, S-UR)."
-        )
     residual = None
     fp_weights_stale = None
-    if stale_p2:
+    if policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"):
         fp_weights_stale = _clone_requant_fp_weights(
             block.linears, block.index, session.config, session.dpc, session.ep_solve, keep_paired=True,
         )
@@ -2911,11 +3005,37 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             keep=True, store_device=session.plan.inps_device,
             inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
         )
+    block._ablation_residual = residual
+    try:
+        _solve_gptq_block(session, policy, block, residual, fp_weights_stale)
+    finally:
+        if residual is not None:
+            residual.close()
+        block._ablation_residual = None
+    with block.timer.stage("update"):
+        _forward_calibration_batches(
+            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
+        )
+
+
+def _solve_gptq_block(
+    session: _Session, policy: _GPTQPolicy, block: _Block, residual: ResidualTargets | None,
+    fp_weights_stale: dict | None,
+) -> None:
+    """Capture the block's reference inputs, then solve its groups in dependency order.
+
+    ``fp_weights_stale``: the original weights of the research arms S-U / S-UR (one Phase 2 on
+    the statistics of the finished Phase 1), ``None`` otherwise.
+    """
+    timer = block.timer
     if policy.needs_fp:
+        # Cache names come from the filtered groups the wrappers consume. The
+        # reference stream is never activation-quantized.
         with timer.stage("fp"):
             bits_config = disable_act_quant(block.layer) if policy.use_requant else None
             groups = block.groups
             if not policy.collect_dxxt:
+                # Only the joint Q/K solver reads FP inputs: cache its groups alone.
                 finder = find_qk_pair
                 groups = [
                     names for names in groups
@@ -2960,12 +3080,15 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
                 lambda: _forward_bank_batch(block.layer, session.inps, first, session.ctx, block.index, block.dev),
                 label=f"layer {block.index}: ",
             )
-    block._ablation_residual = residual
 
-    if stale_p2:
-        from dataclasses import replace as _dc_replace
-        from types import SimpleNamespace as _SNS
-        p1_policy = _dc_replace(policy, use_requant=False, use_phase2_dxxt=False, collect_dxxt=policy.use_phase1_dxxt)
+    # ``block.groups`` is in dependency order (see ``ModelAnalyzer.
+    # get_sequential_groups``): every step collects its statistics after the
+    # steps that feed it have written back and synchronized their weights.
+    if fp_weights_stale is not None:
+        # Research arms S-U / S-UR: Phase 1 of the whole block, then one Phase 2 on the result.
+        p1_policy = dataclasses.replace(
+            policy, use_requant=False, use_phase2_dxxt=False, collect_dxxt=policy.use_phase1_dxxt
+        )
         fp_cache_for_p2 = (
             {k: list(v) for k, v in block.fp_cache.fp_cache.items()}
             if block.fp_cache is not None else None
@@ -2976,18 +3099,9 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             else:
                 _solve_expert_stage(session, p1_policy, block, groups)
             block.finalized.update(name for names in groups for name in names)
-        rq = session.config.requant
-        rq_args = _SNS(
-            requant_sweeps=rq.num_sweeps,
-            requant_candidates=rq.num_candidates,
-            requant_min_gain_eps=rq.min_gain_eps,
-            requant_threshold=str(getattr(rq, "threshold", "exact")),
-            requant_strategy=str(getattr(rq, "strategy", "cyclic")),
-            requant_lambda_anchor=rq.lambda_anchor,
-            requant_early_stop_consecutive_cols=rq.early_stop_consecutive_cols,
-        )
+        rq_args = _requant_args(session.config, policy.workers)
         with timer.stage("requant"):
-            requant_layer(
+            _add_objectives(block.objectives, requant_layer(
                 block.layer, block.linears, block.groups, block.index,
                 session.quantizers, fp_weights_stale,
                 session.inps, None, None, None, rq_args, block.dev,
@@ -3002,7 +3116,7 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
                 context_batch_size=session.ctx.batch_size,
                 require_paired=True,
                 residual=residual,
-            )
+            ))
     else:
         for kind, groups in _partition_sequential_groups(block.groups):
             if kind == "serial":
@@ -3010,13 +3124,7 @@ def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) 
             else:
                 _solve_expert_stage(session, policy, block, groups)
             block.finalized.update(name for names in groups for name in names)
-    if residual is not None:
-        residual.close()
-        block._ablation_residual = None
-    with timer.stage("update"):
-        _forward_calibration_batches(
-            block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev, update=True
-        )
+
 
 def _in_reference_scope(run):
     """Entry-point decorator: ``requant.reference_scope`` holds for the whole calibration."""
@@ -3123,20 +3231,6 @@ def _run_gptq_family(
     joint_qk = joint_qk_settings(config, driver="gptq_family")
     if bool(getattr(config, "use_requant", False)):
         _check_act_quant(config)
-    session = _open_session(
-        model,
-        config,
-        batches,
-        device=device,
-        device_map=device_map,
-        disk_ctx=disk_ctx,
-        acts_device=acts_device,
-        hessian_device=hessian_device,
-        expert_parallel_solve=expert_parallel_solve,
-        solve_intra_parallel=solve_intra_parallel,
-        log_details=" (gptq_phase1_shape_batch_auto=%s gptq_phase2_shape_batch_auto=%s)",
-        log_args=(phase1_auto, phase2_auto),
-    )
     use_requant = bool(getattr(config, "use_requant", False))
     # GPTAQ's Phase-1 correction is ``alpha * (...)``: at ``alpha = 0`` it is
     # exactly zero and the solve is GPTQ's, so the statistic is not collected
@@ -3171,8 +3265,8 @@ def _run_gptq_family(
         )
     if rq_policy.enabled and rq_policy.precision != "default":
         raise AutoQuantConfigurationError(
-            "requant.precision=high is implemented for RTN + ReQuant only (the GPTQ family "
-            "shares its Phase-1 statistics with Phase-2)."
+            f"requant.precision={rq_policy.precision} is implemented for RTN + ReQuant only (the GPTQ "
+            "family shares its Phase-1 statistics with Phase-2)."
         )
     if (
         policy.token_weight != "none"
@@ -3185,6 +3279,24 @@ def _run_gptq_family(
             "writers of the paired-only arm: the paired-output statistics of the other linears "
             "are shared with Phase-1 and stay unweighted."
         )
+    if policy.use_phase2_dxxt and policy.reader_weight != "none" and _ablation_arm() in ("S-U", "S-UR"):
+        raise AutoQuantConfigurationError(
+            "requant.reader_weight is not implemented for the stale-statistics research arms (S-U, S-UR)."
+        )
+    session = _open_session(
+        model,
+        config,
+        batches,
+        device=device,
+        device_map=device_map,
+        disk_ctx=disk_ctx,
+        acts_device=acts_device,
+        hessian_device=hessian_device,
+        expert_parallel_solve=expert_parallel_solve,
+        solve_intra_parallel=solve_intra_parallel,
+        log_details=" (gptq_phase1_shape_batch_auto=%s gptq_phase2_shape_batch_auto=%s)",
+        log_args=(phase1_auto, phase2_auto),
+    )
     if session.dpc.is_main:
         logger.info(
             "GPTQ calibration: share_plain_hessian=%s stats_early_stop=%s",
@@ -3354,28 +3466,23 @@ def run_rtn(
 
 
 def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
-    rq = config.requant
+    rq, policy = config.requant, resolve_requant_policy(config)
+    wide = policy.precision in ("high", "mixed")
     return SimpleNamespace(
         requant_sweeps=rq.num_sweeps,
         requant_candidates=rq.num_candidates,
         requant_min_gain_eps=rq.min_gain_eps,
         requant_early_stop_consecutive_cols=getattr(rq, "early_stop_consecutive_cols", 0),
         requant_strategy=str(getattr(rq, "strategy", "cyclic")),
-        requant_threshold=str(getattr(rq, "threshold", "exact")),
-        requant_compensation=float(getattr(rq, "compensation", REQUANT_COMPENSATION)),
-        requant_compensation_bound=str(getattr(rq, "compensation_bound", "none")),
-        requant_token_weight=str(getattr(rq, "token_weight", "none")),
-        requant_reader_weight=str(getattr(rq, "reader_weight", "none")),
-        requant_solve_dtype=(
-            "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
-        ),
-        requant_stats_dtype=(
-            "float64" if str(getattr(rq, "precision", "default")) in ("high", "mixed") else "float32"
-        ),
-        requant_stats_product_dtype=(
-            "float32" if str(getattr(rq, "precision", "default")) == "mixed" else None
-        ),
-        requant_arithmetic=resolve_requant_policy(config).effective_arithmetic,
+        requant_threshold=policy.threshold,
+        requant_compensation=policy.compensation,
+        requant_compensation_bound=policy.compensation_bound,
+        requant_token_weight=policy.token_weight,
+        requant_reader_weight=policy.reader_weight,
+        requant_solve_dtype="float64" if wide else "float32",
+        requant_stats_dtype="float64" if wide else "float32",
+        requant_stats_product_dtype="float32" if policy.precision == "mixed" else None,
+        requant_arithmetic=policy.effective_arithmetic,
         solve_intra_parallel=solve_intra_parallel,
         percdamp=getattr(config, "damp_percent", 0.01),
     )
@@ -3416,7 +3523,7 @@ class _RTNPolicy:
     token_weight: str = "none"
     #: Experimental token weights of the paired input-side statistics (``none``: off).
     reader_weight: str = "none"
-    #: Experimental Section 5.3-5.6 controls (all ``none`` by default).
+    #: Experimental controls (all ``none`` by default).
     dir_comp: str = "none"
     dir_comp_robust: str = "none"
     dir_comp_top_features: int = 32
@@ -3465,12 +3572,12 @@ def _reads_reference_inputs(names, residual: ResidualTargets | None) -> bool:
 
     A verified residual writer is scored against the reference sum it writes
     into instead. The stream-only arms once took its paired term from its inputs.
+    The arms ``R`` and ``W`` solve everything but the writers on shared inputs.
     """
-    return (
-        residual is None
-        or residual.site_for(names) is None
-        or (_ablation_arm() in ("R", "RP") and not residual.stream_only)
-    )
+    arm = _ablation_arm()
+    if residual is None or residual.site_for(names) is None:
+        return arm not in ("R", "W")
+    return arm in ("R", "RP") and not residual.stream_only
 
 
 def _probe_sites(session: _Session, block: _Block, residual: ResidualTargets | None) -> None:
@@ -3619,6 +3726,21 @@ def _rtn_stages(block: _Block, config, last: Sequence[str] = ()) -> list:
     return stages
 
 
+def _stage_reads(stage, policy: _RTNPolicy, paired: set, residual, weight_source) -> tuple:
+    """What a stage's statistics read of the streamed reference.
+
+    ``(anything at all, groups whose inputs are read, the ResidualTargets whose states are read)``.
+    """
+    groups = [names for names in stage if tuple(names) in paired and _reads_reference_inputs(names, residual)]
+    sited = residual is not None and any(residual.site_for(names) is not None for names in stage)
+    weighted = weight_source is not None and any(
+        (policy.token_weight != "none" and weight_source.site_for(names) is not None)
+        or (policy.reader_weight != "none" and weight_source.input_state(names) is not None)
+        for names in stage
+    )
+    return bool(groups or sited or weighted), groups, residual if sited else weight_source if weighted else None
+
+
 def _refine_rtn_block_by_stage(
     session: _Session, policy: _RTNPolicy, block: _Block, fp_weights: dict, times: dict,
     residual: ResidualTargets | None = None,
@@ -3705,7 +3827,7 @@ def _refine_rtn_block_by_stage(
     cached = block.fp_cache.fp_cache if block.fp_cache is not None else None
     streamed = policy.reference == "stream"
     paired = {tuple(names) for names in _reference_groups(block, config)} if streamed else set()
-    replays = [k for k, stage in enumerate(stages) if any(tuple(names) in paired for names in stage)]
+    replays = [k for k, stage in enumerate(stages) if _stage_reads(stage, policy, paired, residual, weight_source)[0]]
     advance_at = replays[-1] if replays else None
     objectives = dict.fromkeys(_OBJECTIVES, 0)
     for k, stage in enumerate(stages):
@@ -3724,25 +3846,14 @@ def _refine_rtn_block_by_stage(
                 _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
             witness.check(f"layer {i}: ")
 
-        sited = residual is not None and any(residual.site_for(names) is not None for names in stage)
-        weighted = weight_source is not None and any(
-            (policy.token_weight != "none" and weight_source.site_for(names) is not None)
-            or (reader_weighted and weight_source.input_state(names) is not None)
-            for names in stage
-        )
         reference, fp_inputs = None, cached
-        if streamed:
-            groups = [
-                names for names in stage
-                if tuple(names) in paired and _reads_reference_inputs(names, residual)
-            ]
-            if groups or sited or weighted:
-                recorded = residual if sited else weight_source if weighted else None
-                reference = _StreamedReference(
-                    session, block, fp_weights, groups, advance=(advance_fp and k == advance_at),
-                    residual=recorded, states=None if recorded is None else recorded.states_read(stage),
-                )
-                fp_inputs = reference.inputs
+        if streamed and k in replays:
+            _, groups, recorded = _stage_reads(stage, policy, paired, residual, weight_source)
+            reference = _StreamedReference(
+                session, block, fp_weights, groups, advance=(advance_fp and k == advance_at),
+                residual=recorded, states=None if recorded is None else recorded.states_read(stage),
+            )
+            fp_inputs = reference.inputs
         try:
             solved = requant_layer(
                 layer, block.linears, stage, i, session.quantizers, fp_weights,
@@ -3814,8 +3925,11 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
         if policy.use_requant:
             _t = time.time()
             need_fp_weights = policy.paired or policy.dir_comp != "none" or policy.cross_layer_val != "none"
+            # The candidates of cross_layer_val stream their reference and are compared with the
+            # original block: there every rank needs all of its weights, routed experts included.
             fp_weights = _clone_requant_fp_weights(
-                full, i, config, dpc, session.ep_solve, keep_paired=need_fp_weights,
+                full, i, config, dpc, session.ep_solve and policy.cross_layer_val == "none",
+                keep_paired=need_fp_weights,
             )
             arm = _ablation_arm()
             if policy.paired and (
@@ -3893,7 +4007,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
             _t = time.time()
             with solver_tally() as tally:
                 if policy.dir_comp == "none" and policy.cross_layer_val == "none":
-                    # Unmodified baseline path (bit-identical to 471243d2).
+                    # Every run without dir_comp and cross_layer_val.
                     targets = residual if arm not in ("U", "S-U") else None
                     block.objectives.update(
                         _refine_rtn_block_by_stage(
@@ -3955,7 +4069,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     getattr(session, "dir_comp_logs", []).append(dc_summary)
                     if policy.cross_layer_val == "dir_comp":
                         cands[f"dir_comp_{policy.dir_comp}"] = snapshot_block_weights(full)
-                        validator = getattr(session, "cross_layer_validator", None)
+                        validator = session.cross_layer_validator
                         next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
                         validator.select_candidate(
                             layer_idx=i, layer=layer, next_layer=next_layer,
@@ -4024,7 +4138,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     finally:
                         res_mm.close()
                     cands["mismatch"] = snapshot_block_weights(full)
-                    validator = getattr(session, "cross_layer_validator", None)
+                    validator = session.cross_layer_validator
                     next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
                     winner, _ = validator.select_candidate(
                         layer_idx=i, layer=layer, next_layer=next_layer,
@@ -4051,6 +4165,19 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
         q_key = qkeys_by_name[name]
         quantizers[q_key] = quantizers[q_key].cpu()
     return times
+
+
+def _load_validation_tokens(policy) -> torch.Tensor:
+    """``[windows, tokens]`` of ``requant.cross_layer_val_tokens``."""
+    if not policy.cross_layer_val_tokens:
+        raise AutoQuantConfigurationError(
+            "requant.cross_layer_val requires --requant-cross-layer-val-tokens pointing "
+            "to an independent validation token cache (never the final test set)."
+        )
+    tokens = torch.load(policy.cross_layer_val_tokens, map_location="cpu", weights_only=True)
+    if torch.is_tensor(tokens):
+        return tokens[: policy.cross_layer_val_samples]
+    return torch.stack([window.reshape(-1) for window in list(tokens)[: policy.cross_layer_val_samples]])
 
 
 def _run_rtn(
@@ -4083,6 +4210,19 @@ def _run_rtn(
             "requant.dir_comp runs in one process: its statistics are not merged across ranks, so every rank "
             "would solve on its own share of the calibration windows and keep other weights."
         )
+    if rq_policy.enabled and rq_policy.cross_layer_val != "none" and disk_ctx is not None:
+        raise AutoQuantConfigurationError(
+            "requant.cross_layer_val scores the candidates of a block through the block behind it, which a "
+            "disk-layerwise run has not loaded. Run it without --disk-layerwise."
+        )
+    if rq_policy.paired and ResidualTargets.is_norm_residual(rq_policy.token_weight) and _ablation_arm() in ("U", "S-U"):
+        raise AutoQuantConfigurationError(
+            f"requant.token_weight={rq_policy.token_weight} changes the residual-sum target of the writers, which "
+            f"the paired-only research arm AQ_ABLATION_ARM={_ablation_arm()} does not solve."
+        )
+    validation_tokens = None
+    if rq_policy.enabled and rq_policy.cross_layer_val != "none" and cross_layer_val_batches is None:
+        validation_tokens = _load_validation_tokens(rq_policy)
     session = _open_session(
         model,
         config,
@@ -4123,13 +4263,6 @@ def _run_rtn(
         cross_layer_val_tokens=rq_policy.cross_layer_val_tokens,
         cross_layer_val_samples=rq_policy.cross_layer_val_samples,
     )
-    if policy.token_weight != "none" and not policy.paired:
-        raise AutoQuantConfigurationError(
-            "requant.token_weight reads the reference stream (the residual sums a projection "
-            "writes into), which requant.mismatch=none does not run. Use mismatch=paired; the "
-            "weighted shared-input control is mismatch=paired with AQ_EXP_DROP_MISMATCH=1."
-        )
-
     if use_requant:
         # RTN itself needs no calibration, but ReQuant runs block forwards;
         # ``requant_layer`` merges the per-rank Hessians so every rank applies
@@ -4158,24 +4291,12 @@ def _run_rtn(
         # The FP bank exists when paired stats, direction-aware comp, or cross-layer val is active.
         _need_fp_bank = policy.paired or policy.dir_comp != "none" or policy.cross_layer_val != "none"
         _capture_calibration(session, batches, seqlen, keep_fp=_need_fp_bank)
-        session.dir_comp_logs = []
-        session.cross_layer_validator = None
         if policy.cross_layer_val != "none":
             from auto_quant.kernels.cross_layer_val import CrossLayerValidator
             val_b = cross_layer_val_batches
             if val_b is None:
-                if not policy.cross_layer_val_tokens:
-                    raise AutoQuantConfigurationError(
-                        "requant.cross_layer_val requires --requant-cross-layer-val-tokens pointing "
-                        "to an independent validation token cache (never the final test set)."
-                    )
-                raw_toks = torch.load(policy.cross_layer_val_tokens, map_location="cpu", weights_only=False)
-                if torch.is_tensor(raw_toks):
-                    toks_2d = raw_toks[: policy.cross_layer_val_samples]
-                else:
-                    toks_2d = torch.stack([t.reshape(-1) for t in list(raw_toks)[: policy.cross_layer_val_samples]], dim=0)
-                bs_v = max(1, min(session.ctx.batch_size, toks_2d.shape[0]))
-                val_b = [toks_2d[j : j + bs_v] for j in range(0, toks_2d.shape[0], bs_v)]
+                bs_v = max(1, min(session.ctx.batch_size, validation_tokens.shape[0]))
+                val_b = list(validation_tokens.split(bs_v))
             val_seqlen = int(val_b[0].shape[1])
             val_inps, val_args, val_kwargs = _capture_block_inputs(
                 session.model, session.analyzer, val_b, val_seqlen, session.plan.primary,
@@ -4249,11 +4370,11 @@ def _run_rtn(
         diag_out = os.environ.get("AUTOQUANT_DIAG_OUT_DIR", "").strip()
         if diag_out:
             os.makedirs(diag_out, exist_ok=True)
-            dc_logs = getattr(session, "dir_comp_logs", None)
+            dc_logs = session.dir_comp_logs
             if dc_logs:
                 with open(os.path.join(diag_out, "dir_comp_diag.json"), "w", encoding="utf-8") as _fh:
                     json.dump(dc_logs, _fh, indent=2)
-            clv = getattr(session, "cross_layer_validator", None)
+            clv = session.cross_layer_validator
             if clv is not None and clv.history:
                 with open(os.path.join(diag_out, "cross_layer_val.json"), "w", encoding="utf-8") as _fh:
                     json.dump(clv.history, _fh, indent=2)

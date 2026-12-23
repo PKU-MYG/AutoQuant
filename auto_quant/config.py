@@ -9,7 +9,6 @@ docstring instead of an inline comment.
 from __future__ import annotations
 
 import math
-
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
@@ -136,10 +135,10 @@ class ReQuantCompensationBound(StrEnum):
     """Experimental per-row bound on the mismatch a paired solve compensates."""
 
     none = "none"
-    """Default: every row fits ``W D + REQUANT_COMPENSATION (T - W D)``."""
+    """Default: every row fits ``W D + compensation (T - W D)``."""
 
     local = "local"
-    """Row ``i`` fits ``W D + a_i REQUANT_COMPENSATION (T - W D)`` with
+    """Row ``i`` fits ``W D + a_i compensation (T - W D)`` with
     ``a_i = min(1, sqrt(E0_i / K_i))`` (``1`` where ``K_i = 0``), frozen for
     the solve: its compensated mismatch energy never exceeds its local
     quantization error ``E0_i``. ``H`` is unchanged."""
@@ -210,7 +209,7 @@ class ReQuantTokenWeight(StrEnum):
     agrees keeps its full weight."""
 
     norm_residual = "norm_residual"
-    """Section 5.2 RMSNorm-aware residual objective: exact row-separable
+    """RMSNorm-aware residual objective: exact row-separable
     Gauss-Newton majorizer of ``sum_t ||nu(Y_f,t) - nu(S_q,t + Q x_q,t)||^2``
     around ``y_W,t = S_q,t + W x_q,t`` with ``omega_t = b / (||y_W,t||^2 + d*eps)``
     and tangential directional target ``r_W,t (I - nu_W nu_W^T)(nu(Y_f) - nu_W)``."""
@@ -220,7 +219,7 @@ class ReQuantTokenWeight(StrEnum):
 
 
 class ReQuantDirComp(StrEnum):
-    """Experimental Section 5.3/5.4 direction-aware SwiGLU compensation starting from H-only."""
+    """Experimental direction-aware SwiGLU compensation starting from H-only."""
 
     none = "none"
     """Off (default)."""
@@ -233,7 +232,7 @@ class ReQuantDirComp(StrEnum):
 
 
 class ReQuantDirCompRobust(StrEnum):
-    """Experimental Section 5.5 robust token weighting rho_t = b / (b + ell_t)."""
+    """Experimental robust token weighting rho_t = b / (b + ell_t) of ``dir_comp``."""
 
     none = "none"
     mean = "mean"
@@ -243,7 +242,7 @@ class ReQuantDirCompRobust(StrEnum):
 
 
 class ReQuantCrossLayerVal(StrEnum):
-    """Experimental Section 5.6 cross-layer validation candidate selection."""
+    """Experimental cross-layer validation candidate selection."""
 
     none = "none"
     dir_comp = "dir_comp"
@@ -280,7 +279,7 @@ class ReQuantArithmetic(StrEnum):
 
     historical = "historical"
     """The control of historical comparisons, bit for bit what commit 15ffe45
-    computed: both operands are scaled and rounded before the subtraction,
+    (and, with ``compensation=1``, the coefficient-free release 203ebe7) computed: both operands are scaled and rounded before the subtraction,
     targets and token weights are float32 whatever ``precision`` says, and the
     refreshed block output of direction-aware compensation is rounded back to
     the model dtype after every chunk. Continues checkpoints written that way."""
@@ -364,31 +363,32 @@ class ReQuantReaderWeight(StrEnum):
     ``mismatch``."""
 
 
-#: Compensation coefficient of ordinary Phase-2: an implementation constant, not a
-#: configuration option (``requant.beta`` / ``--requant-beta`` stay refused). With ``D``
-#: the inputs the stored weight multiplies, ``W`` the original weight and ``T`` a solve's
-#: reference target (the paired output ``W X`` of a projection inside a branch, the
-#: reference residual sum at a residual writer), a paired solve fits
+#: Default compensation coefficient of ordinary Phase-2 (``requant.compensation``; the
+#: removed ``requant.beta`` / ``--requant-beta`` stay refused). With ``D`` the inputs the
+#: stored weight multiplies, ``W`` the original weight and ``T`` a solve's reference target
+#: (the paired output ``W X`` of a projection inside a branch, the reference residual sum
+#: at a residual writer), a paired solve fits
 #:
-#:     T_c = W D + REQUANT_COMPENSATION * (T - W D),
+#:     T_c = W D + compensation * (T - W D),
 #:
-#: so its cross statistic is ``REQUANT_COMPENSATION * c`` and its row constant
-#: ``REQUANT_COMPENSATION ** 2 * K`` (``c``, ``K`` as collected for ``T``). The solves
-#: apply it (:func:`auto_quant.kernels.requant.phase2_compensation`); shared-input (H-only)
-#: solves, routed experts and ``mismatch=none``, have neither term and do not change. One
-#: value shared by every model and initializer, not tuned per model.
+#: so its cross statistic is ``compensation * c`` and its row constant
+#: ``compensation ** 2 * K`` (``c``, ``K`` as collected for ``T``). The solves apply it
+#: (:func:`auto_quant.kernels.requant.phase2_compensation`); shared-input (H-only) solves,
+#: routed experts and ``mismatch=none``, have neither term and do not change. One default
+#: shared by every model and initializer, not tuned per model. ``1`` is the full reference
+#: target, which the coefficient-free releases (run identity v7) fitted.
 REQUANT_COMPENSATION = 0.5
 
 #: Options of ``quant.requant`` that no longer exist, with what replaced them.
 REMOVED_REQUANT_OPTIONS = {
     "beta": (
-        "requant.beta was removed. Phase-2 compensates a fixed "
-        f"{REQUANT_COMPENSATION:g} of the mismatch, an implementation constant that is not "
-        "configurable: with requant.mismatch=paired a projection inside a branch is refined "
-        "toward its paired reference output and a projection that writes the residual stream "
-        "toward the reference residual sum, fitting W D + "
-        f"{REQUANT_COMPENSATION:g} (T - W D); requant.mismatch=none is the shared-input (H-only) "
-        "objective that beta=0 selected. Remove the option"
+        "requant.beta was removed. Phase-2 compensates "
+        f"{REQUANT_COMPENSATION:g} of the mismatch by default: with requant.mismatch=paired a "
+        "projection inside a branch is refined toward its paired reference output and a "
+        "projection that writes the residual stream toward the reference residual sum, fitting "
+        f"W D + {REQUANT_COMPENSATION:g} (T - W D). requant.compensation selects another strength "
+        "of that objective (1: the full reference target); requant.mismatch=none is the "
+        "shared-input (H-only) objective that beta=0 selected. Remove the option"
     ),
     "rtn_calibration_schedule": (
         "requant.rtn_calibration_schedule was removed. RTN + ReQuant always collects a "
@@ -662,6 +662,11 @@ class QKRefineHParams(BaseConfig):
     accept_atol: float = 1e-12
 
 
+def _option(default):
+    """A field added to a released configuration: keyword-only, so that positional arguments keep their meaning."""
+    return field(default=default, kw_only=True)
+
+
 @dataclass
 class ReQuantHParams(BaseConfig):
     """Phase-2 ReQuant coordinate-descent hyperparameters."""
@@ -702,53 +707,56 @@ class ReQuantHParams(BaseConfig):
     count as too small differs. ``local`` and ``reducible`` are experimental
     controls."""
 
-    compensation: float = REQUANT_COMPENSATION
-    """Experimental compensation strength gamma in [0, 1] (default 0.5; 0 drops cross terms while keeping weighted H).
-    It scales the reference mismatch of paired solves and the directional step of ``dir_comp`` (once in either)."""
+    compensation: float = _option(REQUANT_COMPENSATION)
+    """Share gamma of the mismatch a paired solve compensates, in [0, 1]: it fits ``W D + gamma (T - W D)``
+    (default :data:`REQUANT_COMPENSATION`, also for ``None``). ``1`` is the full reference target; ``0`` drops
+    the cross terms and keeps a weighted ``H``. Also the coefficient of the directional step of ``dir_comp``.
+    Values other than the default are experimental."""
 
-    compensation_bound: ReQuantCompensationBound = ReQuantCompensationBound.none
+    compensation_bound: ReQuantCompensationBound = _option(ReQuantCompensationBound.none)
     """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""
 
-    token_weight: ReQuantTokenWeight = ReQuantTokenWeight.none
+    token_weight: ReQuantTokenWeight = _option(ReQuantTokenWeight.none)
     """Experimental (:class:`ReQuantTokenWeight`); ``none`` is the default objective."""
 
-    precision: ReQuantPrecision = ReQuantPrecision.default
+    precision: ReQuantPrecision = _option(ReQuantPrecision.default)
     """Experimental (:class:`ReQuantPrecision`); ``default`` is float32."""
 
-    arithmetic: ReQuantArithmetic = ReQuantArithmetic.corrected
+    arithmetic: ReQuantArithmetic = _option(ReQuantArithmetic.corrected)
     """Order of subtraction and scaling in the reference-stream statistics (:class:`ReQuantArithmetic`)."""
 
-    reference_scope: ReQuantReferenceScope = ReQuantReferenceScope.default
+    reference_scope: ReQuantReferenceScope = _option(ReQuantReferenceScope.default)
     """Experimental (:class:`ReQuantReferenceScope`); ``default`` is the path's own objective."""
 
-    reader_weight: ReQuantReaderWeight = ReQuantReaderWeight.none
+    reader_weight: ReQuantReaderWeight = _option(ReQuantReaderWeight.none)
     """Experimental (:class:`ReQuantReaderWeight`); ``none`` is the default objective."""
 
-    dir_comp: ReQuantDirComp = ReQuantDirComp.none
+    dir_comp: ReQuantDirComp = _option(ReQuantDirComp.none)
     """Experimental (:class:`ReQuantDirComp`); ``none`` is off."""
 
-    dir_comp_robust: ReQuantDirCompRobust = ReQuantDirCompRobust.none
+    dir_comp_robust: ReQuantDirCompRobust = _option(ReQuantDirCompRobust.none)
     """Experimental (:class:`ReQuantDirCompRobust`); ``none`` is unweighted."""
 
-    dir_comp_top_features: int = 32
+    dir_comp_top_features: int = _option(32)
     """Data-driven top-K intermediate features selected per block for direction-aware compensation."""
 
-    dir_comp_chunk_features: int = 8
+    dir_comp_chunk_features: int = _option(8)
     """Bounded-memory Hessian chunk size for direction-aware compensation."""
 
-    dir_comp_rounds: int = 1
+    dir_comp_rounds: int = _option(1)
     """Alternating gate/up rounds when ``dir_comp=gate_up``."""
 
-    dir_comp_refresh: bool = True
-    """Refresh block residual y_0 incrementally between feature chunks."""
+    dir_comp_refresh: bool = _option(True)
+    """Every chunk of features is solved against the block output with the previous chunks'
+    moves. When False a projection's chunks all see the output from before its first move."""
 
-    cross_layer_val: ReQuantCrossLayerVal = ReQuantCrossLayerVal.none
+    cross_layer_val: ReQuantCrossLayerVal = _option(ReQuantCrossLayerVal.none)
     """Experimental (:class:`ReQuantCrossLayerVal`); ``none`` is off."""
 
-    cross_layer_val_tokens: str = ""
+    cross_layer_val_tokens: str = _option("")
     """Path to independent validation token cache for cross-layer selection (never test set)."""
 
-    cross_layer_val_samples: int = 64
+    cross_layer_val_samples: int = _option(64)
     """Number of independent validation windows used by cross-layer selection."""
 
     early_stop_consecutive_cols: int = 0
@@ -926,7 +934,7 @@ class ReQuantPolicy:
         Only runs whose Phase-2 never reads the reference stream and whose
         collection order is the historical one: no refinement at all, or
         GPTQ / GPTAQ + ReQuant with ``mismatch=none``. The paired objective
-        (residual-sum targets, fixed compensation) and RTN + ReQuant's staged
+        (residual-sum targets, compensation) and RTN + ReQuant's staged
         collection have no earlier equivalent.
         """
         rtn = self.algorithm == "rtn"
@@ -958,8 +966,21 @@ class ReQuantPolicy:
             )
         return reasons
 
+    def _reference_targets(self) -> tuple[str, str]:
+        """What a paired run fits the branch-internal projections and the residual writers to."""
+        scope = ReQuantReferenceScope
+        paired, inner, writer = "paired reference output W X", None, None
+        if self.reference_scope in (scope.writers.value, scope.writers_stream.value):
+            inner = "shared inputs (H-only)"
+        if self.reference_scope in (scope.writers_stream.value, scope.stream_and_readers.value):
+            writer = "own output plus the incoming stream error"
+        elif self.reference_scope == scope.writers.value or self.staged_rtn:
+            writer = "reference residual sum minus the quantized stream's own"
+        return inner or paired, writer or paired
+
     def summary(self) -> dict[str, Any]:
         """Run-summary record of the effective objective and calibration policy."""
+        inner, writer = self._reference_targets()
         return {
             "enabled": self.enabled,
             "algorithm": self.algorithm,
@@ -972,15 +993,7 @@ class ReQuantPolicy:
             "dir_comp_compensation": float(self.compensation) if self.direction_aware else None,
             "arithmetic": self.effective_arithmetic,
             "targets": (
-                {
-                    "branch_internal": "paired reference output W X",
-                    "residual_writer": (
-                        "reference residual sum minus the quantized stream's own"
-                        if self.staged_rtn
-                        else "paired reference output W X"
-                    ),
-                    "routed_expert": "shared inputs (H-only)",
-                }
+                {"branch_internal": inner, "residual_writer": writer, "routed_expert": "shared inputs (H-only)"}
                 if self.paired
                 else {"all": "shared inputs (H-only)"} if self.enabled else None
             ),
@@ -1003,6 +1016,8 @@ class ReQuantPolicy:
             return "ReQuant off"
         if not self.paired:
             target = "none (H-only, target W U)"
+        elif self.reference_scope != ReQuantReferenceScope.default.value:
+            target = "paired (branch-internal: %s; residual writers: %s; routed experts H-only)" % self._reference_targets()
         elif self.staged_rtn:
             target = (
                 "paired (branch-internal: W X; residual writers: reference residual sum; "
@@ -1013,7 +1028,7 @@ class ReQuantPolicy:
         parts = [f"mismatch={target}"]
         if self.paired:
             if float(self.compensation) == REQUANT_COMPENSATION:
-                parts.append(f"compensation={REQUANT_COMPENSATION:g} (fixed)")
+                parts.append(f"compensation={REQUANT_COMPENSATION:g} (default)")
             else:
                 parts.append(f"compensation={float(self.compensation):g} (experimental)")
         if self.direction_aware:
@@ -1039,23 +1054,31 @@ class ReQuantPolicy:
         return f"{self.algorithm}+ReQuant: " + ", ".join(parts)
 
 
+def _parse_switch(value: Any) -> Optional[bool]:
+    """A switch as configured or spelled out in text (``"false"`` is not true); ``None`` when it is neither."""
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("on", "true", "1", "yes"):
+        return True
+    if text in ("off", "false", "0", "no"):
+        return False
+    return None
+
+
 def parse_calib_act_quant(value: Any) -> Optional[bool]:
     """``requant.calib_act_quant`` as ``None`` (auto), ``True`` or ``False``.
 
     Accepts the YAML / CLI spellings ``auto`` / ``on`` / ``off`` as well.
     """
-    if value is None or isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in ("auto", "none", ""):
+    if value is None or str(value).strip().lower() in ("auto", "none", ""):
         return None
-    if text in ("on", "true", "1", "yes"):
-        return True
-    if text in ("off", "false", "0", "no"):
-        return False
-    raise AutoQuantConfigurationError(
-        f"requant.calib_act_quant must be auto (null), true or false; got {value!r}"
-    )
+    switch = _parse_switch(value)
+    if switch is None:
+        raise AutoQuantConfigurationError(
+            f"requant.calib_act_quant must be auto (null), true or false; got {value!r}"
+        )
+    return switch
 
 
 def resolve_requant_selector(algorithm: Any, use_requant: Any = None) -> tuple[str, bool]:
@@ -1212,7 +1235,10 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     dir_comp_top_features = positive("dir_comp_top_features", 32)
     dir_comp_chunk_features = positive("dir_comp_chunk_features", _DIR_COMP_CHUNK_FEATURES)
     dir_comp_rounds = positive("dir_comp_rounds", 1)
-    dir_comp_refresh = bool(getattr(rq, "dir_comp_refresh", True))
+    raw_refresh = getattr(rq, "dir_comp_refresh", None)
+    dir_comp_refresh = True if raw_refresh is None else _parse_switch(raw_refresh)
+    if dir_comp_refresh is None:
+        raise AutoQuantConfigurationError(f"requant.dir_comp_refresh must be true or false; got {raw_refresh!r}.")
     cross_layer_val = choice("cross_layer_val", ReQuantCrossLayerVal)
     cross_layer_val_tokens = str(getattr(rq, "cross_layer_val_tokens", "") or "")
     cross_layer_val_samples = positive("cross_layer_val_samples", 64)
@@ -1224,6 +1250,48 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         raise AutoQuantConfigurationError("requant.cross_layer_val is implemented for RTN + ReQuant only.")
     if enabled and cross_layer_val == ReQuantCrossLayerVal.dir_comp.value and dir_comp == ReQuantDirComp.none.value:
         raise AutoQuantConfigurationError("requant.cross_layer_val=dir_comp requires requant.dir_comp != none.")
+    direction_aware = enabled and dir_comp != ReQuantDirComp.none.value
+    if direction_aware:
+        # Its ordinary solves are the H-only ones whatever ``requant.mismatch`` says.
+        ignored = [
+            f"requant.{name}={value}" for name, value, unused in (
+                ("token_weight", token_weight, token_weight != ReQuantTokenWeight.none.value),
+                ("reader_weight", reader_weight, reader_weight != ReQuantReaderWeight.none.value),
+                ("reference_scope", reference_scope, reference_scope != ReQuantReferenceScope.default.value),
+                ("compensation_bound", compensation_bound, compensation_bound != ReQuantCompensationBound.none.value),
+                ("threshold", threshold, threshold in (ReQuantThreshold.local.value, ReQuantThreshold.reducible.value)),
+                ("cross_layer_val", cross_layer_val, cross_layer_val == ReQuantCrossLayerVal.existing.value),
+            ) if unused
+        ]
+        if ignored:
+            raise AutoQuantConfigurationError(
+                f"requant.dir_comp={dir_comp} refines the MLP of blocks solved H-only, so {', '.join(ignored)} "
+                "would be ignored. Drop one of the two."
+            )
+    if enabled and token_weight != ReQuantTokenWeight.none.value:
+        if mismatch != ReQuantMismatch.paired.value:
+            raise AutoQuantConfigurationError(
+                "requant.token_weight reads the reference stream (the residual sums a projection "
+                "writes into), which requant.mismatch=none does not run. Use mismatch=paired; the "
+                "weighted shared-input control is mismatch=paired with AQ_EXP_DROP_MISMATCH=1."
+            )
+        if algorithm != "rtn" and token_weight.startswith(ReQuantTokenWeight.norm_residual.value):
+            raise AutoQuantConfigurationError(
+                f"requant.token_weight={token_weight} is implemented for RTN + ReQuant only (it changes the "
+                "target of a residual-sum solve together with its weights)."
+            )
+    if (
+        enabled and cross_layer_val == ReQuantCrossLayerVal.existing.value
+        and (
+            token_weight not in (ReQuantTokenWeight.none.value, ReQuantTokenWeight.mismatch.value)
+            or reader_weight != ReQuantReaderWeight.none.value
+        )
+    ):
+        raise AutoQuantConfigurationError(
+            "requant.cross_layer_val=existing chooses between its own three solves (H-only, paired, paired with "
+            f"token_weight=mismatch), so requant.token_weight={token_weight} / requant.reader_weight="
+            f"{reader_weight} would be ignored."
+        )
     if enabled and reader_weight != ReQuantReaderWeight.none.value:
         if mismatch != ReQuantMismatch.paired.value:
             raise AutoQuantConfigurationError(
@@ -1258,7 +1326,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         use_requant=use_requant,
         enabled=enabled,
         mismatch=mismatch,
-        paired=enabled and mismatch == ReQuantMismatch.paired.value,
+        paired=enabled and mismatch == ReQuantMismatch.paired.value and not direction_aware,
         alpha=float(getattr(config, "alpha", 0.25)) if algorithm == "gptaq" else None,
         a_bits=a_bits,
         calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
@@ -1320,7 +1388,7 @@ class QuantConfig(BaseConfig):
     clip_scale_search_chunk: int = 16
     """``(i, j)`` candidates per batched clip-grid step (native dtype; bit-exact)."""
 
-    clip_scale_search_dtype: str = "weight"
+    clip_scale_search_dtype: str = _option("weight")
     """Dtype the clip search compares its candidates' errors in (CLI ``--clip-scale-search-dtype``).
 
     ``weight`` (default): the weight's own dtype. A bfloat16 error sum only

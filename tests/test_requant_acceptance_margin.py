@@ -19,7 +19,7 @@ target      loss       best move   0.2 cutoff       eps 0.2  eps 0
 ``(1, 0)``   1          -1          -0.0015625       accept   accept
 ==========  =========  ==========  ===============  =======  =======
 
-The targets ``T`` above are what the solve fits: Phase-2 compensates a fixed
+The targets ``T`` above are what the solve fits: by default Phase-2 compensates
 ``REQUANT_COMPENSATION`` (0.5) of the mismatch, ``T = W D + 0.5 (T_ref - W D)``
 for the reference target ``T_ref`` its statistics are collected from. Each
 problem is therefore given ``T_ref = W D + (T - W D) / 0.5``; every value

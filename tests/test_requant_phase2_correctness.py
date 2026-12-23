@@ -16,7 +16,7 @@ Convention (``n`` aligned tokens, ``W`` original weight, ``Q`` decoded codes,
     H-only:  G = (W - Q) H           L(Q) = (2/n) |W U - Q U|^2
     dL = d^2 H[j, j] - 2 d G[i, j]   for Q[i, j] <- Q[i, j] + d
 
-``c = REQUANT_COMPENSATION`` (0.5) is fixed, not configurable. Every accepted
+``c`` is ``requant.compensation``, by default ``REQUANT_COMPENSATION`` (0.5). Every accepted
 move lowers ``L`` for fixed statistics, up to rounding. A solve that is given
 ``C`` (as collected; it applies ``c`` itself) scores the compensated paired
 target, a solve without it the shared-input target ``W U``.

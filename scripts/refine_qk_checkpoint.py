@@ -44,6 +44,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from auto_quant.calibration.qk_refinement import QKRefineSettings, refine_checkpoint  # noqa: E402
+from auto_quant.config import REQUANT_COMPENSATION  # noqa: E402
 from auto_quant.kernels.qk_refine import (  # noqa: E402
     DEFAULT_QK_OBJECTIVE,
     QK_ACCEPTANCE,
@@ -73,6 +74,8 @@ def main(argv=None):
     parser.add_argument("--radius", type=int, default=2, help="integer search radius (ReQuant candidates)")
     parser.add_argument("--min-gain-eps", type=float, default=0.2, help="independent: ReQuant min gain eps")
     parser.add_argument("--no-act-order", action="store_true", help="independent: natural column order")
+    parser.add_argument("--compensation", type=float, default=REQUANT_COMPENSATION,
+                        help="independent: share of the mismatch compensated, in [0, 1] (1: the full target of earlier releases)")
     parser.add_argument("--block", type=int, default=64,
                         help="alternating: columns per statistics block (full objectives: g/H reuse; "
                              "acceptance is set by --acceptance)")
@@ -113,7 +116,11 @@ def main(argv=None):
     parser.add_argument("--mem-poll-ms", type=float, default=2.0, help="MPS peak-memory polling period")
     parser.add_argument("--json", default=None, help="also write the result JSON here")
     args = parser.parse_args(argv)
+    if not 0.0 <= args.compensation <= 1.0:
+        parser.error(f"--compensation must be in [0, 1]; got {args.compensation}")
     if args.mode == "alternating":
+        if args.compensation != REQUANT_COMPENSATION:
+            parser.error("--compensation applies to --mode independent")
         try:  # reject options that do not apply to the objective before loading anything
             resolve_qk_objective(args.objective, topk=args.topk, temperature=args.temperature,
                                  proj_weight=args.proj_weight, guard=args.guard, acceptance=args.acceptance)
@@ -122,7 +129,8 @@ def main(argv=None):
 
     settings = QKRefineSettings(
         mode=args.mode, rounds=args.rounds, radius=args.radius,
-        min_gain_eps=args.min_gain_eps, act_order=not args.no_act_order, block=args.block,
+        min_gain_eps=args.min_gain_eps, compensation=args.compensation, act_order=not args.no_act_order,
+        block=args.block,
         objective=args.objective, topk=args.topk, temperature=args.temperature, proj_weight=args.proj_weight,
         guard=args.guard, acceptance=args.acceptance,
         tile=args.tile, max_displacement=args.max_displacement, proposal_budget=args.proposal_budget,

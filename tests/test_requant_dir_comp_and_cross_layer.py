@@ -1,10 +1,10 @@
-"""Deterministic CPU (and optional CUDA) regression tests for Sections 5.2-5.6:
-- Section 5.2: RMSNorm-aware residual objective (norm_residual / norm_residual_sym)
-- Section 5.3: Exact SwiGLU midpoint decomposition
-- Section 5.4: Direction-aware gate/up compensation (vectorless identity, derivative limit,
-               4*gamma^2 energy bound, BF16 stored-weight gain exactness, fixed grid)
-- Section 5.5: Robust weighting consistency across H, h, K
-- Section 5.6: Cross-layer validation Gain_next exactness and H-only fallback
+"""Deterministic CPU (and optional CUDA) regression tests of the experimental objectives:
+- RMSNorm-aware residual objective (norm_residual / norm_residual_sym)
+- Exact SwiGLU midpoint decomposition
+- Direction-aware gate/up compensation (vectorless identity, derivative limit,
+  4*gamma^2 energy bound, BF16 stored-weight gain exactness, fixed grid)
+- Robust weighting consistency across H, h, K
+- Cross-layer validation Gain_next exactness and H-only fallback
 - Bit-exact invariance when all new options are disabled (baseline parity & fingerprints)
 """
 from __future__ import annotations

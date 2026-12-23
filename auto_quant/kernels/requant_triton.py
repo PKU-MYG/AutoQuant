@@ -195,8 +195,9 @@ def _launch(Q, W_int, Scale, W_zero, G, loss, H, row_h, curv, min_int, max_int, 
     """Run the kernel: ``Q`` and ``W_int`` are updated; ``G``, ``loss`` and ``ref`` are workspaces."""
     R, d = G.shape
     dev, dtype = G.device, G.dtype
+    # The kernel addresses every matrix row by row, whatever the strides of the caller's tensors.
     q = Q if Q.is_contiguous() else Q.contiguous()
-    z = W_int.to(torch.int16)
+    z = W_int.to(torch.int16).contiguous()
     moves = torch.zeros(R, dtype=torch.int32, device=dev)
     change = torch.zeros(R, dtype=torch.float64, device=dev)
     one = torch.ones((), dtype=dtype, device=dev)

@@ -96,9 +96,9 @@ Qwen3.5 linear-attention block that is 7 non-expert groups (`in_proj_qkv`,
 `in_proj_z`, `in_proj_b`, `in_proj_a`, `out_proj`, shared-expert gate/up,
 shared-expert down) whose forwards each executed the full routed MoE.
 
-**Early stop** (`_StatisticsPass`): the first batch of a group runs the whole
+**Early stop** (`_StatisticsPass`, `StopAfterRecording`): the first batch of a group runs the whole
 block and counts the hooked linears' calls; if each was called exactly once,
-later batches raise `_StopStatistics` right after the last hooked linear
+later batches raise `StopStatistics` right after the last hooked linear
 fires. Nothing after that point feeds the statistics, so they are unchanged.
 In `LinearQwen3_5MoeSparseMoeBlock.forward` the shared expert runs before the
 routed experts, so the shared-expert groups stop before them too.
@@ -107,7 +107,7 @@ Guards, each with a test:
 
 * a linear called more than once per forward keeps early stop off
   (`test_early_stop_stays_off_when_a_linear_is_called_twice`);
-* `_StopStatistics` derives from `BaseException`, so model code catching
+* `StopStatistics` derives from `BaseException`, so model code catching
   `Exception` around a projection cannot swallow it and repeat the call; a
   repeated call after a stop is never counted
   (`test_early_stop_cannot_be_swallowed_by_model_fallbacks`);

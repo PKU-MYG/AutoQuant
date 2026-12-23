@@ -698,7 +698,7 @@ def test_removed_options_are_refused_in_python_yaml_and_cli(tmp_path, capsys):
     fields = {field.name for field in dataclasses.fields(ReQuantHParams)}
     assert "beta" not in fields and "rtn_calibration_schedule" not in fields
     for option, value, hint in (
-        ("beta", 0.25, "fixed 0.5 of the mismatch"),
+        ("beta", 0.25, "0.5 of the mismatch by default"),
         ("rtn_calibration_schedule", "dependency_aware", "always collects"),
     ):
         with pytest.raises(TypeError):

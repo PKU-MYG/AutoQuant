@@ -11,9 +11,8 @@ against, and what the order does and does not guarantee.
 
 No option selects another order. `requant.rtn_calibration_schedule` /
 `--requant-rtn-calibration-schedule` were removed together with the ReQuant
-compensation option `requant.beta` / `--requant-beta` (Phase-2 now compensates
-a fixed 0.5 of the mismatch, which no option changes). A config, YAML
-file, namespace or command line that still carries one of them is refused
+option `requant.beta` / `--requant-beta` (Phase-2 now compensates 0.5 of the
+mismatch unless `requant.compensation` says otherwise). A config, YAML file, namespace or command line that still carries one of them is refused
 with a message that says what to do (remove the option).
 
 ## What was wrong
@@ -92,9 +91,10 @@ other run.
 With ReQuant, Phase-2 of the GPTQ family refines every non-routed linear,
 projections that write the residual stream included, against the paired
 reference output `W X` (`requant.mismatch: paired`) or against `W U`
-(`mismatch: none`). A paired solve fits `W U + 0.5 (W X - W U)`: the fixed
-compensation `REQUANT_COMPENSATION` applies to every paired target, the
-residual-sum targets below included, which are used by RTN + ReQuant only.
+(`mismatch: none`). A paired solve fits `W U + 0.5 (W X - W U)`: the
+compensation `requant.compensation` (default 0.5) applies to every paired
+target, the residual-sum targets below included, which are used by RTN +
+ReQuant only.
 
 ## RTN + ReQuant: staged collection
 
@@ -258,7 +258,7 @@ For fixed statistics Phase-2 descends the row objective it is given, `L_i`.
 ## Resume
 
 Run identities are version 8. They carry `calibration_order` and, for a run
-with ReQuant, `requant_objective` with the Phase-2 `targets`, the fixed
+with ReQuant, `requant_objective` with the Phase-2 `targets`, the
 `compensation` of a paired objective and `min_gain_eps`, so runs that differ in
 the order, the targets, the compensation or the margin never resume each other.
 
@@ -271,17 +271,18 @@ the order, the targets, the compensation or the margin never resume each other.
 
 With `mismatch: none`, `targets` is `null`.
 
-- A checkpoint directory whose manifest records a run identity of an earlier
-  version is refused, for every algorithm, with an explanation: its
+- A checkpoint directory whose manifest records a run identity below version 7
+  is refused, for every algorithm, with an explanation: its
   configuration fingerprint covers the removed `requant.beta`, and where it
   refined it did so under an objective that no longer exists (a
   coefficient-weighted paired target, block-wide RTN statistics). Start from
   an empty checkpoint directory. The refusal has no override.
-- A version-7 directory (the coefficient-free commits, up to `203ebe7`) is
-  refused when it refined paired linears: it fitted them to the full
-  reference targets, and this release compensates a fixed 0.5. A version-7
-  run that never read a reference target (`mismatch: none`, or no ReQuant)
-  still resumes. This refusal has no override either.
+- A version-7 directory (the coefficient-free commits, up to `203ebe7`) that
+  refined paired linears fitted them to the full reference targets. A run with
+  `requant.compensation: 1` and `requant.arithmetic: historical` computes the
+  same and continues it, under the identity the directory has; every other
+  run is refused. A version-7 run that never read a reference target
+  (`mismatch: none`, or no ReQuant) resumes without an option.
 - A checkpoint directory that records no run identity at all is refused by a
   run whose `calibration_order` is not `null` and by any run that refines
   with ReQuant (nothing tells which order or objective wrote it). A run that

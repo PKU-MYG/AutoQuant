@@ -247,31 +247,31 @@ class WeightQuantizer(torch.nn.Module):
         if t <= 0:
             return scale
         fac = [1.0 - i / self.grid for i in range(t)]
-        low = torch.stack([torch.abs(f * xmin) for f in fac])
-        high = torch.stack([f * xmax for f in fac])
-        # Shrinking lowers a bound, so the pairs with the bound ``low[i]`` start at the
-        # first ``j`` whose ``high[j]`` does not exceed it (``t``: there is none).
-        first_j = torch.stack([(high > low[i]).sum(dim=0) for i in range(t)])
-        first_i = torch.stack([(low > high[j]).sum(dim=0) for j in range(t)])
-        own = torch.arange(t, device=x.device).view(-1, *[1] * xmin.dim())
-        bound = torch.cat([low, high])
-        exists = torch.cat([first_j, first_i]) < t
-        first = torch.cat([own * t + first_j, first_i * t + own])
-        del low, high, first_i, first_j
-
         x_b = x.unsqueeze(0).to(self._score_dtype(x))
         best = torch.full_like(scale, float("inf"), dtype=torch.promote_types(x_b.dtype, scale.dtype))
-        best_first = torch.full_like(scale, -1, dtype=first.dtype)
+        best_first = torch.full_like(scale, -1, dtype=torch.int32)
         chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
         for start in range(0, 2 * t, chunk):
-            part = slice(start, start + chunk)
-            scale1 = bound[part].clamp(min=1e-5) / self.maxq
+            # Candidate ``k < t`` is ``|f_k xmin|``, ``k >= t`` is ``f_(k-t) xmax``.
+            own = range(start, min(start + chunk, 2 * t))
+            bound = torch.stack([torch.abs(fac[k] * xmin) if k < t else fac[k - t] * xmax for k in own])
+            # Shrinking lowers a bound, so the pairs with this bound start at the first shrink of
+            # the other end that does not exceed it (``t``: there is none).
+            ends = max(0, min(t - start, len(own)))
+            other = torch.zeros_like(bound, dtype=torch.int32)
+            for f in fac:
+                if ends > 0:
+                    other[:ends] += f * xmax > bound[:ends]
+                if ends < len(own):
+                    other[ends:] += torch.abs(f * xmin) > bound[ends:]
+            first = torch.stack([k * t + other[n] if k < t else other[n] * t + (k - t) for n, k in enumerate(own)])
+            scale1 = bound.clamp(min=1e-5) / self.maxq
             q = sym_quant_dequant(x_b, scale1, self.maxq) - x_b
             q.abs_()
             q.pow_(self.norm)
-            err = torch.sum(q, -1, keepdim=True).masked_fill_(~exists[part], float("inf"))
+            err = torch.sum(q, -1, keepdim=True).masked_fill_(other >= t, float("inf"))
             chunk_best = err.amin(dim=0)
-            order, pick = first[part].masked_fill(err != chunk_best, t * t).min(dim=0)
+            order, pick = first.masked_fill_(err != chunk_best, t * t).min(dim=0)
             improved = (chunk_best < best) | ((chunk_best == best) & (order < best_first))
             best = torch.where(improved, chunk_best, best)
             best_first = torch.where(improved, order, best_first)

@@ -22,8 +22,8 @@ gate, ``Z_hat`` the weighted routed sum before the gated shared output is
 added in place; a bias is subtracted where the model adds it.) Minimising
 ``|Q D - T|^2`` would minimise the error of the stored residual sum itself;
 no skip is subtracted twice. The statistics collected here describe that full
-target; the solve compensates a fixed part of it and fits
-``W D + REQUANT_COMPENSATION (T - W D)`` (:mod:`auto_quant.config`).
+target; the solve compensates the share ``requant.compensation`` of it and
+fits ``W D + compensation (T - W D)`` (:mod:`auto_quant.config`).
 
 Nothing here assumes the table: a site is used only after one forward of the
 block confirmed the identity ``end = start + gate * output (+ parallel)`` on
@@ -270,6 +270,8 @@ class ResidualTargets:
         if any(site.parallel or site.gated for site in self.sites.values()):
             mlp = self._mlp
             self._handles.append(mlp.shared_expert_gate.register_forward_hook(self._on_gate))
+            #: The wrapper of a collector opened earlier on the same block, restored by :meth:`close`.
+            self._outer_experts_forward = vars(mlp).get("experts_forward")
             inner = mlp.experts_forward
 
             def experts_forward(*args, **kwargs):
@@ -312,7 +314,10 @@ class ResidualTargets:
             handle.remove()
         self._handles.clear()
         if self._wrapped:
-            del self._mlp.experts_forward
+            if self._outer_experts_forward is None:
+                del self._mlp.experts_forward
+            else:
+                self._mlp.experts_forward = self._outer_experts_forward
             self._wrapped = False
         self._teacher.clear()
         self._loaded.clear()
@@ -715,7 +720,7 @@ class ResidualTargets:
 
     @staticmethod
     def is_norm_residual(mode: str) -> bool:
-        """Whether ``mode`` replaces residual MSE with the Section 5.2 RMSNorm-aware residual objective."""
+        """Whether ``mode`` replaces residual MSE with the RMSNorm-aware residual objective."""
         return mode in ("norm_residual", "norm_residual_sym")
 
     @staticmethod
@@ -747,7 +752,7 @@ class ResidualTargets:
         weight: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Exact row-separable Gauss-Newton target and scale-invariant token weights
-        for Section 5.2 RMSNorm-aware residual objective L_norm(Q).
+        for the RMSNorm-aware residual objective L_norm(Q).
         """
         work = self.work_dtype
         feat_2d = feat.reshape(-1, feat.shape[-1]).to(work)

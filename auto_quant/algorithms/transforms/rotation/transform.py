@@ -161,7 +161,7 @@ _ROTATE_ROWS = 16384
 
 
 def _compact(R1):
-    """``R1``, or only its signs where the fast Hadamard product gives the same values."""
+    """``R1``, or only its signs where the fast Hadamard product applies (:func:`times_random_hadamard`)."""
     from auto_quant.algorithms.transforms.rotation.hadamard import random_hadamard_signs
 
     signs = random_hadamard_signs(R1)

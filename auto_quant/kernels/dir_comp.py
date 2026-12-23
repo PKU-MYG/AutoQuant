@@ -1,4 +1,4 @@
-"""Direction-aware SwiGLU error compensation (Sections 5.3, 5.4, 5.5).
+"""Direction-aware SwiGLU error compensation (``requant.dir_comp``).
 
 Starts from the matched H-only quantized block Q0 = (Q_g0, Q_u0, D_q) and
 refines data-driven top-K intermediate features of gate_proj (and optionally
@@ -7,10 +7,15 @@ directional secant projections onto the RMSNorm sphere:
 
     nu(y) = y / sqrt(||y||^2 + d * eps)
     e_t   = nu(Y_f,t) - nu(y_0,t)
-    p_t   = nu(y_0,t + D_q[:, j] * Delta_z_t) - nu(y_0,t)
+    p_t   = nu(y_0,t + d_j * Delta_z_t) - nu(y_0,t)
     alpha = clip(gamma * <e_t, p_t> / ||p_t||^2, 0, 1)
     c_t   = alpha * Delta_a_t
     w_t   = ||p_t||^2 / Delta_a_t^2   (continuous derivative limit as Delta_a -> 0)
+
+``d_j`` is what one unit of feature j adds to the block output: column j of
+D_q, or of D_q T when the features are rotated by T on their way to the weight
+(:func:`feature_directions`). A block that does not compute
+``y = s + D (silu(G x) * U x)`` is left as the H-only solve made it.
 
 Every statistic is accumulated via exact vectorless inner products (never
 materializing [tokens, hidden] perturbations per feature) and bounded-memory
@@ -31,6 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from auto_quant.algorithms.quantization.act import act_quant_disabled, unwrap_weight_module
+from auto_quant.calibration.residual_targets import PROBE_TOLERANCE
 from auto_quant.kernels.hessian import get_residual_arithmetic
 from auto_quant.kernels.requant import (
     ReQuantConfig,
@@ -104,6 +110,107 @@ def find_swiglu_mlp(analyzer, layer: nn.Module, linears: dict[str, nn.Module]) -
     }
 
 
+class _InputKnown(Exception):
+    """Ends the call of a linear once the input of its weight has been seen."""
+
+
+def _weight_input(module: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """What the weight inside ``module`` is multiplied with when ``module`` is called on ``x``."""
+    seen = []
+
+    def stop(_module, args):
+        seen.append(args[0])
+        raise _InputKnown
+
+    # Registered last: it sees what wrappers and earlier hooks have made of ``x``.
+    handle = unwrap_weight_module(module).register_forward_pre_hook(stop)
+    try:
+        module(x)
+    except _InputKnown:
+        pass
+    finally:
+        handle.remove()
+    return seen[0]
+
+
+@torch.no_grad()
+def feature_directions(down: nn.Module, weight: torch.Tensor) -> torch.Tensor:
+    """``[hidden, features]``: what one unit of each feature adds to the output of ``down``.
+
+    These are the columns of its ``weight``, unless the features are rotated before the weight
+    sees them (QuaRot's online Hadamard, SpinQuant's R4). The weight then holds the rotated
+    columns, and the directions are ``weight @ T`` for the rotation ``T``.
+    """
+    n, dev = weight.shape[1], weight.device
+    with act_quant_disabled(down):
+        probe = torch.arange(1, n + 1, dtype=torch.float32, device=dev).unsqueeze(0) / n
+        if torch.equal(_weight_input(down, probe), probe):
+            return weight
+        directions = torch.empty_like(weight)
+        for start in range(0, n, 1024):
+            unit = torch.zeros(min(n - start, 1024), n, device=dev)
+            unit.diagonal(offset=start).fill_(1.0)
+            directions[:, start : start + 1024] = weight @ _weight_input(down, unit).to(weight.dtype).t()
+        return directions
+
+
+#: Largest relative error of ``D (silu(G x) * U x)`` against the output of the block's MLP. The
+#: model computes it in its own dtype: bfloat16 rounding stays below 1%, another activation does not.
+_MLP_TOLERANCE = 0.05
+
+
+@torch.no_grad()
+def _why_not_swiglu(layer: nn.Module, mlp_info: dict[str, Any], directions: torch.Tensor, forward: Callable) -> str:
+    """Why the block does not compute ``y = s + D (silu(G x) * U x)``; empty if it does.
+
+    ``forward()`` runs one batch through the block; activation fake-quant is off for it.
+    """
+    gate, up, down = mlp_info["gate"], mlp_info["up"], mlp_info["down"]
+    if gate.bias is not None or up.bias is not None:
+        return "its gate_proj / up_proj have a bias"
+    seen = {}
+
+    def keep_input(key):
+        return lambda _m, args: seen.__setitem__(key, args[0].detach())
+
+    def keep_output(key):
+        return lambda _m, _args, out: seen.__setitem__(
+            key, (out[0] if isinstance(out, (tuple, list)) else out).detach()
+        )
+
+    handles = [
+        gate.register_forward_pre_hook(keep_input("x")),
+        mlp_info["post_attn_norm"].register_forward_pre_hook(keep_input("s")),
+        mlp_info["mlp"].register_forward_hook(keep_output("mlp")),
+        layer.register_forward_hook(keep_output("y")),
+    ]
+    try:
+        with act_quant_disabled(layer):
+            forward()
+    finally:
+        for handle in handles:
+            handle.remove()
+    if set(seen) != {"x", "s", "mlp", "y"}:
+        return "its forward does not run the gate_proj, the MLP and the norm before it"
+
+    def error(got, want):
+        return float((got.float() - want.float()).norm()) / max(float(want.float().norm()), 1e-30)
+
+    x, work = seen["x"], directions.dtype
+    x = x.reshape(-1, x.shape[-1]).to(work)
+    z = F.silu(x @ gate.weight.data.to(x).t()) * (x @ up.weight.data.to(x).t())
+    out = z @ directions.t()
+    if down.bias is not None:
+        out = out + down.bias.data.to(out)
+    off = error(out, seen["mlp"].reshape(out.shape))
+    if not off <= _MLP_TOLERANCE:
+        return f"its MLP does not compute down(silu(gate(x)) * up(x)) (relative error {off:.3g})"
+    off = error(seen["s"] + seen["mlp"], seen["y"])
+    if not off <= PROBE_TOLERANCE:
+        return f"its MLP output is not added to the residual stream as it is (relative error {off:.3g})"
+    return ""
+
+
 def rms_normalize_dir(y: torch.Tensor, eps: float) -> torch.Tensor:
     """Directional map nu(y) = y / sqrt(||y||^2 + d * eps) in float64."""
     y64 = y.to(torch.float64)
@@ -121,7 +228,7 @@ def silu_derivative(a: torch.Tensor) -> torch.Tensor:
 def swiglu_midpoint_decomposition(
     g_f: torch.Tensor, u_f: torch.Tensor, g_q: torch.Tensor, u_q: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact Section 5.3 SwiGLU decomposition:
+    """Exact SwiGLU decomposition:
     Delta_z = 0.5*(u_f + u_q)*(SiLU(g_f) - SiLU(g_q)) + 0.5*(SiLU(g_f) + SiLU(g_q))*(u_f - u_q).
     Returns (delta_z, gate_term, up_term).
     """
@@ -251,7 +358,7 @@ def compute_robust_weights(
     scale_b: Optional[torch.Tensor] = None,  # [C] float64 for streaming mean/rms/median_pos
     mismatch_w: Optional[torch.Tensor] = None,  # [T] float64 for mode == "mismatch"
 ) -> torch.Tensor:
-    """Compute robust token weights rho_t in (0, 1] for Section 5.5."""
+    """Robust token weights rho_t in (0, 1] (``requant.dir_comp_robust``)."""
     if mode == "none":
         return torch.ones_like(ell)
     if mode == "mismatch":
@@ -394,7 +501,7 @@ def _capture_block_mlp_streams(
     h1 = gate_lin.register_forward_pre_hook(_on_gate_in)
     h2 = layer.register_forward_hook(_on_block_out)
 
-    # Prepare FP weight swaps for teacher pass (advancing fp_inps happens outside or via caller)
+    # The original weights, swapped in for the teacher pass
     swaps = []
     for name, mod in linears.items():
         w = fp_weights.get(f"model.layers.{layer_idx}.{name}")
@@ -531,6 +638,15 @@ def refine_block_direction_aware(
     ``product_dtype``: dtype of the projections and matrix products (the sums
     are float64 in any case); float64 for ``requant.precision=high``.
 
+    With ``refresh=False`` every chunk of a projection is solved against the
+    block output from before that projection's first move; the next projection
+    and the reported losses see all moves.
+
+    A block that is not a bias-free SiLU gated MLP added directly to the residual
+    stream keeps its H-only codes (summary keys ``skipped``, ``reason``). With
+    activation quantization the reported losses leave out the quantizer at the
+    input of ``down_proj``.
+
     The block output refreshed after every chunk stays in float32. Under the
     historical residual arithmetic it is rounded back to the model dtype each
     time, which drops the part of a chunk's contribution below half a unit in
@@ -565,21 +681,19 @@ def refine_block_direction_aware(
         logger.info("layer %d: dir_comp skipped (gate/up quantizer missing)", layer_idx)
         return {"skipped": True}
 
+    D_q = feature_directions(mlp_info["mlp"].down_proj, mlp_info["down"].weight.data.to(device=dev, dtype=work))
+    reason = _why_not_swiglu(
+        layer, mlp_info, D_q, lambda: forward_bank_batch(layer, inps, local_rows[:1], update=False)
+    )
+    if reason:
+        logger.warning("layer %d: dir_comp keeps the H-only codes of this block: %s", layer_idx, reason)
+        return {"skipped": True, "layer": layer_idx, "reason": reason}
+
     eps = mlp_info["eps"]
     gate_lin = mlp_info["gate"]
     up_lin = mlp_info["up"]
-    down_lin = mlp_info["down"]
     weight_dtype = gate_lin.weight.dtype
     d_inter, d_in = gate_lin.weight.shape
-
-    q_gate = quantizers[gate_key]
-    q_up = quantizers[up_key]
-    maxq_g = int(q_gate.maxq.item())
-    min_int_g = -(maxq_g + 1) if q_gate.sym else 0
-    max_int_g = maxq_g
-    maxq_u = int(q_up.maxq.item())
-    min_int_u = -(maxq_u + 1) if q_up.sym else 0
-    max_int_u = maxq_u
 
     # Step 1: Capture block MLP streams once (and advance fp_inps once for this block)
     streams = _capture_block_mlp_streams(
@@ -612,8 +726,8 @@ def refine_block_direction_aware(
         return e, y2, (y * e).sum(dim=-1)
 
     W_g_fp = fp_weights[gate_key].to(device=dev, dtype=work)
-    W_u_fp = fp_weights[up_key].to(device=dev, dtype=work)
-    D_q = down_lin.weight.data.to(device=dev, dtype=work)
+    # An up_proj kept in full precision is its own reference.
+    W_u_fp = fp_weights.get(up_key, up_lin.weight.data).to(device=dev, dtype=work)
 
     def _feature_stats(is_gate, ycb, eb, y2b, yeb, tfb, gqb, uqb, D_c, **options):
         if is_gate:
@@ -628,7 +742,7 @@ def refine_block_direction_aware(
         return float(total) / N
 
     def _score_features(target_kind: str, reference_energy: Optional[list] = None):
-        """Streaming Pass 1, in O(1024 * tok_batch) temporary memory.
+        """Streaming Pass 1; its temporaries are a few ``[tokens of a batch, d_inter]`` matrices.
 
         Returns the mean energy of all d_inter features, their mean square, and
         the directional loss of the current output, which the pass has at hand.
@@ -694,9 +808,9 @@ def refine_block_direction_aware(
         """Select the top-K features by ``scores`` and solve them in bounded chunks."""
         is_gate = target_kind == "gate"
         mod_lin = gate_lin if is_gate else up_lin
-        q_obj = q_gate if is_gate else q_up
-        min_int = min_int_g if is_gate else min_int_u
-        max_int = max_int_g if is_gate else max_int_u
+        q_obj = quantizers[gate_key if is_gate else up_key]
+        max_int = int(q_obj.maxq.item())
+        min_int = -(max_int + 1) if q_obj.sym else 0
         W_fp = W_g_fp if is_gate else W_u_fp
 
         K_all, ell2_all, _ = scores
@@ -721,6 +835,7 @@ def refine_block_direction_aware(
         W_int_full = _recover_w_int(Q_full_cur, q_obj)
 
         total_moves = 0
+        unseen = []  # refresh=False: the moves no pass of this stage has seen
         retained_list = []
         ess_list = []
         top01_e_list = []
@@ -863,11 +978,16 @@ def refine_block_direction_aware(
                 Q_c_new_stored = Q_c_new.to(weight_dtype)
                 dq_c = Q_c_new_stored.to(work) - mod_lin.weight.data[idx_t].to(dev, dtype=work)
                 mod_lin.weight.data[idx_t] = Q_c_new_stored.to(mod_lin.weight.device)
+                change = (_feature_change(is_gate, Q_g_c, Q_u_c, dq_c), D_c)
                 if refresh:  # the passes from here on see the moved features
-                    output.add(_feature_change(is_gate, Q_g_c, Q_u_c, dq_c), D_c)
+                    output.add(*change)
+                else:
+                    unseen.append(change)
 
             del H_chunk, h_chunk, K_chunk, e_all_c, g_all_c
 
+        for change in unseen:
+            output.add(*change)
         return {
             "selected": len(selected),
             "selected_ids": selected[:16],
@@ -920,4 +1040,3 @@ def refine_block_direction_aware(
     )
     del streams, output, x_q_cpu, x_f_cpu, Y_f_cpu
     return summary
-

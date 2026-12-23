@@ -378,8 +378,6 @@ def statistics_batch(name: str, **tensors) -> None:
             if tensors.get(key) is not None:
                 state = tensors[key].reshape(feat.shape[0], -1).float()
                 scal[key + "_sq"] = state.double().square().sum(dim=1)
-        if tensors.get("ref_end") is not None and tensors.get("student_start") is not None:
-            pass
         if tensors.get("token_weight") is not None:
             scal["token_weight"] = tensors["token_weight"].reshape(-1).double()
         torch.save({k: v.detach().to("cpu", torch.float32) for k, v in scal.items()},

@@ -36,6 +36,7 @@ from auto_quant.kernels.hessian import (
     hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
+    normalize_residual_arithmetic,
     product_dtype as hessian_product_dtype,
     residual_arithmetic,
     statistics_dtype,
@@ -51,6 +52,7 @@ from auto_quant.modeling.block_replay import resize_batch_context
 from auto_quant.utils.host_memory import stored_copy
 
 logger = logging.getLogger("auto_quant")
+
 
 def _parse_drop_mismatch_at(text: str) -> List[Tuple[int, bool, str]]:
     """``"16:mlp.down_proj,17+:self_attn.o_proj"`` -> ``[(16, False, name), (17, True, name)]``."""
@@ -83,8 +85,6 @@ def reference_scope_arm(scope: str):
     (and every worker process) reads one value. A different arm already in
     the environment is a configuration error.
     """
-    import os
-
     from auto_quant.config import REFERENCE_SCOPE_ARM
     from auto_quant.exceptions import AutoQuantConfigurationError
 
@@ -117,12 +117,10 @@ def _ablation_arm() -> str:
     gives the writers the incoming stream error only and leaves every other
     projection its paired-input objective.
     """
-    import os
     val = os.environ.get("AQ_ABLATION_ARM", "").strip().upper()
     if val not in ("", "U", "R", "W", "RP", "UR", "S-U", "S-UR"):
         raise ValueError(f"Unsupported AQ_ABLATION_ARM={val!r}")
     return val
-
 
 
 #  FPInputsCache: store full-precision sub-layer inputs for dXXT
@@ -194,7 +192,8 @@ REQUANT_COMPENSATION_BOUNDS = ("none", "local")
 #: Arithmetic of a solve: ``float32`` (the drivers' default) or ``float64``.
 REQUANT_SOLVE_DTYPES = ("float32", "float64")
 
-# ``REQUANT_COMPENSATION`` (:mod:`auto_quant.config`) enters every paired solve
+# The compensation coefficient (:attr:`ReQuantConfig.compensation`, by default
+# ``REQUANT_COMPENSATION`` of :mod:`auto_quant.config`) enters every paired solve
 # exactly once, where the solve reads its statistics: :func:`_cross_statistic`
 # (single-matrix solves), the two batched solves (``W dXXT`` in place) and
 # :func:`_row_loss_constant` (its square).
@@ -207,13 +206,13 @@ RESEARCH_BETA_ENV = "AQ_RESEARCH_BETA"
 
 
 def phase2_compensation(compensation: Optional[float] = None) -> float:
-    """Effective Phase-2 compensation strength (default :data:`REQUANT_COMPENSATION`), refused while AQ_RESEARCH_BETA is set."""
+    """The coefficient a solve compensates with (``None``: :data:`REQUANT_COMPENSATION`); refused while AQ_RESEARCH_BETA is set."""
     if os.environ.get(RESEARCH_BETA_ENV) is not None:
         raise RuntimeError(
             f"{RESEARCH_BETA_ENV}={os.environ[RESEARCH_BETA_ENV]!r} is set. It belongs to the beta-study "
-            "research patch for the coefficient-free build; this build already compensates a fixed "
-            f"{REQUANT_COMPENSATION:g} of the mismatch, which the patch would scale a second time. "
-            f"Unset {RESEARCH_BETA_ENV}."
+            "research patch for the coefficient-free build; this build already scales the mismatch by "
+            f"requant.compensation (default {REQUANT_COMPENSATION:g}), and the patch would scale it a "
+            f"second time. Unset {RESEARCH_BETA_ENV}."
         )
     val = REQUANT_COMPENSATION if compensation is None else float(compensation)
     if not math.isfinite(val) or not (0.0 <= val <= 1.0):
@@ -264,18 +263,18 @@ class ReQuantConfig:
 
     with ``H = k D D^T`` and the cross statistic ``c = k (T - w D) D^T``
     (plus ``lambda_anchor |Q - Q_start|^2``). ``T`` here is the compensated
-    target ``w D + REQUANT_COMPENSATION (T_ref - w D)`` of a reference target
-    ``T_ref`` (:data:`REQUANT_COMPENSATION`). A solve gets the statistic of
-    ``T_ref`` in one of three forms and scales it itself:
+    target ``w D + gamma (T_ref - w D)`` of a reference target ``T_ref``, with
+    ``gamma = compensation`` (:data:`REQUANT_COMPENSATION` by default). A solve
+    gets the statistic of ``T_ref`` in one of three forms and scales it itself:
 
     * nothing: ``T = w D`` (shared inputs, ``c = 0``, ``K = 0``);
     * ``dXXT = k (X - D) D^T``: the paired target ``T_ref = w X`` of a
-      projection inside a branch (``c = REQUANT_COMPENSATION * w dXXT``);
+      projection inside a branch (``c = gamma * w dXXT``);
     * ``cross``: ``k (T_ref - w D) D^T``, for a projection whose output is
       added to the residual stream; its ``T_ref`` is the reference residual
       sum minus what the quantized stream already carries (see
       :mod:`auto_quant.calibration.residual_targets`), and
-      ``c = REQUANT_COMPENSATION * cross``.
+      ``c = gamma * cross``.
 
     ``K`` does not depend on ``q``: it shifts no gain and no minimiser, only
     the size of a *relative* margin. ``threshold`` selects the loss that
@@ -312,7 +311,7 @@ class ReQuantConfig:
         a = min(1, sqrt(E0 / K)),   a = 1 where K = 0,
 
     frozen for the whole solve: ``c -> a c`` and ``K -> a^2 K``, which is the
-    statistic of the target ``w D + a REQUANT_COMPENSATION (T_ref - w D)``.
+    statistic of the target ``w D + a gamma (T_ref - w D)``.
     The row objective stays a complete square ``(2/n) |T_a - q D|^2 >= 0``,
     ``H`` is unchanged, and the compensated energy never exceeds the local
     quantization error (``a^2 K <= E0``, hence ``L(e0) <= 4 E0``). It needs
@@ -377,7 +376,7 @@ class ReQuantConfig:
 def _row_loss_constant(
     cfg: ReQuantConfig, row_energy: Optional[torch.Tensor], paired: bool, like: torch.Tensor
 ) -> Optional[torch.Tensor]:
-    """``K = REQUANT_COMPENSATION**2 * row_energy`` shaped like the tracked row loss, or ``None``.
+    """``K = compensation**2 * row_energy`` shaped like the tracked row loss, or ``None``.
 
     ``row_energy`` is the collected ``(2/n) |T - W D|^2`` of the reference
     target; the solve's constant is that of the compensated target.
@@ -758,7 +757,9 @@ def _chunk_peak_bytes(jobs: Sequence[_RequantJob], device: Optional[torch.device
         stored = stored_weight_dtype(jobs[0].weight_dtype, dtype) is not None
         sweep += (6 + 3 * stored) * candidates * rows * itemsize * batch
     vectors = 8 * (rows + cols) * itemsize * batch
-    return max(stacking, init, sweep) + vectors
+    peak = max(stacking, init, sweep) + vectors
+    # A float64 solve works on double copies while the stacked inputs stay alive.
+    return 3 * peak if cfg.solve_dtype == "float64" and dtype != torch.float64 else peak
 
 
 def _run_requant_job(
@@ -1096,13 +1097,13 @@ def requant_from_config(
         ``T`` (:class:`ReQuantConfig`); it is added to what ``dXXT`` gives.
       * ``row_energy`` (``[out]``, original row order) is
         ``(2/n) sum_t (T_t - W_orig D_t)^2`` (for ``dXXT``:
-        ``(2/n) sum_t [W_orig (X_t - U_t)]^2``); read only by
-        ``cfg.threshold="exact"`` (:class:`ReQuantConfig`).
+        ``(2/n) sum_t [W_orig (X_t - U_t)]^2``); read by every threshold but
+        ``"surrogate"`` and by ``cfg.compensation_bound`` (:class:`ReQuantConfig`).
 
     ``dXXT``, ``cross`` and ``row_energy`` are passed as collected for the
     reference target; the solve fits the compensated target and scales them
-    itself (cross statistic by :data:`REQUANT_COMPENSATION`, row constant by
-    its square). Callers must not scale them.
+    itself (cross statistic by ``cfg.compensation``, row constant by its
+    square). Callers must not scale them.
     """
     if cfg.num_sweeps <= 0 or cfg.num_candidates <= 0:
         return Q, W_int, 0
@@ -1448,10 +1449,10 @@ def requant_objective(
     """Per-row objective both ReQuant strategies descend, in float64.
 
     ``L = e^T H e + 2 e.c + K + lambda |Q - Q_anchor|^2`` with ``e = W_orig - Q``,
-    ``c = REQUANT_COMPENSATION (W_orig dXXT + cross)`` and the per-row constant
-    ``K = REQUANT_COMPENSATION**2 row_energy`` (0 when not given): the statistics
-    are passed as collected for the reference target and compensated here as in
-    the solves (:data:`REQUANT_COMPENSATION`). Tensors are ``[..., out, in]``;
+    ``c = gamma (W_orig dXXT + cross)`` and the per-row constant
+    ``K = gamma**2 row_energy`` (0 when not given): the statistics are passed as
+    collected for the reference target and compensated here as in the solves
+    (``gamma = compensation``, default :data:`REQUANT_COMPENSATION`). Tensors are ``[..., out, in]``;
     ``H`` / ``dXXT`` are ``[..., in, in]``, ``cross`` is ``[..., out, in]``. For
     checks and benchmarks, not for the solve.
     """
@@ -1662,6 +1663,11 @@ def _parallel_greedy_rows(
         change = change.sum()
         capped_rows = int((n_updates == budget).sum())
     else:
+        if os.environ.get("AQ_GREEDY_BACKEND", "").strip().lower() == "triton":
+            raise RuntimeError(
+                "AQ_GREEDY_BACKEND=triton, but this solve cannot run as a GPU kernel: it needs CUDA and Triton, at most "
+                "16 steps per side, no anchor penalty and no solver diagnostics. Use auto or torch."
+            )
         n_updates, change, capped_rows = _tensor_greedy_rows(
             Q, W_int, Scale, W_zero, G, L_row, H, row_h, min_int, max_int, lam=lam,
             ref_row=ref_row, ref_tracks=ref_tracks, diag=diag, sum_dtype=sum_dtype, **options,
@@ -1857,8 +1863,8 @@ def _requant_parallel_greedy(
     dev = Q.device
     Q_out = Q
     if cfg.solve_dtype == "float64" and Q.dtype != torch.float64:
-        # Experimental: the whole solve in double precision. ``Q`` holds
-        # stored-dtype values either way, so the copy back below is exact.
+        # Experimental: the whole solve in double precision. The copy back below is exact for
+        # bfloat16 / float16 weights (``Q`` holds stored values) and rounds float32 ones once.
         Q, Scale, W_zero = Q.double(), Scale.double(), W_zero.double()
     rdtype = Q.dtype
     store = stored_weight_dtype(weight_dtype, Q_out.dtype)
@@ -2095,6 +2101,18 @@ def _phase2_statistics(
         dXXT = dXXT.clone()
         dXXT[:, dead] = 0
     return H, dXXT
+
+
+def _observed_cross(cross: Optional[torch.Tensor], H: torch.Tensor) -> Optional[torch.Tensor]:
+    """``cross`` (``[out, in]``) without the inputs ``H`` holds no evidence for, as :func:`_phase2_statistics` treats ``dXXT``."""
+    if cross is None:
+        return None
+    dead = H.diagonal() == 0
+    if not bool(dead.any()) or not bool(cross[:, dead].any()):
+        return cross
+    cross = cross.clone()
+    cross[:, dead] = 0
+    return cross
 
 
 def _require_finite_statistics(where: str, **statistics: Optional[torch.Tensor]) -> None:
@@ -2799,6 +2817,7 @@ class GPTQReQuant:
                 row_energy=self.residual_energy if self.residual_cross is not None
                 else self.row_energy if dXXT_p2 is not None else None,
             )
+            self.residual_cross = _observed_cross(self.residual_cross, H_undamped)
 
         invperm = None
         if actorder:
@@ -3147,7 +3166,8 @@ class StopAfterRecording:
     projections, residual states: :meth:`expect`). The first forward is always
     complete; if each event happened exactly once in it, later forwards raise
     :class:`StopStatistics` at the last one: nothing the block computes after
-    it is read, and what was recorded is the same.
+    it is read, and what was recorded is the same. The first forward decides: a
+    projection called a second time in some later forward only would go unseen.
     """
 
     def __init__(self):
@@ -3552,7 +3572,9 @@ def requant_layer(
     # match the per-group re-forwarding scheme.
     group_states: list = []
     handles = []
-    direct_residuals = (getattr(args, "requant_arithmetic", None) or get_residual_arithmetic()) != "historical"
+    direct_residuals = normalize_residual_arithmetic(
+        getattr(args, "requant_arithmetic", None) or get_residual_arithmetic()
+    ) != "historical"
     gate = {"on": True}
     stop = StopAfterRecording()
     #: Linears without a reference scale (solved H-only) and the reference
@@ -3685,6 +3707,8 @@ def requant_layer(
             weight_site is not None and site is None
             and token_weight_source.projects(token_weight_mode)
         ):
+            for h in handles:
+                h.remove()
             raise ValueError(
                 f"layer {layer_idx} {names[0]}: the radial projection needs a residual-target solve "
                 "(this writer is scored against its paired output here)."
@@ -3923,6 +3947,7 @@ def requant_layer(
         # ReQuant solves against the statistics as collected, which the
         # group's jobs share read-only.
         H_orig, dXXT = _phase2_statistics(state["H"], state["dXXT"] if use_dxxt else None)
+        cross = _observed_cross(state["cross"], H_orig) if state["site"] is not None else None
 
         for name in names:
             q_key = f"model.layers.{layer_idx}.{name}"
@@ -4007,7 +4032,7 @@ def requant_layer(
                         state["site_energy"] if site is not None
                         else (state.get("energy") or {}).get(name) if use_dxxt else None
                     ),
-                    cross=state["cross"] if site is not None else None,
+                    cross=cross,
                 )
             )
             if drop_mismatch or _drops_mismatch(drop_at, layer_idx, name) or compensation == 0.0:

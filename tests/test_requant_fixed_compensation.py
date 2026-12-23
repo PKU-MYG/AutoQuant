@@ -1,4 +1,4 @@
-"""Ordinary Phase-2 compensates a fixed ``REQUANT_COMPENSATION`` (0.5) of the mismatch.
+"""By default Phase-2 compensates ``REQUANT_COMPENSATION`` (0.5) of the mismatch.
 
 For student inputs ``D``, original weight ``W`` and a solve's reference target
 ``T`` (the paired output ``W X`` inside a branch, the reference residual sum at a
@@ -80,12 +80,14 @@ def _scaled(x, factor):
     return None if x is None else x * factor
 
 
-def test_one_constant_and_no_option():
+def test_one_default_and_no_beta_option():
     assert REQUANT_COMPENSATION == 0.5
     assert kernel.REQUANT_COMPENSATION is REQUANT_COMPENSATION  # one definition, read by the solves
     assert kernel.phase2_compensation() == REQUANT_COMPENSATION
+    assert ReQuantHParams().compensation == REQUANT_COMPENSATION
+    assert resolve_requant_policy(t._toy_config("rtn")).compensation == REQUANT_COMPENSATION
     names = {f.name for f in dataclasses.fields(ReQuantHParams)}
-    assert not names & {"beta", "compensation", "requant_compensation"}
+    assert "compensation" in names and not names & {"beta", "requant_compensation"}
     with pytest.raises(TypeError, match="beta"):
         ReQuantHParams(beta=0.5)
     # Every spelling that still reaches the configuration is refused with what replaced it.
@@ -93,8 +95,8 @@ def test_one_constant_and_no_option():
                              requant=SimpleNamespace(num_sweeps=2, mismatch="paired", beta=0.5))
     with pytest.raises(AutoQuantConfigurationError, match="requant.beta was removed") as error:
         resolve_requant_policy(config)
-    assert "fixed 0.5" in str(error.value) and "not configurable" in str(error.value)
-    assert "fixed 0.5" in REMOVED_REQUANT_OPTIONS["beta"]
+    for text in (str(error.value), REMOVED_REQUANT_OPTIONS["beta"]):
+        assert "0.5 of the mismatch by default" in text and "requant.compensation" in text
 
 
 @pytest.mark.parametrize("eps", [0.2, 0.0])
@@ -232,7 +234,7 @@ def test_run_records_and_identities_carry_the_compensation(algorithm):
     summary = resolve_requant_policy(paired).summary()
     assert summary["compensation"] == REQUANT_COMPENSATION and summary["mismatch"] == "paired"
     assert resolve_requant_policy(h_only).summary()["compensation"] is None
-    assert "compensation=0.5 (fixed)" in resolve_requant_policy(paired).describe()
+    assert "compensation=0.5 (default)" in resolve_requant_policy(paired).describe()
     assert "compensation" not in resolve_requant_policy(h_only).describe()
     identity = driver._requant_objective_identity(paired)
     assert identity["compensation"] == REQUANT_COMPENSATION

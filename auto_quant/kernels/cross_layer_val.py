@@ -1,4 +1,4 @@
-"""Cross-layer validation candidate selector (Section 5.6).
+"""Cross-layer validation candidate selector (``requant.cross_layer_val``).
 
 Compares candidate quantized weight states for block l (always retaining
 matched H-only Q0 as fallback) by executing actual forward passes on
@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 import torch
 import torch.nn as nn
@@ -78,7 +78,7 @@ def compute_cross_layer_gain(
     nu_0: torch.Tensor,  # [T, d] float64
     nu_c: torch.Tensor,  # [T, d] float64
 ) -> dict[str, float]:
-    """Compute exact Section 5.6 L_next(Q0), L_next(QC), and Gain_next(C)."""
+    """Compute exact L_next(Q0), L_next(QC), and Gain_next(C)."""
     return _mean_gain(*_token_gains(nu_f, nu_0, nu_c))
 
 
