@@ -415,6 +415,24 @@ def _clone_requant_fp_weights(
     return fp_weights
 
 
+def _move_routed_originals(fp_weights: dict, device) -> None:
+    """Move the original weights of the routed experts (in a sparse MoE nearly the whole block) to ``device``.
+
+    Two things read them: the solve of an expert, which copies them to its
+    device, and the one replay of the original block that runs behind its MoE
+    branch. In between they wait on the host, beside which the Hessians of all
+    experts fit on the GPU.
+    """
+    for key, weight in fp_weights.items():
+        if ".experts." in key and weight.device != torch.device(device):
+            fp_weights[key] = weight.to(device)
+
+
+def _behind_routed(states) -> bool:
+    """Whether one of the residual states ``states`` depends on what the routed experts return."""
+    return not {"y", "Z"}.isdisjoint(states)
+
+
 def _solve_group_owner(names: Sequence[str], dpc: dp.DPContext) -> int:
     """Assign a sequential group to one rank, preferring its routed expert id."""
     routed_name = next((name for name in names if ".experts." in name), None)
@@ -3637,8 +3655,15 @@ class _StreamedReference:
         self.cache.on_record = self.stop.seen
         if residual is not None:
             residual.on_state["teacher"] = self.stop.seen
+        #: Whether something is read behind the routed experts: the block's output or what they add to it.
+        #: Any other replay leaves them as they are (their originals may be on the host).
+        self.runs_routed = advance or _behind_routed(read)
+        if self.runs_routed:
+            _move_routed_originals(fp_weights, block.dev)
         self.swaps = []
         for name, module in block.linears.items():
+            if not self.runs_routed and ".experts." in name:
+                continue
             key = _quantizer_key(block.index, name)
             weight = fp_weights.get(key)
             if weight is not None:
@@ -3850,6 +3875,7 @@ def _refine_rtn_block_by_stage(
             witness.check(f"layer {i}: ")
 
         reference, fp_inputs = None, cached
+        _move_routed_originals(fp_weights, "cpu")
         if streamed and k in replays:
             _, groups, recorded = _stage_reads(stage, policy, paired, residual, weight_source)
             reference = _StreamedReference(
@@ -3898,6 +3924,17 @@ def _refine_rtn_block_by_stage(
     times["stages"] = len(stages)
     times["sites"] = {name: site.target for name, site in sites.items()}
     return objectives
+
+
+def _round_to_grid(module: nn.Module, quantizer: WeightQuantizer, dtype: torch.dtype) -> None:
+    """Fit the grid of one weight and write the rounded weight back.
+
+    Nothing here outlives the call: the original weight of a routed expert is a view of the tensor its whole layer
+    was loaded as (``disk_layerwise``), and a single reference would keep all of that on the device.
+    """
+    weight = module.weight.data
+    quantizer.find_params(weight)
+    module.weight.data = quantizer.fake_quantize(weight)[0].to(dtype)
 
 
 def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) -> dict:
@@ -3986,10 +4023,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
             name_to_owner[name] = owner
             quantizer = _make_quantizer(config, weight_groupsize=policy.group_size)
             if (not session.ep_solve) or owner == dpc.rank:
-                weight = mod.weight.data
-                quantizer.find_params(weight)
-                q_weight, _, _ = quantizer.fake_quantize(weight)
-                mod.weight.data = q_weight.to(layer_dtype)
+                _round_to_grid(mod, quantizer, layer_dtype)
             quantizers[q_key] = quantizer
         block.qkeys.extend(qkeys_by_name.values())
         times["rtn"] = time.time() - _t
@@ -4074,6 +4108,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                         cands[f"dir_comp_{policy.dir_comp}"] = snapshot_block_weights(full)
                         validator = session.cross_layer_validator
                         next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
+                        _move_routed_originals(fp_weights, dev)
                         validator.select_candidate(
                             layer_idx=i, layer=layer, next_layer=next_layer,
                             analyzer=session.analyzer, linears=full, fp_weights=fp_weights,
@@ -4143,6 +4178,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     cands["mismatch"] = snapshot_block_weights(full)
                     validator = session.cross_layer_validator
                     next_layer = session.layers[i + 1] if (i + 1) < session.n_layers else None
+                    _move_routed_originals(fp_weights, dev)
                     winner, _ = validator.select_candidate(
                         layer_idx=i, layer=layer, next_layer=next_layer,
                         analyzer=session.analyzer, linears=full, fp_weights=fp_weights,

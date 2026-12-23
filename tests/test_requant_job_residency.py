@@ -6,6 +6,9 @@
   its chunk is solved.
 * ``requant_layer`` jobs build their inputs lazily, chunk by chunk.
 * Shared ``H`` / ``dXXT`` of a sequential group are stored and stacked once.
+* The original weights of routed experts are on the compute device only for the
+  one replay of the reference that runs them, and chunk by chunk for the solves;
+  the tensors they were loaded as are released once the block is rounded.
 * ``AUTOQUANT_REQUANT_CHUNK_BYTES`` caps the estimated peak bytes of a chunk
   (stacked inputs, distinct Hessians and solve workspaces) without changing
   results; the estimate is checked against a measured CPU allocation peak.
@@ -20,8 +23,10 @@ from __future__ import annotations
 
 import copy
 
+import pytest
 import torch
 
+from auto_quant.calibration import driver
 from auto_quant.kernels import requant
 from test_requant_batch_parallel import _make_jobs
 from _hardware import requires_cuda
@@ -272,6 +277,72 @@ def test_byte_budget_bounds_chunks_without_changing_results(monkeypatch):
     assert [name for name, _ in results] == [job.name for job in budgeted]
     for ref_job, job in zip(reference, budgeted):
         assert torch.equal(ref_job.mod.weight.data, job.mod.weight.data), job.name
+
+
+@pytest.mark.parametrize("mismatch", ["paired", "none"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=requires_cuda)])
+def test_original_routed_experts_are_placed_for_the_last_replay_only(device, mismatch, monkeypatch):
+    """No other replay runs them, and running them in every replay gives the same weights."""
+    from _dependency_models import calibration_batches
+    from _residual_models import build_native_model
+    from test_rtn_calibration_schedule import _config
+
+    replays = []
+    init, refine = driver._StreamedReference.__init__, driver._refine_rtn_block_by_stage
+
+    def recorded_init(self, session, block, fp_weights, groups, **kwargs):
+        init(self, session, block, fp_weights, groups, **kwargs)
+        placed = {weight.device.type for key, weight in fp_weights.items() if ".experts." in key}
+        replays[-1].append((self.runs_routed, placed))
+
+    def recorded_refine(*args, **kwargs):
+        replays.append([])
+        return refine(*args, **kwargs)
+
+    monkeypatch.setattr(driver._StreamedReference, "__init__", recorded_init)
+    monkeypatch.setattr(driver, "_refine_rtn_block_by_stage", recorded_refine)
+
+    def run():
+        replays.clear()
+        model = build_native_model(mlp="moe").to(device)
+        driver.run_rtn(model, _config(mismatch=mismatch), calibration_batches(), device=device, seqlen=6)
+        return model.state_dict()
+
+    weights = run()
+    kind = torch.device(device).type
+    assert len(replays) == 2
+    for block in replays:
+        if mismatch == "paired":
+            assert len(block) > 1 and block[-1] == (True, {kind})
+            assert all(entry == (False, {"cpu"}) for entry in block[:-1])
+        else:
+            assert block == []
+    monkeypatch.setattr(driver, "_behind_routed", lambda states: True)
+    everywhere = run()
+    assert all(runs for block in replays for runs, _ in block)
+    assert all(torch.equal(weights[key], everywhere[key]) for key in weights)
+
+
+def test_rounding_a_block_releases_its_original_weights(monkeypatch):
+    """Those of the experts are views of the tensor their layer was loaded as: one reference keeps all of it."""
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    from _dependency_models import calibration_batches
+    from _residual_models import build_native_model
+    from test_rtn_calibration_schedule import _config
+
+    model = build_native_model(mlp="moe")
+    original = {name: StorageWeakRef(weight.data.untyped_storage()) for name, weight in model.named_parameters()}
+    kept, refine = [], driver._refine_rtn_block_by_stage
+
+    def checked(session, policy, block, *args, **kwargs):
+        assert len(block.qkeys) > 3
+        kept.append([key for key in block.qkeys if not original[f"{key}.weight"].expired()])
+        return refine(session, policy, block, *args, **kwargs)
+
+    monkeypatch.setattr(driver, "_refine_rtn_block_by_stage", checked)
+    driver.run_rtn(model, _config(mismatch="none"), calibration_batches(), device="cpu", seqlen=6)
+    assert kept == [[], []]
 
 
 @requires_cuda
