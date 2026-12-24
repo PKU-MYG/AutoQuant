@@ -169,7 +169,10 @@ Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, f
 | `GPTAQConfig` | `True` | GPTAQ + ReQuant |
 
 Set `rotation.enabled: true` (or `--rotate`) for rotation before quantization.
-Default `rotation.mode: quarot`. SpinQuant: `mode: spinquant` (R1/R2 offline,
+Default `rotation.mode: quarot`. `mode: online_hadamard` (opt-in) leaves the residual stream
+alone and puts a runtime Hadamard in front of every quantized input; it is meant for Qwen3.5-style
+gated / hybrid models and for low-bit activations, see
+[docs/online_hadamard_rotation.md](docs/online_hadamard_rotation.md). SpinQuant: `mode: spinquant` (R1/R2 offline,
 optional R3/R4 online; dense + homogeneous MoE full-attention; hybrid /
 disk-layerwise unsupported).
 

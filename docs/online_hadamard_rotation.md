@@ -1,0 +1,91 @@
+# Online Hadamard rotation (`mode: online_hadamard`)
+
+An opt-in alternative to the default QuaRot path. The default (`mode: quarot`) is unchanged.
+
+## What it does
+
+QuaRot fuses every RMSNorm into its readers and rotates the residual stream (R1). The residual stream itself is never
+quantized; what matters is the input of each quantized linear. `online_hadamard` therefore leaves the residual stream,
+the norms, embedding, head, router basis, vision tower and MTP head alone, and transforms the quantized inputs at run
+time:
+
+```text
+x  ->  x @ diag(s) @ H          (runtime wrapper)
+W  ->  W @ diag(1/s) @ H        (stored weight)
+```
+
+Sites: both norm outputs of a block (one transform for all their readers, routers and gates included), the attention
+output projection (`o_proj` / `linear_attn.out_proj`) and every `down_proj`. The full-precision function does not change.
+
+## Why not R2 and R4 on Qwen3.5
+
+- **R2 cannot be exact behind an output gate.** Full attention computes `o_proj(sigmoid(g_t) * a_t)` with one gate value
+  per channel. An offline R2 would have to commute with `diag(sigmoid(g_t))` for every token; only permutations and
+  channel scalings do. GatedDeltaNet has the same obstacle (depthwise convolution, SiLU, norm gains, `SiLU(z)` gate).
+  Behind the gate, on the input of the output projection, a runtime Hadamard is exact.
+- **R4 alone (`--online-compensation`) is not enough at A4.** The input of the attention output projection stays unmixed.
+- **Fusing the norm removes a protection.** The model damps a massive residual channel with small norm gains. Fusing the
+  gains into the weights and rotating spreads that channel over all inputs.
+
+## Input scales
+
+Behind a full Hadamard, weight and activation noise are both proportional to
+`(sum_j |W_j|^2 / s_j^2) * (sum_j E[x_j^2] s_j^2)`, which is smallest at `s_j = (|W_j|^2 / E[x_j^2])^(1/4)`.
+`scripts/balance_input_scales.py` measures them in one full-precision pass; without `--input-scale-path` they are 1.
+
+```bash
+python scripts/balance_input_scales.py --pretrained-model /path/to/Qwen3.5-35B-A3B --device-map auto \
+  --tokens-cache tokens_512x2048.pt --n-samples 512 --seq-len 2048 --output scales.safetensors
+
+python scripts/run_quantization.py --pretrained-model /path/to/Qwen3.5-35B-A3B ... \
+  --rotate --rotation-mode online_hadamard --input-scale-path scales.safetensors
+```
+
+The scales are copied into the checkpoint (`online_hadamard_scales.safetensors`) and recorded in `quant_config.json`;
+their contents are part of the resume fingerprint. For A4, a clip ratio of 0.8 (`--a-clip-ratio 0.8`) was the best of
+0.7 / 0.8 / 0.9.
+
+## Results (Qwen3.5-35B-A3B, December 2026)
+
+KL and PPL against the FP32 model. **These numbers come from a layer-wise CPU emulation of the pipeline, not from this
+CLI on a GPU**; for QuaRot W4A16 RTN it agreed with a GPU evaluation to 0.0004 +- 0.0007 in NLL. WikiText2 only; no
+lm-eval accuracy was measured.
+
+RTN, W4 group 128, 32 validation windows (FP32 PPL 6.558):
+
+| Scheme | W4A16 KL | W4A16 PPL | W4A4 KL | W4A4 PPL |
+| --- | --- | --- | --- | --- |
+| no rotation | 0.0824 | 6.944 | 3.429 | 192.4 |
+| `quarot` | 0.0695 | 6.783 | 0.938 | 16.73 |
+| `quarot` + online `down_proj` (R4) | 0.0685 | 6.791 | 0.809 | 14.97 |
+| `online_hadamard`, no input scales | 0.0597 | 6.725 | 0.127 | 7.23 |
+| `online_hadamard`, balanced scales | 0.0360 | 6.748 | 0.0788 | 6.98 |
+
+A4 uses clip ratio 0.9 in this table. With the best tested clip of each, `quarot` reaches 0.757 (0.7) and
+`online_hadamard` with balanced scales 0.072 (0.8). At A16 the PPL difference between the two is within noise.
+
+RTN + ReQuant (shared-input objective, 512 x 2048 calibration tokens, 177 windows, FP32 PPL 6.584):
+
+| Setting | Scheme | KL | PPL |
+| --- | --- | --- | --- |
+| W4A16 | `quarot` | 0.0297 | 6.706 |
+| W4A16 | `online_hadamard`, balanced scales | 0.0242 | 6.657 |
+
+ReQuant recovers part of what `quarot` loses, so the W4A16 gain shrinks from 48% (RTN) to 19% in KL
+(paired difference -0.0055 +- 0.0003, better in 173 of 177 windows).
+
+## Cost and limits
+
+- Estimated extra work: about 135k additions per token and layer, roughly 0.2% of the layer's multiply-adds. Not timed.
+- **Inference needs the wrappers.** `eval.model_loader.load_eval_model` restores them. A plain
+  `from_pretrained` computes a wrong function, and the vLLM backends of this repository refuse such checkpoints.
+- Dimensions must be supported by the Hadamard construction, and stacked experts must be unfusable into `nn.Linear`.
+
+## Related fixes for `mode: quarot`
+
+- **MoE MTP head.** It is now loaded and adapted to R1. Before, draft top-1 accuracy of a rotated Qwen3.5-35B-A3B dropped
+  from 76% to 0.3%.
+- **Image inputs.** The vision merger writes into the residual stream and is now rotated with it.
+- Both only affect MTP decoding and image inputs. Rotated Qwen3.5 checkpoints with a vision tower, and rotated Qwen3.5
+  MoE checkpoints with an MTP head, that were exported earlier must be exported again to use these; text-only results are
+  unaffected.
