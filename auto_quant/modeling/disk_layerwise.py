@@ -511,6 +511,10 @@ class DiskLayerwiseContext:
     def load_block(self, layers, i: int, dev) -> nn.Module:
         layer = layers[i]
         if self._is_meta(layer):
+            if self.streaming_rotation is not None and self.streaming_rotation.has_rotated(i):
+                raise RuntimeError(
+                    f"block {i} was released after its rotation; hydrating it again would return unrotated source weights"
+                )
             hydrate_module_(layer, self.loader, f"{self.block_prefix}.{i}.", dev, self.dtype)
             logger.debug("disk-layerwise: hydrated block %d onto %s", i, dev)
         else:
@@ -1087,8 +1091,12 @@ def save_rotated_non_block(
     model: nn.Module,
     save_dir: str | Path,
     loader: ShardedSafetensorsLoader,
+    residual_rotation: torch.Tensor | None = None,
 ) -> Path:
     """Persist rotated embed / norm / lm_head (everything outside decoder blocks).
+
+    With ``residual_rotation`` the vision tensors that write into the residual
+    stream, which a text-only model does not hold, are added in the rotated basis.
 
     ``assemble_hf_checkpoint`` prefers this file over the source checkpoint for
     matching keys so streaming rotation survives export. ``mtp`` records
@@ -1111,6 +1119,11 @@ def save_rotated_non_block(
             # and also try the usual lm_head checkpoint key.
             ckpt_key = name
         state[ckpt_key] = param.detach().to("cpu").contiguous()
+    if residual_rotation is not None:
+        from auto_quant.algorithms.transforms.rotation.transform import rotated_vision_writers
+
+        missing = [key for key in loader.weight_map if key not in state]
+        state.update(rotated_vision_writers(missing, loader.load, residual_rotation))
     path = save_dir / "non_block.pt"
     tmp = save_dir / ".non_block.pt.tmp"
     mtp = {

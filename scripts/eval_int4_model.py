@@ -18,6 +18,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from auto_quant.export.int4_runtime import apply_int4_dir_to_model, pack_model_from_layer_dir
+from eval.checkpoint import load_eval_checkpoint_config
+from eval.model_loader import restore_inference_wrappers
 from scripts.run_quantization import eval_wikitext2_ppl
 
 
@@ -91,6 +93,7 @@ def main() -> None:
     print(f"[Info] applying int4 weights from {int4_dir}")
     n = apply_int4_dir_to_model(model, int4_dir, dtype=torch.bfloat16)
     print(f"[Info] applied {n} int4 entries")
+    restore_inference_wrappers(model, load_eval_checkpoint_config(model_dir), model_dir)
 
     summary = {"model_dir": str(model_dir), "int4_dir": str(int4_dir), "int4_entries": n}
 

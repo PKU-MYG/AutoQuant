@@ -64,6 +64,15 @@ def _has_fused_experts(model: "torch.nn.Module") -> bool:
         return False
 
 
+def require_unfused_experts(model: "torch.nn.Module", purpose: str) -> None:
+    """Unfuse stacked experts, or raise: ``purpose`` acts on ``nn.Linear`` modules and would skip fused experts."""
+    if not prepare_fused_moe_after_load(model, False):
+        raise RuntimeError(
+            f"{purpose} needs one nn.Linear per routed expert, but the stacked experts of this model could not be "
+            "unfused; going on would silently leave every routed expert out."
+        )
+
+
 def prepare_fused_moe_after_load(model: "torch.nn.Module", patched_at_load: bool) -> bool:
     """Apply the in-memory unfuse fallback iff the load-time swap did not fire."""
     if patched_at_load:

@@ -579,8 +579,9 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     wrappers = []
     if ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
         wrappers.append("SpinQuant online rotations")
-    elif ckpt_cfg.rotate and ckpt_cfg.online_compensation:
-        wrappers.append("online Hadamard (down_proj)")
+    elif ckpt_cfg.needs_runtime_hadamard:
+        sites = "every quantized input" if ckpt_cfg.rotation_mode == "online_hadamard" else "down_proj"
+        wrappers.append(f"online Hadamard ({sites})")
     act_quant = ckpt_cfg.act_quant_config
     if act_quant is None and model_path is not None:
         from eval.model_loader import effective_act_quant_config

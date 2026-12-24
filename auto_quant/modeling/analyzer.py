@@ -303,6 +303,18 @@ class ModelAnalyzer:
                 readers.append(mod)
         return readers
 
+    def get_attn_writer_owners(self, block: nn.Module) -> list[tuple[nn.Module, str, nn.Module]]:
+        """``(owner, attribute, projection)`` of the attention output projection(s), like :meth:`get_down_proj_owners`."""
+        _, attn = self.get_attn_module(block)
+        if attn is None:
+            return []
+        return [
+            (owner, attr, child)
+            for owner in attn.modules()
+            for attr, child in owner.named_children()
+            if attr in _ATTN_WRITER_LEAVES
+        ]
+
     def get_attn_writers(self, block: nn.Module) -> list[nn.Linear]:
         """Attention linears that write the residual (rotate output by R1).
 
@@ -369,9 +381,13 @@ class ModelAnalyzer:
     def is_gated_attention(self, block: nn.Module) -> bool:
         """True when ``q_proj`` fuses an output gate (out == 2 * heads * head_dim).
 
-        Qwen3.5 full attention sets ``attn_output_gate`` so ``q_proj`` emits both
-        the query and a gate.  Head-wise R2 (OV) rotation assumes a plain head
-        layout, so it is skipped for gated attention.
+        Qwen3.5 full attention sets ``attn_output_gate``: every channel of the
+        attention output is multiplied by its own token-dependent ``sigmoid(gate)``
+        before ``o_proj``.  An offline R2 (V into ``o_proj``) would have to commute
+        with all these diagonal matrices, which only permutations and per-channel
+        scalings do, so a Hadamard R2 changes the function.  Behind the gate the
+        same mixing is exact as an online transform of the ``o_proj`` input
+        (``RotationMode.online_hadamard``).
         """
         q = self._maybe(block, "self_attn.q_proj")
         if q is None:

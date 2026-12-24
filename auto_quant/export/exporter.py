@@ -52,8 +52,21 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
     preserve_source_mtp_weights(model, output_path)
     restore_qwen35_source_layout(model, output_path)
 
-    (output_path / "quant_config.json").write_text(_format_quant_config(format, quant_config), encoding="utf-8")
+    write_quant_settings(output_path, format, quant_config)
     _maybe_save_spinquant_config(model, output_path)
+
+
+def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig) -> None:
+    """``quant_config.json``, and the input scales a ``mode=online_hadamard`` checkpoint cannot run without."""
+    import shutil
+
+    from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
+
+    settings = _format_quant_config(format, quant_config)
+    (output_path / "quant_config.json").write_text(settings, encoding="utf-8")
+    rotation = getattr(quant_config, "rotation", None)
+    if getattr(rotation, "enabled", False) and rotation.input_scale_path is not None:
+        shutil.copyfile(rotation.input_scale_path, output_path / INPUT_SCALES_NAME)
 
 
 def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
@@ -68,8 +81,24 @@ def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
         "a_bits": int(getattr(quant_config, "a_bits", 16)),
         "a_asym": bool(getattr(quant_config, "a_asym", True)),
         "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
+        "a_groupsize": int(getattr(quant_config, "a_groupsize", -1)),
+        "rotation": _rotation_fields(getattr(quant_config, "rotation", None)),
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def _rotation_fields(rotation) -> dict:
+    """What inference must know: an online Hadamard that is not restored silently breaks the model."""
+    if rotation is None or not getattr(rotation, "enabled", False):
+        return {"enabled": False}
+    mode = getattr(rotation, "mode", "quarot")
+    return {
+        "enabled": True,
+        "mode": str(getattr(mode, "value", mode)),
+        "online_compensation": bool(getattr(rotation, "online_compensation", False)),
+        "input_scales": getattr(rotation, "input_scale_path", None) is not None,
+        "seed": int(getattr(rotation, "seed", 0)),
+    }
 
 
 def _maybe_save_spinquant_config(model, output_path: Path) -> None:

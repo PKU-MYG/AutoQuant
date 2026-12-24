@@ -167,10 +167,10 @@ def _source_tensors(path: Path) -> dict[str, torch.Tensor]:
 
 
 def _load(path, cls=None, dtype=torch.float64):
-    from transformers import AutoModelForCausalLM
+    from transformers import AutoConfig, AutoModelForCausalLM
 
     cls = cls or AutoModelForCausalLM
-    return cls.from_pretrained(str(path), dtype=dtype).eval()
+    return cls.from_pretrained(str(path), config=AutoConfig.from_pretrained(str(path)), dtype=dtype).eval()
 
 
 def _text_model(model):

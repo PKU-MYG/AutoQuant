@@ -22,6 +22,7 @@ class EvalCheckpointConfig:
     rotate: bool = False
     rotation_mode: str = "quarot"
     online_compensation: bool = False
+    input_scale_path: str | None = None
     a_bits: int = 16
     a_asym: bool = False
     a_clip_ratio: float = 1.0
@@ -29,6 +30,13 @@ class EvalCheckpointConfig:
     eval_seq_len: int = 2048
     eval_max_batches: int | None = 16
     eval_datasets: tuple[str, ...] = ("wikitext2", "ultrachat_2k", "numinamath")
+
+    @property
+    def needs_runtime_hadamard(self) -> bool:
+        """Whether the weights compute the right function only behind online Hadamard wrappers."""
+        if not self.rotate or self.rotation_mode == "spinquant":
+            return False
+        return self.rotation_mode == "online_hadamard" or bool(self.online_compensation)
 
     @property
     def act_quant_config(self) -> SimpleNamespace | None:
@@ -73,6 +81,8 @@ def _optional_int(raw: dict[str, Any], key: str, default: int | None) -> int | N
 
 def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig:
     """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON."""
+    from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
+
     root = Path(quant_model).resolve()
     cfg = EvalCheckpointConfig(quant_model=str(root))
 
@@ -93,6 +103,8 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
             cfg.online_compensation = bool(
                 rot.get("online_compensation", cfg.online_compensation)
             )
+            if rot.get("input_scale_path"):  # the copy the export placed next to the weights
+                cfg.input_scale_path = str(root / INPUT_SCALES_NAME)
             cfg.a_bits = int(quant.get("a_bits", cfg.a_bits))
             cfg.a_asym = bool(quant.get("a_asym", cfg.a_asym))
             cfg.a_clip_ratio = float(quant.get("a_clip_ratio", cfg.a_clip_ratio))
@@ -115,6 +127,19 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
         cfg.a_clip_ratio = float(qcfg.get("a_clip_ratio", cfg.a_clip_ratio))
         cfg.a_groupsize = int(qcfg.get("a_groupsize", cfg.a_groupsize))
         logger.info("Loaded act-quant settings from quant_config.json")
+
+    # run_summary.json records the executed quant config; quant_config.json is written by every export.
+    rotation = qcfg.get("rotation") or (summary.get("quant_config") or {}).get("rotation") or {}
+    if rotation:
+        cfg.rotate = bool(rotation.get("enabled", cfg.rotate))
+        cfg.rotation_mode = str(rotation.get("mode", cfg.rotation_mode))
+        cfg.online_compensation = bool(rotation.get("online_compensation", cfg.online_compensation))
+        if rotation.get("input_scales") or rotation.get("input_scale_path"):
+            cfg.input_scale_path = str(root / INPUT_SCALES_NAME)
+    elif cfg.rotate:
+        logger.warning(
+            "%s is rotated but does not record whether down_proj needs its online Hadamard; assuming it does not.", root
+        )
 
     spin = _read_json(root / "spinquant_config.json")
     if spin:

@@ -6,7 +6,9 @@ followed by wrapping ``down_proj`` with a runtime online Hadamard. Applied to
 the FP model *before* quantization. The transform is output-preserving in full
 precision (all rotations cancel) and improves the quantizability of the weights.
 
-The default ``mode='quarot'`` is the in-tree QuaRot path.
+The default ``mode='quarot'`` is the in-tree QuaRot path. ``mode='online_hadamard'``
+rotates no residual stream at all: every quantized linear reads its input through
+a runtime Hadamard (:func:`_hadamard_block_inputs`).
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Literal, Optional
 
-from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+from auto_quant.algorithms.transforms.rotation.config import RotationConfig, RotationMode
 
 if TYPE_CHECKING:
     import torch
@@ -204,6 +206,31 @@ def _rotate_in_place_output(W, R1) -> None:
         W.bias.data = _times_r1(W.bias.data, R1, output=True).to(dtype)
 
 
+#: Linears of a vision tower whose output enters the text residual stream (Qwen3.5 / Qwen3-VL names).
+_VISION_WRITER = re.compile(r"(?:^|\.)visual\.(?:merger|deepstack_merger_list\.\d+)\.linear_fc2\.(?:weight|bias)$")
+
+
+def rotated_vision_writers(names, load, R1) -> dict:
+    """The vision-tower tensors among ``names`` that write into the residual stream, as ``R1.T @ W``.
+
+    Image features replace token embeddings, so they have to be rotated like them. A text-only model
+    class never holds the vision tower: its export takes these tensors from the source checkpoint,
+    where they are still in the original basis.
+    """
+    names = list(names)
+    writers = {name: load(name) for name in names if _VISION_WRITER.search(name)}
+    if not writers and any("visual." in name for name in names):
+        logger.warning("The vision tower has no known residual writer; image inputs will not match the rotated model.")
+    return {name: _times_r1(w, R1, output=True).to(w.dtype).contiguous() for name, w in writers.items()}
+
+
+def _rotate_vision_writers_(model, R1, device) -> None:
+    """In-place :func:`rotated_vision_writers` for a model that holds its vision tower."""
+    for name, module in model.named_modules():
+        if _VISION_WRITER.search(f"{name}.weight"):
+            _staged(module, device, lambda m=module: _rotate_in_place_output(m, R1.to(device)))
+
+
 def _staged(module, device, fn) -> None:
     """Run ``fn`` with ``module`` on ``device``, then return it to its home device.
 
@@ -266,9 +293,8 @@ def _rotate_model(
     for idx, block in enumerate(layers):
         v_proj = analyzer.get_v_proj(block)
         o_proj = analyzer.get_o_proj(block)
-        # head-wise R2 on value/output projections.  Skipped for gated attention
-        # (Qwen3.5 attn_output_gate packs a gate into q_proj, breaking the plain
-        # head-wise reshape R2 assumes).
+        # head-wise R2 on value/output projections; see is_gated_attention for why
+        # an output gate rules it out.
         do_r2 = bool(
             can_r2
             and v_proj is not None
@@ -391,6 +417,45 @@ def _wrap_down_proj_online_hadamard(analyzer) -> int:
     return count
 
 
+def _hadamard_block_inputs(analyzer, block, scales: dict | None = None) -> int:
+    """Give every quantized linear of ``block`` a Hadamard-transformed input; returns the number of wrappers.
+
+    :attr:`RotationMode.online_hadamard`: ``x`` becomes ``x @ diag(scale) @ H`` at run time and all weights that read
+    it become ``W @ diag(1 / scale) @ H``, so the block computes the same function of the same residual stream.
+    """
+    from auto_quant.algorithms.transforms.rotation.hadamard import matmul_hadU
+    from auto_quant.algorithms.transforms.rotation.input_scales import online_hadamard_sites
+
+    if analyzer.find_fused_expert_params(block):
+        raise RuntimeError("The online Hadamard needs one nn.Linear per routed expert; unfuse the stacked experts.")
+    for site in online_hadamard_sites(analyzer, block):
+        for weight in site.weights:
+            W = weight.data.double()
+            if scales is not None:
+                W = W / scales[site.name].to(W)
+            weight.data = matmul_hadU(W).to(weight.dtype)
+    return _wrap_block_inputs_online_hadamard(analyzer, block, scales)
+
+
+def _wrap_block_inputs_online_hadamard(analyzer, block, scales: dict | None = None) -> int:
+    """The runtime half of :func:`_hadamard_block_inputs` (all a reloaded checkpoint needs)."""
+    from auto_quant.algorithms.transforms.rotation.input_scales import online_hadamard_sites
+    from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+        OnlineHadamardLinear,
+        OnlineHadamardNorm,
+    )
+
+    count = 0
+    for site in online_hadamard_sites(analyzer, block):
+        if isinstance(site.module, (OnlineHadamardLinear, OnlineHadamardNorm)):
+            continue
+        wrapper = OnlineHadamardNorm if site.is_norm else OnlineHadamardLinear
+        scale = None if scales is None else scales[site.name].to(site.module.weight.device)
+        setattr(site.owner, site.attr, wrapper(site.module, scale))
+        count += 1
+    return count
+
+
 def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
@@ -404,19 +469,32 @@ def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
     return count
 
 
-def wrap_online_hadamard_for_inference(model: "torch.nn.Module") -> int:
-    """Re-wrap every ``down_proj`` after loading a rotated checkpoint.
+def wrap_online_hadamard_for_inference(model: "torch.nn.Module", mode: str = "quarot", input_scale_path=None) -> int:
+    """Restore the online Hadamard wrappers of a rotated checkpoint: every ``down_proj``, with
+    ``mode="online_hadamard"`` also both norms and the attention output projection of each block
+    (and the input scales the weights were divided by).
 
     Disk-layerwise assemble writes standard Linear / fused-expert weights. After
-    unfuse, call this so the offline down_proj Hadamard is cancelled at runtime.
+    unfuse, call this so the Hadamard held by the weights is cancelled at runtime.
     """
     from auto_quant.modeling.analyzer import ModelAnalyzer
+    from auto_quant.modeling.moe_unfuse import require_unfused_experts
 
-    return _wrap_down_proj_online_hadamard(ModelAnalyzer(model))
+    require_unfused_experts(model, "The online Hadamard")
+    analyzer = ModelAnalyzer(model)
+    if mode == RotationMode.online_hadamard:
+        from auto_quant.algorithms.transforms.rotation.input_scales import load_input_scales
+
+        scales = load_input_scales(input_scale_path)
+        return sum(
+            _wrap_block_inputs_online_hadamard(analyzer, block, None if scales is None else scales[i])
+            for i, block in enumerate(analyzer.get_layers())
+        )
+    return _wrap_down_proj_online_hadamard(analyzer)
 
 
 def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
-    """Replace ``OnlineHadamardLinear`` wrappers with the inner ``nn.Linear``.
+    """Replace ``OnlineHadamardLinear`` / ``OnlineHadamardNorm`` wrappers with the module they hold.
 
     HF ``save_pretrained`` otherwise writes ``down_proj.module.weight``, which
     fails to reload as a plain ``down_proj.weight``. Callers that still need
@@ -425,12 +503,13 @@ def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
     """
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
+        OnlineHadamardNorm,
     )
 
     count = 0
     for module in model.modules():
         for name, child in list(module.named_children()):
-            if isinstance(child, OnlineHadamardLinear):
+            if isinstance(child, (OnlineHadamardLinear, OnlineHadamardNorm)):
                 setattr(module, name, child.module)
                 count += 1
     return count
@@ -465,11 +544,17 @@ class StreamingRotation:
 
         self.config = config
         self.analyzer = analyzer
-        self.skip_r1 = bool(config.tie_gating and analyzer.tie_word_embeddings)
+        self.online_inputs = config.mode == RotationMode.online_hadamard
+        self.skip_r1 = self.online_inputs or bool(config.tie_gating and analyzer.tie_word_embeddings)
         self.head_dim = analyzer.head_dim
         self.rotate_down = bool(config.rotate_mlp and config.online_compensation)
         self._non_block_done = False
         self._rotated_blocks: set[int] = set()
+        if self.online_inputs:  # nothing random: every input goes through the plain Hadamard matrix
+            from auto_quant.algorithms.transforms.rotation.input_scales import load_input_scales
+
+            self.input_scales = load_input_scales(config.input_scale_path)
+            return
 
         n_layers = len(analyzer.get_layers())
         hidden = analyzer.hidden_size
@@ -517,6 +602,10 @@ class StreamingRotation:
 
         if self._non_block_done:
             return
+        if self.online_inputs:
+            logger.info("Streaming online Hadamard: embed / final norm / head keep their basis.")
+            self._non_block_done = True
+            return
         analyzer = self.analyzer
         config = self.config
         with torch.no_grad():
@@ -544,11 +633,15 @@ class StreamingRotation:
                     head = analyzer.get_lm_head()
                     _staged(head, device, lambda: _rotate_in_place_input(head, R1))
                 _rotate_mtp_head(analyzer.model, config, self.R1, head_scale, device)
+                _rotate_vision_writers_(analyzer.model, self.R1, device)
         self._non_block_done = True
         logger.info(
             "Streaming rotation: non-block transform done (skip_r1=%s, online=%s).",
             self.skip_r1, self.rotate_down,
         )
+
+    def has_rotated(self, idx: int) -> bool:
+        return idx in self._rotated_blocks
 
     def apply_block(self, block, idx: int, device) -> None:
         """Fuse LN + R1/R2 + optional online Hadamard wrap for one hydrated block."""
@@ -562,6 +655,12 @@ class StreamingRotation:
         )
 
         if idx in self._rotated_blocks:
+            return
+        if self.online_inputs:
+            with torch.no_grad():
+                scales = None if self.input_scales is None else self.input_scales[idx]
+                _staged(block, device, lambda: _hadamard_block_inputs(self.analyzer, block, scales))
+            self._rotated_blocks.add(idx)
             return
         # Already wrapped => this block was rotated earlier in the run.
         downs = self.analyzer.get_down_projs(block)
@@ -718,6 +817,20 @@ class RotationTransform:
             )
 
         dev = _resolve_device(model, device)
+        if self.config.mode == RotationMode.online_hadamard:
+            from auto_quant.algorithms.transforms.rotation.input_scales import load_input_scales
+
+            scales = load_input_scales(self.config.input_scale_path)
+            blocks = analyzer.get_layers()
+            with torch.no_grad():
+                for i, block in enumerate(blocks):
+                    of_block = None if scales is None else scales[i]
+                    _staged(block, dev, lambda b=block, s=of_block: _hadamard_block_inputs(analyzer, b, s))
+            logger.info(
+                "Online Hadamard on every quantized input of %d blocks (input scales: %s); residual stream unrotated.",
+                len(blocks), self.config.input_scale_path,
+            )
+            return model
         # NOTE: use no_grad (not inference_mode).  Weights mutated under
         # inference_mode become "inference tensors" that later fail with
         # "Inference tensors do not track version counter" when the rotated model
@@ -760,6 +873,8 @@ class RotationTransform:
                 torch.random.set_rng_state(rng_state)
             if not tie_gated:
                 _rotate_mtp_head(model, self.config, R1, head_scale, dev)
+                _rotate_vision_writers_(model, R1, dev)
+                model._residual_rotation = R1  # the export rotates source tensors this class does not hold
             n = _wrap_down_proj_online_hadamard(analyzer) if self.config.online_compensation else 0
         logger.info(
             "Applied QuaRot rotation (mode=%s) + online Hadamard on %d down_proj layers.",

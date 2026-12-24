@@ -915,7 +915,9 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     stream.apply_non_block(device)
     disk_ctx.streaming_rotation = stream
     if disk_ctx.save_dir is not None and dp.is_main():
-        save_rotated_non_block(model, disk_ctx.save_dir, disk_ctx.loader)
+        save_rotated_non_block(
+            model, disk_ctx.save_dir, disk_ctx.loader, residual_rotation=None if stream.skip_r1 else stream.R1
+        )
     logger.info("disk-layerwise: streaming QuaRot rotation enabled (rotate-on-hydrate).")
 
 
@@ -1105,6 +1107,13 @@ def _fingerprint_payload(config) -> dict:
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
         requant.pop("qk", None)
+    rotation = payload.get("rotation")
+    if isinstance(rotation, dict):
+        # Added after checkpoints existed. The file's contents count: finished blocks were divided by them.
+        path = rotation.pop("input_scale_path", None)
+        if path is not None:
+            with open(path, "rb") as f:
+                rotation["input_scales"] = hashlib.sha256(f.read()).hexdigest()
     policy = resolve_requant_policy(config)
     if policy.algorithm == "rtn":
         # ``quant.alpha`` joined the shared schema after RTN checkpoints

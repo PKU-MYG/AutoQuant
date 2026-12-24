@@ -54,7 +54,7 @@ def matmul_hadU(X: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     del output
     if K > 1:
         input = hadK.view(1, K, K).to(input) @ input
-    return input.view(X.shape) / torch.tensor(n).sqrt()
+    return input.view(X.shape) / math.sqrt(n)
 
 
 def random_hadamard_matrix(size: int, device) -> torch.Tensor:
@@ -96,10 +96,11 @@ def hadamard_matrix(size: int, device) -> torch.Tensor:
     return matmul_hadU(Q).to(device)
 
 
-def online_hadamard(x: torch.Tensor) -> torch.Tensor:
-    """Runtime Hadamard transform on activations (matches the offline weight rotation)."""
+def online_hadamard(x: torch.Tensor, scale: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Runtime Hadamard transform on activations (matches the offline weight rotation), after an optional channel scale."""
     dtype = x.dtype
-    return matmul_hadU(x.float()).to(dtype)
+    x = x.float()
+    return matmul_hadU(x if scale is None else x * scale.float()).to(dtype)
 
 
 @torch.no_grad()

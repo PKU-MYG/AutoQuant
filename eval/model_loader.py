@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM
 
 from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config
 
@@ -38,14 +38,11 @@ def _load_act_quant_config(path: str | Path) -> SimpleNamespace | None:
 def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig) -> None:
     if not ckpt_cfg.rotate:
         return
-    try:
-        from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
-
-        prepare_fused_moe_after_load(model, False)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("MoE unfuse skipped: %s", exc)
 
     if ckpt_cfg.rotation_mode == "spinquant":
+        from auto_quant.modeling.moe_unfuse import require_unfused_experts
+
+        require_unfused_experts(model, "SpinQuant restore")
         try:
             from auto_quant.algorithms.transforms.rotation.spinquant import (
                 restore_spinquant_hooks_for_inference,
@@ -58,13 +55,13 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig) -> None:
             logger.info("Restored SpinQuant online hooks (%d)", n)
         return
 
-    if ckpt_cfg.online_compensation:
+    if ckpt_cfg.needs_runtime_hadamard:
         from auto_quant.algorithms.transforms.rotation.transform import (
             wrap_online_hadamard_for_inference,
         )
 
-        n = wrap_online_hadamard_for_inference(model)
-        logger.info("Restored OnlineHadamard on %d down_proj layers", n)
+        n = wrap_online_hadamard_for_inference(model, ckpt_cfg.rotation_mode, ckpt_cfg.input_scale_path)
+        logger.info("Restored %d online Hadamard wrappers (mode=%s)", n, ckpt_cfg.rotation_mode)
 
 
 def effective_act_quant_config(ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> SimpleNamespace | None:
@@ -100,6 +97,12 @@ def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) 
     )
 
 
+def restore_inference_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
+    """Put the online rotations and activation quantizers of checkpoint ``path`` on a plainly loaded ``model``."""
+    _restore_rotation_wrappers(model, ckpt_cfg)
+    _restore_act_quant(model, ckpt_cfg, path)
+
+
 def load_eval_model(
     path: str | Path,
     *,
@@ -121,13 +124,15 @@ def load_eval_model(
     from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
 
     install_qwen35_mtp_support()
+    # With the config passed in, dtype reaches the model. Otherwise AutoConfig consumes it, and the text model
+    # of a composite checkpoint (Qwen3.5) silently follows text_config.dtype instead.
     model = AutoModelForCausalLM.from_pretrained(
         str(root),
+        config=AutoConfig.from_pretrained(str(root), trust_remote_code=True),
         dtype=dtype,
         device_map=device_map,
         trust_remote_code=True,
     )
     model.eval()
-    _restore_rotation_wrappers(model, ckpt_cfg)
-    _restore_act_quant(model, ckpt_cfg, root)
+    restore_inference_wrappers(model, ckpt_cfg, root)
     return model, ckpt_cfg

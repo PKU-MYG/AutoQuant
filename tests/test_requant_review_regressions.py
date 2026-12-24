@@ -106,6 +106,11 @@ def _rotated(down, kind):
     if kind == "hadamard":
         apply_exact_had_to_linear(down, had_dim=-1, output=False)
         return OnlineHadamardLinear(down)
+    if kind == "scaled_hadamard":
+        scale = torch.rand(down.in_features) + 0.5
+        down.weight.data = down.weight.data / scale
+        apply_exact_had_to_linear(down, had_dim=-1, output=False)
+        return OnlineHadamardLinear(down, scale)
     if kind == "hook":
         rotation = torch.linalg.qr(torch.randn(down.in_features, down.in_features))[0]
         down.weight.data = down.weight.data @ rotation
@@ -114,7 +119,7 @@ def _rotated(down, kind):
 
 
 #: The Hadamard matrices of the sizes 20 and 48 are not symmetric.
-ROTATIONS = [("none", 16), ("hadamard", 16), ("hadamard", 20), ("hadamard", 48), ("hook", 16)]
+ROTATIONS = [("none", 16), ("hadamard", 16), ("hadamard", 20), ("hadamard", 48), ("scaled_hadamard", 16), ("hook", 16)]
 
 
 @pytest.mark.parametrize("kind, features", ROTATIONS)
