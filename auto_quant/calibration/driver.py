@@ -231,22 +231,39 @@ def _group_size(config) -> int:
     return gs
 
 
+def _rotation_asked_for(rotation) -> bool:
+    """Whether this rotation was chosen, not only on by default: a run then never goes on without it."""
+    return (
+        getattr(rotation, "required", True)
+        or str(_plain(getattr(rotation, "scheme", "auto"))) == "local"
+        or str(_plain(getattr(rotation, "mode", "quarot"))) != "quarot"
+    )
+
+
 def _rotation_scheme(analyzer, config) -> str | None:
     """How this run rotates the model: ``global``, ``local`` or, for an unrotated run, ``None``.
 
     The rotation is on by default. A model it does not support is quantized unrotated with a warning, and
     ``config.rotation.enabled`` is cleared so that the checkpoint says so; a rotation asked for explicitly
-    (``rotation.required``) raises instead.
+    (:func:`_rotation_asked_for`) raises instead.
     """
     rotation = getattr(config, "rotation", None)
     if rotation is None or not getattr(rotation, "enabled", False):
         return None
-    asked = str(_plain(getattr(rotation, "scheme", "auto")))
-    spinquant = str(_plain(getattr(rotation, "mode", "quarot"))) == "spinquant"
+    asked, mode = (str(_plain(getattr(rotation, key, value))) for key, value in (("scheme", "auto"), ("mode", "quarot")))
     hyper = analyzer.has_hyper_connections
-    if asked == "local" and spinquant:
-        raise AutoQuantConfigurationError("rotation.scheme=local is a scheme of rotation.mode=quarot.")
-    if hyper and (asked == "global" or spinquant):
+    if (asked == "local" and mode != "quarot") or (asked == "global" and mode == "online_hadamard"):
+        raise AutoQuantConfigurationError(f"rotation.scheme={asked} is a scheme of rotation.mode=quarot.")
+    if getattr(rotation, "input_scale_path", None) is not None and mode != "online_hadamard":
+        raise AutoQuantConfigurationError(
+            "rotation.input_scale_path (--input-scale-path) holds the scales of rotation.mode=online_hadamard."
+        )
+    if hyper and mode == "online_hadamard":
+        raise AutoQuantConfigurationError(
+            "rotation.mode=online_hadamard does not know the blocks of a model with hyper-connections. rotation.mode=quarot "
+            "with rotation.scheme=auto or local transforms the inputs of its quantized linears in the same way."
+        )
+    if hyper and (asked == "global" or mode == "spinquant"):
         raise AutoQuantConfigurationError(
             "A model with hyper-connections has no rotation of its residual stream: every coordinate passes a gate of "
             "its own that changes with the token, and only permutations and signs commute with such gates. "
@@ -257,11 +274,11 @@ def _rotation_scheme(analyzer, config) -> str | None:
     if analyzer.supports_rotation():
         return "global"
     problem = (
-        "the rotation of the residual stream supports RMSNorm causal LMs with the Llama / Qwen layout "
+        f"{exactness.rotation_name(rotation)} supports RMSNorm causal LMs with the Llama / Qwen layout "
         "(input_layernorm / post_attention_layernorm, self_attn.*, and a dense mlp.{gate,up,down}_proj or an MoE "
         "with experts / shared_expert), which this model does not have"
     )
-    if getattr(rotation, "required", True):
+    if _rotation_asked_for(rotation):
         raise NotImplementedError(f"Rotation was requested, but {problem}. Switch it off with --no-rotate.")
     logger.warning(
         "Quantizing WITHOUT the rotation that is on by default: %s. Pass --no-rotate to choose this explicitly.", problem
@@ -1005,8 +1022,7 @@ def _exact_rotation_scheme(scheme: str | None, model, analyzer, config, dev, dis
     rotation = getattr(config, "rotation", None)
     if scheme is None or str(_plain(getattr(rotation, "mode", "quarot"))) == "spinquant":
         return scheme
-    asked = getattr(rotation, "required", True) or str(_plain(getattr(rotation, "scheme", "auto"))) == "local"
-    problem = None
+    asked, problem = _rotation_asked_for(rotation), None
     if dp.is_main():
         try:
             problem = exactness.find_problem(model, analyzer, rotation, scheme, dev, disk_ctx, asked=asked)
@@ -1017,15 +1033,14 @@ def _exact_rotation_scheme(scheme: str | None, model, analyzer, config, dev, dis
         return scheme
     if isinstance(problem, AutoQuantConfigurationError):
         raise problem
-    where = "around the quantized linears" if scheme == "local" else "of the residual stream"
+    name = exactness.rotation_name(rotation, scheme)
     if asked:
         raise NotImplementedError(
-            f"Rotation was requested, but the rotation {where} is not exact for this model: {problem}. "
-            "Switch it off with --no-rotate."
+            f"Rotation was requested, but {name} is not exact for this model: {problem}. Switch it off with --no-rotate."
         )
     logger.warning(
-        "Quantizing WITHOUT the rotation that is on by default: the rotation %s may change what this model computes: %s. "
-        "Pass --no-rotate to choose this explicitly.", where, problem,
+        "Quantizing WITHOUT the rotation that is on by default: %s may change what this model computes: %s. "
+        "Pass --no-rotate to choose this explicitly.", name, problem,
     )
     config.rotation = dataclasses.replace(rotation, enabled=False)
     return None
@@ -1052,7 +1067,7 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     stream = StreamingRotation(analyzer, rotation, seed=rotation.seed)
     stream.apply_non_block(device)
     disk_ctx.streaming_rotation = stream
-    logger.info("disk-layerwise: streaming QuaRot rotation enabled (rotate-on-hydrate).")
+    logger.info("disk-layerwise: streaming rotation enabled (rotate-on-hydrate): %s.", exactness.rotation_name(rotation))
 
 
 def _store_rotation(session: _Session) -> None:
@@ -1325,6 +1340,8 @@ def _fingerprint_payload(config) -> dict:
             payload["rotation"].pop(key, None)
         if not payload["rotation"].get("enabled"):
             payload["rotation"]["online_compensation"] = True  # unread; what older checkpoints say: ``_as_written``
+        elif str(_plain(payload["rotation"].get("mode"))) == "online_hadamard":
+            payload["rotation"]["online_compensation"] = False  # unread, too
     if payload.get("clip_scale_search_dtype") in (None, "weight") or not payload.get("clip_scale_search", True):
         # Added after checkpoints existed; read by the clip search only.
         payload.pop("clip_scale_search_dtype", None)
@@ -1367,6 +1384,13 @@ def _fingerprint_payload(config) -> dict:
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
         requant.pop("qk", None)
+    rotation = payload.get("rotation")
+    if isinstance(rotation, dict):
+        # Added after checkpoints existed. The file's contents count: finished blocks were divided by them.
+        path = rotation.pop("input_scale_path", None)
+        if path is not None and rotation.get("enabled"):
+            with open(path, "rb") as f:
+                rotation["input_scales"] = hashlib.sha256(f.read()).hexdigest()
     policy = resolve_requant_policy(config)
     if policy.algorithm == "rtn":
         # ``quant.alpha`` joined the shared schema after RTN checkpoints

@@ -44,16 +44,11 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
     local = LocalRotation.needed_by(path)
     if not (ckpt_cfg.rotate or local):
         return
-    try:
+    if local:
+        # The weights are in rotated coordinates whatever the settings say.
         from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
 
         prepare_fused_moe_after_load(model, False)
-    except Exception as exc:  # noqa: BLE001
-        if local:
-            raise
-        logger.warning("MoE unfuse skipped: %s", exc)
-    if local:
-        # The weights are in rotated coordinates whatever the settings say.
         n = LocalRotation.of_checkpoint(ModelAnalyzer(model), path).wrap_model()
         logger.info("Restored the online rotations of %d linears from %s", n, STATE_FILE)
         return
@@ -64,6 +59,9 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
         )
 
     if ckpt_cfg.rotation_mode == "spinquant":
+        from auto_quant.modeling.moe_unfuse import require_unfused_experts
+
+        require_unfused_experts(model, "SpinQuant restore")
         try:
             from auto_quant.algorithms.transforms.rotation.spinquant import (
                 restore_spinquant_hooks_for_inference,
@@ -76,13 +74,13 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
             logger.info("Restored SpinQuant online hooks (%d)", n)
         return
 
-    if ckpt_cfg.online_compensation:
+    if ckpt_cfg.needs_runtime_hadamard:
         from auto_quant.algorithms.transforms.rotation.transform import (
             wrap_online_hadamard_for_inference,
         )
 
-        n = wrap_online_hadamard_for_inference(model)
-        logger.info("Restored OnlineHadamard on %d down_proj layers", n)
+        n = wrap_online_hadamard_for_inference(model, ckpt_cfg.rotation_mode, ckpt_cfg.input_scale_path)
+        logger.info("Restored %d online Hadamard wrappers (mode=%s)", n, ckpt_cfg.rotation_mode)
 
 
 def effective_act_quant_config(ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> SimpleNamespace | None:
@@ -119,7 +117,7 @@ def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) 
 
 
 def restore_inference_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
-    """Everything the stored weights of ``path`` need at runtime: online rotations and activation quantizers."""
+    """Give a plainly loaded ``model`` what the stored weights of ``path`` need at runtime: online rotations, activation quantizers."""
     _restore_rotation_wrappers(model, ckpt_cfg, path)
     _restore_act_quant(model, ckpt_cfg, path)
 

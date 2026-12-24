@@ -19,8 +19,9 @@ import torch
 
 from auto_quant import AutoQuant, CalibrationConfig
 from auto_quant.algorithms.quantization.act import ActQuantWrapper
-from auto_quant.algorithms.transforms.rotation import LocalRotation, RotationConfig, RotationTransform, exactness
+from auto_quant.algorithms.transforms.rotation import LocalRotation, RotationConfig, RotationTransform, exactness, input_scales
 from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
+from auto_quant.algorithms.transforms.rotation.online_hadamard import SharedRows
 from auto_quant.algorithms.transforms.rotation.record import QUANT_METHOD, marked_rotation
 from auto_quant.algorithms.transforms.rotation.transform import StreamingRotation, wrap_online_hadamard_for_inference
 from auto_quant.calibration import driver
@@ -34,6 +35,7 @@ CPU = torch.device("cpu")
 IDS = torch.randint(2, 240, (5, 40), generator=torch.Generator().manual_seed(1))
 UNROTATED = RotationConfig(enabled=False)
 LOCAL = RotationConfig(scheme="local", local_windows=3)
+ONLINE = RotationConfig(mode="online_hadamard")
 
 _LINEAR = dict(
     head_dim=16, linear_num_key_heads=4, linear_num_value_heads=4, linear_key_head_dim=16, linear_value_head_dim=16,
@@ -112,6 +114,31 @@ def test_a_rotation_that_cancels_is_used(kind, tied):
     after = {name.replace(".module.", "."): tensor for name, tensor in _state(rotated).items()}
     assert any(not torch.equal(after[name], tensor) for name, tensor in before.items() if ".down_proj." in name)
     assert exactness.find_problem(model, ModelAnalyzer(model), LOCAL, "local", CPU) is None
+    assert _same(_state(model), before)
+
+
+@pytest.mark.parametrize("kind", ("llama", "llama_biases", "qwen2", "qwen3", "qwen3_5_text", "qwen3_5_moe_text"))
+def test_the_online_hadamard_of_every_input_is_checked_too(kind, monkeypatch):
+    model = _model(kind)
+    want, before = _logits(model), _state(model)
+    check = lambda: driver._exact_rotation_scheme("global", model, ModelAnalyzer(model), _config(ONLINE), CPU, None)  # noqa: E731
+    assert check() == "global"
+    transformed = RotationTransform(ONLINE).apply(copy.deepcopy(model), device="cpu")
+    assert _change(transformed, want) < 1e-5
+    if "moe" in kind:  # without scales one launch serves all experts
+        experts = transformed.model.layers[0].mlp.experts
+        assert SharedRows([expert.down_proj for expert in experts]).operation is not None
+
+    def forgets_one(analyzer, block, sites=input_scales.online_hadamard_sites):
+        found = sites(analyzer, block)
+        found[0].readers.popitem()
+        return found
+
+    monkeypatch.setattr(input_scales, "online_hadamard_sites", forgets_one)
+    with pytest.raises(NotImplementedError, match="online Hadamard transform of the quantized inputs is not exact .* block 0 changes"):
+        check()  # never the default, so the run does not go on without it
+    with pytest.raises(NotImplementedError, match="is not exact for this model: block 0 changes"):
+        RotationTransform(ONLINE).apply(model, device="cpu")
     assert _same(_state(model), before)
 
 

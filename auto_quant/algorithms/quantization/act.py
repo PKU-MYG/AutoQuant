@@ -365,12 +365,16 @@ def act_quant_disabled(module: nn.Module):
 
 
 def wrap_actquant_for_inference(model: nn.Module, aq_cfg) -> int:
-    """Restore ActQuant wrappers after loading a plain HF checkpoint (packed experts are split into linears first)."""
-    from auto_quant.modeling.analyzer import ModelAnalyzer
-    from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
+    """Restore ActQuant wrappers after loading a plain HF checkpoint.
 
-    if int(getattr(aq_cfg, "a_bits", 16)) < 16 and not prepare_fused_moe_after_load(model, False):
-        logger.warning("The packed experts of this model could not be split into linears: their inputs stay in full precision.")
+    Packed experts are split into linears first: calibration quantized the inputs of
+    every routed expert, with or without rotation, so inference has to as well.
+    """
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+    from auto_quant.modeling.moe_unfuse import require_unfused_experts
+
+    if int(getattr(aq_cfg, "a_bits", 16)) < 16:
+        require_unfused_experts(model, "Activation quantization")
     analyzer = ModelAnalyzer(model)
     n = 0
     for layer in analyzer.get_layers():

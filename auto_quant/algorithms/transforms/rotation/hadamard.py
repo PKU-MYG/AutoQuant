@@ -58,7 +58,7 @@ def matmul_hadU(X: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     del output
     if K > 1:
         input = hadK.view(1, K, K).to(input) @ input
-    return input.view(X.shape) / torch.tensor(n).sqrt()
+    return input.view(X.shape) / math.sqrt(n)
 
 
 def random_hadamard_matrix(size: int, device) -> torch.Tensor:
@@ -100,19 +100,6 @@ def hadamard_matrix(size: int, device) -> torch.Tensor:
     return matmul_hadU(Q).to(device)
 
 
-def orthonormal_hadamard(X: torch.Tensor) -> torch.Tensor:
-    """:func:`matmul_hadU` with ``1 / sqrt(n)`` in the precision of ``X``.
-
-    ``matmul_hadU`` rounds ``sqrt(n)`` to float32, which leaves a relative scale error of up to
-    2^-24 in a float64 transform. Other dtypes get the same bits as before.
-    """
-    n = X.shape[-1]
-    Y = matmul_hadU(X)
-    if X.dtype == torch.float64:
-        Y = Y * (float(torch.tensor(n).sqrt()) / math.sqrt(n))
-    return Y
-
-
 def _online_hadamard(x: torch.Tensor, scale: Optional[torch.Tensor], shift: Optional[torch.Tensor]) -> torch.Tensor:
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))
@@ -120,7 +107,7 @@ def _online_hadamard(x: torch.Tensor, scale: Optional[torch.Tensor], shift: Opti
         x = x - shift.to(x.dtype)
     if scale is not None:
         x = x * scale.to(x.dtype)
-    return orthonormal_hadamard(x).to(dtype)
+    return matmul_hadU(x).to(dtype)
 
 
 def online_hadamard(
@@ -162,9 +149,9 @@ def apply_exact_had_to_linear(module, had_dim: int = -1, output: bool = False, R
 
     if had_dim == -1:
         if output:
-            W_ = orthonormal_hadamard(W_.t()).t()
+            W_ = matmul_hadU(W_.t()).t()
         else:
-            W_ = orthonormal_hadamard(W_)
+            W_ = matmul_hadU(W_)
     else:
         hadK = hadamard_matrix(had_dim, W_.device).to(torch.float64)
         if R2 is not None:
@@ -184,5 +171,5 @@ def apply_exact_had_to_linear(module, had_dim: int = -1, output: bool = False, R
     if output and module.bias is not None:
         # W x + b is rotated as a whole.
         b = module.bias.data.to(torch.promote_types(dtype, torch.float32))
-        b = orthonormal_hadamard(b) if had_dim == -1 else (b.reshape(-1, had_dim).to(torch.float64) @ hadK).reshape(-1)
+        b = matmul_hadU(b) if had_dim == -1 else (b.reshape(-1, had_dim).to(torch.float64) @ hadK).reshape(-1)
         module.bias.data = b.to(device=dev, dtype=module.bias.dtype)

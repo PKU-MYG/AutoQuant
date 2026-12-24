@@ -22,6 +22,7 @@ class EvalCheckpointConfig:
     rotate: bool = False
     rotation_mode: str = "quarot"
     online_compensation: bool = False
+    input_scale_path: str | None = None
     a_bits: int = 16
     a_asym: bool = False
     a_clip_ratio: float = 1.0
@@ -29,6 +30,13 @@ class EvalCheckpointConfig:
     eval_seq_len: int = 2048
     eval_max_batches: int | None = 16
     eval_datasets: tuple[str, ...] = ("wikitext2", "ultrachat_2k", "numinamath")
+
+    @property
+    def needs_runtime_hadamard(self) -> bool:
+        """Whether the weights compute the right function only behind online Hadamard wrappers."""
+        if not self.rotate or self.rotation_mode == "spinquant":
+            return False
+        return self.rotation_mode == "online_hadamard" or bool(self.online_compensation)
 
     @property
     def act_quant_config(self) -> SimpleNamespace | None:
@@ -73,11 +81,16 @@ def _optional_int(raw: dict[str, Any], key: str, default: int | None) -> int | N
 
 def _use_rotation(cfg: EvalCheckpointConfig, rotation: dict[str, Any] | None) -> bool:
     """Take over the recorded ``rotation`` of a checkpoint; False if there is no record."""
+    from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
+
     if not isinstance(rotation, dict) or "enabled" not in rotation:
         return False
     cfg.rotate = bool(rotation["enabled"])
     cfg.rotation_mode = str(rotation.get("mode") or cfg.rotation_mode)
     cfg.online_compensation = bool(rotation.get("online_compensation", False))
+    # A copy of the scales lies next to the weights; settings written before the export name the original file.
+    scaled = rotation.get("input_scales") or rotation.get("input_scale_path")
+    cfg.input_scale_path = str(Path(cfg.quant_model) / INPUT_SCALES_NAME) if scaled else None
     return True
 
 
@@ -101,12 +114,7 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
                 raw, "eval_max_batches", cfg.eval_max_batches
             )
             quant = raw.get("quant") or {}
-            rot = quant.get("rotation") or {}
-            cfg.rotate = bool(rot.get("enabled", cfg.rotate))
-            cfg.rotation_mode = str(rot.get("mode", cfg.rotation_mode))
-            cfg.online_compensation = bool(
-                rot.get("online_compensation", cfg.online_compensation)
-            )
+            _use_rotation(cfg, quant.get("rotation"))
             cfg.a_bits = int(quant.get("a_bits", cfg.a_bits))
             cfg.a_asym = bool(quant.get("a_asym", cfg.a_asym))
             cfg.a_clip_ratio = float(quant.get("a_clip_ratio", cfg.a_clip_ratio))

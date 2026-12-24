@@ -283,9 +283,10 @@ def get_args() -> argparse.Namespace:
         "--rotation-mode",
         type=str,
         default="quarot",
-        choices=("quarot", "spinquant"),
+        choices=("quarot", "spinquant", "online_hadamard"),
         help="With --rotate, choose the rotation backend: 'quarot' (QuaRot, "
-        "default) or 'spinquant'.",
+        "default), 'spinquant', or 'online_hadamard' (residual stream unrotated, "
+        "a runtime Hadamard in front of every quantized linear).",
     )
     parser.add_argument(
         "--online-compensation",
@@ -297,6 +298,12 @@ def get_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Path to a fixed R1/R2 rotation checkpoint.",
+    )
+    parser.add_argument(
+        "--input-scale-path",
+        type=str,
+        default=None,
+        help="[rotation-mode online_hadamard] Per-channel input scales from scripts/balance_input_scales.py.",
     )
     parser.add_argument(
         "--no-tie-gating",
@@ -807,6 +814,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "rotation_mode": str(e.quant.rotation.mode),
         "online_compensation": e.quant.rotation.online_compensation,
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
+        "input_scale_path": e.quant.rotation.input_scale_path,
         "no_tie_gating": not e.quant.rotation.tie_gating,
         "spinquant_r1": e.quant.rotation.spinquant_r1,
         "spinquant_r2": e.quant.rotation.spinquant_r2,
@@ -985,6 +993,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "mode": args.rotation_mode,
             "online_compensation": args.online_compensation,
             "optimized_rotation_path": args.optimized_rotation_path,
+            "input_scale_path": args.input_scale_path,
             "tie_gating": not getattr(args, "no_tie_gating", False),
             "spinquant_r1": getattr(args, "spinquant_r1", True),
             "spinquant_r2": getattr(args, "spinquant_r2", True),
@@ -1360,7 +1369,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
         assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
         local = disk_ctx.streaming_rotation if isinstance(disk_ctx.streaming_rotation, LocalRotation) else None
-        write_quant_settings(out_dir, "auto_quant", quant_config, local)
+        write_quant_settings(out_dir, args.format, quant_config, local)
     else:
         quant.export(str(out_dir))
     # From here on config.yaml describes these weights, whatever happens to the evaluation.
@@ -1405,9 +1414,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
                 device_map=reload_map,
                 trust_remote_code=True,
             )
-            if LocalRotation.needed_by(out_dir) or (args.rotate and args.online_compensation):
-                from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
-
+            if LocalRotation.needed_by(out_dir):  # the other wrappers split packed experts themselves
                 prepare_fused_moe_after_load(model, False)
             eval_device = _resolve_eval_device(model, device)
         elif device_map:
@@ -1442,13 +1449,13 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
             n = restore_spinquant_hooks_for_inference(model)
             if n:
                 print(f"[Info] restored SpinQuant online hooks ({n}) for PPL eval")
-        elif args.rotate and args.online_compensation:
+        elif args.rotate and (args.online_compensation or args.rotation_mode == "online_hadamard"):
             from auto_quant.algorithms.transforms.rotation.transform import (
                 wrap_online_hadamard_for_inference,
             )
 
-            n = wrap_online_hadamard_for_inference(model)
-            print(f"[Info] restored OnlineHadamard on {n} down_proj layers for PPL eval")
+            n = wrap_online_hadamard_for_inference(model, args.rotation_mode, args.input_scale_path)
+            print(f"[Info] restored {n} online Hadamard wrappers for PPL eval")
         if int(getattr(args, "a_bits", 16)) < 16:
             from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
 

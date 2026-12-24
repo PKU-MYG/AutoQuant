@@ -124,7 +124,7 @@ def _launch(
     tile = max(1, _TILE // n)
     with torch.cuda.device(x.device):
         _rows[((rows.shape[0] + tile - 1) // tile,)](
-            rows, y, *(rows if vector is None else vector.contiguous() for vector in (shift, scale)),
+            rows, y, *(rows if vector is None else vector.float().contiguous() for vector in (shift, scale)),
             rows.shape[0], _norm(n), clip,
             N=n, STAGES=n.bit_length() - 1 if hadamard else 0, ROWS=tile, SHIFTED=shift is not None,
             SCALED=scale is not None, LEVELS=levels,
@@ -139,7 +139,7 @@ def process_rows(
 ) -> Optional[torch.Tensor]:
     """``x`` after the chosen steps, or ``None`` when the tensor operations have to run.
 
-    ``shift`` is subtracted from the features and ``scale`` multiplies them (float32, one entry per feature),
+    ``shift`` is subtracted from the features and ``scale`` multiplies them (in float32, one entry per feature),
     ``hadamard`` applies the normalized transform, ``levels = 2^bits - 1 > 0`` quantizes each row in its own asymmetric range times ``clip``.
     ``reference(rows)`` does the same with tensor operations; it is called for the first call of a kind only.
     """

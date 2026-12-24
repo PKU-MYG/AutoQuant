@@ -9,7 +9,7 @@ import torch
 import triton
 
 from auto_quant.algorithms.quantization.act import ActQuantizer
-from auto_quant.algorithms.transforms.rotation.hadamard import orthonormal_hadamard
+from auto_quant.algorithms.transforms.rotation.hadamard import matmul_hadU
 from auto_quant.kernels import activation_triton as kernel
 
 os.environ["AQ_ACTIVATION_BACKEND"] = "torch"  # for the reference; the kernel is called directly below
@@ -28,7 +28,7 @@ STEPS = {
 def tensor_operations(x, mean, scale, hadamard, levels):
     if hadamard:
         y = x.float() if mean is None else x.float() - mean
-        x = orthonormal_hadamard(y if scale is None else y * scale).to(x.dtype)
+        x = matmul_hadU(y if scale is None else y * scale).to(x.dtype)
     return quantizer.quantize_rows(x) if levels else x
 
 

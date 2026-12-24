@@ -27,7 +27,7 @@ import _residual_models as rm
 import auto_quant.kernels.requant as kernel
 from auto_quant.algorithms.quantization import act
 from auto_quant.algorithms.transforms.rotation import RotationConfig
-from auto_quant.algorithms.transforms.rotation.hadamard import orthonormal_hadamard
+from auto_quant.algorithms.transforms.rotation.hadamard import matmul_hadU
 from auto_quant.calibration import driver
 from auto_quant.config import QuantConfig, ReQuantHParams, resolve_requant_policy
 from auto_quant.exceptions import AutoQuantConfigurationError
@@ -246,7 +246,7 @@ def _hadamard(n):
     """The matrix a row is multiplied with. Sylvester's from its definition, entry (i, j) is the parity of the common bits
     of i and j; other sizes take the library's, checked to be orthogonal."""
     if n & (n - 1):
-        S = orthonormal_hadamard(torch.eye(n, dtype=torch.float64))
+        S = matmul_hadU(torch.eye(n, dtype=torch.float64))
         assert _off(S @ S.t(), torch.eye(n, dtype=torch.float64)) < 1e-12
         return S
     common = torch.arange(n)[:, None] & torch.arange(n)

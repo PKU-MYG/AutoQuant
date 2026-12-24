@@ -200,8 +200,10 @@ What stands next to the text model follows the stream: the last linear of the vi
 
 Up to 23 December 2026 there was no such check: rotation ignored the bias of `v_proj` (Qwen2, Qwen2.5), left image features and the MTP head of Qwen3.5-MoE in the original basis, and SpinQuant did not preserve models with tied embeddings. Checkpoints made that way do not compute what their model computes and should be quantized again.
 
-SpinQuant: `mode: spinquant` (R1/R2 offline, optional R3/R4 online; dense +
-homogeneous MoE full-attention; hybrid / disk-layerwise unsupported).
+Two other modes have to be asked for (`--rotation-mode`, `rotation.mode`):
+
+- `online_hadamard` leaves the residual stream alone and puts a runtime Hadamard in front of every quantized input. It is meant for gated and hybrid models like Qwen3.5 and for low-bit activations: on Qwen3.5-35B-A3B it lowered the KL of W4A4 (RTN) from 0.94 to 0.13, and to 0.08 with channel scales measured beforehand (`--input-scale-path`). See [docs/online_hadamard_rotation.md](docs/online_hadamard_rotation.md).
+- `spinquant`: R1/R2 offline, optional R3/R4 online; dense and homogeneous MoE models with full attention; hybrid models and `--disk-layerwise` unsupported.
 
 Train learned R1/R2 (Meta-style Cayley) then quantize:
 

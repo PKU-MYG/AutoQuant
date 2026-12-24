@@ -17,21 +17,26 @@ from test_local_rotation import IDS, METHODS, _config, _load, _official, source 
 
 
 def _quantized(path, method, a_bits, expert_parallel="false"):
-    """Weights after an in-memory run (its linears wrapped by their transforms), the transforms, and the scheme that was chosen."""
+    """Weights after an in-memory run (its linears wrapped by their transforms), the transforms, and the scheme that was chosen.
+
+    One thread: how a matrix product is split among threads decides how it rounds (5 threads give other codes here than 1, 2, 3, 4 or 6).
+    """
     run, fields = METHODS[method]
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
     model, chosen, real = _load(path, torch.bfloat16), [], driver._exact_rotation_scheme
     driver._exact_rotation_scheme = lambda *args, **kwargs: chosen.append(real(*args, **kwargs)) or chosen[-1]
     try:
         run(model, _config(a_bits=a_bits, **fields), list(IDS.split(1)), device="cpu", seqlen=IDS.shape[1], expert_parallel_solve=expert_parallel)
     finally:
         driver._exact_rotation_scheme = real
+        torch.set_num_threads(threads)
     return {"scheme": chosen, "transforms": model._local_rotation.digest(), "state": {name: value.detach().clone() for name, value in model.state_dict().items()}}
 
 
 def _worker(rank, init_file, out_dir, path, method, a_bits):
     import torch.distributed as dist
 
-    torch.set_num_threads(2)
     dist.init_process_group(backend="gloo", init_method=f"file://{init_file}", rank=rank, world_size=2)
     try:
         torch.save(_quantized(path, method, a_bits, "true"), os.path.join(out_dir, f"rank{rank}.pt"))

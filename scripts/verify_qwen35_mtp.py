@@ -106,7 +106,7 @@ def main() -> None:
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32", "float64"])
     args = parser.parse_args()
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
     from eval.model_loader import load_eval_model
@@ -120,7 +120,10 @@ def main() -> None:
     if ids.shape[1] < 3:
         raise SystemExit("The sample needs at least 3 tokens.")
 
-    model = AutoModelForCausalLM.from_pretrained(str(source), dtype=dtype, device_map=args.device_map).eval()
+    # Passing the config keeps dtype effective for composite checkpoints (see eval.model_loader.load_eval_model).
+    model = AutoModelForCausalLM.from_pretrained(
+        str(source), config=AutoConfig.from_pretrained(str(source)), dtype=dtype, device_map=args.device_map
+    ).eval()
     if getattr(model, "mtp", None) is None:
         raise SystemExit(f"{source} has no MTP head (text_config.mtp_num_hidden_layers / mtp.* weights).")
     reference = _log_probs(model, ids)

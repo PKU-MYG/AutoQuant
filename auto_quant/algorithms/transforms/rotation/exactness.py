@@ -37,6 +37,14 @@ TOLERANCE = 1e-3
 _CPU = torch.device("cpu")
 
 
+def rotation_name(config: "RotationConfig", scheme: str = "global") -> str:
+    """The rotation of a run, for messages."""
+    mode = getattr(config, "mode", "quarot")
+    if str(getattr(mode, "value", mode)) == "online_hadamard":
+        return "the online Hadamard transform of the quantized inputs"
+    return "the rotation around the quantized linears" if scheme == "local" else "the rotation of the residual stream"
+
+
 class CannotCheck(RuntimeError):
     """The original block did not run on the CPU, or its output is not finite, so there is nothing to compare with."""
 
@@ -140,7 +148,8 @@ def _towers(analyzer: "ModelAnalyzer", disk_ctx=None) -> dict[str, bool]:
 def global_problem(
     analyzer: "ModelAnalyzer", config: "RotationConfig", first: torch.Tensor, context, disk_ctx=None
 ) -> str | None:
-    """Why the rotation of the residual stream is not exact on this model, or ``None``.
+    """Why the rotation of the residual stream (or of the quantized inputs, ``mode=online_hadamard``) is not exact on
+    this model, or ``None``.
 
     ``first`` is the input of the first block for :func:`probe_tokens`, ``context`` what the blocks are called with.
     """
@@ -150,7 +159,7 @@ def global_problem(
     except ValueError as error:  # no Hadamard matrix of this size
         return str(error)
     R1 = None if rotation.skip_r1 else rotation.R1
-    if config.online_compensation and not config.rotate_mlp:
+    if not rotation.online_inputs and config.online_compensation and not config.rotate_mlp:
         return "rotation.online_compensation transforms the input of down_proj, whose weights rotation.rotate_mlp=false leaves"
     if R1 is not None:
         if not (config.rotate_embeddings and config.rotate_head):

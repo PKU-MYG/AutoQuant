@@ -516,6 +516,10 @@ class DiskLayerwiseContext:
     def load_block(self, layers, i: int, dev) -> nn.Module:
         layer = layers[i]
         if self._is_meta(layer):
+            if self.streaming_rotation is not None and self.streaming_rotation.has_rotated(i):
+                raise RuntimeError(
+                    f"block {i} was released after its rotation; hydrating it again would return unrotated source weights"
+                )
             hydrate_module_(layer, self.loader, f"{self.block_prefix}.{i}.", dev, self.dtype)
             logger.debug("disk-layerwise: hydrated block %d onto %s", i, dev)
         else:

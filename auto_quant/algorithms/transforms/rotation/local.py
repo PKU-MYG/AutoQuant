@@ -68,8 +68,8 @@ import torch.nn as nn
 from auto_quant.algorithms.transforms.rotation.hadamard import (
     get_hadK,
     is_pow2,
+    matmul_hadU,
     online_hadamard,
-    orthonormal_hadamard,
 )
 from auto_quant.algorithms.transforms.rotation.online_hadamard import HadamardInput, OnlineHadamardLinear
 from auto_quant.algorithms.transforms.rotation.record import marked_rotation
@@ -292,7 +292,7 @@ class LocalRotation:
                 if name in folded:
                     offset = offset * folded[name].to(offset)
                 if "branch_output" in self.sites and key != "mlp_input" and key != "attention_input":
-                    offset = orthonormal_hadamard(offset)
+                    offset = matmul_hadU(offset)
                 offsets[name] = offset.to(linear.weight.dtype).cpu()
         return offsets
 
@@ -374,9 +374,9 @@ class LocalRotation:
         if "branch_output" in self.sites:
             for module in (*self.analyzer.get_output_linears(block).values(), *self._down_names(block).values()):
                 linear = _innermost(module)
-                linear.weight.data.copy_(orthonormal_hadamard(_wide(linear.weight.data).t()).t())
+                linear.weight.data.copy_(matmul_hadU(_wide(linear.weight.data).t()).t())
                 if linear.bias is not None:
-                    linear.bias.data.copy_(orthonormal_hadamard(_wide(linear.bias.data)))
+                    linear.bias.data.copy_(matmul_hadU(_wide(linear.bias.data)))
         for name, offset in self.offsets.get(index, {}).items():
             linear = _innermost(block.get_submodule(name))
             if linear.bias is not None:  # a linear with a bias of its own keeps the sum
@@ -399,7 +399,7 @@ class LocalRotation:
                 work = torch.stack([_wide(linear.weight.data) for linear, _, _ in part])
                 if any(d is not None for _, d, _ in part):
                     work /= torch.stack([work.new_ones(shape[1]) if d is None else d.to(work) for _, d, _ in part])[:, None, :]
-                work = orthonormal_hadamard(work)
+                work = matmul_hadU(work)
                 if any(rows is not None for _, _, rows in part):
                     work *= torch.stack([work.new_ones(shape[0]) if rows is None else rows.to(work) for _, _, rows in part])[:, :, None]
                 for (linear, _, rows), weight in zip(part, work):
@@ -448,6 +448,9 @@ class LocalRotation:
                 "split its experts first (prepare_fused_moe_after_load)"
             )
         return sum(self.wrap(block, index, self.rewritten) for index, block in enumerate(self.analyzer.get_layers()))
+
+    def has_rotated(self, index: int) -> bool:
+        return index in self._applied
 
     def apply_block(self, block: nn.Module, index: int, device=None) -> None:
         """Rotate a block with its original weights (once)."""

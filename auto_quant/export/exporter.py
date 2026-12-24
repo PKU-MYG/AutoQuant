@@ -69,23 +69,49 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
 
 def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig, local_rotation=None) -> None:
-    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them."""
+    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them.
+
+    So are the input scales, without which the weights of ``rotation.mode=online_hadamard`` compute something else.
+    """
+    import shutil
+
+    from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
+
+    output_path = Path(output_path)
     settings = _format_quant_config(format, quant_config, local_rotation)
-    (Path(output_path) / "quant_config.json").write_text(settings, encoding="utf-8")
+    (output_path / "quant_config.json").write_text(settings, encoding="utf-8")
+    scales, copy = _input_scale_path(getattr(quant_config, "rotation", None)), output_path / INPUT_SCALES_NAME
+    if scales is None:
+        copy.unlink(missing_ok=True)
+    elif Path(scales).resolve() != copy.resolve():
+        shutil.copyfile(scales, copy)
 
 
-def _rotation_record(quant_config: QuantConfig, local_rotation) -> dict:
-    """The rotation of the exported weights."""
+def _input_scale_path(rotation) -> str | None:
+    """The file with the scales the exported weights were divided by, if they were."""
+    mode = getattr(rotation, "mode", "quarot")
+    if not getattr(rotation, "enabled", False) or str(getattr(mode, "value", mode)) != "online_hadamard":
+        return None
+    return getattr(rotation, "input_scale_path", None)
+
+
+def _rotation_record(rotation, local_rotation=None) -> dict:
+    """The rotation of the exported weights: an online transform that is not restored silently breaks the model."""
     from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
 
-    rotation = getattr(quant_config, "rotation", None)
     if local_rotation is not None:
         return {"enabled": True, "scheme": "local", "file": STATE_FILE, **local_rotation.describe()}
-    if rotation is None or not rotation.enabled:
+    if rotation is None or not getattr(rotation, "enabled", False):
         return {"enabled": False}
+    mode = getattr(rotation, "mode", "quarot")
+    mode = str(getattr(mode, "value", mode))
     return {
-        "enabled": True, "mode": str(getattr(rotation.mode, "value", rotation.mode)), "scheme": "global",
-        "online_compensation": bool(rotation.online_compensation),
+        "enabled": True,
+        "mode": mode,
+        **({"scheme": "global"} if mode == "quarot" else {}),
+        "online_compensation": bool(getattr(rotation, "online_compensation", False)),
+        "input_scales": _input_scale_path(rotation) is not None,
+        "seed": int(getattr(rotation, "seed", 0)),
     }
 
 
@@ -102,7 +128,7 @@ def _format_quant_config(format: str, quant_config: QuantConfig, local_rotation=
         "a_asym": bool(getattr(quant_config, "a_asym", True)),
         "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
         "a_groupsize": int(getattr(quant_config, "a_groupsize", -1)),
-        "rotation": _rotation_record(quant_config, local_rotation),
+        "rotation": _rotation_record(getattr(quant_config, "rotation", None), local_rotation),
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 
