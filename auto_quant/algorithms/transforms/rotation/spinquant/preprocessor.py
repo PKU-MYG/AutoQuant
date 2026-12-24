@@ -1092,7 +1092,7 @@ class SpinQuantPreprocessor:
         v_proj output channels and o_proj input channels per attention head.
 
         Math:
-            v_rotated = v @ R2  per head  →  fuse into v_proj: W_new = R2^T @ W
+            v_rotated = v @ R2  per head  →  fuse into v_proj: W_new = R2^T @ W, b_new = b @ R2
             o_proj input is R2-rotated    →  fuse into o_proj: W_new = W @ R2
         """
         if not self.config.r2 or self.head_dim <= 0:
@@ -1123,6 +1123,9 @@ class SpinQuantPreprocessor:
                 W_reshaped = W.reshape(n_heads, self.head_dim, W.shape[1])
                 W_reshaped = torch.einsum("ij,kjl->kil", R2_T, W_reshaped)
                 attn.v_proj.weight.data = W_reshaped.reshape(W.shape).to(dtype)
+                if attn.v_proj.bias is not None:  # Qwen2: a part of the values like the product with the weight
+                    b = attn.v_proj.bias.data
+                    attn.v_proj.bias.data = (b.to(torch.float64).view(-1, self.head_dim) @ R2).view(-1).to(b.dtype)
 
             # o_proj: W_new = W @ R2 per head on input dimension
             # (R2^{-1} = R2^T on the activation side ↔ W @ R2 on the weight side)

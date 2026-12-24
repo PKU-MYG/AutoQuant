@@ -11,13 +11,15 @@ import sys
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from auto_quant.export.int4_runtime import apply_int4_dir_to_model, pack_model_from_layer_dir
+from auto_quant.export.int4_runtime import apply_int4_dir_to_model, pack_model_from_layer_dir, stale_int4_problem
+from eval.checkpoint import load_eval_checkpoint_config
+from eval.model_loader import restore_inference_wrappers
 from scripts.run_quantization import eval_wikitext2_ppl
 
 
@@ -26,6 +28,7 @@ def _load_model(model_dir: str, device_map: str):
 
     install_qwen35_mtp_support()
     kwargs = dict(
+        config=AutoConfig.from_pretrained(model_dir, trust_remote_code=True),  # see eval.model_loader
         dtype=torch.bfloat16,
         trust_remote_code=True,
     )
@@ -80,6 +83,8 @@ def main() -> None:
     if args.pack or not int4_dir.exists():
         print(f"[Info] packing int4 shards -> {int4_dir}")
         pack_model_from_layer_dir(model_dir, int4_dir)
+    elif (problem := stale_int4_problem(int4_dir, model_dir)) is not None:
+        parser.error(f"{int4_dir} does not hold the weights of {model_dir}: {problem}. Pass --pack to pack them again.")
 
     if args.check_parity:
         _parity_check(int4_dir, model_dir, layer_idx=args.parity_layer)
@@ -91,6 +96,8 @@ def main() -> None:
     print(f"[Info] applying int4 weights from {int4_dir}")
     n = apply_int4_dir_to_model(model, int4_dir, dtype=torch.bfloat16)
     print(f"[Info] applied {n} int4 entries")
+    # The packed weights are the stored ones: they need the same online rotations and activation quantizers.
+    restore_inference_wrappers(model, load_eval_checkpoint_config(model_dir), model_dir)
 
     summary = {"model_dir": str(model_dir), "int4_dir": str(int4_dir), "int4_entries": n}
 

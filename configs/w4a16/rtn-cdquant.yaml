@@ -1,0 +1,32 @@
+# W4A16 RTN + CDQuant-style refinement: greedy coordinate descent on the Hessian alone (H-only), without
+# ReQuant's reference targets. See docs/requant.md for how it relates to the published algorithm.
+run_name: w4a16-rtn-cdquant
+pretrained_model: /path/to/model
+dataset_root: /home/mayongge/dataset
+output_dir: outputs/w4a16-rtn-cdquant
+backend: standalone
+device_map: "0"
+eval_ppl: true
+eval_seqlen: 2048
+
+quant:
+  algorithm: requant                  # RTN phase-1 + coordinate descent; algorithm: gptq / gptaq + use_requant likewise
+  bits: 4
+  group_size: -1
+  use_requant: true
+  requant:
+    num_sweeps: 4
+    num_candidates: 2
+    strategy: parallel_greedy
+    mismatch: none                    # H-only
+  # Clip-scale search and rotation (QuaRot R1 + R2, folded into the weights) are on by default and
+  # written out here; set either to false for an ablation (CLI: --no-clip-scale-search, --no-rotate).
+  # `required: false`: a model without a supported rotation is quantized unrotated, with a warning.
+  clip_scale_search: true
+  rotation:
+    enabled: true
+    required: false
+
+calibration:
+  nsamples: 128
+  seqlen: 2048

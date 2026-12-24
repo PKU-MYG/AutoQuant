@@ -616,10 +616,10 @@ def test_every_initialiser_gets_the_same_phase2_statistic_policy(algorithm, a_bi
     reference = kinds["dense"] + kinds["shared"]
     assert all((job.dxxt is None) != (job.cross is None) for job in reference)  # one reference statistic each
     assert all(job.dxxt is None and job.cross is None for job in kinds["routed"])  # never paired by position
-    # RTN + ReQuant fits the verified residual writer of this block against the residual
-    # sum; the GPTQ family refines every paired linear against its paired output.
+    # The verified residual writer of this block is fitted against the residual sum, every
+    # other paired linear against its paired output.
     writers = {job.name.rsplit(".", 1)[-1] for job in reference if job.cross is not None}
-    assert writers == ({"out_proj"} if algorithm == "rtn" else set())
+    assert writers == {"out_proj"}
     assert not any(isinstance(m, ActQuantWrapper) for m in paired.model.modules())
 
     none = _run_toy(_toy_config(algorithm, a_bits=a_bits, mismatch="none"))
@@ -1127,7 +1127,7 @@ def test_joint_qk_refinement_runs_with_h_only_ordinary_requant():
         real_execute = driver._execute_requant_jobs
 
         def execute(pending, **kwargs):
-            jobs.extend((job.name, job.dXXT is not None) for job in pending)
+            jobs.extend((job.name, job.dXXT is not None or job.cross is not None) for job in pending)
             return real_execute(pending, **kwargs)
 
         with patch.object(driver, "_capture_fp_block_inputs", capture), \

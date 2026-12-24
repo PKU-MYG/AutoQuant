@@ -55,7 +55,7 @@ def _redirect_non_main_rank_output_early() -> None:
 _redirect_non_main_rank_output_early()
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
 from auto_quant.calibration.data import (
     build_calibration_batches,
@@ -69,6 +69,14 @@ from auto_quant.config import (
     resolve_requant_policy,
     resolve_requant_selector,
 )
+
+
+class _RotateAction(argparse.BooleanOptionalAction):
+    """``--rotate`` / ``--no-rotate``: remembers that the rotation was asked for, not only on by default."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        namespace.rotation_required = bool(getattr(namespace, self.dest))
 
 
 #: Command-line spellings of the removed ``quant.requant`` options.
@@ -221,7 +229,56 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
     parser.add_argument("--seed", type=int, default=0, help="Calibration and rotation seed.")
     parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
-    parser.add_argument("--rotate", action="store_true", help="Apply Hadamard rotation.")
+    parser.add_argument(
+        "--rotate",
+        default=True,
+        action=_RotateAction,
+        help="Rotate the weights with Hadamard matrices before quantization (on by default; "
+        "--no-rotate for ablations). A model without a supported rotation is quantized unrotated "
+        "with a warning, or refused if --rotate is given.",
+    )
+    parser.add_argument(
+        "--rotation-scheme",
+        default="auto",
+        choices=("auto", "global", "local"),
+        help="With --rotate (QuaRot), where the rotations act. 'global': the residual stream, folded "
+        "into the weights. 'local': the inputs of the quantized linears, with online Hadamard "
+        "transforms the checkpoint needs at inference. 'auto' (default): local for models with "
+        "hyper-connections (Qwen4), whose stream has no rotation, global for all others.",
+    )
+    parser.add_argument(
+        "--rotation-sites",
+        default="auto",
+        help="[rotation-scheme local] Comma-separated inputs to transform: branch_input, "
+        "attention_output, down_input, branch_output. 'auto': the first three.",
+    )
+    parser.add_argument(
+        "--rotation-equalize",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="[rotation-scheme local] Balance features against the weights that read them before each "
+        "transform, on the original model's activations; --no-rotation-equalize: random signs.",
+    )
+    parser.add_argument(
+        "--rotation-center",
+        default=True,
+        action=argparse.BooleanOptionalAction,
+        help="[rotation-scheme local] Subtract the original model's mean activation before each transform "
+        "and add its effect as a constant bias.",
+    )
+    parser.add_argument(
+        "--rotation-windows",
+        type=int,
+        default=32,
+        help="[rotation-scheme local] Calibration windows --rotation-equalize and --rotation-center measure.",
+    )
+    parser.add_argument(
+        "--rotation-state",
+        type=str,
+        default=None,
+        help="[rotation-scheme local] Reuse the transforms of an earlier run (its "
+        "online_rotation.safetensors) instead of measuring them.",
+    )
     parser.add_argument(
         "--rotation-mode",
         type=str,
@@ -405,6 +462,16 @@ def get_args() -> argparse.Namespace:
         "directional step of --requant-dir-comp. Default: %(default)s; other values are experimental.",
     )
     parser.add_argument(
+        "--requant-residual-compensation",
+        type=float,
+        default=None,
+        metavar="BETA",
+        help="Share beta of the incoming stream error that a projection writing the residual stream compensates, in "
+        "[0, 1]: it fits W D + gamma (its own mismatch) + beta (the error of what its output is added to). Every other "
+        "projection only has the first part. Default: the same share as --requant-compensation; other values are "
+        "experimental.",
+    )
+    parser.add_argument(
         "--requant-compensation-bound",
         choices=("none", "local"),
         default="none",
@@ -431,9 +498,12 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--requant-reference-scope",
-        choices=("default", "writers", "writers_stream", "stream_and_readers"),
+        choices=("default", "paired", "writers", "writers_stream", "stream_and_readers"),
         default="default",
-        help="Experimental. Which Phase-2 solves read the reference stream. 'writers_stream': a "
+        help="Which Phase-2 solves read the reference stream. 'default': the complete objective, residual writers "
+        "against the reference residual sum and every other projection against its paired output, for RTN, GPTQ and "
+        "GPTAQ alike. 'paired': the writers against their paired output as well (the former default of GPTQ and GPTAQ; "
+        "continues their checkpoints). The others are experimental. 'writers_stream': a "
         "residual-stream writer is solved against its own output on the quantized input plus the "
         "incoming stream error, every other projection against shared inputs (no paired-input "
         "term anywhere). 'writers': the writers keep the full reference residual sum, every other "
@@ -690,6 +760,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
     # ``use_requant: false`` it is a contradiction and raises.
     with open(config_path) as fh:
         raw_quant = (yaml.safe_load(fh) or {}).get("quant") or {}
+    raw_rotation = raw_quant.get("rotation") or {}
     algorithm, use_requant = resolve_requant_selector(
         e.quant.algorithm, raw_quant.get("use_requant") if "use_requant" in raw_quant else None
     )
@@ -725,6 +796,14 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "alpha": e.quant.alpha,
         "requant": use_requant,
         "rotate": e.quant.rotation.enabled,
+        # Asked for in the preset, not only by the default of the schema.
+        "rotation_required": bool(raw_rotation.get("required", raw_rotation.get("enabled", False))),
+        "rotation_scheme": str(e.quant.rotation.scheme),
+        "rotation_sites": e.quant.rotation.local_sites,
+        "rotation_equalize": e.quant.rotation.local_equalize,
+        "rotation_center": e.quant.rotation.local_center,
+        "rotation_windows": e.quant.rotation.local_windows,
+        "rotation_state": e.quant.rotation.local_state_path,
         "rotation_mode": str(e.quant.rotation.mode),
         "online_compensation": e.quant.rotation.online_compensation,
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
@@ -746,6 +825,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_min_gain_eps": e.quant.requant.min_gain_eps,
         "requant_threshold": str(getattr(e.quant.requant, "threshold", "exact")),
         "requant_compensation": e.quant.requant.compensation,
+        "requant_residual_compensation": getattr(e.quant.requant, "residual_compensation", None),
         "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
         "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
         "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
@@ -871,6 +951,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "min_gain_eps": args.requant_min_gain_eps,
             "threshold": getattr(args, "requant_threshold", "exact"),
             "compensation": getattr(args, "requant_compensation", REQUANT_COMPENSATION),
+            "residual_compensation": getattr(args, "requant_residual_compensation", None),
             "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
             "token_weight": getattr(args, "requant_token_weight", "none"),
             "precision": getattr(args, "requant_precision", "default"),
@@ -893,7 +974,14 @@ def _experiment_from_args(args: argparse.Namespace):
         },
         "rotation": {
             "enabled": args.rotate,
+            "required": bool(args.rotate and getattr(args, "rotation_required", False)),
             "seed": args.seed,
+            "scheme": getattr(args, "rotation_scheme", "auto"),
+            "local_sites": getattr(args, "rotation_sites", "auto"),
+            "local_equalize": getattr(args, "rotation_equalize", True),
+            "local_center": getattr(args, "rotation_center", True),
+            "local_windows": getattr(args, "rotation_windows", 32),
+            "local_state_path": getattr(args, "rotation_state", None),
             "mode": args.rotation_mode,
             "online_compensation": args.online_compensation,
             "optimized_rotation_path": args.optimized_rotation_path,
@@ -1150,6 +1238,8 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     import inspect
 
     from auto_quant import AutoQuant, CalibrationConfig
+    from auto_quant.algorithms.transforms.rotation.local import LocalRotation
+    from auto_quant.export.exporter import write_quant_settings
 
     from auto_quant.modeling.moe_unfuse import (
         patch_fused_moe_loading,
@@ -1199,6 +1289,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
             print(f"[Info] experimental model dtype: {load_dtype}")
         model = AutoModelForCausalLM.from_pretrained(
             args.pretrained_model,
+            config=AutoConfig.from_pretrained(args.pretrained_model, trust_remote_code=True),  # see eval.model_loader
             dtype=load_dtype,
             device_map=load_device_map,
             trust_remote_code=True,
@@ -1255,6 +1346,9 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         if disk_ctx is not None:
             disk_ctx.close()
     elapsed_min = (time.time() - tick) / 60.0
+    # As it was executed: without the default rotation if the model does not support it.
+    quant_config = quant.quant_config
+    args.rotate = bool(quant_config.rotation.enabled)
 
     if not dp.is_main():
         return {"backend": "standalone", "device": device, "quantized_layers": len(quantizers)}
@@ -1265,27 +1359,14 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         from auto_quant.modeling.disk_layerwise import assemble_hf_checkpoint
 
         assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
-        tokenizer.save_pretrained(out_dir)
-        import json as _json
-
-        (out_dir / "quant_config.json").write_text(
-            _json.dumps(
-                {
-                    "bits": args.bits,
-                    "algorithm": args.algorithm,
-                    "a_bits": int(getattr(args, "a_bits", 16)),
-                    "a_asym": bool(getattr(args, "a_asym", True)),
-                    "a_clip_ratio": float(getattr(args, "a_clip_ratio", 0.9)),
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
+        local = disk_ctx.streaming_rotation if isinstance(disk_ctx.streaming_rotation, LocalRotation) else None
+        write_quant_settings(out_dir, "auto_quant", quant_config, local)
     else:
         quant.export(str(out_dir))
-        tokenizer.save_pretrained(out_dir)
+    # From here on config.yaml describes these weights, whatever happens to the evaluation.
+    for path in {out_dir / "config.yaml", Path(args.save_config or out_dir / "config.yaml")}:
+        _experiment_from_args(args).save(str(path))
+    tokenizer.save_pretrained(out_dir)
 
     summary = {
         "backend": "standalone",
@@ -1319,11 +1400,12 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
             )
             model = AutoModelForCausalLM.from_pretrained(
                 str(out_dir),
+                config=AutoConfig.from_pretrained(str(out_dir), trust_remote_code=True),
                 dtype=torch.bfloat16,
                 device_map=reload_map,
                 trust_remote_code=True,
             )
-            if args.rotate and args.online_compensation:
+            if LocalRotation.needed_by(out_dir) or (args.rotate and args.online_compensation):
                 from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
 
                 prepare_fused_moe_after_load(model, False)
@@ -1347,7 +1429,12 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         else:
             eval_device = _resolve_eval_device(model, device)
 
-        if args.rotate and getattr(args, "rotation_mode", "quarot") == "spinquant":
+        if LocalRotation.needed_by(out_dir):
+            from auto_quant.modeling.analyzer import ModelAnalyzer
+
+            n = LocalRotation.of_checkpoint(ModelAnalyzer(model), out_dir).wrap_model()
+            print(f"[Info] restored the online rotations of {n} linears for PPL eval")
+        elif args.rotate and getattr(args, "rotation_mode", "quarot") == "spinquant":
             from auto_quant.algorithms.transforms.rotation.spinquant import (
                 restore_spinquant_hooks_for_inference,
             )
@@ -1395,8 +1482,8 @@ def main() -> None:
 
     if world > 1 and args.rotate and not args.disk_layerwise:
         raise RuntimeError(
-            "torchrun + rotate without --disk-layerwise would load a full CPU "
-            "model replica per rank (~70GB+). Prefer:\n"
+            "torchrun + rotate (on by default) without --disk-layerwise would load a full CPU "
+            "model replica per rank (~70GB+). Pass --no-rotate for an unrotated run, or prefer:\n"
             "  torchrun --nproc_per_node=8 scripts/run_quantization.py \\\n"
             "    --config configs/qwen3.5/qwen3.5-35b-rtn-rotate-requant.yaml\n"
             "(disk_layerwise + streaming rotate), or single-process CPU offload."
@@ -1418,11 +1505,13 @@ def main() -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
     model_name = Path(args.pretrained_model).resolve().name
 
-    # Persist the resolved config into the run folder for reproducibility.
+    # Persist the resolved config into the run folder for reproducibility. A checkpoint that is in the folder
+    # already keeps the config.yaml it is loaded with until this run has replaced its weights.
     if dp.is_main():
-        cfg_path = Path(args.save_config) if args.save_config else out_dir / "config.yaml"
-        _experiment_from_args(args).save(str(cfg_path))
-        print(f"[Info] resolved config -> {cfg_path}")
+        if args.save_config or not (out_dir / "config.json").is_file():
+            cfg_path = Path(args.save_config) if args.save_config else out_dir / "config.yaml"
+            _experiment_from_args(args).save(str(cfg_path))
+            print(f"[Info] resolved config -> {cfg_path}")
         if world > 1:
             print(f"[Info] data-parallel across {world} GPUs (torchrun); samples sharded per rank.")
 

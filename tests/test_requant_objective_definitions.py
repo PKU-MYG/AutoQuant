@@ -23,6 +23,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 
 import auto_quant.kernels.dir_comp as dir_comp
 import auto_quant.kernels.requant as kernel
+from auto_quant.algorithms.transforms.rotation import RotationConfig
 from auto_quant.calibration.driver import run_rtn
 from auto_quant.config import QuantConfig, ReQuantHParams
 
@@ -271,7 +272,8 @@ def test_objective_matches_its_definition(name, monkeypatch):
         monkeypatch.setattr(kernel, "_execute_requant_jobs", jobs)
         monkeypatch.setattr(dir_comp, "refine_block_direction_aware", direction)
         monkeypatch.setattr(dir_comp, "solve_dircomp_rows_parallel_greedy", rows)
-        config = QuantConfig(algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, requant=requant)
+        config = QuantConfig(algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, requant=requant,
+                             rotation=RotationConfig(enabled=False))
         run_rtn(model, config, batches, device="cpu", seqlen=32)
     scoped = requant.reference_scope in ("writers", "writers_stream")
     assert reference.checked == (

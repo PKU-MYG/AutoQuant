@@ -27,7 +27,7 @@ from _dependency_models import build_model, calibration_batches, clone, executio
 
 QWEN35_REGISTRATION = [
     ["linear_attn.out_proj"],
-    ["linear_attn.in_proj_qkv"], ["linear_attn.in_proj_z"], ["linear_attn.in_proj_b"], ["linear_attn.in_proj_a"],
+    ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a"],
     ["mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj"], ["mlp.shared_expert.down_proj"],
     ["mlp.experts.0.gate_proj", "mlp.experts.0.up_proj"], ["mlp.experts.0.down_proj"],
     ["mlp.experts.1.gate_proj", "mlp.experts.1.up_proj"], ["mlp.experts.1.down_proj"],
@@ -66,7 +66,7 @@ def test_declared_and_possible_feeding():
 
 def test_order_moves_only_what_a_dependency_requires():
     ordered = order_groups_by_dependency(QWEN35_REGISTRATION)
-    assert ordered == QWEN35_REGISTRATION[1:5] + [QWEN35_REGISTRATION[0]] + QWEN35_REGISTRATION[5:]
+    assert ordered == [QWEN35_REGISTRATION[1], QWEN35_REGISTRATION[0]] + QWEN35_REGISTRATION[2:]
     # A list already in dependency order comes back unchanged (Llama, dense Qwen).
     llama = [["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], ["self_attn.o_proj"],
              ["mlp.gate_proj", "mlp.up_proj"], ["mlp.down_proj"]]
@@ -84,7 +84,7 @@ def test_order_moves_only_what_a_dependency_requires():
 def test_stages_separate_everything_that_may_feed():
     stages = dependency_stages(order_groups_by_dependency(QWEN35_REGISTRATION))
     assert [[names[0] for names in stage] for stage in stages] == [
-        ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a"],
+        ["linear_attn.in_proj_qkv"],
         ["linear_attn.out_proj"],
         ["mlp.shared_expert.gate_proj", "mlp.experts.0.gate_proj", "mlp.experts.1.gate_proj"],
         ["mlp.shared_expert.down_proj", "mlp.experts.0.down_proj", "mlp.experts.1.down_proj"],

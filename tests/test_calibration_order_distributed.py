@@ -9,7 +9,7 @@ other ones than the merged, so the statistics every rank solved with are
 checked against the closed forms on the finished model over the *whole*
 calibration set, exactly as in the single-process tests. For RTN + ReQuant
 that includes the residual-sum targets of the projections that write the
-residual stream (``rtn-native-moe``: the attention outputs and the gated
+residual stream (``*-native-moe``: the attention outputs and the gated
 shared expert, whose target subtracts the committed routed sum).
 
 The fixture routes each token to one of eight experts over tiny shards, so
@@ -58,6 +58,8 @@ RUNNERS = {
     "gptq": ("gptq", "scaled", lambda: gptq_tests._config("gptq")),
     "gptq-requant": ("gptq", "scaled", lambda: gptq_tests._config("gptq", "paired")),
     "gptaq-requant": ("gptq", "scaled", lambda: gptq_tests._config("gptaq", "paired")),
+    "gptq-native-moe": ("gptq", "native-moe", lambda: gptq_tests._config("gptq", "paired")),
+    "gptaq-native-moe": ("gptq", "native-moe", lambda: gptq_tests._config("gptaq", "paired")),
 }
 #: The block-wide collection of earlier releases, rebuilt by patching the
 #: driver inside each rank (``_run``): a negative control only.

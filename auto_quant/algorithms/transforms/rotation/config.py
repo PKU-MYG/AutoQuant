@@ -15,18 +15,62 @@ class RotationMode(StrEnum):
     """SpinQuant path (R1–R4 via SpinQuantPreprocessor; dense + MoE; hybrid unsupported)."""
 
 
+class RotationScheme(StrEnum):
+    """Where QuaRot's Hadamard rotations act (``mode=quarot``)."""
+
+    auto = "auto"
+    """``global`` where it is exact, ``local`` for models with hyper-connections (Qwen4)."""
+
+    rotate_stream = "global"
+    """Rotate the residual stream and fold the rotation into the weights around it."""
+
+    around_linears = "local"
+    """Rotate the inputs of the quantized linears only, with online transforms
+    (:mod:`~auto_quant.algorithms.transforms.rotation.local`). Needs no symmetry of the residual stream;
+    a gated MLP without a norm before ``down_proj`` where ``down_input`` is among the sites."""
+
+
 @dataclass
 class RotationConfig(BaseConfig):
     """QuaRot / SpinQuant rotation applied to the FP model pre-quantization."""
 
-    enabled: bool = False
-    """Master switch for the rotation transform."""
+    enabled: bool = True
+    """Master switch for the rotation transform. A model without a supported
+    rotation is quantized unrotated, with a warning, unless ``required`` is set."""
+
+    required: bool = False
+    """Fail instead of leaving a model unrotated that has no supported rotation
+    (set by an explicit ``--rotate`` or ``rotation.enabled: true``)."""
 
     seed: int = 0
     """Seed used to construct random Hadamard matrices."""
 
     mode: RotationMode = RotationMode.quarot
     """Rotation implementation (see :class:`RotationMode`)."""
+
+    scheme: RotationScheme = RotationScheme.auto
+    """Where the rotations act (see :class:`RotationScheme`)."""
+
+    local_sites: str = "auto"
+    """``scheme=local``: comma-separated activations to transform, of
+    ``branch_input``, ``attention_output``, ``down_input`` and ``branch_output``
+    (``auto``: the first three)."""
+
+    local_equalize: bool = True
+    """``scheme=local``: balance the features of a transformed input against the
+    weights that read them, on the original model's activations. False: random signs."""
+
+    local_center: bool = True
+    """``scheme=local``: subtract the original model's mean activation from a
+    transformed input; what the weights make of it is added as a constant bias."""
+
+    local_windows: int = 32
+    """``local_equalize``, ``local_center``: leading calibration windows the
+    activations are measured on."""
+
+    local_state_path: str | None = None
+    """``scheme=local``: take the transforms from this file (``online_rotation.safetensors``
+    of an earlier run) instead of measuring them, so several runs rotate alike."""
 
     fuse_layer_norms: bool = True
     """Fold RMSNorm scales into the following linears before rotating."""
@@ -46,15 +90,18 @@ class RotationConfig(BaseConfig):
     optimized_rotation_path: str | None = None
     """Path to a checkpoint of learned R1/R2 matrices (None = random Hadamard)."""
 
-    online_compensation: bool = True
-    """Wrap ``down_proj`` with a runtime online Hadamard so its input-side
-    rotation is applied at inference time. When False the down_proj Hadamard is
-    skipped and the export needs no hooks."""
+    online_compensation: bool = False
+    """R4: wrap ``down_proj`` with a runtime online Hadamard so its input-side
+    rotation is applied at inference time (CLI ``--online-compensation``). When
+    False, as by default on the command line, only the offline rotations R1 and R2
+    act and the export runs without hooks in any engine. Not used by ``scheme=local``,
+    whose sites include the input of ``down_proj``."""
 
     tie_gating: bool = True
     """For tied-embedding models, skip LN fusion and the R1 residual rotation,
-    keeping only R2 (OV) + the down_proj online Hadamard. When False, untie the
-    head and apply the full rotation (LN fusion + R1 + R2)."""
+    keeping only R2 (OV) and, with ``online_compensation``, the down_proj online
+    Hadamard. When False, untie the head and apply the full rotation (LN fusion +
+    R1 + R2)."""
 
     spinquant_r1: bool = True
     """SpinQuant: apply the R1 residual/hidden rotation."""

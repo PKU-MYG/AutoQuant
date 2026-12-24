@@ -472,9 +472,7 @@ def _capture_block_mlp_streams(
     N = n_win * seqlen
     dtype = inps.dtype
 
-    x_q_buf = host_bank((N, hidden), dtype)
-    x_f_buf = host_bank((N, hidden), dtype)
-    y_0_buf = host_bank((N, hidden), dtype)
+    x_q_buf, x_f_buf, y_0_buf = (host_bank((N, hidden), dtype, near=dev) for _ in range(3))
 
     rec: dict[str, torch.Tensor] = {}
     gate_lin = mlp_info["gate"]
@@ -547,8 +545,8 @@ class _BlockOutput:
     it returns to a bank that replaces them.
     """
 
-    def __init__(self, bank: torch.Tensor, dtype: torch.dtype, load: Callable, *, max_bytes: int = 1 << 30):
-        self._bank, self._dtype, self._load, self._max_bytes = bank, dtype, load, max_bytes
+    def __init__(self, bank: torch.Tensor, dtype: torch.dtype, load: Callable, *, max_bytes: int = 1 << 30, near=None):
+        self._bank, self._dtype, self._load, self._max_bytes, self._near = bank, dtype, load, max_bytes, near
         #: Per solve: dz of all tokens, the columns of down_proj, and the function that gives dz until it is known.
         self._changes: list[list] = []
         self._rewritten: Optional[torch.Tensor] = None
@@ -583,7 +581,7 @@ class _BlockOutput:
             self._bank, self._rewritten, self._changes = self._rewritten, None, []
         elif sum(kept.numel() * kept.element_size() for kept, _, _ in self._changes) > self._max_bytes:
             same = self._bank.dtype == self._dtype
-            self._rewritten = self._bank if same else host_bank(self._bank.shape, self._dtype)
+            self._rewritten = self._bank if same else host_bank(self._bank.shape, self._dtype, near=self._near)
 
 
 def _feature_change(is_gate: bool, Q_g: torch.Tensor, Q_u: torch.Tensor, dq: torch.Tensor):
@@ -710,7 +708,8 @@ def refine_block_direction_aware(
         return _to_device(bank, rows, dev, work)
 
     output = _BlockOutput(
-        streams["y_0"], torch.float32 if get_residual_arithmetic() == "corrected" else streams["y_0"].dtype, _load
+        streams["y_0"], torch.float32 if get_residual_arithmetic() == "corrected" else streams["y_0"].dtype, _load,
+        near=dev,
     )
 
     def _token_batches():

@@ -21,6 +21,7 @@ from auto_quant.exceptions import AutoQuantConfigurationError
 from auto_quant.modeling.analyzer import ModelAnalyzer
 from auto_quant.modeling.block_replay import BlockContext, ContextRecorder, WindowTensor, has_window_tensor
 from auto_quant.modeling.ngram_embedding import ShardedNGramEmbedding, pin_ngram_tables_
+from auto_quant.modeling.resume_checkpoints import MANIFEST_NAME
 
 CPU = torch.device("cpu")
 
@@ -251,7 +252,11 @@ def test_plain_residual_blocks_have_no_injection():
 
 def _quant_config(**overrides):
     requant = overrides.pop("requant", None)
-    fields = dict(bits=4, group_size=16, sym=True, algorithm="rtn", use_requant=requant is not None)
+    # Without the rotation: most tests read the exports with the official classes, which have no online transforms.
+    fields = dict(
+        bits=4, group_size=16, sym=True, algorithm="rtn", use_requant=requant is not None,
+        rotation=RotationConfig(enabled=False),
+    )
     if requant is not None:
         fields["requant"] = ReQuantHParams(**requant)
     return QuantConfig(**{**fields, **overrides})
@@ -259,8 +264,7 @@ def _quant_config(**overrides):
 
 @pytest.mark.parametrize(
     "requant",
-    [dict(token_weight="rmsnorm"), dict(reader_weight="mismatch"), dict(reference_scope="writers_stream"),
-     dict(dir_comp="gate")],
+    [dict(token_weight="rmsnorm"), dict(reader_weight="mismatch"), dict(dir_comp="gate")],
     ids=lambda options: next(iter(options)),
 )
 def test_options_of_a_plain_residual_stream_are_refused(requant):
@@ -272,10 +276,10 @@ def test_options_of_a_plain_residual_stream_are_refused(requant):
     assert all(torch.equal(value, before[key]) for key, value in model.state_dict().items())
 
 
-def test_rotation_cross_layer_validation_and_joint_qk_are_refused():
+def test_global_rotation_cross_layer_validation_and_joint_qk_are_refused():
     model = HyperModel()
     with pytest.raises(AutoQuantConfigurationError, match="gate of its own"):
-        config = _quant_config(rotation=RotationConfig(enabled=True))
+        config = _quant_config(rotation=RotationConfig(enabled=True, scheme="global"))
         driver.run_rtn(model, config, [torch.zeros(1, 4, dtype=torch.long)], device="cpu", seqlen=4)
     with pytest.raises(AutoQuantConfigurationError, match="cross_layer_val=existing"):
         driver._check_hyper_connections(ModelAnalyzer(model), _quant_config(requant=dict(cross_layer_val="existing")))
@@ -462,8 +466,8 @@ def test_cached_and_streamed_references_agree(source, tmp_path, monkeypatch, ref
     assert all(torch.equal(one[key], two[key]) for key in one)
 
 
-def test_interrupted_run_resumes_bit_for_bit(source, tmp_path, monkeypatch):
-    _quantize(source, tmp_path / "whole", requant=REQUANT["paired"])
+def _interrupt(monkeypatch, source, out, **options):
+    """A run of these options that stops when its third block has been written."""
     persist = driver._persist_block
 
     def interrupted(session, block):
@@ -471,11 +475,45 @@ def test_interrupted_run_resumes_bit_for_bit(source, tmp_path, monkeypatch):
         if block.index == 2:
             raise KeyboardInterrupt
 
-    monkeypatch.setattr(driver, "_persist_block", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        _quantize(source, tmp_path / "parts", requant=REQUANT["paired"])
-    monkeypatch.setattr(driver, "_persist_block", persist)
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(driver, "_persist_block", interrupted)
+        _quantize(source, out, **options)
+
+
+def test_interrupted_run_resumes_bit_for_bit(source, tmp_path, monkeypatch):
+    _quantize(source, tmp_path / "whole", requant=REQUANT["paired"])
+    _interrupt(monkeypatch, source, tmp_path / "parts", requant=REQUANT["paired"])
     _quantize(source, tmp_path / "parts", resume=True, requant=REQUANT["paired"])
+    one, two = _tensors(tmp_path / "whole"), _tensors(tmp_path / "parts")
+    assert all(torch.equal(one[key], two[key]) for key in one)
+
+
+def test_a_refinement_that_quantized_the_control_inputs_is_not_continued(source, tmp_path, monkeypatch):
+    """With 4-bit activations, earlier releases calibrated the gates, mixers and routers on quantized inputs, too."""
+    options = dict(a_bits=4, requant=REQUANT["paired"])
+    _quantize(source, tmp_path / "whole", **options)
+    _interrupt(monkeypatch, source, tmp_path / "parts", **options)
+    path = tmp_path / "parts" / MANIFEST_NAME
+    written = path.read_text()
+    earlier = json.loads(written)
+    assert earlier["run_identity"].pop("unquantized_inputs") == "control"
+    path.write_text(json.dumps(earlier))
+    with pytest.raises(RuntimeError, match="also quantized the activations that the gates"):
+        _quantize(source, tmp_path / "parts", resume=True, **options)
+    path.write_text(written)
+    _quantize(source, tmp_path / "parts", resume=True, **options)
+    one, two = _tensors(tmp_path / "whole"), _tensors(tmp_path / "parts")
+    assert all(torch.equal(one[key], two[key]) for key in one)
+
+
+def test_a_gptq_run_of_the_former_default_continues_with_its_objective(source, tmp_path, monkeypatch):
+    """GPTQ + ReQuant compared paired outputs only until every initialiser got the complete objective."""
+    former = dict(run=driver.run_gptq_family, algorithm="gptq", requant=dict(mismatch="paired", reference_scope="paired"))
+    _quantize(source, tmp_path / "whole", **former)
+    _interrupt(monkeypatch, source, tmp_path / "parts", **former)
+    with pytest.raises(RuntimeError, match="--requant-reference-scope paired"):
+        _quantize(source, tmp_path / "parts", resume=True, **{**former, "requant": dict(mismatch="paired")})
+    _quantize(source, tmp_path / "parts", resume=True, **former)
     one, two = _tensors(tmp_path / "whole"), _tensors(tmp_path / "parts")
     assert all(torch.equal(one[key], two[key]) for key in one)
 

@@ -118,9 +118,10 @@ class CrossLayerValidator:
         val_inps: torch.Tensor,      # [N_val, seqlen, hidden] on CPU
         val_ctx: Any,                # BlockContext matching val_inps batch_size
         batch_size: int,
+        device: Any = None,          # the GPU the blocks run on
     ):
-        self.val_inps = host_bank(val_inps.shape, val_inps.dtype).copy_(val_inps)
-        self.val_fp_inps = host_bank(val_inps.shape, val_inps.dtype).copy_(val_inps)
+        self.val_inps = host_bank(val_inps.shape, val_inps.dtype, near=device).copy_(val_inps)
+        self.val_fp_inps = host_bank(val_inps.shape, val_inps.dtype, near=device).copy_(val_inps)
         self.val_ctx = val_ctx
         self.batch_size = max(1, int(batch_size))
         self.n_samples = int(val_inps.shape[0])
@@ -134,7 +135,7 @@ class CrossLayerValidator:
         layer_idx: int,
         dev: torch.device,
     ) -> torch.Tensor:
-        out_cpu = host_bank(inps_cpu.shape, inps_cpu.dtype)
+        out_cpu = host_bank(inps_cpu.shape, inps_cpu.dtype, near=dev)
         for s0 in range(0, self.n_samples, self.batch_size):
             s1 = min(self.n_samples, s0 + self.batch_size)
             extra_args, kwargs = self.val_ctx.resized(layer_idx, s1 - s0, range(s0, s1))

@@ -419,7 +419,7 @@ def test_solver_fields_reach_the_gptq_solve(tmp_path, use_requant):
 def test_ignored_layers_stay_in_full_precision(tmp_path, algorithm):
     cli = t._load_cli()
     path = _preset(tmp_path, dict(algorithm=algorithm, use_requant=True, bits=4, clip_scale_search=False,
-                                  ignore_layers=["in_proj_z"]))
+                                  rotation=dict(enabled=False), ignore_layers=["in_proj_z"]))
     config = cli._build_standalone_quant_config(t._cli_args(cli, "--config", path))
     model = t._build(T=t.T, n_layers=1, seed=5)
     before = copy.deepcopy(model.state_dict())

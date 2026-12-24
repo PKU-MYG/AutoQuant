@@ -1088,12 +1088,20 @@ def _refuse_layer_entries(
     return entries
 
 
+#: Rotated tensors outside the decoder blocks, next to the layer files of a run whose residual stream is rotated.
+NON_BLOCK_FILE = "non_block.pt"
+
+
 def save_rotated_non_block(
     model: nn.Module,
     save_dir: str | Path,
     loader: ShardedSafetensorsLoader,
+    residual_rotation: torch.Tensor | None = None,
 ) -> Path:
     """Persist rotated embed / norm / lm_head (everything outside decoder blocks).
+
+    With ``residual_rotation`` the vision tensors that write into the residual
+    stream, which a text-only model does not hold, are added in the rotated basis.
 
     ``assemble_hf_checkpoint`` prefers this file over the source checkpoint for
     matching keys so streaming rotation survives export. ``mtp`` records
@@ -1116,13 +1124,18 @@ def save_rotated_non_block(
             # and also try the usual lm_head checkpoint key.
             ckpt_key = name
         state[ckpt_key] = param.detach().to("cpu").contiguous()
-    path = save_dir / "non_block.pt"
-    tmp = save_dir / ".non_block.pt.tmp"
+    if residual_rotation is not None:
+        from auto_quant.algorithms.transforms.rotation.transform import rotated_vision_writers
+
+        missing = [key for key in loader.weight_map if key not in state]
+        state.update(rotated_vision_writers(missing, loader.load, residual_rotation))
+    path = save_dir / NON_BLOCK_FILE
+    tmp = save_dir / f".{NON_BLOCK_FILE}.tmp"
     mtp = {
         "attached": getattr(model, "mtp", None) is not None,
         "rotation_adapter": mtp_rotation_adapted(model),
     }
-    torch.save({"state_dict": state, "mtp": mtp}, tmp)
+    torch.save({"state_dict": state, "mtp": mtp, "vision": residual_rotation is not None}, tmp)
     os.replace(tmp, path)
     logger.info("Saved rotated non-block tensors (%d) -> %s", len(state), path)
     return path
@@ -1246,12 +1259,19 @@ def assemble_hf_checkpoint(
     (embeddings, norm, lm_head, vision / MTP towers of multimodal
     checkpoints, block tensors the in-memory model never held such as Qwen4's
     n-gram table shards, ...) is copied
-    from ``non_block.pt`` when present (rotated embed/head, adapted MTP head),
+    from ``non_block.pt`` when present (rotated embed/head, vision tower, adapted MTP head),
     otherwise verbatim from the source shards. An MTP head saved in
-    ``non_block.pt`` is never refilled from the source. Aux files
+    ``non_block.pt`` is never refilled from the source. The online transforms
+    of a locally rotated run (``online_rotation.safetensors``) go along with
+    the weights they belong to. Aux files
     (config/tokenizer/...) are copied as-is; ``config.json`` additionally
-    records the MTP rotation adapter.
+    records the MTP rotation adapter and online transforms the weights need.
     """
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
+    from auto_quant.algorithms.transforms.rotation.local import stored_description
+    from auto_quant.algorithms.transforms.rotation.record import mark_checkpoint
+    from auto_quant.algorithms.transforms.rotation.transform import towers
+
     model_path = Path(model_path)
     layers_dir = Path(layers_dir)
     out_dir = Path(out_dir)
@@ -1264,21 +1284,20 @@ def assemble_hf_checkpoint(
     writer = _ShardWriter(out_dir, max_shard_bytes=max_shard_bytes)
     emitted: set[str] = set()
     quantizers: dict = {}
+    block_prefix = "model.layers"
     for f, attempt in layer_files:
         blob = torch.load(f, map_location="cpu", weights_only=False)
         if blob.get("attempt") != attempt:
             raise RuntimeError(f"{f} changed while the checkpoint was assembled")
-        entries = _refuse_layer_entries(
-            loader, blob["layer_index"], blob["state_dict"],
-            block_prefix=blob.get("block_prefix", "model.layers"),
-        )
+        block_prefix = blob.get("block_prefix", block_prefix)
+        entries = _refuse_layer_entries(loader, blob["layer_index"], blob["state_dict"], block_prefix=block_prefix)
         for key, tensor in entries.items():
             writer.add(key, tensor)
             emitted.add(key)
         quantizers.update(blob.get("quantizers", {}))
         del blob, entries
 
-    non_block_path = layers_dir / "non_block.pt"
+    non_block_path = layers_dir / NON_BLOCK_FILE
     non_block: dict[str, torch.Tensor] = {}
     mtp_meta: dict = {}
     if non_block_path.is_file():
@@ -1292,12 +1311,31 @@ def assemble_hf_checkpoint(
                 "and do not match a residual-rotated model. Resume the run to regenerate it.",
                 non_block_path,
             )
+        if "vision" not in payload and any(towers(loader.weight_map).values()):
+            logger.warning(
+                "%s predates the rotation of vision towers: image features stay in the source basis "
+                "and do not match a residual-rotated model. Resume the run to regenerate it.",
+                non_block_path,
+            )
 
     resolved_non_block: dict[str, torch.Tensor] = {}
     for key, tensor in non_block.items():
         resolved_non_block.setdefault(loader.resolve(key) or key, tensor)
     # Exact checkpoint keys take precedence over aliases that resolve to them.
     resolved_non_block.update(non_block)
+
+    if non_block:  # DeepSeek-V3, GLM-4.5: the draft layer follows the last block; transformers never builds it
+        number = re.compile(rf"(?:^|\.){re.escape(block_prefix.rsplit('.', 1)[-1])}\.(\d+)\.")
+        stems = {key[: m.start(1)] for key in emitted if (m := number.search(key))}
+        draft = [
+            key for key in loader.weight_map
+            if (m := number.search(key)) and key[: m.start(1)] in stems and int(m.group(1)) >= len(layer_files)
+        ]
+        if draft:
+            logger.warning(
+                "%d tensor(s) behind the last block (e.g. %s) are copied from the source and do not match the rotated "
+                "residual stream: do not draft with these layers, or quantize with --no-rotate.", len(draft), draft[0],
+            )
 
     for key in loader.weight_map:
         if key in emitted:
@@ -1340,6 +1378,13 @@ def assemble_hf_checkpoint(
         if target.resolve() == item.resolve():
             continue
         shutil.copy2(item, target)
+    online_rotation = None
+    if (layers_dir / LOCAL_ROTATION_FILE).is_file():
+        shutil.copy2(layers_dir / LOCAL_ROTATION_FILE, out_dir / LOCAL_ROTATION_FILE)
+        online_rotation = stored_description(out_dir / LOCAL_ROTATION_FILE)
+    else:
+        (out_dir / LOCAL_ROTATION_FILE).unlink(missing_ok=True)
+    mark_checkpoint(out_dir, online_rotation)
     if mtp_meta.get("rotation_adapter"):
         from auto_quant.modeling.qwen35_mtp import set_rotation_flag_in_config_dict
 

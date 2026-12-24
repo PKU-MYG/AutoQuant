@@ -112,7 +112,8 @@ and batch size; an OOM is recorded as `{"skipped": "oom"}`). The results go to
 with `phases.fp_ppl` / `phases.fp_qa` durations. This baseline is separate
 from the KL teacher, which is loaded again for the KL phase.
 `config.yaml` beside the quant checkpoint auto-fills rotate / dataset_root /
-eval_seqlen when present.
+eval_seqlen when present. The rotation recorded in `quant_config.json`, which is
+written with the weights, comes first.
 
 Teacher identities of in-memory models (all `--ref-cache-identity` modes)
 include the model class and a digest of its effective configuration, without
@@ -275,14 +276,16 @@ engines (Ray actors) inside every request-type call, so engine construction
 is part of the measured inference time (`backend_config.effective` says so).
 
 **Compatibility.** vLLM loads the stored weights as they are and cannot apply
-the online rotations (QuaRot online Hadamard, SpinQuant) or the
+the online rotations (QuaRot online Hadamard, the transforms of a local
+rotation in `online_rotation.safetensors`, SpinQuant) or the
 activation quantization the eval loader restores. Such checkpoints, from the
-resolved settings including a `quant_config.json` activation-quantization
-sidecar, are refused before any phase starts, by the same rule as
+resolved settings including a `quant_config.json` sidecar, are refused before
+any phase starts, by the same rule as
 `--speed-backend vllm` (`eval.speed.needs_online_wrappers`); use `--qa-backend
 hf` (the default), which restores the wrappers.
 A rotation without online compensation is folded into the weights and is
-accepted, as is an explicit `--no-rotate`. A dense fake-quant checkpoint runs
+accepted, as is an explicit `--no-rotate`. The transforms of a local rotation
+are part of the checkpoint: `--no-rotate` does not switch them off. A dense fake-quant checkpoint runs
 as dense weights: `accuracy.runtime_format` states the actual weights and
 kernels and `low_bit_kernels` is true only when vLLM itself loaded a low-bit
 format (e.g. a GPTQ export). The checkpoint's file manifest is pinned when the
@@ -384,7 +387,7 @@ model sharding and the batch configuration.
 AutoQuant fake-quant checkpoint stores weights on the low-bit grid in a dense
 dtype, so the timed GEMMs are dense bf16 (`"AutoQuant fake-quant W4 g128
 values stored as bfloat16; dense bfloat16 GEMMs (no low-bit kernels)"`); restored
-online Hadamard or activation-quantization wrappers are listed because they add
+online transforms or activation-quantization wrappers are listed because they add
 compute. The packed `int4/` shards are a storage format: no int4 inference
 kernel in this repository consumes them, and the report says so. Only a
 checkpoint whose transformers or vLLM integration supplies low-bit kernels

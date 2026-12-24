@@ -86,14 +86,15 @@ def recorded_run(model):
     it collects, whether either bank moved). ``blocks``: both banks after each
     block. ``teacher_batches``: streamed reference forwards. ``forwards``: every
     block forward of a bank, ``(layer, "student" | "teacher", bank rows,
-    writes back)`` in execution order.
+    writes back)`` in execution order; ``"mlp"``: the student's MLP alone, on
+    the inputs an earlier forward gave it.
     """
     record = SimpleNamespace(jobs={}, stages=[], blocks=[], teacher_batches=0, forwards=[])
     names = _named_linears(model)
     state = {}
     real_execute, real_layer = requant_kernel._execute_requant_jobs, driver.requant_layer
     real_block, real_reference = driver._quantize_rtn_block, driver._StreamedReference.__call__
-    real_forward = driver._forward_bank_batch
+    real_forward, real_replay = driver._forward_bank_batch, driver.MLPReplay.__call__
 
     def copy(bank):
         return None if bank is None else bank.detach().clone()
@@ -128,8 +129,12 @@ def recorded_run(model):
         record.stages.append(entry)
         return result
 
+    def replay_call(self, rows, *args):
+        record.forwards.append((state["layer"], "mlp", list(rows), False))
+        return real_replay(self, rows, *args)
+
     def block_call(session, policy, block):
-        state.update(session=session, inps=copy(session.inps), fp_inps=copy(session.fp_inps))
+        state.update(session=session, layer=block.index, inps=copy(session.inps), fp_inps=copy(session.fp_inps))
         times = real_block(session, policy, block)
         record.blocks.append({
             "layer": block.index, "reference": policy.reference,
@@ -152,6 +157,7 @@ def recorded_run(model):
             patch.object(driver, "_forward_bank_batch", forward), \
             patch.object(driver, "requant_layer", layer_call), \
             patch.object(driver, "_quantize_rtn_block", block_call), \
+            patch.object(driver.MLPReplay, "__call__", replay_call), \
             patch.object(driver._StreamedReference, "__call__", reference_call):
         yield record
 
@@ -390,10 +396,12 @@ def test_statistics_forwards_pair_the_same_bank_rows_in_order(reference_mode, mo
     rows = [[0, 1], [2, 3], [4]]
     for layer in range(len(model.model.layers)):
         forwards = [entry[1:] for entry in record.forwards if entry[0] == layer]
-        student = [entry for entry in forwards if entry[0] == "student"]
+        student = [entry for entry in forwards if entry[0] != "teacher"]
         teacher = [entry for entry in forwards if entry[0] == "teacher"]
         # probe + five stages + the one advancing replay, each over the rows in bank order
         assert [entry[1] for entry in student] == [rows[0]] + rows * 6
+        # nothing in front of the MLP changes between the routed experts' two stages: the second replays its inputs
+        assert [entry[0] for entry in student] == ["student"] * 10 + ["mlp"] * 3 + ["student"] * 6
         assert [entry[2] for entry in student] == [False] * 16 + [True] * 3
         if reference_mode == "cache":
             assert teacher == [("teacher", r, True) for r in rows]
@@ -406,7 +414,7 @@ def test_statistics_forwards_pair_the_same_bank_rows_in_order(reference_mode, mo
                     # the reference forward of a batch right before its statistics forward;
                     # only the last reference replay writes the teacher bank
                     expected.append(("teacher", r, stage == 4))
-                expected.append(("student", r, False))
+                expected.append(("mlp" if stage == 3 else "student", r, False))
         expected += [("student", r, True) for r in rows]
         assert forwards == expected
         assert len(teacher) == 12
@@ -507,8 +515,7 @@ def test_banks_advance_exactly_once_per_block(kind, reference_mode, monkeypatch)
             assert all(stage["teacher_in"] for stage in stages)
             assert moved == [False] * (len(stages) - 1) + [True]
     first = [stage["groups"] for stage in record.stages if stage["layer"] == 0]
-    assert first[0] == [["linear_attn.in_proj_qkv"], ["linear_attn.in_proj_z"],
-                        ["linear_attn.in_proj_b"], ["linear_attn.in_proj_a"]]
+    assert first[0] == [["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a"]]
     assert first[1] == [["linear_attn.out_proj"]]
     if kind == "native-dense":
         assert first[2:] == [[["mlp.gate_proj", "mlp.up_proj"]], [["mlp.down_proj"]]]

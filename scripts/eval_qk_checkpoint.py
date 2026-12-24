@@ -80,7 +80,9 @@ def main():
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
 
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer
+
+    from eval.model_loader import load_eval_model
 
     device = torch.device(args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint)
@@ -95,7 +97,8 @@ def main():
         frozen = list(frozen.to(torch.int64).split(1))
         result["evaluation_windows_sha256"] = token_windows_sha256(frozen)
     if not args.skip_ppl:
-        model = AutoModelForCausalLM.from_pretrained(args.checkpoint, dtype=torch.float32).to(device)
+        # With the online rotations and activation quantizers its weights were made for.
+        model = load_eval_model(args.checkpoint, dtype=torch.float32)[0].to(device)
         model.config.use_cache = False
         evaluate = _ppl_evaluator()
         _sync(device)

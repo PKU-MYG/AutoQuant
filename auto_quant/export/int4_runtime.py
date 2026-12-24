@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 from pathlib import Path
 from typing import Iterable
 
@@ -163,7 +164,14 @@ def pack_model_from_layer_dir(
     output_dir: str | Path,
     layers_subdir: str = "layers",
 ) -> Path:
-    """Pack int4 weights from incremental layer checkpoints (no full model load)."""
+    """Pack int4 weights from incremental layer checkpoints (no full model load).
+
+    The online transforms of a locally rotated run are copied along and named in the manifest: a model that
+    receives these weights needs them, too (``LocalRotation.load(...).wrap_model()``). The manifest also tells
+    which layer files were packed (:func:`stale_int4_problem`).
+    """
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE, stored_description
+
     fake_quant_dir = Path(fake_quant_dir)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -178,6 +186,7 @@ def pack_model_from_layer_dir(
         "bits": 4,
         "sym": True,
         "layers": [],
+        "packed_from": {path.name: _stamp(path) for path in layer_files},
     }
     total = 0
     entry_symmetries: set[bool] = set()
@@ -208,9 +217,40 @@ def pack_model_from_layer_dir(
             if len(entry_symmetries) == 1
             else None
         )
+    if (layers_dir / STATE_FILE).is_file():
+        shutil.copy2(layers_dir / STATE_FILE, output_dir / STATE_FILE)
+        manifest["rotation"] = {"file": STATE_FILE, **stored_description(output_dir / STATE_FILE)}
+    else:
+        (output_dir / STATE_FILE).unlink(missing_ok=True)
     (output_dir / "int4_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     logger.info("packed %d int4 entries -> %s", total, output_dir)
     return output_dir
+
+
+def _stamp(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_size, stat.st_mtime_ns]
+
+
+def stale_int4_problem(int4_dir: str | Path, fake_quant_dir: str | Path, layers_subdir: str = "layers") -> str | None:
+    """Why the packed weights in ``int4_dir`` are not those of the checkpoint ``fake_quant_dir``, or ``None``.
+
+    A later run in the same directory replaces the layer files and the checkpoint, not what was packed before. If the
+    layer files are gone, only the online transforms are compared.
+    """
+    from auto_quant.algorithms.transforms.rotation.record import marked_rotation
+
+    int4_dir, fake_quant_dir = Path(int4_dir), Path(fake_quant_dir)
+    try:
+        manifest = json.loads((int4_dir / "int4_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return f"its manifest cannot be read ({error})"
+    layer_files = sorted((fake_quant_dir / layers_subdir).glob("layer_*.pt"))
+    if layer_files and manifest.get("packed_from") != {path.name: _stamp(path) for path in layer_files}:
+        return f"it was not packed from the present files in {fake_quant_dir / layers_subdir}"
+    if (manifest.get("rotation") or {}).get("digest") != (marked_rotation(fake_quant_dir) or {}).get("digest"):
+        return "its weights are rotated differently"
+    return None
 
 
 @torch.no_grad()
@@ -220,7 +260,10 @@ def apply_int4_dir_to_model(
     layer_indices: Iterable[int] | None = None,
     dtype: torch.dtype = torch.bfloat16,
 ) -> int:
-    """Load per-layer int4 shards and write dequantized weights into ``model``."""
+    """Load per-layer int4 shards and write dequantized weights into ``model``.
+
+    Weights that were packed with online transforms (``rotation`` in the manifest) need them afterwards.
+    """
     int4_dir = Path(int4_dir)
     files = sorted(int4_dir.glob("int4_*.pt"))
     if not files:

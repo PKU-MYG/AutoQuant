@@ -1,12 +1,12 @@
 """Qwen3.5 multi-token prediction (MTP) head on the official classes.
 
-Current transformers ignores ``mtp.*`` checkpoint keys on both
-``Qwen3_5ForCausalLM`` (what ``AutoModelForCausalLM`` builds from a Qwen3.5
-checkpoint) and ``Qwen3_5ForConditionalGeneration``, so the head is lost on
-load and on ``save_pretrained``. This module registers the head on both
-classes (parameter names stay ``mtp.*``), keeps it consistent with the QuaRot
-R1 rotation of the main model, and restores the source checkpoint layout on
-export.
+Current transformers ignores ``mtp.*`` checkpoint keys on the dense and MoE
+``ForCausalLM`` classes (what ``AutoModelForCausalLM`` builds from a Qwen3.5
+checkpoint) and on their ``ForConditionalGeneration`` counterparts, so the head
+is lost on load and on ``save_pretrained``. This module registers the head on
+all four classes (parameter names stay ``mtp.*``), keeps it consistent with the
+QuaRot R1 rotation of the main model, and restores the source checkpoint layout
+on export.
 
 MTP computation (vLLM / SGLang ``qwen3_5_mtp.py``). For position ``t`` with
 main-model output ``h_t`` and the next token ``x[t+1]``::
@@ -69,14 +69,62 @@ _COMPOSITE_MODEL_TYPE = "qwen3_5"
 
 
 def install_qwen35_mtp_support() -> None:
-    """Register the MTP head on ``Qwen3_5ForCausalLM`` and ``Qwen3_5ForConditionalGeneration``."""
+    """Register the MTP head on the dense and MoE Qwen3.5 ``ForCausalLM`` / ``ForConditionalGeneration`` classes."""
     try:
         from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+        from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as moe
     except Exception as exc:  # noqa: BLE001
         logger.debug("Qwen3.5 MTP support not installed: %s", exc)
         return
-    for cls in (qwen.Qwen3_5ForCausalLM, qwen.Qwen3_5ForConditionalGeneration):
+    for cls in (
+        qwen.Qwen3_5ForCausalLM,
+        qwen.Qwen3_5ForConditionalGeneration,
+        moe.Qwen3_5MoeForCausalLM,
+        moe.Qwen3_5MoeForConditionalGeneration,
+    ):
         _install_on(cls)
+
+
+def _mtp_layer_classes(text_config):
+    """Decoder layer and RMSNorm of the MTP tower: those of the main model."""
+    if int(getattr(text_config, "num_experts", 0) or 0) > 0:
+        from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as moe
+
+        return _moe_mtp_layer, moe.Qwen3_5MoeRMSNorm
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
+
+    return qwen.Qwen3_5DecoderLayer, qwen.Qwen3_5RMSNorm
+
+
+def _moe_mtp_layer(config, layer_idx: int) -> nn.Module:
+    """MoE decoder layer whose experts are separate MLPs (``mlp.experts.N.gate_proj``).
+
+    The release stacks the experts of the main model but not those of the MTP tower.
+    """
+    from transformers.models.qwen3_5_moe import modeling_qwen3_5_moe as moe
+
+    from auto_quant.modeling.fused_moe.qwen3_5_moe import LinearQwen3_5MoeSparseMoeBlock
+
+    class _SparseMoeBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = int(config.num_experts)
+            self.gate = moe.Qwen3_5MoeTopKRouter(config)
+            self.experts = nn.ModuleList(
+                [moe.Qwen3_5MoeMLP(config, config.moe_intermediate_size) for _ in range(self.num_experts)]
+            )
+            self.shared_expert = moe.Qwen3_5MoeMLP(config, config.shared_expert_intermediate_size)
+            self.shared_expert_gate = nn.Linear(config.hidden_size, 1, bias=False)
+
+        experts_forward = LinearQwen3_5MoeSparseMoeBlock.experts_forward
+        forward = LinearQwen3_5MoeSparseMoeBlock.forward
+
+    stacked = copy.copy(config)
+    stacked.num_experts = 1  # placeholder block, replaced below
+    stacked.num_experts_per_tok = 1
+    layer = moe.Qwen3_5MoeDecoderLayer(stacked, layer_idx)
+    layer.mlp = _SparseMoeBlock()
+    return layer
 
 
 def _install_on(cls) -> None:
@@ -219,17 +267,13 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
 
     def __init__(self, text_config, num_layers: int, rotation_adapter: bool = False):
         super().__init__()
-        from transformers.models.qwen3_5.modeling_qwen3_5 import (
-            Qwen3_5DecoderLayer,
-            Qwen3_5RMSNorm,
-        )
-
+        DecoderLayer, RMSNorm = _mtp_layer_classes(text_config)
         hidden = int(text_config.hidden_size)
         self.num_layers = int(num_layers)
         self.fc = nn.Linear(hidden * 2, hidden, bias=False)
-        self.norm = Qwen3_5RMSNorm(hidden, eps=text_config.rms_norm_eps)
-        self.pre_fc_norm_hidden = Qwen3_5RMSNorm(hidden, eps=text_config.rms_norm_eps)
-        self.pre_fc_norm_embedding = Qwen3_5RMSNorm(hidden, eps=text_config.rms_norm_eps)
+        self.norm = RMSNorm(hidden, eps=text_config.rms_norm_eps)
+        self.pre_fc_norm_hidden = RMSNorm(hidden, eps=text_config.rms_norm_eps)
+        self.pre_fc_norm_embedding = RMSNorm(hidden, eps=text_config.rms_norm_eps)
 
         # Full-attention layers 0..num_layers-1 of a dedicated MTP cache.
         layer_config = copy.deepcopy(text_config)
@@ -237,7 +281,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         layer_config.num_hidden_layers = self.num_layers
         self.layer_config = layer_config
         self.layers = nn.ModuleList(
-            [Qwen3_5DecoderLayer(layer_config, idx) for idx in range(self.num_layers)]
+            [DecoderLayer(layer_config, idx) for idx in range(self.num_layers)]
         )
         self.rotation_adapter = Qwen3_5MTPRotationAdapter(hidden) if rotation_adapter else None
 
@@ -507,11 +551,11 @@ def _local_source_dir(model: nn.Module, output_dir: Path) -> Path | None:
 def preserve_source_mtp_weights(model: nn.Module, output_dir: str | Path) -> int:
     """Copy ``mtp.*`` tensors that ``save_pretrained`` did not write.
 
-    Dense Qwen3.5 saves them itself once the MTP module is attached, and a
-    model that holds the head never falls back to the source tensors, which
-    would not match a rotation-adapted head. MoE checkpoints keep per-expert
-    MTP tensors that this class does not rebuild; those are copied verbatim
-    so the exported checkpoint still matches the official weight map.
+    Qwen3.5, dense and MoE, saves them itself once the MTP module is attached,
+    and a model that holds the head never falls back to the source tensors,
+    which would not match a rotation-adapted head. For a model without the
+    head they are copied verbatim, so that the exported checkpoint still
+    matches the official weight map.
     """
     output_dir = Path(output_dir)
     source_dir = _local_source_dir(model, output_dir)
@@ -536,7 +580,8 @@ def restore_qwen35_source_layout(model: nn.Module, output_dir: str | Path) -> bo
     config. This restores the source ``config.json`` (architecture, vision
     config, token ids) with the exported text config nested under
     ``text_config``, and copies the tensors the text model never held
-    (``model.visual.*``) verbatim, matching the disk-layerwise assembly.
+    (``model.visual.*``), the ones writing into a rotated residual stream in
+    its basis, matching the disk-layerwise assembly.
     """
     output_dir = Path(output_dir)
     source_dir = _local_source_dir(model, output_dir)
@@ -564,7 +609,10 @@ def restore_qwen35_source_layout(model: nn.Module, output_dir: str | Path) -> bo
 
     towers = _missing_source_keys(source_dir, output_dir, lambda key: key.startswith("model.visual."))
     if towers:
-        _copy_source_tensors(source_dir, output_dir, towers, "visual.safetensors")
+        _copy_source_tensors(
+            source_dir, output_dir, towers, "visual.safetensors",
+            residual_rotation=getattr(model, "_residual_rotation", None),
+        )
     logger.info(
         "Restored the composite Qwen3.5 config (%s) and %d vision tensor(s) in %s.",
         merged.get("architectures"),
@@ -579,7 +627,9 @@ def _missing_source_keys(source_dir: Path, output_dir: Path, select) -> list[str
     return [key for key in _read_weight_map(source_dir) if select(key) and key not in saved]
 
 
-def _copy_source_tensors(source_dir: Path, output_dir: Path, keys: list[str], shard_name: str) -> int:
+def _copy_source_tensors(
+    source_dir: Path, output_dir: Path, keys: list[str], shard_name: str, residual_rotation: torch.Tensor | None = None
+) -> int:
     source_map = _read_weight_map(source_dir)
     tensors: dict[str, torch.Tensor] = {}
     by_shard: dict[str, list[str]] = {}
@@ -591,6 +641,10 @@ def _copy_source_tensors(source_dir: Path, output_dir: Path, keys: list[str], sh
         with safe_open(str(source_dir / shard), framework="pt", device="cpu") as handle:
             for key in shard_keys:
                 tensors[key] = handle.get_tensor(key)
+    if residual_rotation is not None:
+        from auto_quant.algorithms.transforms.rotation.transform import rotated_vision_writers
+
+        tensors.update(rotated_vision_writers(tensors, tensors.__getitem__, residual_rotation))
 
     from safetensors.torch import save_file
 

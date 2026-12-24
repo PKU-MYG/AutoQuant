@@ -4,8 +4,29 @@
 from __future__ import annotations
 
 import copy
+import itertools
 
 import torch
+
+#: Weights times candidate scales that the clip search holds at once.
+_SEARCH_TOGETHER = 1 << 26
+
+
+def replace_weight_(module: torch.nn.Module, values: torch.Tensor, dtype: torch.dtype | None = None) -> None:
+    """Give ``module`` the weight ``values``.
+
+    The weight of a routed expert may be a slice of the tensor all experts of its layer were loaded as. On a GPU it is
+    written in place: that tensor stays until its last slice is gone, so every tensor of its own would come on top.
+    """
+    weight = module.weight.data
+    values = values.to(weight.dtype if dtype is None else dtype)
+    if (
+        weight.is_cuda and weight.untyped_storage().nbytes() > weight.numel() * weight.element_size()
+        and values.dtype == weight.dtype and values.shape == weight.shape
+    ):
+        weight.copy_(values)
+    else:
+        module.weight.data = values
 
 
 def get_minq_maxq(bits, sym):
@@ -228,6 +249,14 @@ class WeightQuantizer(torch.nn.Module):
         self.zero = self.zero[..., 0].reshape(init_shape[:-1] + (-1,)).contiguous()
         self.g_idx = None
 
+    def _candidates_together(self, x) -> int:
+        """Candidates of the clip search scored at once: ``clip_scale_search_chunk``, fewer for a large weight.
+
+        The result does not depend on it.
+        """
+        chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
+        return max(1, min(chunk, _SEARCH_TOGETHER // max(1, x.numel())))
+
     def _score_dtype(self, x) -> torch.dtype:
         """Dtype the clip search computes and compares the errors of ``x`` in."""
         widen = getattr(self, "clip_scale_search_dtype", "weight") == "float32"
@@ -247,29 +276,30 @@ class WeightQuantizer(torch.nn.Module):
         if t <= 0:
             return scale
         fac = [1.0 - i / self.grid for i in range(t)]
+
+        def shrunk(end, start, count):
+            return torch.stack([f * xmax if end else torch.abs(f * xmin) for f in fac[start : start + count]])
+
         x_b = x.unsqueeze(0).to(self._score_dtype(x))
         best = torch.full_like(scale, float("inf"), dtype=torch.promote_types(x_b.dtype, scale.dtype))
         best_first = torch.full_like(scale, -1, dtype=torch.int32)
-        chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
-        for start in range(0, 2 * t, chunk):
-            # Candidate ``k < t`` is ``|f_k xmin|``, ``k >= t`` is ``f_(k-t) xmax``.
-            own = range(start, min(start + chunk, 2 * t))
-            bound = torch.stack([torch.abs(fac[k] * xmin) if k < t else fac[k - t] * xmax for k in own])
+        chunk = self._candidates_together(x)
+        beside = max(1, x.shape[-1] // 8)  # bounds of the other end at a time: little memory next to the candidates
+        for end, start in itertools.product((0, 1), range(0, t, chunk)):
+            bound = shrunk(end, start, chunk)
+            own = torch.arange(start, start + len(bound), dtype=torch.int32, device=x.device).view(-1, *[1] * scale.dim())
             # Shrinking lowers a bound, so the pairs with this bound start at the first shrink of
             # the other end that does not exceed it (``t``: there is none).
-            ends = max(0, min(t - start, len(own)))
-            other = torch.zeros_like(bound, dtype=torch.int32)
-            for f in fac:
-                if ends > 0:
-                    other[:ends] += f * xmax > bound[:ends]
-                if ends < len(own):
-                    other[ends:] += torch.abs(f * xmin) > bound[ends:]
-            first = torch.stack([k * t + other[n] if k < t else other[n] * t + (k - t) for n, k in enumerate(own)])
+            other = sum(
+                (shrunk(1 - end, k, beside).unsqueeze(0) > bound.unsqueeze(1)).sum(1, dtype=torch.int32)
+                for k in range(0, t, beside)
+            )
+            first = other * t + own if end else own * t + other
             scale1 = bound.clamp(min=1e-5) / self.maxq
-            q = sym_quant_dequant(x_b, scale1, self.maxq) - x_b
-            q.abs_()
-            q.pow_(self.norm)
-            err = torch.sum(q, -1, keepdim=True).masked_fill_(other >= t, float("inf"))
+            # One tensor of candidates: ``sym_quant_dequant(x_b, scale1, maxq) - x_b`` in place.
+            q = (x_b / scale1).round_().clamp_(-(self.maxq + 1), self.maxq).mul_(scale1).sub_(x_b)
+            err = torch.sum(q.abs_().pow_(self.norm), -1, keepdim=True).masked_fill_(other >= t, float("inf"))
+            del q
             chunk_best = err.amin(dim=0)
             order, pick = first.masked_fill_(err != chunk_best, t * t).min(dim=0)
             improved = (chunk_best < best) | ((chunk_best == best) & (order < best_first))
@@ -286,7 +316,7 @@ class WeightQuantizer(torch.nn.Module):
         t = int(self.maxshrink * self.grid)
         if t <= 0:
             return
-        chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
+        chunk = self._candidates_together(x)
         x_b = x.unsqueeze(0).to(self._score_dtype(x))
         best = torch.full(
             [x.shape[0], x.shape[1]], float("inf"), device=x.device
@@ -389,7 +419,7 @@ class WeightQuantizer(torch.nn.Module):
         t = int(self.maxshrink * self.grid)
         if t <= 0:
             return
-        chunk = max(1, int(getattr(self, "clip_scale_search_chunk", 16)))
+        chunk = self._candidates_together(x)
         # Match nested: ``best`` is fp32 ``inf`` (default dtype of ``torch.full``).
         best = torch.full([x.shape[0]], float("inf"), device=x.device)
         x_b = x.unsqueeze(0).to(self._score_dtype(x))
@@ -585,12 +615,19 @@ def group_param_quantizer(
             "group_param_quantizer: per-column parameters are not constant "
             "within each column group."
         )
+    return with_group_params(template, group_scale, group_zero, groupsize, None if g_idx is None else index.clone())
+
+
+def with_group_params(
+    template: WeightQuantizer, scale: torch.Tensor, zero: torch.Tensor, groupsize: int, g_idx: torch.Tensor | None = None,
+) -> WeightQuantizer:
+    """A copy of ``template`` with the compact parameters (``[out_features, n_groups]``) of groups of ``groupsize`` columns."""
     quantizer = copy.deepcopy(template)
     quantizer.weight_groupsize = int(groupsize)
-    quantizer.scale = group_scale
-    quantizer.zero = group_zero
+    quantizer.scale = scale
+    quantizer.zero = zero
     if "g_idx" not in quantizer._buffers:
         # Quantizers unpickled from releases without the buffer.
         quantizer.register_buffer("g_idx", None)
-    quantizer.g_idx = None if g_idx is None else index.clone()
+    quantizer.g_idx = g_idx
     return quantizer

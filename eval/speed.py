@@ -576,8 +576,12 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     ``model_path`` adds the ``quant_config.json`` activation-quantization
     fallback the loader also applies.
     """
+    from auto_quant.algorithms.transforms.rotation.local import LocalRotation
+
     wrappers = []
-    if ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
+    if model_path is not None and LocalRotation.needed_by(model_path):
+        wrappers.append("online Hadamard (local rotation)")
+    elif ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
         wrappers.append("SpinQuant online rotations")
     elif ckpt_cfg.rotate and ckpt_cfg.online_compensation:
         wrappers.append("online Hadamard (down_proj)")

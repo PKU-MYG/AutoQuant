@@ -310,13 +310,13 @@ def test_qwen35_registers_the_linear_attention_output_projection_first():
     model, batches = _tiny_qwen35_moe()
     analyzer = ModelAnalyzer(model)
     block = analyzer.get_layers()[0]
-    registered = [names[0] for names in analyzer.get_registration_groups(block)]
+    registered = analyzer.get_registration_groups(block)
     executed = execution_order(model, batches[0])[0]
     readers = ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a"]
-    assert registered[0] == "linear_attn.out_proj" and registered[1:5] == readers
+    assert registered[0] == ["linear_attn.out_proj"] and registered[1] == readers
     assert executed[:5] == readers + ["linear_attn.out_proj"]
-    ordered = [names[0] for names in analyzer.get_sequential_groups(block)]
-    assert ordered[:5] == readers + ["linear_attn.out_proj"] and ordered[5:] == registered[5:]
+    ordered = analyzer.get_sequential_groups(block)
+    assert ordered[:2] == [readers, ["linear_attn.out_proj"]] and ordered[2:] == registered[2:]
     # The full-attention block is registered in forward order: nothing moves.
     full = analyzer.get_layers()[1]
     assert analyzer.get_sequential_groups(full) == analyzer.get_registration_groups(full)

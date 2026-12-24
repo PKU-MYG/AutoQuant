@@ -28,11 +28,13 @@ import logging
 import torch
 import torch.nn as nn
 
+from auto_quant.kernels import activation_triton
 from auto_quant.kernels.quant_primitives import (
     AsymSTEQuantize,
     STEQuantize,
     get_minq_maxq,
 )
+from auto_quant.utils.last_input import LastInput
 
 logger = logging.getLogger("auto_quant")
 
@@ -62,6 +64,31 @@ class ActQuantizer(nn.Module):
     def free(self) -> None:
         self.zero = None
         self.scale = None
+
+    @property
+    def settings(self) -> tuple:
+        """What the quantized value of an input depends on."""
+        return self.bits, self.groupsize, self.sym, self.clip_ratio
+
+    @property
+    def kernel_options(self) -> dict | None:
+        """These settings for :func:`~auto_quant.kernels.activation_triton.process_rows`, ``None`` if it lacks them."""
+        if self.sym or self.groupsize > 0 or self.bits > 8:
+            return None
+        return {"levels": 2**self.bits - 1, "clip": self.clip_ratio}
+
+    def quantize_rows(self, x):
+        """``x`` with every token (row) quantized in its own range."""
+        options, y = self.kernel_options, None
+        if options is not None and activation_triton.usable(x):
+            y = activation_triton.process_rows(x, self._quantize_rows, **options)
+        return self._quantize_rows(x) if y is None else y
+
+    def _quantize_rows(self, x):
+        self.find_params(x)
+        y = self(x).to(x.dtype)
+        self.free()
+        return y
 
     def forward(self, x):
         if self.bits >= 16:
@@ -155,13 +182,18 @@ class ActQuantizer(nn.Module):
 
 
 class ActQuantWrapper(nn.Module):
-    """``y = Linear(AQ(x))`` with optional output AQ (unused unless v_bits < 16)."""
+    """``y = Linear(AQ(x))`` with optional output AQ (unused unless v_bits < 16).
 
-    def __init__(self, module: nn.Module) -> None:
+    ``memo`` is shared by the wrappers of a block: linears that read the same
+    activation with the same settings quantize it once.
+    """
+
+    def __init__(self, module: nn.Module, memo: LastInput | None = None) -> None:
         super().__init__()
         self.module = module
         self.quantizer = ActQuantizer()
         self.out_quantizer = ActQuantizer()
+        self.memo = LastInput() if memo is None else memo
 
     @property
     def weight(self):
@@ -171,17 +203,23 @@ class ActQuantWrapper(nn.Module):
     def bias(self):
         return getattr(self.module, "bias", None)
 
+    def input_operation(self) -> tuple | None:
+        """See :func:`~auto_quant.algorithms.transforms.rotation.online_hadamard.input_operation`."""
+        return (self.memo, self.quantizer.settings, self.quantizer.quantize_rows) if self.quantizer.bits < 16 else None
+
     def forward(self, x):
-        x_dtype = x.dtype
-        if self.quantizer.bits < 16:
-            self.quantizer.find_params(x)
-            x = self.quantizer(x).to(x_dtype)
-            self.quantizer.free()
+        operation = self.input_operation()
+        if operation is not None:
+            memo, key, function = operation
+            y = memo.get(x, key)
+            x = memo.put(x, function(x), key) if y is None else y
+        return self.compute(x)
+
+    def compute(self, x):
+        """The linear on an input that is quantized already."""
         y = self.module(x)
         if self.out_quantizer.bits < 16:
-            self.out_quantizer.find_params(y)
-            y = self.out_quantizer(y).to(y.dtype)
-            self.out_quantizer.free()
+            y = self.out_quantizer.quantize_rows(y)
         return y
 
 
@@ -209,13 +247,25 @@ def check_act_quant_settings(*, a_clip_ratio: float, a_bits: int | None = None, 
         )
 
 
+def _keeps_exact_input(block: nn.Module, name: str) -> bool:
+    """Whether the linear ``name`` of ``block`` reads its input unquantized at any ``a_bits``.
+
+    In a block with hyper-connections (Qwen4) those are the full-precision linears that gate, mix
+    and route: their activations steer every copy of the residual stream. Blocks with a plain
+    residual stream quantize the input of every linear.
+    """
+    from auto_quant.modeling.analyzer import is_control_linear
+
+    return hasattr(block, "attn_hyper_connection") and is_control_linear(name)
+
+
 def wrap_block_actquant(block: nn.Module) -> int:
-    """Wrap each block Linear (and OnlineHadamard inner Linear) once."""
+    """Wrap each block Linear (and OnlineHadamard inner Linear) once; see :func:`_keeps_exact_input`."""
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
 
-    n = 0
+    n, memo = 0, LastInput()
     for name, module in list(block.named_modules()):
         if name.endswith(".module"):
             continue
@@ -224,15 +274,15 @@ def wrap_block_actquant(block: nn.Module) -> int:
         if isinstance(module, OnlineHadamardLinear):
             inner = module.module
             if isinstance(inner, nn.Linear):
-                module.module = ActQuantWrapper(inner)
+                module.module = ActQuantWrapper(inner, memo)
                 n += 1
-        elif isinstance(module, nn.Linear):
+        elif isinstance(module, nn.Linear) and not _keeps_exact_input(block, name):
             parent, _, leaf = name.rpartition(".")
             owner = block
             if parent:
                 for part in parent.split("."):
                     owner = getattr(owner, part)
-            setattr(owner, leaf, ActQuantWrapper(module))
+            setattr(owner, leaf, ActQuantWrapper(module, memo))
             n += 1
     return n
 
@@ -315,9 +365,12 @@ def act_quant_disabled(module: nn.Module):
 
 
 def wrap_actquant_for_inference(model: nn.Module, aq_cfg) -> int:
-    """Restore ActQuant wrappers after loading a plain HF checkpoint."""
+    """Restore ActQuant wrappers after loading a plain HF checkpoint (packed experts are split into linears first)."""
     from auto_quant.modeling.analyzer import ModelAnalyzer
+    from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
 
+    if int(getattr(aq_cfg, "a_bits", 16)) < 16 and not prepare_fused_moe_after_load(model, False):
+        logger.warning("The packed experts of this model could not be split into linears: their inputs stay in full precision.")
     analyzer = ModelAnalyzer(model)
     n = 0
     for layer in analyzer.get_layers():

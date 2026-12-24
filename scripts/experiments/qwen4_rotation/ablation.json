@@ -1,0 +1,19 @@
+{
+ "out": "ablation",
+ "tokens": "tokens/eval_windows.pt",
+ "chunk": 16,
+ "sets": ["wt2_val","wt2_test","ultrachat","numinamath"],
+ "errors": {"wt2_val":16,"ultrachat":8,"numinamath":8},
+ "groups": [
+  {"name":"R0","weights":{"rtn":null},"streams":{"R0_A16":16,"R0_A4":4}},
+  {"name":"R1","weights":{"rtn":{"sites":"branch_input,branch_output","seed":0}},"streams":{"R1_A16":16,"R1_A4":4}},
+  {"name":"R2","weights":{"rtn":{"sites":"branch_input","seed":0}},"streams":{"R2_A16":16,"R2_A4":4}},
+  {"name":"R3","weights":{"rtn":{"sites":"attention_output","seed":0}},"streams":{"R3_A16":16,"R3_A4":4}},
+  {"name":"R4","weights":{"rtn":{"sites":"down_input","seed":0}},"streams":{"R4_A16":16,"R4_A4":4}},
+  {"name":"R5","weights":{"rtn":{"sites":"branch_input,down_input","seed":0}},"streams":{"R5_A16":16,"R5_A4":4}},
+  {"name":"R6","weights":{"rtn":{"sites":"branch_input,attention_output,down_input","seed":0}},"streams":{"R6_A16":16,"R6_A4":4}},
+  {"name":"R7a","weights":{"rtn":{"state":"rotation/eq"}},"streams":{"R7a_A16":16,"R7a_A4":4}},
+  {"name":"R7b","weights":{"rtn":{"state":"rotation/center"}},"streams":{"R7b_A16":16,"R7b_A4":4}},
+  {"name":"R7","weights":{"rtn":{"state":"rotation/both"}},"streams":{"R7_A16":16,"R7_A4":4}}
+ ]
+}

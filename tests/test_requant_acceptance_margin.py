@@ -336,6 +336,7 @@ def test_margin_is_part_of_the_checkpoint_identity():
     assert {key for key in control if control[key] != strict[key]} == {"min_gain_eps"}
     assert control["threshold"] == strict["threshold"] == "exact"
     gptq = driver._requant_objective_identity(t._toy_config("gptq", strategy="parallel_greedy"))
-    assert "residual_writer:residual_sum" in control["targets"]
-    assert "residual_writer:paired_output" in gptq["targets"]  # the GPTQ family keeps the paired output there
+    former = driver._requant_objective_identity(t._toy_config("gptq", strategy="parallel_greedy", reference_scope="paired"))
+    assert "residual_writer:residual_sum" in control["targets"] and gptq["targets"] == control["targets"]
+    assert "residual_writer:paired_output" in former["targets"]  # what the GPTQ family did by default before
     assert ReQuantHParams().min_gain_eps == 0.2  # the production default

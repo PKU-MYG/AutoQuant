@@ -11,12 +11,14 @@ The default ``mode='quarot'`` is the in-tree QuaRot path.
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import logging
 import re
 from typing import TYPE_CHECKING, Literal, Optional
 
 from auto_quant.algorithms.transforms.rotation.config import RotationConfig
+from auto_quant.exceptions import AutoQuantConfigurationError
 
 if TYPE_CHECKING:
     import torch
@@ -204,6 +206,42 @@ def _rotate_in_place_output(W, R1) -> None:
         W.bias.data = _times_r1(W.bias.data, R1, output=True).to(dtype)
 
 
+#: Linears of a vision tower whose output enters the residual stream of the text model (names of Qwen2-VL to Qwen3.5).
+_VISION_WRITER = re.compile(r"(?:^|\.)visual\.(?:merger|deepstack_merger_list\.\d+)\.(?:linear_fc2|mlp\.2)\.(?:weight|bias)$")
+#: Parts of a multimodal model that turn pictures or sound into vectors for the text model, by the name of the part.
+_TOWER = re.compile(r"(?:^|_)(?:visual|vision|image|video|audio|speech|multi_?modal|mm)(?:_|$)")
+
+
+def towers(names) -> dict[str, bool]:
+    """The towers the tensors ``names`` belong to, and whether :func:`rotated_vision_writers` knows their last linear."""
+    found: dict[str, bool] = {}
+    for name in names:
+        parts = name.split(".")
+        depth = next((i for i, part in enumerate(parts) if _TOWER.search(part)), None)
+        if depth is not None:
+            tower = ".".join(parts[: depth + 1])
+            found[tower] = found.get(tower, False) or _VISION_WRITER.search(name) is not None
+    return found
+
+
+def rotated_vision_writers(names, load, R1) -> dict:
+    """The vision-tower tensors among ``names`` that write into the residual stream, as ``R1.T @ W``.
+
+    Image features replace token embeddings, so they have to be rotated like them. A text-only model class never
+    holds the vision tower: its export takes these tensors from the source checkpoint, where they are still in the
+    original basis.
+    """
+    writers = {name: load(name) for name in names if _VISION_WRITER.search(name)}
+    return {name: _times_r1(w, R1, output=True).to(w.dtype).contiguous() for name, w in writers.items()}
+
+
+def _rotate_vision_writers_(model, R1, device) -> None:
+    """In-place :func:`rotated_vision_writers` for a model that holds its vision tower."""
+    for name, module in model.named_modules():
+        if _VISION_WRITER.search(f"{name}.weight"):
+            _staged(module, device, lambda m=module: _rotate_in_place_output(m, R1.to(device)))
+
+
 def _staged(module, device, fn) -> None:
     """Run ``fn`` with ``module`` on ``device``, then return it to its home device.
 
@@ -377,29 +415,23 @@ def _rotate_mtp_head(model, config: RotationConfig, R1, head_scale, device) -> N
 
 
 def _wrap_down_proj_online_hadamard(analyzer) -> int:
-    from auto_quant.algorithms.transforms.rotation.online_hadamard import (
-        OnlineHadamardLinear,
-    )
-
-    count = 0
-    for block in analyzer.get_layers():
-        # Dense: one (mlp, "down_proj").  MoE: one owner per expert + shared.
-        for owner, attr, down in analyzer.get_down_proj_owners(block):
-            if not isinstance(down, OnlineHadamardLinear):
-                setattr(owner, attr, OnlineHadamardLinear(down))
-                count += 1
-    return count
+    return sum(_wrap_block_down_proj_online_hadamard(analyzer, block) for block in analyzer.get_layers())
 
 
 def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
+    """Wrap the down projections of a block: one in a dense MLP, one per expert plus the shared one in an MoE.
+
+    They share one transform, which lets an MoE block run it for all experts at once.
+    """
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
+        HadamardInput,
         OnlineHadamardLinear,
     )
 
-    count = 0
+    count, transform = 0, HadamardInput()
     for owner, attr, down in analyzer.get_down_proj_owners(block):
         if not isinstance(down, OnlineHadamardLinear):
-            setattr(owner, attr, OnlineHadamardLinear(down))
+            setattr(owner, attr, OnlineHadamardLinear(down, transform))
             count += 1
     return count
 
@@ -423,12 +455,15 @@ def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
     FP-equivalent forward after export should re-wrap with
     :func:`wrap_online_hadamard_for_inference`.
     """
+    from auto_quant.algorithms.transforms.rotation.local import OUTPUT_HOOK
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
 
     count = 0
     for module in model.modules():
+        if (handle := module.__dict__.pop(OUTPUT_HOOK, None)) is not None:
+            handle.remove()
         for name, child in list(module.named_children()):
             if isinstance(child, OnlineHadamardLinear):
                 setattr(module, name, child.module)
@@ -544,6 +579,7 @@ class StreamingRotation:
                     head = analyzer.get_lm_head()
                     _staged(head, device, lambda: _rotate_in_place_input(head, R1))
                 _rotate_mtp_head(analyzer.model, config, self.R1, head_scale, device)
+                _rotate_vision_writers_(analyzer.model, R1, device)
         self._non_block_done = True
         logger.info(
             "Streaming rotation: non-block transform done (skip_r1=%s, online=%s).",
@@ -698,14 +734,18 @@ class RotationTransform:
         device=None,
         compute_devices=None,
         calib_batches=None,
+        *,
+        checked: bool = False,
     ) -> "torch.nn.Module":
+        """Rotate ``model``, after a check that the rotation is exact on it (``checked``: the caller made it)."""
         import torch
 
+        from auto_quant.algorithms.transforms.rotation import exactness
         from auto_quant.modeling.analyzer import ModelAnalyzer
 
         if self.config.mode == "spinquant":
             return self._apply_spinquant(
-                model, device=device, calib_batches=calib_batches
+                model, device=device, calib_batches=calib_batches, checked=checked
             )
 
         analyzer = ModelAnalyzer(model)
@@ -718,6 +758,9 @@ class RotationTransform:
             )
 
         dev = _resolve_device(model, device)
+        problem = None if checked else exactness.find_problem(model, analyzer, self.config, "global", dev, asked=True)
+        if problem is not None:
+            raise NotImplementedError(f"The rotation of the residual stream is not exact for this model: {problem}.")
         # NOTE: use no_grad (not inference_mode).  Weights mutated under
         # inference_mode become "inference tensors" that later fail with
         # "Inference tensors do not track version counter" when the rotated model
@@ -758,8 +801,10 @@ class RotationTransform:
                 )
             finally:
                 torch.random.set_rng_state(rng_state)
-            if not tie_gated:
+            if not tie_gated and R1 is not None:
                 _rotate_mtp_head(model, self.config, R1, head_scale, dev)
+                _rotate_vision_writers_(model, _compact(R1), dev)
+                model._residual_rotation = _compact(R1)  # the export rotates source tensors this class does not hold
             n = _wrap_down_proj_online_hadamard(analyzer) if self.config.online_compensation else 0
         logger.info(
             "Applied QuaRot rotation (mode=%s) + online Hadamard on %d down_proj layers.",
@@ -772,9 +817,12 @@ class RotationTransform:
         model: "torch.nn.Module",
         device=None,
         calib_batches=None,
+        *,
+        checked: bool = False,
     ) -> "torch.nn.Module":
         import torch
 
+        from auto_quant.algorithms.transforms.rotation import exactness
         from auto_quant.algorithms.transforms.rotation.spinquant.preprocessor import (
             SpinQuantPreprocessor,
         )
@@ -786,8 +834,20 @@ class RotationTransform:
             raise NotImplementedError(
                 "SpinQuant does not adapt the Qwen3.5 MTP head to its rotations; use mode='quarot'."
             )
+        problem = None if checked else exactness.spinquant_problem(model, analyzer, self.config)
+        if problem is not None:
+            raise NotImplementedError(f"SpinQuant is not exact for this model: {problem}.")
 
         sq_cfg = rotation_config_to_spinquant_config(self.config, device=device)
+        if sq_cfg.r1 and not sq_cfg.online_r1_rotation and self.config.tie_gating and analyzer.tie_word_embeddings:
+            # One matrix cannot be both the rotated embedding and the rotated head.
+            if sq_cfg.trainable_rotation or sq_cfg.optimized_rotation_path:
+                raise AutoQuantConfigurationError(
+                    "This model ties its head to the embedding, which SpinQuant's R1 has to rotate separately. "
+                    "Untie them with --no-tie-gating (rotation.tie_gating=false)."
+                )
+            logger.info("Tie-gating active (tied embeddings): SpinQuant without RMSNorm fusion and R1.")
+            sq_cfg = dataclasses.replace(sq_cfg, r1=False, fuse_rmsnorm=False)
         logger.info(
             "Applying SpinQuant rotation (R1=%s R2=%s R3=%s R4=%s online_r1=%s "
             "trainable=%s optimized=%s).",

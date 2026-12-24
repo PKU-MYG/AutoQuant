@@ -10,6 +10,8 @@ from typing import Optional
 
 import torch
 
+from auto_quant.kernels import activation_triton
+
 _HAD_MAT_PATH = Path(__file__).parent / "had_mat.pt"
 _had_mat_cache = None
 
@@ -42,7 +44,9 @@ def matmul_hadU(X: torch.Tensor, transpose: bool = False) -> torch.Tensor:
     """Normalized Walsh-Hadamard transform along the last dim of ``X``."""
     n = X.shape[-1]
     hadK, K = get_hadK(n, transpose)
-    input = X.clone().view(-1, n, 1)
+    if X.numel() == 0:
+        return X.clone()
+    input = X.clone().reshape(-1, n, 1)
     output = input.clone()
     while input.shape[1] > K:
         input = input.view(input.shape[0], input.shape[1] // 2, 2, input.shape[2])
@@ -96,10 +100,51 @@ def hadamard_matrix(size: int, device) -> torch.Tensor:
     return matmul_hadU(Q).to(device)
 
 
-def online_hadamard(x: torch.Tensor) -> torch.Tensor:
-    """Runtime Hadamard transform on activations (matches the offline weight rotation)."""
+def orthonormal_hadamard(X: torch.Tensor) -> torch.Tensor:
+    """:func:`matmul_hadU` with ``1 / sqrt(n)`` in the precision of ``X``.
+
+    ``matmul_hadU`` rounds ``sqrt(n)`` to float32, which leaves a relative scale error of up to
+    2^-24 in a float64 transform. Other dtypes get the same bits as before.
+    """
+    n = X.shape[-1]
+    Y = matmul_hadU(X)
+    if X.dtype == torch.float64:
+        Y = Y * (float(torch.tensor(n).sqrt()) / math.sqrt(n))
+    return Y
+
+
+def _online_hadamard(x: torch.Tensor, scale: Optional[torch.Tensor], shift: Optional[torch.Tensor]) -> torch.Tensor:
     dtype = x.dtype
-    return matmul_hadU(x.float()).to(dtype)
+    x = x.to(torch.promote_types(dtype, torch.float32))
+    if shift is not None:
+        x = x - shift.to(x.dtype)
+    if scale is not None:
+        x = x * scale.to(x.dtype)
+    return orthonormal_hadamard(x).to(dtype)
+
+
+def online_hadamard(
+    x: torch.Tensor, scale: Optional[torch.Tensor] = None, quantizer=None, shift: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Runtime Hadamard transform on activations (matches the offline weight rotation).
+
+    ``shift`` is subtracted from the features and ``scale`` multiplies them before the transform, in the same
+    float32 pass (float64 inputs are transformed in float64). A ``quantizer`` (:class:`~auto_quant.algorithms.quantization.act.ActQuantizer`)
+    then quantizes every row. On CUDA all of it is one kernel launch with the same bits
+    (:mod:`auto_quant.kernels.activation_triton`).
+    """
+    options = {} if quantizer is None else quantizer.kernel_options
+    if options is None:
+        return quantizer.quantize_rows(online_hadamard(x, scale, None, shift))
+
+    def by_tensor_operations(rows: torch.Tensor) -> torch.Tensor:
+        rows = _online_hadamard(rows, scale, shift)
+        return rows if quantizer is None else quantizer.quantize_rows(rows)
+
+    y = None
+    if activation_triton.usable(x):
+        y = activation_triton.process_rows(x, by_tensor_operations, scale=scale, shift=shift, hadamard=True, **options)
+    return by_tensor_operations(x) if y is None else y
 
 
 @torch.no_grad()
@@ -113,13 +158,13 @@ def apply_exact_had_to_linear(module, had_dim: int = -1, output: bool = False, R
     W_ = module.weight.data
     dtype = W_.dtype
     dev = W_.device
-    W_ = W_.float()
+    W_ = W_.to(torch.promote_types(dtype, torch.float32))
 
     if had_dim == -1:
         if output:
-            W_ = matmul_hadU(W_.t()).t()
+            W_ = orthonormal_hadamard(W_.t()).t()
         else:
-            W_ = matmul_hadU(W_)
+            W_ = orthonormal_hadamard(W_)
     else:
         hadK = hadamard_matrix(had_dim, W_.device).to(torch.float64)
         if R2 is not None:
@@ -136,3 +181,8 @@ def apply_exact_had_to_linear(module, had_dim: int = -1, output: bool = False, R
             temp = temp.to(torch.float64) @ hadK
             W_ = temp.reshape(init_shape)
     module.weight.data = W_.to(device=dev, dtype=dtype)
+    if output and module.bias is not None:
+        # W x + b is rotated as a whole.
+        b = module.bias.data.to(torch.promote_types(dtype, torch.float32))
+        b = orthonormal_hadamard(b) if had_dim == -1 else (b.reshape(-1, had_dim).to(torch.float64) @ hadK).reshape(-1)
+        module.bias.data = b.to(device=dev, dtype=module.bias.dtype)

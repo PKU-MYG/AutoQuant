@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from auto_quant.algorithms.transforms.rotation import RotationConfig
 from auto_quant.calibration.driver import (
     _config_fingerprint,
     _effective_config_fingerprint,
@@ -42,6 +43,9 @@ from auto_quant.kernels.dir_comp import (
     vectorless_gate_stats,
     vectorless_up_stats,
 )
+
+#: These tests are about the unrotated model (the rotation is on by default).
+NO_ROTATION = RotationConfig(enabled=False)
 
 
 # -- Tiny Qwen3/Llama-like SwiGLU Transformer for end-to-end deterministic tests --
@@ -356,7 +360,7 @@ def test_the_log_counts_the_jobs_of_the_candidate_that_was_kept(caplog):
     model = _make_tiny_model(seed=5, dtype=torch.float32, n_layers=3)
     batches = [torch.randint(0, 64, (4, 16)) for _ in range(4)]
     config = QuantConfig(
-        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, rotation=NO_ROTATION,
         requant=ReQuantHParams(strategy="parallel_greedy", num_sweeps=2, cross_layer_val="existing"),
     )
     with caplog.at_level(logging.INFO, logger="auto_quant"):
@@ -377,7 +381,7 @@ def test_a_cached_reference_leaves_modes_with_their_own_reference_alone(options,
     torch.manual_seed(5)
     batches = [torch.randint(0, 64, (4, 16)) for _ in range(4)]
     config = QuantConfig(
-        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, rotation=NO_ROTATION,
         requant=ReQuantHParams(strategy="parallel_greedy", num_sweeps=2, min_gain_eps=0.2, **options),
     )
     validation = {"cross_layer_val_batches": batches[:2]} if "cross_layer_val" in options else {}
@@ -397,7 +401,7 @@ def test_direction_aware_compensation_refuses_several_processes(monkeypatch):
 
     monkeypatch.setattr(driver.dp, "get_world_size", lambda: 2)
     config = QuantConfig(
-        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
+        algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, rotation=NO_ROTATION,
         requant=ReQuantHParams(strategy="parallel_greedy", mismatch="none", dir_comp="gate"),
     )
     with pytest.raises(AutoQuantConfigurationError, match="dir_comp runs in one process"):
@@ -461,11 +465,13 @@ def test_config_validation_and_fingerprint_invariance():
     from auto_quant import GPTQConfig
 
     base = QuantConfig(
-        bits=3, group_size=16, sym=True, algorithm="rtn", use_requant=True,
+        bits=3, group_size=16, sym=True, algorithm="rtn", use_requant=True, rotation=NO_ROTATION,
         requant=ReQuantHParams(strategy=ReQuantStrategy.parallel_greedy, num_sweeps=2),
     )
     # Exact commit 471243d2 historical resume fingerprint must stay bit-exact!
-    legacy_cfg = GPTQConfig(use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate"))
+    legacy_cfg = GPTQConfig(
+        use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate"), rotation=NO_ROTATION,
+    )
     assert _config_fingerprint(legacy_cfg) == "9862ec1ffbd07d3aad7c87582172677a9b05e09033ef6b6e4e38975d4a70fd9b"
     # Default new options must keep experimental() empty and fingerprints invariant
     pol = resolve_requant_policy(base)
@@ -495,7 +501,7 @@ def test_end_to_end_bit_exact_baseline_and_all_new_modes_cpu():
 
     # 1. Bit-exact parity: disabling all new options matches standard H-only / paired bit for bit
     cfg_h1 = QuantConfig(
-        bits=3, group_size=16, sym=True, algorithm="rtn", use_requant=True,
+        bits=3, group_size=16, sym=True, algorithm="rtn", use_requant=True, rotation=NO_ROTATION,
         requant=ReQuantHParams(
             strategy=ReQuantStrategy.parallel_greedy, mismatch="none",
             num_sweeps=2, num_candidates=2, min_gain_eps=0.2,
@@ -569,7 +575,7 @@ def test_end_to_end_new_modes_cuda_deterministic():
     base_model = _make_tiny_model(seed=29, dtype=torch.bfloat16, n_layers=3)
 
     cfg_h1 = QuantConfig(
-        bits=3, group_size=16, sym=True, algorithm="rtn", use_requant=True,
+        bits=3, group_size=16, sym=True, algorithm="rtn", use_requant=True, rotation=NO_ROTATION,
         requant=ReQuantHParams(
             strategy=ReQuantStrategy.parallel_greedy, mismatch="none",
             num_sweeps=2, num_candidates=2, min_gain_eps=0.2,

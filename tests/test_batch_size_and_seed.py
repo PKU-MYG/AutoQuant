@@ -114,12 +114,12 @@ class BatchSizeAndSeedTest(unittest.TestCase):
                 return_value=0,
             ),
         ):
-            config = RotationConfig(enabled=True, fuse_layer_norms=False, seed=17)
-            RotationTransform(config).apply(model, device="cpu")
-            RotationTransform(config).apply(model, device="cpu")
+            config = RotationConfig(enabled=True, fuse_layer_norms=False, seed=17, online_compensation=True)
+            RotationTransform(config).apply(model, device="cpu", checked=True)
+            RotationTransform(config).apply(model, device="cpu", checked=True)
             RotationTransform(
-                RotationConfig(enabled=True, fuse_layer_norms=False, seed=18)
-            ).apply(model, device="cpu")
+                RotationConfig(enabled=True, fuse_layer_norms=False, seed=18, online_compensation=True)
+            ).apply(model, device="cpu", checked=True)
 
         torch.testing.assert_close(draws[0], draws[1])
         self.assertFalse(torch.equal(draws[0], draws[2]))

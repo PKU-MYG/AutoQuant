@@ -1,4 +1,4 @@
-# Llama-2-7B W4A16: GPTQ + clip scale search + ReQuant
+# Llama-2-7B W4A16: GPTQ + clip scale search + ReQuant, control without rotation (which is on by default)
 # Calibration: WikiText-2, 512 samples × 2048 tokens
 # Multi-GPU: launch with torchrun (DP; samples sharded, Hessian all-reduce)
 #

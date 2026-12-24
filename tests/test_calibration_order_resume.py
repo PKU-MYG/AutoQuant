@@ -23,6 +23,7 @@ import copy
 import dataclasses
 import json
 import re
+import shutil
 from unittest.mock import patch
 
 import pytest
@@ -44,13 +45,10 @@ STEPS = 6
 LAYERS = ("linear_attention", "full_attention", "linear_attention")
 ALGORITHMS = ("rtn", "gptq", "gptaq")
 
-#: ``requant_objective["targets"]`` of a paired run: only RTN + ReQuant refines
-#: residual-stream writers against the residual sum.
-TARGETS = {
-    "rtn": "branch:paired_output,residual_writer:residual_sum,routed_expert:shared_input",
-    "gptq": "branch:paired_output,residual_writer:paired_output,routed_expert:shared_input",
-    "gptaq": "branch:paired_output,residual_writer:paired_output,routed_expert:shared_input",
-}
+#: ``requant_objective["targets"]`` of a paired run: residual-stream writers are refined
+#: against the residual sum, unless GPTQ / GPTAQ + ReQuant is asked for its former
+#: objective (``requant.reference_scope=paired``).
+TARGETS = dict.fromkeys(ALGORITHMS, "branch:paired_output,residual_writer:residual_sum,routed_expert:shared_input")
 
 MODELS = {
     # Output projections registered before the projections they read (Qwen3.5 linear attention).
@@ -205,6 +203,70 @@ def test_calibration_order_of_a_run():
     skipping = gptq_tests._config("gptq", ignore_layers=("o_proj", "down_proj"))
     assert order(ModelAnalyzer(dense), skipping) is None
     assert order(ModelAnalyzer(dense), gptq_tests._config("gptq")) == "dependency"
+
+
+def _shared_expert_first():
+    """MoE blocks as transformers registers them: the gated shared expert before the routed experts."""
+    model = MODELS["native-moe"]()
+    for block in model.model.layers:
+        children = block.mlp._modules
+        children["experts"] = children.pop("experts")
+    return model
+
+
+@pytest.mark.parametrize("algorithm", ("gptq", "gptaq"))
+def test_a_gated_shared_writer_is_solved_behind_the_routed_experts(algorithm, tmp_path, monkeypatch):
+    """Where its target is a residual sum: that contains what the refined routed experts add.
+
+    Earlier releases had this target for the research scopes only and solved the writer first. The identity says so for
+    these scopes; the complete objective is new to GPTQ / GPTAQ, and its ``targets`` tell it apart.
+    """
+    model = _shared_expert_first()
+    analyzer, writer = ModelAnalyzer(model), "mlp.shared_expert.down_proj"
+    before = driver._calibration_order_identity(analyzer, gptq_tests._config(algorithm))
+    last = "dependency_shared_writer_last"
+    for options, order in (
+        ({}, before), (dict(mismatch="none"), before), (dict(reference_scope="paired"), before),
+        (dict(reference_scope="paired", token_weight="mismatch"), last),
+        (dict(reference_scope="writers"), last), (dict(reference_scope="writers_stream"), last),
+        (dict(reference_scope="stream_and_readers"), last),
+    ):
+        config = _config(algorithm, **{"strategy": "parallel_greedy", **options})
+        assert driver._calibration_order_identity(analyzer, config) == order, options
+    # Without a gated shared expert nothing moves.
+    dense = ModelAnalyzer(MODELS["native-dense"]())
+    writers = _config(algorithm, strategy="parallel_greedy", reference_scope="writers")
+    assert driver._calibration_order_identity(dense, writers) == driver._calibration_order_identity(
+        dense, gptq_tests._config(algorithm)
+    )
+
+    solved, real = [], driver._solve_serial_group
+    monkeypatch.setattr(driver, "_solve_serial_group", lambda s, p, block, names: solved.append(names) or real(s, p, block, names))
+    stages = driver._solve_expert_stage
+    monkeypatch.setattr(driver, "_solve_expert_stage", lambda s, p, block, groups: solved.extend(groups) or stages(s, p, block, groups))
+    src = tmp_path / "src"
+    src.mkdir()
+    save_file({k: v.contiguous() for k, v in model.state_dict().items()}, str(src / "model.safetensors"))
+    paired = _config(algorithm, strategy="parallel_greedy", reference_scope="paired")
+    for config, behind in ((writers, True), (paired, False)):
+        solved.clear()
+        _run(model, src, tmp_path / f"full-{behind}", config)
+        first_block = solved[: len(solved) // len(LAYERS)]
+        assert ([writer] == first_block[-1]) is behind and [writer] in first_block
+
+    out = tmp_path / "out"
+    _crash(model, src, out, writers)
+    assert _manifest(out)["run_identity"]["calibration_order"] == last
+    kept = _files(out)
+    _run(model, src, out, writers, resume=True)
+    _assert_same_layers(out, tmp_path / "full-True")
+    shutil.rmtree(out)
+    for name, data in kept.items():
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / name).write_bytes(data)
+    _rewrite_identity(out, lambda identity: dict(identity, calibration_order=before))
+    with pytest.raises(RuntimeError, match=f"calibration order differs.*{last}"):
+        _run(model, src, out, writers, resume=True)
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)

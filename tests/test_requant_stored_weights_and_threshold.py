@@ -831,8 +831,8 @@ def test_drivers_collect_the_row_energy_only_for_paired_linears_under_exact(algo
     assert {kind for _n, kind, *_ in jobs} == {"dense", "shared", "routed"}
     for name, kind, target, threshold, energy in jobs:
         assert (target is not None) == (kind != "routed"), name
-        # Only the RTN driver scores residual-stream writers against a residual-sum target.
-        assert target != "residual" or algorithm == "rtn", name
+        # The verified residual-stream writer is scored against a residual-sum target, no other linear.
+        assert (target == "residual") == name.endswith("out_proj"), name
         assert (energy is not None) == (target is not None), name  # routed experts are H-only: K = 0
         if energy is not None:
             assert bool((energy >= 0).all()) and bool(torch.isfinite(energy).all()) and float(energy.sum()) > 0

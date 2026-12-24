@@ -214,6 +214,17 @@ def _replace_leaves(value, banks: dict, path=()):
     return value
 
 
+def float_context(value, dtype: torch.dtype):
+    """Captured forward context with its floating-point tensors (rotary tables, float masks) in ``dtype``."""
+    if torch.is_tensor(value):
+        return value.to(dtype) if value.is_floating_point() else value
+    if isinstance(value, (tuple, list)):
+        return type(value)(float_context(item, dtype) for item in value)
+    if isinstance(value, dict):
+        return {key: float_context(item, dtype) for key, item in value.items()}
+    return value
+
+
 def _same_context(value: torch.Tensor, first: torch.Tensor) -> bool:
     """Equal, where a smaller final batch is compared with the leading part of the first one."""
     if value is first:

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM
 
 from auto_quant.modeling.ngram_embedding import pin_ngram_tables_
 from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config
@@ -36,15 +36,32 @@ def _load_act_quant_config(path: str | Path) -> SimpleNamespace | None:
     )
 
 
-def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig) -> None:
-    if not ckpt_cfg.rotate:
+def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE, LocalRotation
+    from auto_quant.algorithms.transforms.rotation.record import checkpoint_rotation
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+
+    local = LocalRotation.needed_by(path)
+    if not (ckpt_cfg.rotate or local):
         return
     try:
         from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
 
         prepare_fused_moe_after_load(model, False)
     except Exception as exc:  # noqa: BLE001
+        if local:
+            raise
         logger.warning("MoE unfuse skipped: %s", exc)
+    if local:
+        # The weights are in rotated coordinates whatever the settings say.
+        n = LocalRotation.of_checkpoint(ModelAnalyzer(model), path).wrap_model()
+        logger.info("Restored the online rotations of %d linears from %s", n, STATE_FILE)
+        return
+    if (checkpoint_rotation(path) or {}).get("scheme") == "local" or ModelAnalyzer(model).has_hyper_connections:
+        raise FileNotFoundError(
+            f"{path} was quantized with rotations around its linears, but {STATE_FILE} is missing: its weights "
+            "cannot be used without it."
+        )
 
     if ckpt_cfg.rotation_mode == "spinquant":
         try:
@@ -101,6 +118,12 @@ def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) 
     )
 
 
+def restore_inference_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
+    """Everything the stored weights of ``path`` need at runtime: online rotations and activation quantizers."""
+    _restore_rotation_wrappers(model, ckpt_cfg, path)
+    _restore_act_quant(model, ckpt_cfg, path)
+
+
 def load_eval_model(
     path: str | Path,
     *,
@@ -122,14 +145,16 @@ def load_eval_model(
     from auto_quant.modeling.qwen35_mtp import install_qwen35_mtp_support
 
     install_qwen35_mtp_support()
+    # Given the config, the model gets the dtype. Otherwise transformers 5.8 (no longer 5.27) hands it to the config of
+    # a composite checkpoint (Qwen3.5), and the text model silently follows text_config.dtype.
     model = AutoModelForCausalLM.from_pretrained(
         str(root),
+        config=AutoConfig.from_pretrained(str(root), trust_remote_code=True),
         dtype=dtype,
         device_map=device_map,
         trust_remote_code=True,
     )
     model.eval()
     pin_ngram_tables_(model)
-    _restore_rotation_wrappers(model, ckpt_cfg)
-    _restore_act_quant(model, ckpt_cfg, root)
+    restore_inference_wrappers(model, ckpt_cfg, root)
     return model, ckpt_cfg

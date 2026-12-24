@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -97,6 +98,49 @@ def test_configurations_keep_the_fingerprints_of_the_previous_release(algorithm,
     assert (driver._config_fingerprint(config), driver._effective_config_fingerprint(config)) == expected
 
 
+#: The same with ``rotation.online_compensation=False``, the default of the command line, in runs without rotation.
+COMMAND_LINE = {
+    ("rtn", "plain"): (
+        "8c5892c8dd92c5129855a344c2b1cb7603f2c6111e9b6bfd8883f617ee558141",
+        "79af28ea83f4c94f1b9d37c16f7e44bf8bfdd0d7cdd9b694b64de5da80f53d3a",
+    ),
+    ("rtn", "greedy"): (
+        "519fd0739c39c44d20de391dd8573d4c7e8cb98a0314e4e7128a52b7f139a247",
+        "519fd0739c39c44d20de391dd8573d4c7e8cb98a0314e4e7128a52b7f139a247",
+    ),
+    ("gptq", "h-only"): (
+        "ca6ea556eef2cb7255aee992d5c027f9cac5a51f597e6cfb74fc65d1f49f107d",
+        "63eb2ad768a81bbaef4aa9c6296eb65ef5e55627fa1fb038c7fcd0f083331927",
+    ),
+    ("gptaq", "paired"): (
+        "2dfb3606149282d9f75f5096b7f1728b40e083a6580b9750336a5b8baa737df8",
+        "2dfb3606149282d9f75f5096b7f1728b40e083a6580b9750336a5b8baa737df8",
+    ),
+}
+
+
+@pytest.mark.parametrize("algorithm, name", COMMAND_LINE)
+def test_an_unrotated_run_does_not_read_the_online_transform(algorithm, name):
+    config = t._toy_config(algorithm, a_bits=4, **OPTIONS[name])
+    for online in (False, True):
+        config = replace(config, rotation=replace(config.rotation, enabled=False, online_compensation=online))
+        assert tuple(driver._fingerprints(config).values()) == FINGERPRINTS[algorithm, name]
+        assert tuple(driver._fingerprints(config, online_compensation=False).values()) == COMMAND_LINE[algorithm, name]
+        for prints in (FINGERPRINTS, COMMAND_LINE):
+            saved = dict(zip(("config", "config_effective"), prints[algorithm, name]), requant_objective={}, version=8)
+            with patch.object(driver, "_saved_run_identity", lambda _context: saved):
+                identity, _ = driver._as_written(None, dict(saved, config="", config_effective=""), config)
+            assert identity == saved
+            # The rotation is on by default now: such a checkpoint is refused, and the refusal names the option.
+            rotated = replace(config, rotation=replace(config.rotation, enabled=True))
+            assert "--no-rotate" in driver._identity_hint(saved, dict(saved, config=""), ["config"], rotated)
+    on, off = (
+        driver._config_fingerprint(replace(config, rotation=replace(config.rotation, enabled=True, online_compensation=value)))
+        for value in (True, False)
+    )
+    assert on != off  # a rotated run reads it
+
+
 def _identity(config):
     model = SimpleNamespace(config=SimpleNamespace(_name_or_path="m", _commit_hash=""))
     with patch.object(driver, "model_semantics", lambda _model: {}):
@@ -142,6 +186,28 @@ def test_a_run_of_the_previous_objective_continues_its_checkpoints(algorithm, tm
     r._run(reference, src, out, config, resume=True)
     r._assert_same_layers(out, tmp_path / "full")
     assert r._manifest(out)["run_identity"] == written  # one directory, one identity
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+@pytest.mark.parametrize("options", ({}, FULL_TARGET), ids=("this-release", "coefficient-free"))
+def test_an_unrotated_checkpoint_of_the_command_line_continues(algorithm, options, tmp_path):
+    """Its fingerprints say ``rotation.online_compensation=false``, which this run would write as true."""
+    reference, src = r._source(tmp_path)
+    config = r._config(algorithm, **options)
+    r._run(reference, src, tmp_path / "full", config)
+    real, out = driver._checkpoint_run_identity, tmp_path / "out"
+
+    def identity(*args, **kwargs):
+        own = dict(real(*args, **kwargs), **driver._fingerprints(config, online_compensation=False))
+        return driver._coefficient_free_identity(own, config, online_compensation=False) if options else own
+
+    with patch.object(driver, "_checkpoint_run_identity", identity):
+        r._crash(reference, src, out, config)
+    written = r._manifest(out)["run_identity"]
+    assert written["version"] == (7 if options else 8)
+    r._run(reference, src, out, config, resume=True)
+    r._assert_same_layers(out, tmp_path / "full")
+    assert r._manifest(out)["run_identity"] == written
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)

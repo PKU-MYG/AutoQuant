@@ -274,6 +274,17 @@ def checkpoint_sha256(ckpt_dir) -> str:
     return digest.hexdigest()
 
 
+def require_unrotated(ckpt_dir) -> None:
+    """Everything here compares the weights and streams of a checkpoint with the original model's, name by name."""
+    from auto_quant.algorithms.transforms.rotation.record import checkpoint_rotation
+
+    if checkpoint_rotation(ckpt_dir) is not None:
+        raise ValueError(
+            f"{ckpt_dir} holds rotated weights: they and the hidden states are in other coordinates than those of the "
+            "original model, so they cannot be compared with it. Quantize with --no-rotate for the Q/K refinement."
+        )
+
+
 def load_checkpoint_tensors(ckpt_dir) -> Dict[str, torch.Tensor]:
     from safetensors.torch import load_file
 
@@ -437,6 +448,7 @@ def refine_checkpoint(
     """Refine every layer's q/k codes of ``ckpt_dir``; write the result to ``out_dir``."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    require_unrotated(ckpt_dir)
     mode = normalize_qk_mode(settings.mode)
     # Objective options apply to the joint solver only; resolve (and reject
     # conflicting ones) before loading anything.
@@ -684,6 +696,7 @@ def heldout_logit_mse(fp_model_path: str, ckpt_dir: str, windows, device: str) -
     """
     from transformers import AutoModelForCausalLM
 
+    require_unrotated(ckpt_dir)
     dev = torch.device(device)
     model = AutoModelForCausalLM.from_pretrained(fp_model_path, dtype=torch.float32)
     model.eval()
@@ -750,6 +763,7 @@ def heldout_attention_metrics(fp_model_path: str, ckpt_dir: str, windows, device
     """
     from transformers import AutoModelForCausalLM
 
+    require_unrotated(ckpt_dir)
     dev = torch.device(device)
     model = AutoModelForCausalLM.from_pretrained(fp_model_path, dtype=torch.float32)
     model.eval()

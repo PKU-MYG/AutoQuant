@@ -1,4 +1,5 @@
-# Qwen4-35B-A3B, W4A16, symmetric g128, RTN + ReQuant with clip-scale search, 512 x 2048 WikiText-2 windows.
+# Qwen4-35B-A3B, W4A16, symmetric g128, RTN + ReQuant with clip-scale search and rotation, 512 x 2048
+# WikiText-2 windows. For W4A4 add --a-bits 4.
 # Needs transformers >= 5.26 (Python >= 3.11) and tiktoken.
 run_name: qwen4-35b-a3b-rtn-requant-w4
 pretrained_model: /share/models/Qwen4-35B-A3B
@@ -29,9 +30,13 @@ quant:
     num_candidates: 2
     strategy: parallel_greedy
     mismatch: paired
+    compensation: 0.5
     min_gain_eps: 0.2
   rotation:
-    enabled: false
+    enabled: true
+    # auto: the residual stream of Qwen4 has no rotation that leaves the model's function alone, so the inputs of
+    # the quantized linears are rotated (local); the checkpoint carries the online transforms it needs.
+    scheme: auto
 
 calibration:
   dataset: wikitext2

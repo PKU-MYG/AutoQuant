@@ -25,7 +25,9 @@ tiny generated Llama models and synthetic calibration ids:
 from __future__ import annotations
 
 import copy
+import dataclasses
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -76,7 +78,7 @@ def _config(mode="alternating", *, strategy="parallel_greedy", rotate=False, alg
     return cls(
         bits=3, sym=True, group_size=group_size, act_order=True, clip_scale_search=False, use_requant=True,
         requant=ReQuantHParams(num_sweeps=2, strategy=strategy, qk=QKRefineHParams(mode=mode, **qk)),
-        rotation=RotationConfig(enabled=rotate, seed=0),
+        rotation=RotationConfig(enabled=rotate, seed=0, online_compensation=True),
     )
 
 
@@ -185,28 +187,26 @@ def test_q_k_phase1_creates_no_requant_job_and_v_matches_the_independent_run():
 # -- 3: order ---------------------------------------------------------------------------
 
 
-def test_joint_solve_finishes_before_o_proj_statistics_which_see_the_refined_q_k():
+@pytest.mark.parametrize("scope", ["default", "paired"])  # o_proj against the residual sum, or its paired output
+def test_joint_solve_finishes_before_o_proj_statistics_which_see_the_refined_q_k(scope):
     o_inputs = {}
-    real_collect = driver._collect_statistics
 
-    def collect(session, block, group_states, *, early_stop):
-        names = tuple(group_states[0][0])
-        rec.events.append(("stats", block.index, names))
-        handle = None
-        if "self_attn.o_proj" in names:
-            seen = o_inputs.setdefault(block.index, [])
-            module = unwrap_weight_module(block.linears["self_attn.o_proj"])
-            handle = module.register_forward_pre_hook(lambda _m, args: seen.append(args[0].detach().clone()))
-        try:
-            return real_collect(session, block, group_states, early_stop=early_stop)
-        finally:
-            if handle is not None:
-                handle.remove()
+    class Pass(driver._StatisticsPass):
+        def __init__(self, linears, group_states, **kwargs):
+            super().__init__(linears, group_states, **kwargs)
+            names, index = tuple(group_states[0][0]), int(re.fullmatch(r"layer (\d+): ", kwargs["where"])[1])
+            rec.events.append(("stats", index, names))
+            if "self_attn.o_proj" in names:
+                seen = o_inputs.setdefault(index, [])
+                self.handles.append(unwrap_weight_module(linears["self_attn.o_proj"]).register_forward_pre_hook(
+                    lambda _m, args: seen.append(args[0].detach().clone())))
 
     model = _llama()
     batches = _batches()
-    with _Recorder() as rec, patch.object(driver, "_collect_statistics", collect):
-        _run(model, _config(), batches)
+    config = _config()
+    config.requant = dataclasses.replace(config.requant, reference_scope=scope)
+    with _Recorder() as rec, patch.object(driver, "_StatisticsPass", Pass):
+        _run(model, config, batches)
     for i in (0, 1):
         order = [e for e in rec.events if e[1] == i]
         qkv = order.index(("stats", i, ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")))

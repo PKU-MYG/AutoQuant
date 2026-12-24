@@ -25,6 +25,11 @@ no skip is subtracted twice. The statistics collected here describe that full
 target; the solve compensates the share ``requant.compensation`` of it and
 fits ``W D + compensation (T - W D)`` (:mod:`auto_quant.config`).
 
+The mismatch ``T - W D`` is the sum of the writer's own (``W X - W D`` of a dense
+writer) and of the error of what its output is added to (:meth:`ResidualTargets.stream_gap`:
+``h - h_hat``, ``r - r_hat``, ``r - r_hat + Z - Z_hat``). A solve may compensate
+different shares of the two (:meth:`ResidualTargets.compensated`).
+
 Under hyper-connections (Qwen4) the stream holds several copies ``b`` of the
 hidden size, and an output ``o`` is added to each of them with a weight of its
 own per token, ``end_b = start_b + a_b o``. The weights are computed from the
@@ -38,7 +43,12 @@ problem of one projection:
 It is the table above with ``D`` scaled by ``|a_hat|``, the difference of the
 states taken along ``u``, and ``Z_hat`` scaled by ``|a_hat|``. The constant is
 the part of the difference that no output of the writer can reach. ``h`` and
-``r`` are what the two hyper-connections of the block read.
+``r`` are what the two hyper-connections of the block read. With ``a`` the weights
+of the reference stream the error of what the output is added to becomes
+
+    sum_b u_b (start_b - start_b_hat) + (u . a) Z - |a_hat| Z_hat,
+
+and the writer's own mismatch is the rest, ``(u . a) g W V - |a_hat| g_hat W V_hat``.
 
 Nothing here assumes the table: a site is used only after one forward of the
 block confirmed the identity ``end = start + gate * output (+ parallel)`` on
@@ -207,10 +217,11 @@ class ResidualTargets:
     batch, the state every site's output is added to: the state the branch
     reads (:meth:`input_state`, :meth:`input_weights`).
 
-    ``stream_only=True`` (the writers are solved against the incoming stream
-    error only: ``requant.reference_scope`` ``writers_stream`` /
-    ``stream_and_readers``) keeps what that error is measured from: the state
-    every site's output is added to and the routed sum of a parallel site
+    ``stream_only=True`` (the solves of the writers need the incoming stream
+    error by itself: ``requant.reference_scope`` ``writers_stream`` /
+    ``stream_and_readers``, ``requant.residual_compensation``) keeps what that
+    error is measured from: the state every site's output is added to, the
+    routed sum of a parallel site and the weight it is injected with
     (:meth:`stream_gap`).
 
     ``work_dtype`` is the dtype the differences, projections and energies are
@@ -264,10 +275,10 @@ class ResidualTargets:
         self.on_state: dict = {"teacher": None, "student": None}
         self._mlp = analyzer._mlp(layer)
         self._hyper = analyzer.get_hyper_connections(layer) if self.sites else None
-        if self._hyper is not None and (self.inputs or self.stream_only):
-            raise NotImplementedError(
-                f"{label}reader weights and stream-only targets are not defined for hyper-connections."
-            )
+        if self._hyper is not None and self.inputs:
+            raise NotImplementedError(f"{label}reader weights are not implemented for hyper-connections.")
+        #: Hyper-connections, per site: energy of the difference of the end states that no output of the site reaches.
+        self._unreached: dict = {}
         self._wrapped = False
         self._norm = None
         self.norm_eps: float = 1e-6
@@ -348,8 +359,8 @@ class ResidualTargets:
             self._record_state(key, args[0])
 
     def _on_injection(self, key, _module, _args, output):
-        # The weights of the quantized stream scale the problem; the reference's are not read.
-        if self._role == "student":
+        # The weights of the quantized stream scale the problem; the reference's scale its routed sum.
+        if self._role == "student" or (self._role == "teacher" and self.stream_only):
             self._record_state(key, output[2])
 
     def _on_gate(self, _module, _args, output):
@@ -393,11 +404,14 @@ class ResidualTargets:
             self._role = None
 
     @contextlib.contextmanager
-    def teacher(self, states: Optional[Sequence[str]] = None):
+    def teacher(self, states: Optional[Sequence[str]] = None, stored: Optional[Mapping[str, torch.Tensor]] = None):
         """Record the reference sums of one reference forward of the block.
 
         ``states``: the ones the statistics forward it is paired with reads
-        (:meth:`states_read`); ``None``: all of them.
+        (:meth:`states_read`); ``None``: all of them. ``stored``: tensors that
+        hold a state once the forward is over and until the block is done (the
+        caller's bank with the outputs of the block), so that a kept batch
+        refers to them instead of a second copy.
         """
         with self._recording("teacher"):
             yield
@@ -408,7 +422,11 @@ class ResidualTargets:
             value = self._now[key]
             if self.compute_device is not None:
                 self._energy.setdefault(key, []).append(self._token_energy(value, self.work_dtype).cpu())
-            entry[key] = stored_copy(value, self.store_device) if self.keep and self.store_device is not None else value
+            if self.keep and self.store_device is not None:
+                there = (stored or {}).get(key)
+                same = there is not None and (there.shape, there.dtype) == (value.shape, value.dtype)
+                value = there if same and there.device.type == torch.device(self.store_device).type else stored_copy(value, self.store_device)
+            entry[key] = value
         self._now = {}
         if self.keep:
             self._teacher.append(entry)
@@ -434,8 +452,11 @@ class ResidualTargets:
 
     @staticmethod
     def _added_to(site: ResidualSite) -> tuple:
-        """States ``site``'s output is added to: the residual state and the routed sum of a parallel site."""
-        return (site.start, "Z") if site.parallel else (site.start,)
+        """States ``site``'s output is added to: the residual state and, for a parallel site, the routed sum (with the
+        weights it is injected with under hyper-connections)."""
+        if not site.parallel:
+            return (site.start,)
+        return (site.start, "Z") if site.inject is None else (site.start, "Z", site.inject)
 
     def states_read(self, groups: Sequence[Sequence[str]]) -> set:
         """Reference states that targets and token weights of the sequential groups ``groups`` may read."""
@@ -456,6 +477,7 @@ class ResidualTargets:
         """The current student forward is consumed: move on to the next reference batch."""
         self._student = {}
         self._loaded = {}
+        self._unreached = {}
         if self.keep:
             self._cursor += 1
         else:
@@ -523,7 +545,12 @@ class ResidualTargets:
             target = target.reshape(-1, target.shape[-1])
         else:
             size, unit = self._injection(site)
-            target = (target.reshape(*unit.shape, -1) * unit.unsqueeze(-1)).sum(dim=1)
+            difference = target.reshape(*unit.shape, -1)
+            target = (difference * unit.unsqueeze(-1)).sum(dim=1)
+            if self.median_energy:  # token weights are asked for: they read the whole difference
+                energy = difference.square().sum(dim=(1, 2)) - target.square().sum(dim=-1)
+                self._unreached[site.name] = energy.clamp_min_(0)
+            del difference
         feat = feat.reshape(-1, feat.shape[-1]).to(work)
         if feat.shape[0] != target.shape[0]:
             raise ValueError(
@@ -551,21 +578,39 @@ class ResidualTargets:
 
         Its target is its own output on the quantized input plus the error of
         what that output is added to, so the residual is that error itself:
-        ``start - start_hat``, plus ``Z - Z_hat`` for a parallel site. Formed
+        ``start - start_hat``, plus ``Z - Z_hat`` for a parallel site (see the
+        module docstring for hyper-connections). Formed
         from the recorded states it is exactly 0 where the streams agree. The
         difference ``end - start_hat - W X`` of the full target and the
         writer's own reference output would leave the rounding of the stored
         reference sum and of two projections there.
         """
-        gap = None
+        work = self.work_dtype
+        errors = {}
         for key in self._added_to(site):
             if key not in self._student:
                 raise RuntimeError(f"{site.name}: the statistics forward did not expose {key!r}")
             state = self._student[key]
-            error = self._reference(key, state).to(self.work_dtype) - state.to(self.work_dtype)
-            error = error.reshape(-1, error.shape[-1])
-            gap = error if gap is None else gap + error
+            error = self._reference(key, state).to(work) - state.to(work)
+            errors[key] = error.reshape(-1, error.shape[-1])
+        gap = errors[site.start]
+        if site.inject is None:
+            return gap + errors["Z"] if site.parallel else gap
+        size, unit = self._injection(site)
+        gap = (gap.reshape(*unit.shape, -1) * unit.unsqueeze(-1)).sum(dim=1)
+        if site.parallel:
+            # (u . a) Z - |a_hat| Z_hat = |a_hat| (Z - Z_hat) + u . (a - a_hat) Z, which is 0 where the streams agree.
+            routed = self._reference("Z", self._student["Z"]).to(work).reshape(gap.shape)
+            gap = gap + size * errors["Z"] + (unit * errors[site.inject]).sum(dim=-1, keepdim=True) * routed
         return gap
+
+    def compensated(self, site: ResidualSite, gap: torch.Tensor, own: float, stream: float) -> torch.Tensor:
+        """The mismatch ``gap = T_t - W D_t`` of ``site`` with the shares its solve compensates (in place).
+
+        ``own`` of the writer's part of it and ``stream`` of the incoming error (:meth:`stream_gap`):
+        ``own (gap - s_t) + stream s_t``.
+        """
+        return gap.mul_(own).add_(self.stream_gap(site), alpha=stream - own)
 
     # -- experimental token weights ------------------------------------
     @staticmethod
@@ -665,7 +710,8 @@ class ResidualTargets:
 
         ``mode="mismatch"`` gives ``b / (b + m_t^2)`` with ``m_t^2`` the mean
         square of that mismatch itself (reference sum minus the quantized
-        stream's sum under the original weight): the weights of one Cauchy
+        stream's sum under the original weight, over every copy of the stream
+        under hyper-connections): the weights of one Cauchy
         reweighting step whose scale is the median token energy. A token keeps
         its weight unless its two streams differ by about a typical token's
         whole energy, and no token's weighted mismatch energy exceeds ``b``.
@@ -691,7 +737,13 @@ class ResidualTargets:
                     "read from its mismatch)."
                 )
             mismatch = target_residual(feat, target, weight, work) if gap is None else gap.to(work)
-            if base == "mismatch":
+            if site.inject is not None:
+                if base != "mismatch":
+                    raise NotImplementedError(f"{site.name}: token weights {mode!r} are not implemented for hyper-connections.")
+                # The difference of the end states over all copies: what the writer reaches and what it does not.
+                reached = mismatch.square().sum(dim=-1)
+                energy = (reached + self._unreached[site.name].to(reached.device)) / end.shape[-1]
+            elif base == "mismatch":
                 energy = self._token_energy(mismatch, work)
             else:
                 student_end = end.reshape(-1, end.shape[-1]).to(device=mismatch.device, dtype=work) - mismatch

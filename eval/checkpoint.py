@@ -71,10 +71,24 @@ def _optional_int(raw: dict[str, Any], key: str, default: int | None) -> int | N
     return default if value is None else int(value)
 
 
+def _use_rotation(cfg: EvalCheckpointConfig, rotation: dict[str, Any] | None) -> bool:
+    """Take over the recorded ``rotation`` of a checkpoint; False if there is no record."""
+    if not isinstance(rotation, dict) or "enabled" not in rotation:
+        return False
+    cfg.rotate = bool(rotation["enabled"])
+    cfg.rotation_mode = str(rotation.get("mode") or cfg.rotation_mode)
+    cfg.online_compensation = bool(rotation.get("online_compensation", False))
+    return True
+
+
 def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig:
-    """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON."""
+    """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON.
+
+    The rotation is taken from ``quant_config.json``, if it names one: the export writes it together with the weights.
+    """
     root = Path(quant_model).resolve()
     cfg = EvalCheckpointConfig(quant_model=str(root))
+    exported = _read_json(root / "quant_config.json")
 
     yaml_path = root / "config.yaml"
     if yaml_path.is_file():
@@ -97,6 +111,7 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
             cfg.a_asym = bool(quant.get("a_asym", cfg.a_asym))
             cfg.a_clip_ratio = float(quant.get("a_clip_ratio", cfg.a_clip_ratio))
             cfg.a_groupsize = int(quant.get("a_groupsize", cfg.a_groupsize))
+            _use_rotation(cfg, exported.get("rotation"))
             logger.info("Loaded eval settings from %s", yaml_path)
             return cfg
 
@@ -108,13 +123,18 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
         cfg.eval_seq_len = int(summary.get("seq_len", cfg.eval_seq_len))
         logger.info("Loaded partial eval settings from run_summary.json")
 
-    qcfg = _read_json(root / "quant_config.json")
-    if qcfg:
-        cfg.a_bits = int(qcfg.get("a_bits", cfg.a_bits))
-        cfg.a_asym = bool(qcfg.get("a_asym", cfg.a_asym))
-        cfg.a_clip_ratio = float(qcfg.get("a_clip_ratio", cfg.a_clip_ratio))
-        cfg.a_groupsize = int(qcfg.get("a_groupsize", cfg.a_groupsize))
+    if exported:
+        cfg.a_bits = int(exported.get("a_bits", cfg.a_bits))
+        cfg.a_asym = bool(exported.get("a_asym", cfg.a_asym))
+        cfg.a_clip_ratio = float(exported.get("a_clip_ratio", cfg.a_clip_ratio))
+        cfg.a_groupsize = int(exported.get("a_groupsize", cfg.a_groupsize))
         logger.info("Loaded act-quant settings from quant_config.json")
+
+    # run_summary.json holds the executed configuration, too (runs up to December 2026: only there).
+    if not _use_rotation(cfg, exported.get("rotation") or (summary.get("quant_config") or {}).get("rotation")) and cfg.rotate:
+        logger.warning(
+            "%s is rotated but does not record whether down_proj needs its online Hadamard; assuming it does not.", root
+        )
 
     spin = _read_json(root / "spinquant_config.json")
     if spin:

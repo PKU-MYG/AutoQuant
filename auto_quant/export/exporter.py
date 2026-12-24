@@ -14,7 +14,9 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
     Unwraps any :class:`OnlineHadamardLinear` wrappers first so checkpoints use
     ``down_proj.weight`` (not ``down_proj.module.weight``). Reloading for
-    rotated models must call ``wrap_online_hadamard_for_inference``.
+    rotated models must call ``wrap_online_hadamard_for_inference``, or
+    ``LocalRotation.of_checkpoint(...).wrap_model()`` where ``config.json``
+    asks for online transforms (``eval.model_loader`` does both).
 
     Qwen3.5 keeps its MTP head (rotation adapter flagged in the config) and,
     when exported from the text-only class, the composite source config and
@@ -52,11 +54,42 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
     preserve_source_mtp_weights(model, output_path)
     restore_qwen35_source_layout(model, output_path)
 
-    (output_path / "quant_config.json").write_text(_format_quant_config(format, quant_config), encoding="utf-8")
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
+    from auto_quant.algorithms.transforms.rotation.record import mark_checkpoint
+
+    local_rotation = getattr(model, "_local_rotation", None)
+    if local_rotation is not None:
+        local_rotation.save(output_path)
+    else:
+        (output_path / STATE_FILE).unlink(missing_ok=True)
+    mark_checkpoint(output_path, None if local_rotation is None else local_rotation.describe())
+
+    write_quant_settings(output_path, format, quant_config, local_rotation)
     _maybe_save_spinquant_config(model, output_path)
 
 
-def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
+def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig, local_rotation=None) -> None:
+    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them."""
+    settings = _format_quant_config(format, quant_config, local_rotation)
+    (Path(output_path) / "quant_config.json").write_text(settings, encoding="utf-8")
+
+
+def _rotation_record(quant_config: QuantConfig, local_rotation) -> dict:
+    """The rotation of the exported weights."""
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
+
+    rotation = getattr(quant_config, "rotation", None)
+    if local_rotation is not None:
+        return {"enabled": True, "scheme": "local", "file": STATE_FILE, **local_rotation.describe()}
+    if rotation is None or not rotation.enabled:
+        return {"enabled": False}
+    return {
+        "enabled": True, "mode": str(getattr(rotation.mode, "value", rotation.mode)), "scheme": "global",
+        "online_compensation": bool(rotation.online_compensation),
+    }
+
+
+def _format_quant_config(format: str, quant_config: QuantConfig, local_rotation=None) -> str:
     import json
 
     payload = {
@@ -68,6 +101,8 @@ def _format_quant_config(format: str, quant_config: QuantConfig) -> str:
         "a_bits": int(getattr(quant_config, "a_bits", 16)),
         "a_asym": bool(getattr(quant_config, "a_asym", True)),
         "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
+        "a_groupsize": int(getattr(quant_config, "a_groupsize", -1)),
+        "rotation": _rotation_record(quant_config, local_rotation),
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 

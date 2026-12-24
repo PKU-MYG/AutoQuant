@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass
 from enum import Enum
 from typing import Any, ClassVar, Iterable, Optional, Type, TypeVar
 
@@ -298,8 +298,14 @@ class ReQuantReferenceScope(StrEnum):
     """
 
     default = "default"
-    """The path's own objective: (a) + (b) at the residual writers of an RTN run,
-    (c) elsewhere; the paired input everywhere in a GPTQ / GPTAQ run."""
+    """The complete objective, whatever the initialiser: (a) + (b) at the residual
+    writers, (c) elsewhere."""
+
+    paired = "paired"
+    """(b) + (c): every projection, a residual writer included, against its own
+    paired output; no residual sum is read. What GPTQ / GPTAQ + ReQuant computed
+    before the complete objective became their default as well: it continues
+    checkpoints of such a run."""
 
     writers = "writers"
     """(a) + (b): residual writers are solved against the reference residual sum,
@@ -317,6 +323,7 @@ class ReQuantReferenceScope(StrEnum):
 
 #: ``requant.reference_scope`` as the research arm that implements it.
 REFERENCE_SCOPE_ARM = {
+    ReQuantReferenceScope.paired.value: "U",
     ReQuantReferenceScope.writers.value: "W",
     ReQuantReferenceScope.writers_stream.value: "R",
     ReQuantReferenceScope.stream_and_readers.value: "RP",
@@ -457,6 +464,13 @@ class BaseConfig:
         "gptq_plus_tie_gating": "tie_gating",
     }
 
+    def __post_init__(self) -> None:
+        # A dict for a nested config means the same as in :meth:`new`. Left alone, none of its settings would be seen.
+        for each in fields(self):  # type: ignore[arg-type]
+            value = getattr(self, each.name)
+            if isinstance(value, dict) and each.default_factory is not MISSING:
+                setattr(self, each.name, _with_fields(each.default_factory(), value))
+
     @classmethod
     def new(cls: Type[C], **overrides: Any) -> C:
         """
@@ -575,15 +589,17 @@ class BaseConfig:
                     raise AutoQuantConfigurationError(
                         f"Unknown field {key!r} for {type(self).__name__}"
                     )
-            current = getattr(result, key)
-            if is_dataclass(current) and isinstance(value, dict):
-                value = (
-                    current._merge(value)
-                    if isinstance(current, BaseConfig)
-                    else type(current)(**{**asdict(current), **value})
-                )
-            setattr(result, key, value)
+            setattr(result, key, _with_fields(getattr(result, key), value))
         return result
+
+
+def _with_fields(current: Any, value: Any) -> Any:
+    """``value``, or the nested config ``current`` with the fields a dict ``value`` names."""
+    if not (is_dataclass(current) and isinstance(value, dict)):
+        return value
+    if isinstance(current, BaseConfig):
+        return current._merge(value)
+    return type(current)(**{**asdict(current), **value})
 
 
 def _dict_factory(items: Iterable[tuple[str, Any]]) -> dict[str, Any]:
@@ -713,6 +729,15 @@ class ReQuantHParams(BaseConfig):
     the cross terms and keeps a weighted ``H``. Also the coefficient of the directional step of ``dir_comp``.
     Values other than the default are experimental."""
 
+    residual_compensation: Optional[float] = _option(None)
+    """Share beta of the incoming stream error a residual-stream writer compensates, in [0, 1]. ``None``
+    (default): the share ``compensation`` compensates of everything else.
+
+    What a writer's output misses has two parts: its own (its paired input, and the gates and injection weights
+    its output is multiplied by) and the error of what that output is added to, ``T - W D = own + stream``. The
+    writer fits ``W D + alpha own + beta stream`` with ``alpha = compensation``. No other projection has the
+    second part. Experimental where it differs from ``compensation``."""
+
     compensation_bound: ReQuantCompensationBound = _option(ReQuantCompensationBound.none)
     """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""
 
@@ -814,6 +839,9 @@ class ReQuantPolicy:
     min_gain_eps: float = 0.2
 
     compensation: float = REQUANT_COMPENSATION
+    residual_compensation: Optional[float] = None
+    """Share of the incoming stream error the residual writers compensate where it is not ``compensation``
+    (0 and ``beta`` are resolved to the scope ``writers_stream`` with ``compensation = beta``)."""
     compensation_bound: str = ReQuantCompensationBound.none.value
     token_weight: str = ReQuantTokenWeight.none.value
     precision: str = ReQuantPrecision.default.value
@@ -839,6 +867,11 @@ class ReQuantPolicy:
     def compares_paired(self) -> bool:
         """Some candidate of the run is refined against the reference stream."""
         return self.enabled and (self.paired or self.cross_layer_val == ReQuantCrossLayerVal.existing.value)
+
+    @property
+    def residual_targets(self) -> bool:
+        """The residual writers are refined against sums of the residual stream, not their own paired output."""
+        return self.paired and self.reference_scope != ReQuantReferenceScope.paired.value
 
     @property
     def effective_arithmetic(self) -> str:
@@ -884,6 +917,8 @@ class ReQuantPolicy:
         if self.direction_aware and float(self.compensation) != REQUANT_COMPENSATION:
             # Its own key: with mismatch=none the coefficient enters nowhere else.
             out["dir_comp_compensation"] = float(self.compensation)
+        if self.paired and self.residual_compensation is not None:
+            out["residual_compensation"] = float(self.residual_compensation)
         if self.enabled and self.paired and self.compensation_bound != ReQuantCompensationBound.none.value:
             out["compensation_bound"] = self.compensation_bound
         if self.effective_token_weight != ReQuantTokenWeight.none.value:
@@ -891,7 +926,9 @@ class ReQuantPolicy:
         if self.enabled and self.precision != ReQuantPrecision.default.value:
             out["precision"] = self.precision
         if self.enabled and self.paired and self.reference_scope != ReQuantReferenceScope.default.value:
-            out["reference_scope"] = self.reference_scope
+            # ``paired`` was the default of GPTQ / GPTAQ + ReQuant and is recorded as their targets.
+            if self.algorithm == "rtn" or self.residual_targets:
+                out["reference_scope"] = self.reference_scope
         if self.effective_reader_weight != ReQuantReaderWeight.none.value:
             out["reader_weight"] = self.reader_weight
         if self.enabled and self.dir_comp != ReQuantDirComp.none.value:
@@ -974,7 +1011,7 @@ class ReQuantPolicy:
             inner = "shared inputs (H-only)"
         if self.reference_scope in (scope.writers_stream.value, scope.stream_and_readers.value):
             writer = "own output plus the incoming stream error"
-        elif self.reference_scope == scope.writers.value or self.staged_rtn:
+        elif self.residual_targets:
             writer = "reference residual sum minus the quantized stream's own"
         return inner or paired, writer or paired
 
@@ -989,6 +1026,11 @@ class ReQuantPolicy:
             # Reference targets T by where a refined linear sits; a paired solve
             # fits W D + compensation * (T - W D) (H-only solves read no T).
             "compensation": float(self.compensation) if self.paired else None,
+            # The share of the incoming stream error among the mismatch of a residual writer.
+            "residual_compensation": (
+                None if not self.residual_targets else float(self.compensation)
+                if self.residual_compensation is None else float(self.residual_compensation)
+            ),
             # The coefficient of the directional step of dir_comp (a different objective).
             "dir_comp_compensation": float(self.compensation) if self.direction_aware else None,
             "arithmetic": self.effective_arithmetic,
@@ -1018,7 +1060,7 @@ class ReQuantPolicy:
             target = "none (H-only, target W U)"
         elif self.reference_scope != ReQuantReferenceScope.default.value:
             target = "paired (branch-internal: %s; residual writers: %s; routed experts H-only)" % self._reference_targets()
-        elif self.staged_rtn:
+        elif self.residual_targets:
             target = (
                 "paired (branch-internal: W X; residual writers: reference residual sum; "
                 "routed experts H-only)"
@@ -1215,15 +1257,20 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
             )
         return value
 
-    raw_comp = getattr(rq, "compensation", REQUANT_COMPENSATION)
-    if raw_comp is None:
-        raw_comp = REQUANT_COMPENSATION
-    try:
-        compensation = float(raw_comp)
-    except (TypeError, ValueError) as exc:
-        raise AutoQuantConfigurationError(f"requant.compensation must be a finite float in [0, 1]; got {raw_comp!r}.") from exc
-    if not math.isfinite(compensation) or not (0.0 <= compensation <= 1.0):
-        raise AutoQuantConfigurationError(f"requant.compensation must be a finite float in [0, 1]; got {raw_comp!r}.")
+    def share(field_name, default):
+        raw_value = getattr(rq, field_name, None)
+        if raw_value is None:
+            return default
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError):
+            value = math.nan
+        if not 0.0 <= value <= 1.0:
+            raise AutoQuantConfigurationError(f"requant.{field_name} must be a finite float in [0, 1]; got {raw_value!r}.")
+        return value
+
+    compensation = share("compensation", REQUANT_COMPENSATION)
+    residual_compensation = share("residual_compensation", None)
     compensation_bound = choice("compensation_bound", ReQuantCompensationBound)
     token_weight = choice("token_weight", ReQuantTokenWeight)
     precision = choice("precision", ReQuantPrecision)
@@ -1298,14 +1345,41 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
                 "requant.reader_weight weights the paired-input statistics, which "
                 "requant.mismatch=none does not collect. Use mismatch=paired."
             )
-        if reference_scope in (
-            ReQuantReferenceScope.writers.value, ReQuantReferenceScope.writers_stream.value
+    paired = enabled and mismatch == ReQuantMismatch.paired.value and not direction_aware
+    if residual_compensation is not None and enabled:
+        reads_sums = paired and reference_scope in (ReQuantReferenceScope.default.value, ReQuantReferenceScope.writers.value)
+        if not reads_sums and residual_compensation != (compensation if paired and reference_scope in (
+            ReQuantReferenceScope.writers_stream.value, ReQuantReferenceScope.stream_and_readers.value
+        ) else 0.0):
+            raise AutoQuantConfigurationError(
+                f"requant.residual_compensation={residual_compensation:g} would be ignored: it is the share of the incoming "
+                "stream error in the residual-sum targets of requant.mismatch=paired. "
+                + ("This run has none." if not paired or reference_scope == ReQuantReferenceScope.paired.value else
+                   f"With requant.reference_scope={reference_scope} that error is all a writer compensates and "
+                   "requant.compensation its share.")
+            )
+        if not reads_sums or residual_compensation == compensation:
+            residual_compensation = None
+        elif compensation == 0.0:
+            # Nothing but the incoming stream error is left, which has a scope of its own.
+            reference_scope, compensation = ReQuantReferenceScope.writers_stream.value, residual_compensation
+            residual_compensation = None
+        elif cross_layer_val != ReQuantCrossLayerVal.none.value or arithmetic == ReQuantArithmetic.historical.value or (
+            token_weight.startswith(ReQuantTokenWeight.norm_residual.value)
         ):
             raise AutoQuantConfigurationError(
-                f"requant.reader_weight has nothing to weight under requant.reference_scope="
-                f"{reference_scope}: every projection that reads the residual stream is solved "
-                "against shared inputs there."
+                f"requant.residual_compensation={residual_compensation:g} next to requant.compensation={compensation:g} is not "
+                "implemented with requant.cross_layer_val, requant.arithmetic=historical or "
+                "requant.token_weight=norm_residual*."
             )
+    if enabled and reader_weight != ReQuantReaderWeight.none.value and reference_scope in (
+        ReQuantReferenceScope.writers.value, ReQuantReferenceScope.writers_stream.value
+    ):
+        raise AutoQuantConfigurationError(
+            f"requant.reader_weight has nothing to weight under requant.reference_scope={reference_scope} (which "
+            "requant.compensation=0 next to a requant.residual_compensation stands for, too): every projection that "
+            "reads the residual stream is solved against shared inputs there."
+        )
     strategy = str(getattr(getattr(rq, "strategy", "cyclic"), "value", getattr(rq, "strategy", "cyclic")))
     if enabled and strategy != ReQuantStrategy.parallel_greedy.value and (
         threshold in (ReQuantThreshold.local.value, ReQuantThreshold.reducible.value)
@@ -1326,13 +1400,14 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         use_requant=use_requant,
         enabled=enabled,
         mismatch=mismatch,
-        paired=enabled and mismatch == ReQuantMismatch.paired.value and not direction_aware,
+        paired=paired,
         alpha=float(getattr(config, "alpha", 0.25)) if algorithm == "gptaq" else None,
         a_bits=a_bits,
         calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
         threshold=threshold,
         min_gain_eps=float(getattr(rq, "min_gain_eps", 0.2)),
         compensation=compensation,
+        residual_compensation=residual_compensation if enabled else None,
         compensation_bound=compensation_bound,
         token_weight=token_weight,
         precision=precision,

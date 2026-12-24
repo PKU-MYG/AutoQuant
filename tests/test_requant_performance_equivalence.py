@@ -21,6 +21,7 @@ import itertools
 import pytest
 import torch
 
+from auto_quant.algorithms.transforms.rotation import RotationConfig
 from auto_quant.calibration.driver import run_rtn
 from auto_quant.config import QuantConfig, ReQuantHParams
 from auto_quant.kernels import dir_comp
@@ -215,7 +216,8 @@ def _quantized(model, batches, **options):
         "num_sweeps": 2, "num_candidates": 2, "strategy": "parallel_greedy", "threshold": "exact",
         "min_gain_eps": 0.2, **options,
     })
-    config = QuantConfig(algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, requant=requant)
+    config = QuantConfig(algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True, requant=requant,
+                         rotation=RotationConfig(enabled=False))
     held_out = {} if requant.cross_layer_val == "none" else {"cross_layer_val_batches": batches[:1]}
     run_rtn(model, config, batches, device="cpu", seqlen=16, **held_out)
     return {name: value.clone() for name, value in model.state_dict().items()}
@@ -439,6 +441,7 @@ def _paired_config(**options):
     return QuantConfig(
         algorithm="rtn", bits=3, group_size=16, sym=True, use_requant=True,
         requant=ReQuantHParams(strategy="parallel_greedy", num_sweeps=2, min_gain_eps=0.2, **options),
+        rotation=RotationConfig(enabled=False),
     )
 
 

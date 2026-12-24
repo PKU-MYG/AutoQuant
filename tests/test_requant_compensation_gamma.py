@@ -6,6 +6,7 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
+from auto_quant.algorithms.transforms.rotation import RotationConfig
 from auto_quant.calibration.driver import _config_fingerprint, run_rtn
 from auto_quant import GPTQConfig
 from auto_quant.config import (
@@ -64,6 +65,7 @@ def _run_rtn(base_model, batches, *, mismatch="paired", token_weight="none",
         clip_scale_search=False,
         use_requant=True,
         requant=rq,
+        rotation=RotationConfig(enabled=False),
     )
     old_env = {}
     extra_env = extra_env or {}
@@ -201,7 +203,10 @@ def test_tiny_qwen3_bit_exact_reproduction_and_reader_writer_scope():
 
 
 def test_compensation_fingerprint_and_validation():
-    legacy_cfg = GPTQConfig(use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate"))
+    legacy_cfg = GPTQConfig(
+        use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate"),
+        rotation=RotationConfig(enabled=False),
+    )
     assert _config_fingerprint(legacy_cfg) == "9862ec1ffbd07d3aad7c87582172677a9b05e09033ef6b6e4e38975d4a70fd9b"
 
     def paired(g):

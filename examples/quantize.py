@@ -26,8 +26,11 @@ def main() -> None:
     #   GPTAQConfig(bits=4, use_requant=True)   -> GPTAQ + ReQuant
     #   RTNConfig(bits=4, use_requant=True)     -> RTN + ReQuant
     config = GPTAQConfig(bits=4, sym=True, use_requant=True, alpha=0.25)
-    # Add QuaRot/SpinQuant-style Hadamard rotation (ROTATE=1 in the ablation script):
-    #   config.rotation = RotationConfig(enabled=True, mode="quarot")
+    # On by default: the clip-scale search and QuaRot rotation (R1 + R2, folded into the weights; for Qwen4 online
+    # transforms before the quantized linears). For an ablation, or to add the online Hadamard before down_proj (R4):
+    #   config.clip_scale_search = False
+    #   config.rotation = RotationConfig(enabled=False)
+    #   config.rotation = RotationConfig(online_compensation=True)
 
     quant = AutoQuant(
         model,

@@ -167,10 +167,10 @@ def _source_tensors(path: Path) -> dict[str, torch.Tensor]:
 
 
 def _load(path, cls=None, dtype=torch.float64):
-    from transformers import AutoModelForCausalLM
+    from transformers import AutoConfig, AutoModelForCausalLM
 
     cls = cls or AutoModelForCausalLM
-    return cls.from_pretrained(str(path), dtype=dtype).eval()
+    return cls.from_pretrained(str(path), config=AutoConfig.from_pretrained(str(path)), dtype=dtype).eval()
 
 
 def _text_model(model):
@@ -502,6 +502,7 @@ def _commit_rotated_layers(source, run_dir):
     model, ctx = _streamed_model(source, save_dir=run_dir / "layers")
     driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation()), torch.device("cpu"), ctx)
     ctx.plan_resume(len(LAYER_TYPES), needs_activations=False)
+    driver._store_rotation(SimpleNamespace(model=model, disk_ctx=ctx))
     layers = model.model.layers
     rotated = []
     for i in range(len(layers)):

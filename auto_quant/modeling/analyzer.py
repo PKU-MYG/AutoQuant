@@ -7,7 +7,11 @@ import torch.nn as nn
 
 # Leaf names that share the same input activation and can therefore share a
 # Hessian inside one sequential group (GPTAQ copies H/dXXT across the group).
-_ATTN_IN_PROJ = {"q_proj", "k_proj", "v_proj", "query", "key", "value", "qkv_proj", "att_proj"}
+_ATTN_IN_PROJ = {
+    "q_proj", "k_proj", "v_proj", "query", "key", "value", "qkv_proj", "att_proj",
+    # Linear attention (GatedDeltaNet): all of them read the input of the module.
+    "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "in_proj_ba",
+}
 _MLP_IN_PROJ = {"gate_proj", "up_proj", "w1", "w3", "ff_proj"}
 
 # Attention-submodule attribute names (full attention or linear / SSM attention).
@@ -48,8 +52,21 @@ _NORM_PATHS = ("model.norm", "model.language_model.norm",
 _LM_HEAD_PATHS = ("lm_head", "model.lm_head", "language_model.lm_head")
 # What a hyper-connection model has instead of a final norm: it mixes the copies of
 # the residual stream into the input of the head.
+#: Modules of a hyper-connection model that mix, weight or route: the projections that gate the
+#: copies of the residual stream, those of the n-gram embedding and the sparse-attention index.
+CONTROL_MODULES = frozenset(
+    {"attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer", "ple", "index_qk_proj"}
+)
+#: Leaf names of MoE routers and gating linears (``mlp.gate``, ``mlp.shared_expert_gate``, ...).
+GATE_LEAVES = frozenset({"gate", "router", "shared_expert_gate"})
 _FINAL_MIXER_PATHS = ("model.hyper_connection_mixer", "model.language_model.hyper_connection_mixer",
                       "language_model.model.hyper_connection_mixer", "language_model.hyper_connection_mixer")
+
+
+def is_control_linear(name: str) -> bool:
+    """Whether the linear ``name`` routes, gates or mixes; such linears stay in full precision."""
+    parts = name.split(".")
+    return parts[-1] in GATE_LEAVES or not CONTROL_MODULES.isdisjoint(parts)
 
 
 class ModelAnalyzer:
@@ -230,6 +247,41 @@ class ModelAnalyzer:
         """
         pair = (self._maybe(block, "attn_hyper_connection"), self._maybe(block, "mlp_hyper_connection"))
         return pair if all(isinstance(module, nn.Module) for module in pair) else None
+
+    @property
+    def has_hyper_connections(self) -> bool:
+        """Whether the decoder passes on several gated copies of the residual stream (Qwen4)."""
+        layers = self.get_layers()
+        return bool(len(layers)) and self.get_hyper_connections(layers[0]) is not None
+
+    def get_input_linears(self, block: nn.Module) -> dict[str, dict[str, nn.Module]]:
+        """The linears that read the input of a branch, by name: ``{"attention": ..., "mlp": ...}``.
+
+        q / k / v or the input projections of a linear attention, and the input projections of the
+        MLP, of every routed expert and of the shared expert. Routers, gates and the other control
+        projections (:func:`is_control_linear`) read the same activation and are not listed.
+        """
+        attn, _ = self.get_attn_module(block)
+        mlp = next((name for name in ("mlp", "block_sparse_moe") if self._maybe(block, name) is not None), None)
+        out: dict[str, dict[str, nn.Module]] = {"attention": {}, "mlp": {}}
+        for name, module in self.find_block_linears(block).items():
+            top, _, rest = name.partition(".")
+            leaf = name.rsplit(".", 1)[-1]
+            if not rest or is_control_linear(name):
+                continue
+            if top == attn and leaf in _ATTN_READER_LEAVES:
+                out["attention"][name] = module
+            elif top == mlp and leaf not in self._DOWN_PROJ_NAMES:
+                out["mlp"][name] = module
+        return out
+
+    def get_output_linears(self, block: nn.Module) -> dict[str, nn.Module]:
+        """The output projection of the attention, by name (also behind activation or rotation wrappers)."""
+        attn, _ = self.get_attn_module(block)
+        return {
+            name: module for name, module in self.find_block_linears(block).items()
+            if name.startswith(f"{attn}.") and name.rsplit(".", 1)[-1] in _ATTN_WRITER_LEAVES
+        }
 
     def get_layernorms(self, block: nn.Module) -> list:
         return [

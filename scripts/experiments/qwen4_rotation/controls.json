@@ -1,0 +1,13 @@
+{
+ "out": "controls",
+ "tokens": "tokens/eval_windows.pt",
+ "chunk": 16,
+ "sets": ["wt2_val"],
+ "limit": {"wt2_val":16},
+ "errors": {"wt2_val":16},
+ "groups": [
+  {"name":"F_R7","weights":{"float":{"state":"rotation/both"}},"streams":{"F_R7":16}},
+  {"name":"F_reround","weights":{"float":null,"reround":true},"streams":{"F_reround":16}},
+  {"name":"F_split","weights":{"float":null},"streams":{"F_split":16},"split":4}
+ ]
+}

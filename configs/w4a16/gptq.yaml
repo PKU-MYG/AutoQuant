@@ -13,6 +13,13 @@ quant:
   bits: 4
   group_size: -1
   act_order: true
+  # Clip-scale search and rotation (QuaRot R1 + R2, folded into the weights) are on by default and
+  # written out here; set either to false for an ablation (CLI: --no-clip-scale-search, --no-rotate).
+  # `required: false`: a model without a supported rotation is quantized unrotated, with a warning.
+  clip_scale_search: true
+  rotation:
+    enabled: true
+    required: false
 
 calibration:
   nsamples: 128

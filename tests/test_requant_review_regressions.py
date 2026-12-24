@@ -229,7 +229,8 @@ REFUSED = {
     "paired-arm-norm_residual": ("rtn", "U", dict(token_weight="norm_residual"), "does not solve"),
     "gptq-norm_residual": ("gptq", "", dict(token_weight="norm_residual"), "for RTN \\+ ReQuant only"),
     "gptaq-norm_residual_sym": ("gptaq", "", dict(token_weight="norm_residual_sym"), "for RTN \\+ ReQuant only"),
-    "gptq-token_weight": ("gptq", "", dict(token_weight="rmsnorm"), "requant.token_weight with GPTQ / GPTAQ"),
+    "gptq-token_weight": ("gptq", "", dict(token_weight="rmsnorm", reference_scope="paired"),
+                          "requant.token_weight with GPTQ / GPTAQ"),
     "gptaq-precision": ("gptaq", "", dict(precision="mixed"), "requant.precision=mixed is implemented for RTN"),
     "gptq-stale-reader_weight": ("gptq", "S-U", dict(reader_weight="mismatch"), "stale-statistics research arms"),
 }

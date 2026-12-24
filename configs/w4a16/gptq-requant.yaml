@@ -17,8 +17,17 @@ quant:
   requant:
     num_sweeps: 4
     num_candidates: 2
-    # Phase-2 reference (default paired).
+    # Phase-2 reference (default paired) and its compensation coefficient (default 0.5): both the
+    # paired inputs and, for the residual-stream writers, the residual sum are compensated.
     mismatch: paired
+    compensation: 0.5
+  # Clip-scale search and rotation (QuaRot R1 + R2, folded into the weights) are on by default and
+  # written out here; set either to false for an ablation (CLI: --no-clip-scale-search, --no-rotate).
+  # `required: false`: a model without a supported rotation is quantized unrotated, with a warning.
+  clip_scale_search: true
+  rotation:
+    enabled: true
+    required: false
 
 calibration:
   nsamples: 128

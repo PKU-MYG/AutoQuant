@@ -8,12 +8,12 @@
 #     (same-shaped linears stacked on a batch dim; column loop unchanged)
 
 import contextlib
-import copy
 import functools
 import logging
 import math
 import os
 import pprint
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -26,6 +26,7 @@ from auto_quant.algorithms.quantization.act import unwrap_weight_module
 from auto_quant.config import REQUANT_COMPENSATION
 from auto_quant.utils import distributed
 from auto_quant.kernels import requant_diag
+from auto_quant.kernels.column_solver import ColumnGrids, factorize, solve_columns
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import (
     accumulate_target_,
@@ -33,7 +34,6 @@ from auto_quant.kernels.hessian import (
     cholesky_inverse_hessian,
     get_residual_arithmetic,
     gptaq_build_correction_P,
-    hessian_block_on_dev,
     hessian_storage_device,
     hessian_workspace_on_cpu,
     normalize_residual_arithmetic,
@@ -42,14 +42,10 @@ from auto_quant.kernels.hessian import (
     statistics_dtype,
     target_residual,
 )
-from auto_quant.kernels.quant_primitives import (
-    act_order_group_index,
-    asym_dequant,
-    group_param_quantizer,
-    sym_dequant,
-)
+from auto_quant.kernels.quant_primitives import asym_dequant, replace_weight_, sym_dequant
 from auto_quant.modeling.block_replay import resize_batch_context
 from auto_quant.utils.host_memory import stored_copy
+from auto_quant.utils.last_input import LastInput
 
 logger = logging.getLogger("auto_quant")
 
@@ -80,7 +76,7 @@ def _drops_mismatch(entries: List[Tuple[int, bool, str]], layer_idx: int, name: 
 def reference_scope_arm(scope: str):
     """Run a calibration with ``requant.reference_scope`` in force.
 
-    The scope is implemented by the research arms ``R``, ``W`` and ``RP``; the arm is
+    The scope is implemented by the research arms ``U``, ``R``, ``W`` and ``RP``; the arm is
     put into ``AQ_ABLATION_ARM`` for the duration of the run, so every site
     (and every worker process) reads one value. A different arm already in
     the environment is a configuration error.
@@ -800,7 +796,7 @@ def _run_requant_job(
         )
     if job.invperm is not None:
         Q_new = Q_new[:, job.invperm]
-    job.mod.weight.data = Q_new.to(job.weight_dtype)
+    replace_weight_(job.mod, Q_new, job.weight_dtype)
     _release_job_tensors(job)
     return job.name, int(n_upd)
 
@@ -944,7 +940,7 @@ def _run_requant_jobs_batched(
     out: List[Tuple[str, int]] = []
     for b, job in enumerate(jobs):
         Q_b = Q_new[b] if invperms[b] is None else Q_new[b][:, invperms[b].to(Q_new.device)]
-        job.mod.weight.data = Q_b.to(job.weight_dtype)
+        replace_weight_(job.mod, Q_b, job.weight_dtype)
         out.append((job.name, int(n_upds[b])))
     return out
 
@@ -2443,7 +2439,7 @@ def gptq_phase1_shape_batched(
         for b, (name, wr) in enumerate(items):
             assert W_int is not None and Scale is not None and Zero is not None
             if skipped[b]:
-                wr.layer.weight.data = Q[b].to(wr.layer.weight.data.dtype)
+                replace_weight_(wr.layer, Q[b])
                 continue
             assert W_orig is not None
             H_orig = H_orig_unique[h_index[b]]
@@ -2464,7 +2460,7 @@ def gptq_phase1_shape_batched(
                     weight_dtype=wr.layer.weight.data.dtype,
                     invperm=None,
                 )
-                wr.layer.weight.data = Q[b].to(wr.layer.weight.data.dtype)
+                replace_weight_(wr.layer, Q[b])
             else:
                 Q_b, _, n_improved = requant_from_config(
                     W_orig[b],
@@ -2484,12 +2480,12 @@ def gptq_phase1_shape_batched(
                     name,
                     n_improved,
                 )
-                wr.layer.weight.data = Q_b.to(wr.layer.weight.data.dtype)
+                replace_weight_(wr.layer, Q_b)
                 if torch.isnan(wr.layer.weight.data).any():
                     raise ValueError(f"NaN in weights after batched GPTQ Phase-1 ({name})")
     else:
         for b, (_name, wr) in enumerate(items):
-            wr.layer.weight.data = Q[b].to(wr.layer.weight.data.dtype)
+            replace_weight_(wr.layer, Q[b])
 
 
 def _shape_batch_groupsize(config) -> int:
@@ -2588,6 +2584,23 @@ def _execute_gptq_phase1_shape_batched(
 
 #  GPTQReQuant: Phase-1 quantisation + Phase-2 ``requant_from_config``
 
+_IN_ORDER = threading.local()
+
+
+def _in_solve_order(kind: str, statistic: torch.Tensor, perm: Optional[torch.Tensor], device: torch.device) -> torch.Tensor:
+    """``statistic`` with its rows and columns in the order ``perm``, on ``device``.
+
+    The members of a sequential group hold one statistics tensor and one order, and are solved one after another: they
+    share the result (read-only), which is kept as long as the statistic lives. ``kind`` names the slot.
+    """
+    memo, device = _IN_ORDER.__dict__.setdefault(kind, LastInput()), torch.device(device)
+    found = memo.get(statistic, device)
+    if found is None or found[0] is not perm:
+        ordered = statistic.detach() if perm is None else statistic.detach()[perm][:, perm]
+        found = memo.put(statistic, (perm, ordered.to(device).contiguous()), device)
+    return found[1]
+
+
 class GPTQReQuant:
     """Phase-1 quantiser + optional Phase-2 coordinate descent (``requant``).
 
@@ -2657,6 +2670,8 @@ class GPTQReQuant:
         #: token weights): Phase-2 scores against it, Phase-1 keeps ``H``.
         self.residual_H: Optional[torch.Tensor] = None
         self.residual_n_acc: int = 0
+        #: Compensation of the residual-target solve where its statistics already carry the shares (1), else the run's.
+        self.residual_compensation: Optional[float] = None
         #: Experimental reader weights (:meth:`enable_phase2_weights`): the
         #: token-weighted paired statistics Phase-2 scores against. Phase-1
         #: keeps ``H`` / ``dXXT``.
@@ -2750,8 +2765,10 @@ class GPTQReQuant:
         requant_compensation: float = REQUANT_COMPENSATION,
         requant_compensation_bound: str = "none",
         requant_solve_dtype: str = "float32",
+        park: Optional[torch.device] = None,
         **extra_kwargs,
     ):
+        """Phase-1, then Phase-2 or (``defer_requant``) its job, whose tensors wait on ``park`` (default: the CPU)."""
         if extra_kwargs:
             raise TypeError(f"unexpected fasterquant kwargs: {sorted(extra_kwargs)}")
 
@@ -2759,6 +2776,7 @@ class GPTQReQuant:
         # Defer Phase-2 so EP can sync Phase-1 weights/quantizers first, then run
         # ReQuant outside any GPTQ thread pool (bit-exact with inline requant).
         defer_requant = bool(defer_requant and need_requant and not export_to_et)
+        park = torch.device("cpu" if park is None else park)
         self._pending_requant = None
         self.requant_skipped = None
         W = self.layer.weight.data.clone().float()
@@ -2775,11 +2793,14 @@ class GPTQReQuant:
             need_requant = defer_requant = False
             self.requant_skipped = "unobserved"
 
-        H = H_raw.clone()
-        if (H == 0).all():
-            H = torch.eye(self.columns, device=H.device, dtype=H.dtype)
-        dead = torch.diag(H) == 0
-        H[dead, dead] = 1
+        if need_requant:
+            # Before the factorization, which would answer a NaN with ever more damping.
+            _require_finite_statistics(
+                linear_name or type(self.layer).__name__,
+                H=H_raw, dXXT=dXXT_raw if self.use_phase2_dxxt else None, cross=self.residual_cross,
+            )
+        factor = factorize(H_raw, percdamp=percdamp, actorder=actorder, dev=self.dev)
+        dead, perm, invperm = factor.dead, factor.perm, factor.invperm
         # The original weight, before the Phase-1 copy loses its dead columns.
         W_orig = W.clone() if need_requant else None
         W[:, dead] = 0
@@ -2788,13 +2809,7 @@ class GPTQReQuant:
             # Exactly zero already unless float32 underflow hit H's diagonal.
             dXXT_p1 = dXXT_p1.clone()
             dXXT_p1[:, dead] = 0
-
-        if static_groups:
-            groups = []
-            for i in range(0, self.columns, groupsize):
-                q = copy.deepcopy(self.quantizer)
-                q.find_params(W[:, i:(i + groupsize)])
-                groups.append(q)
+        grids = ColumnGrids(self.quantizer, W, groupsize=groupsize, static=static_groups, perm=perm)
 
         H_undamped = dXXT_p2 = None
         if need_requant:
@@ -2819,176 +2834,49 @@ class GPTQReQuant:
             )
             self.residual_cross = _observed_cross(self.residual_cross, H_undamped)
 
-        invperm = None
+        # Everything in the column order of the solve (new tensors; the raw ones stay). No copy
+        # otherwise: both phases only read the statistics, and the members of a group share them.
         if actorder:
-            perm = torch.argsort(torch.diag(H), descending=True)
             W = W[:, perm]
-            H = H[perm][:, perm]
-            shared_dxxt = dXXT_p1 is dXXT_p2 and dXXT_p1 is not None
-            if dXXT_p1 is not None:
-                dXXT_p1 = dXXT_p1[perm][:, perm]
-            if need_requant:
-                # Same column order as the solve (new tensors; the raw ones stay).
+        if dXXT_p1 is not None:
+            on_cpu = hessian_workspace_on_cpu(self.columns, self.dev)
+            dXXT_p1 = _in_solve_order("dXXT", dXXT_p1, perm, "cpu" if on_cpu else self.dev)
+        if need_requant:
+            H_undamped = _in_solve_order("H", H_undamped, perm, park)
+            if dXXT_p2 is not None:
+                dXXT_p2 = _in_solve_order("dXXT", dXXT_p2, perm, park)
+            if actorder:
                 W_orig = W_orig[:, perm]
-                H_undamped = H_undamped[perm][:, perm]
-                if dXXT_p2 is not None:
-                    dXXT_p2 = dXXT_p1 if shared_dxxt else dXXT_p2[perm][:, perm]
                 if self.residual_cross is not None:
                     self.residual_cross = self.residual_cross[:, perm]
-            invperm = torch.argsort(perm)
         del H_raw, dXXT_raw
 
-        Q = torch.zeros_like(W)
-
-        damp_percent = percdamp
-        while 1 > damp_percent > 0:
-            try:
-                damp = damp_percent * torch.mean(torch.diag(H))
-                diag = torch.arange(self.columns, device=H.device)
-                H[diag, diag] += damp
-                Hinv = cholesky_inverse_hessian(H, dev=self.dev)
-                break
-            except torch._C._LinAlgError:
-                logging.warning("damp_percent=%.5f too low; +0.0015", damp_percent)
-                damp_percent += 0.0015
-        if not (0 < damp_percent < 1):
-            raise ValueError(f"damp_percent must be in (0,1); got {damp_percent}")
-
-        # No copy of the statistic: Phase-1 only reads it (``P`` is built
-        # from a product), and so does Phase-2. Members of a shared group may
-        # hold this very tensor.
-        dXXT_saved = dXXT_p2
+        P = None
         if dXXT_p1 is not None:
-            dXXT = dXXT_p1
-            if hessian_workspace_on_cpu(self.columns, self.dev) and dXXT.is_cuda:
-                dXXT = dXXT.cpu()
             P = gptaq_build_correction_P(
-                dXXT, Hinv, alpha, dev=self.dev, cols=self.columns
+                dXXT_p1, factor.Hinv, alpha, dev=self.dev, cols=self.columns
             )
-            del dXXT
-        else:
-            P = None
-        del dXXT_p1, dXXT_p2
+        del dXXT_p1
         if self.use_dxxt:
             del self.dXXT
 
-        if need_requant:
-            W_int = torch.zeros_like(W)
-            Scale = torch.zeros_like(W)
-            Zero = torch.zeros_like(W)
-            maxq_i = int(self.quantizer.maxq.item())
-            if self.quantizer.sym:
-                min_int, max_int = -(maxq_i + 1), maxq_i
-            else:
-                min_int, max_int = 0, maxq_i
-        else:
-            W_int = Scale = Zero = None
-            min_int = max_int = 0
-        # Grouped solves refit the quantizer per group; keep every group's params.
-        if groupsize != -1 and Scale is None:
-            Scale = torch.zeros_like(W)
-            Zero = torch.zeros_like(W)
-
-        for i1 in range(0, self.columns, blocksize):
-            i2 = min(i1 + blocksize, self.columns)
-            count = i2 - i1
-
-            W1 = W[:, i1:i2].clone()
-            Q1 = torch.zeros_like(W1)
-            Err1 = torch.zeros_like(W1)
-            Hinv1 = hessian_block_on_dev(Hinv[i1:i2, i1:i2], self.dev)
-            P1 = (
-                hessian_block_on_dev(P[i1:i2, i1:i2], self.dev)
-                if P is not None
-                else None
-            )
-
-            if need_requant:
-                W_int1 = torch.zeros_like(W1)
-            if Scale is not None:
-                Scale1 = torch.zeros_like(W1)
-                Zero1 = torch.zeros_like(W1)
-
-            for i in range(count):
-                w = W1[:, i]
-                d = Hinv1[i, i]
-
-                if groupsize != -1:
-                    if not static_groups:
-                        if (i1 + i) % groupsize == 0:
-                            self.quantizer.find_params(
-                                W[:, (i1 + i):(i1 + i + groupsize)]
-                            )
-                    else:
-                        idx = i1 + i
-                        if actorder:
-                            idx = perm[idx]
-                        self.quantizer = groups[idx // groupsize]
-
-                q, iw, sc = self.quantizer.fake_quantize(w.unsqueeze(1))
-                Q1[:, i] = q.flatten()
-                q = q.flatten()
-
-                err1 = (w - q) / d
-                update = err1.unsqueeze(1) @ Hinv1[i, i:].unsqueeze(0)
-                if P1 is not None:
-                    update = update - w.unsqueeze(1) @ P1[i, i:].unsqueeze(0)
-                W1[:, i:] -= update
-                Err1[:, i] = err1
-
-                if need_requant:
-                    W_int1[:, i] = iw.flatten()
-                    Scale1[:, i] = sc.flatten()
-                    zbuf = self.quantizer.zero.to(w.device)
-                    if zbuf.shape != sc.shape:
-                        zbuf = zbuf.expand_as(sc)
-                    Zero1[:, i] = zbuf.flatten()
-                elif Scale is not None:
-                    Scale1[:, i] = self.quantizer.scale.to(w.device).flatten()
-                    Zero1[:, i] = self.quantizer.zero.to(w.device).flatten()
-
-            Q[:, i1:i2] = Q1
-            tail = Err1 @ hessian_block_on_dev(Hinv[i1:i2, i2:], self.dev)
-            if P is not None:
-                tail = tail - W1 @ hessian_block_on_dev(P[i1:i2, i2:], self.dev)
-            W[:, i2:] -= tail
-
-            if need_requant:
-                W_int[:, i1:i2] = W_int1
-            if Scale is not None:
-                Scale[:, i1:i2] = Scale1
-                Zero[:, i1:i2] = Zero1
-
-        del P
-
-        group_quantizer = None
-        if groupsize != -1:
-            group_scale, group_zero = Scale, Zero
-            if actorder:
-                group_scale = group_scale[:, invperm]
-                group_zero = group_zero[:, invperm]
-            group_quantizer = group_param_quantizer(
-                self.quantizer,
-                group_scale,
-                group_zero,
-                groupsize,
-                g_idx=act_order_group_index(
-                    invperm, groupsize, actorder, static_groups
-                ),
-            )
+        Q, W_int, Scale, Zero = solve_columns(
+            W, factor.Hinv, grids, P=P, blocksize=blocksize, codes=need_requant,
+            params=need_requant or (groupsize != -1 and not static_groups),
+        )
+        maxq_i = int(self.quantizer.maxq.item())
+        min_int, max_int = (-(maxq_i + 1), maxq_i) if self.quantizer.sym else (0, maxq_i)
+        del P, W, factor
+        group_quantizer = grids.solved_quantizer(Scale, Zero, invperm) if groupsize != -1 else None
 
         if need_requant:
-            # Park Phase-2 Hessians on CPU between Phase-1 sync and ReQuant.
-            H_orig = H_undamped.detach().to("cpu").contiguous()
-            del H_undamped
-            use_phase2_dxxt = bool(self.use_phase2_dxxt and dXXT_saved is not None)
-            dXXT_refine = (
-                dXXT_saved.detach().to("cpu").contiguous() if use_phase2_dxxt else None
-            )
-            if dXXT_saved is not None:
-                del dXXT_saved
+            # The inputs of Phase-2 wait on ``park``: the CPU, unless the jobs run right after this solve.
+            H_orig = H_undamped
+            use_phase2_dxxt = bool(self.use_phase2_dxxt and dXXT_p2 is not None)
+            dXXT_refine = dXXT_p2 if use_phase2_dxxt else None
+            del H_undamped, dXXT_p2
             cross_refine = (
-                self.residual_cross.detach().to("cpu").contiguous()
+                self.residual_cross.detach().to(park).contiguous()
                 if self.residual_cross is not None else None
             )
             if cross_refine is not None:
@@ -3002,29 +2890,32 @@ class GPTQReQuant:
                 early_stop_consecutive_cols=requant_early_stop_consecutive_cols,
                 strategy=requant_strategy,
                 threshold=requant_threshold,
-                compensation=requant_compensation,
+                compensation=(
+                    requant_compensation if cross_refine is None or self.residual_compensation is None
+                    else self.residual_compensation
+                ),
                 compensation_bound=requant_compensation_bound,
                 solve_dtype=requant_solve_dtype,
             )
             # Per output row, so the column order of the solve does not matter.
             if cross_refine is not None and self.residual_energy is not None:
-                row_energy = self.residual_energy.detach().to("cpu").contiguous()
+                row_energy = self.residual_energy.detach().to(park).contiguous()
             else:
                 row_energy = (
-                    self.row_energy.detach().to("cpu")
+                    self.row_energy.detach().to(park)
                     if use_phase2_dxxt and self.row_energy is not None else None
                 )
             job_invperm = invperm.detach().cpu() if actorder else None
             if defer_requant:
-                # Park Phase-2 workspaces on CPU until shape-batched execute.
+                # Until the shape-batched execute.
                 self._pending_requant = _RequantJob(
                     name=linear_name or "linear",
                     mod=self.layer,
-                    W_orig=W_orig.detach().to("cpu").contiguous(),
-                    Q_w=Q.detach().to("cpu").contiguous(),
-                    W_int=W_int.detach().to("cpu").contiguous(),
-                    scale=Scale.detach().to("cpu").contiguous(),
-                    zero=Zero.detach().to("cpu").contiguous(),
+                    W_orig=W_orig.detach().to(park).contiguous(),
+                    Q_w=Q.detach().to(park).contiguous(),
+                    W_int=W_int.detach().to(park).contiguous(),
+                    scale=Scale.detach().to(park).contiguous(),
+                    zero=Zero.detach().to(park).contiguous(),
                     H_orig=H_orig,
                     dXXT=dXXT_refine,
                     min_int=min_int,
@@ -3101,9 +2992,7 @@ class GPTQReQuant:
 
         if group_quantizer is not None:
             self.quantizer = group_quantizer
-        self.layer.weight.data = Q.reshape(self.layer.weight.shape).to(
-            self.layer.weight.data.dtype
-        )
+        replace_weight_(self.layer, Q.reshape(self.layer.weight.shape))
         if torch.any(torch.isnan(self.layer.weight.data)):
             pprint.pprint({
                 "bits": self.quantizer.bits,
@@ -3305,6 +3194,7 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
         )
     site = state["site"]
     feat, target = residual.target(site, state.pop("pending"))
+    shares = state.get("shares")
     # ``T - W D`` once, for the token weights and the statistics alike; the
     # historical control lets each form its own.
     corrected = get_residual_arithmetic() == "corrected"
@@ -3335,9 +3225,12 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
             if state.get("token_weight") is not None else None
         )
     radial = state["radial"]() if state.get("radial") is not None else None
+    if shares is not None:
+        # After the weights, which measure the whole mismatch.
+        gap = residual.compensated(site, gap, *shares)
     if requant_diag.capture_layer() or requant_diag.token_dir():
         ref_end, student_start = residual.states(site)
-        if gap is not None and (state["stream_only"] or state.get("norm_residual_mode") is not None):
+        if gap is not None and (state["stream_only"] or shares is not None or state.get("norm_residual_mode") is not None):
             # The records keep the target the solve fits, not the raw residual sum.
             target = (feat @ state["weight"].to(device=feat.device, dtype=feat.dtype).t() + gap).to(target.dtype)
         requant_diag.statistics_batch(
@@ -3528,6 +3421,7 @@ def requant_layer(
     min_gain_eps = getattr(args, "requant_min_gain_eps", 0.2)
     threshold = normalize_requant_threshold(getattr(args, "requant_threshold", "surrogate"))
     compensation = phase2_compensation(getattr(args, "requant_compensation", REQUANT_COMPENSATION))
+    residual_compensation = getattr(args, "requant_residual_compensation", None)
     compensation_bound = str(getattr(args, "requant_compensation_bound", "none"))
     solve_dtype = str(getattr(args, "requant_solve_dtype", "float32"))
     stats_dtype = (
@@ -3610,9 +3504,13 @@ def requant_layer(
         arm = _ablation_arm()
         # R / RP: a writer is solved against the incoming stream error only.
         stream_only = arm in ("R", "RP") and site is not None
+        # Shares of a writer's own mismatch and of the incoming stream error, where they differ.
+        shares = None
+        if residual_compensation is not None and site is not None and not stream_only:
+            shares = (compensation, float(residual_compensation))
         skip_only_fp_cache = None
         if arm in ("R", "W") or routed or site is not None:
-            if stream_only and direct_residuals:
+            if (stream_only or shares is not None) and direct_residuals:
                 # Measured from the recorded states (ResidualTargets.stream_gap).
                 if not residual.stream_only:
                     for h in handles:
@@ -3656,7 +3554,7 @@ def requant_layer(
             # No reference scale to measure a mismatch against: the documented
             # limit is the H-only problem (ResidualTargets.zero_scale).
             unread_caches += [cache for cache in (fp_cache, skip_only_fp_cache) if cache is not None]
-            site = weight_site = fp_cache = skip_only_fp_cache = None
+            site = weight_site = fp_cache = skip_only_fp_cache = shares = None
             use_dxxt = stream_only = False
             zero_scale_names += [name for name in names if f"model.layers.{layer_idx}.{name}" in quantizers]
             logger.warning(
@@ -3676,6 +3574,7 @@ def requant_layer(
             "routed": routed,
             "site": site,
             "stream_only": stream_only,
+            "shares": shares,
             "skip_only_fp_cache": skip_only_fp_cache,
             "norm_residual_mode": (
                 token_weight_mode
@@ -4003,7 +3902,8 @@ def requant_layer(
                 quiet=False,
                 strategy=strategy,
                 threshold=threshold,
-                compensation=compensation,
+                # The statistics of a writer with two shares are those of the compensated residual.
+                compensation=compensation if state["shares"] is None else 1.0,
                 compensation_bound=compensation_bound,
                 solve_dtype=solve_dtype,
             )

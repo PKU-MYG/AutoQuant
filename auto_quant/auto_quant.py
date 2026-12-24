@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from auto_quant.algorithms.registry import resolve_quantizer
@@ -34,6 +35,8 @@ class AutoQuant:
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
+        #: The configuration of the run; :meth:`quantize` notes here what it could not apply (a rotation the model
+        #: does not support), and leaves the object it was given as it is.
         self.quant_config = quant_config or QuantConfig()
         self.calibration_config = calibration_config or CalibrationConfig()
         self.calib_data = calib_data
@@ -84,6 +87,7 @@ class AutoQuant:
         return None
 
     def quantize(self) -> dict[str, Any]:
+        self.quant_config = copy.deepcopy(self.quant_config)
         quantizer_cls = resolve_quantizer(self.quant_config.algorithm)
         quantizer = quantizer_cls(self.model, self.quant_config)
         logger.info("Running %s quantization", self.quant_config.algorithm)

@@ -1,4 +1,5 @@
-# W4A16 RTN + QuaRot Hadamard rotation + phase-2 ReQuant.
+# W4A16 RTN + QuaRot Hadamard rotation + phase-2 ReQuant. Rotation is on by default; this preset adds the
+# online Hadamard before down_proj (R4), which the exported checkpoint then needs at inference.
 run_name: w4a16-rtn-rotate-requant
 pretrained_model: /path/to/model
 dataset_root: /home/mayongge/dataset
@@ -12,6 +13,7 @@ quant:
   algorithm: requant                  # RTN phase-1 + ReQuant phase-2 preset
   bits: 4
   group_size: -1
+  clip_scale_search: true
   use_requant: true
   requant:
     num_sweeps: 4
@@ -21,6 +23,7 @@ quant:
     # sum; the block is replayed once per dependency stage. `mismatch: none` refines every
     # linear on shared inputs (H-only).
     mismatch: paired
+    compensation: 0.5
   rotation:
     enabled: true
     mode: quarot

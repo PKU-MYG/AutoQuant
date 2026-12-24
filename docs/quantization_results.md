@@ -160,7 +160,7 @@ Qwen3.8 RTN + QuaRot + ReQuant + ClipSearch 的 vLLM acc_avg 为 **69.76%**，�
 | GPTQ | QuaRot | 关闭 | 开启 | W4A16 | 7.307121 | 69.64 |
 | GPTQ | QuaRot | 开启，4 sweeps | 开启 | W4A16 | 7.260282 | 70.26 |
 
-GPTQ + ReQuant（4 sweeps）相对 GPTQ（ReQuant 关闭）：ACC **+0.62 pp**，PPL **-0.046839**；相对 RTN + ReQuant（2 sweeps）：ACC **+0.50 pp**，PPL **-0.082051**。相对 BF16 的 ACC 差值为 **-0.42 pp**。RTN 对比同时改变基础算法和 ReQuant 轮数。
+（2026-12-23 及以前的 GPTQ / GPTAQ + ReQuant 结果均不含残差流补偿，对应现在的 `--requant-reference-scope paired`。）GPTQ + ReQuant（4 sweeps）相对 GPTQ（ReQuant 关闭）：ACC **+0.62 pp**，PPL **-0.046839**；相对 RTN + ReQuant（2 sweeps）：ACC **+0.50 pp**，PPL **-0.082051**。相对 BF16 的 ACC 差值为 **-0.42 pp**。RTN 对比同时改变基础算法和 ReQuant 轮数。
 
 GPTQ + ReQuant（4 sweeps）的 ACC 与 PPL 均已核对评测协议、完整覆盖范围及评测前后完整文件 SHA-256。[ACC 验证](results/2026-11-03/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/comparison_validation.json) · [PPL 验证](results/2026-11-03/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/comparison_validation.json) · [完整 ACC](results/2026-11-03/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_acc_vllm_20261102T094216Z/qa_results.json) · [PPL 结果](results/2026-11-03/qwen38-27b-gptq-requant-rotate-clip-w4a16-n256-s1024/eval_ppl_20261102T093723Z/quant_results.json)
 

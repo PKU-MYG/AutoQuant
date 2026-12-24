@@ -33,6 +33,8 @@ from auto_quant.algorithms.quantization.act import (
     unwrap_weight_module,
     wrap_block_actquant,
 )
+from auto_quant.calibration.bank_reader import BankReader
+from auto_quant.calibration.mlp_replay import MLPReplay, split_routed, statistics_budget
 from auto_quant.calibration.qk_phase2 import (
     JointQKSettings,
     JointQKStep,
@@ -42,7 +44,11 @@ from auto_quant.calibration.qk_phase2 import (
     joint_qk_settings,
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
-from auto_quant.calibration.residual_targets import ResidualTargets
+from auto_quant.calibration.residual_targets import ResidualTargets, find_residual_sites
+from auto_quant.algorithms.transforms.rotation import exactness
+from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
+from auto_quant.algorithms.transforms.rotation.local import LocalRotation, parse_sites
+from auto_quant.algorithms.transforms.rotation.record import refuse_rotated_source
 from auto_quant.kernels.hessian import (
     accumulate_target_,
     configure_residual_arithmetic,
@@ -55,7 +61,7 @@ from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
-from auto_quant.kernels.quant_primitives import WeightQuantizer
+from auto_quant.kernels.quant_primitives import WeightQuantizer, replace_weight_
 from auto_quant.kernels.requant import (
     FPInputsCache,
     GPTQReQuant,
@@ -71,11 +77,12 @@ from auto_quant.kernels.requant import (
     solver_tally,
     stored_weight_dtype,
 )
-from auto_quant.modeling.analyzer import ModelAnalyzer
+from auto_quant.modeling.analyzer import ModelAnalyzer, is_control_linear
 from auto_quant.modeling.dependency import (
     ForwardOrderWitness,
     dependency_stages,
     forward_order_check_enabled,
+    projection_site,
 )
 # Block capture / replay lives in a shared module (evaluation uses it too);
 # the private aliases keep existing imports from this module working.
@@ -92,6 +99,7 @@ from auto_quant.modeling.block_replay import (
     run_block as _run_block,
     to_device as _to_dev,
 )
+from auto_quant.modeling.disk_layerwise import NON_BLOCK_FILE, release_module_, save_rotated_non_block
 from auto_quant.modeling.ngram_embedding import pin_ngram_tables_
 from auto_quant.modeling.resume_checkpoints import (
     ActivationCheckpoint,
@@ -104,7 +112,7 @@ from auto_quant.modeling.resume_checkpoints import (
 from auto_quant.exceptions import AutoQuantConfigurationError
 from auto_quant.utils import distributed as dp
 from auto_quant.utils.fingerprint import model_semantics
-from auto_quant.utils.host_memory import host_bank
+from auto_quant.utils.host_memory import host_bank, release_unused
 from auto_quant.utils.logging import get_progress_bar
 
 logger = logging.getLogger("auto_quant")
@@ -223,6 +231,45 @@ def _group_size(config) -> int:
     return gs
 
 
+def _rotation_scheme(analyzer, config) -> str | None:
+    """How this run rotates the model: ``global``, ``local`` or, for an unrotated run, ``None``.
+
+    The rotation is on by default. A model it does not support is quantized unrotated with a warning, and
+    ``config.rotation.enabled`` is cleared so that the checkpoint says so; a rotation asked for explicitly
+    (``rotation.required``) raises instead.
+    """
+    rotation = getattr(config, "rotation", None)
+    if rotation is None or not getattr(rotation, "enabled", False):
+        return None
+    asked = str(_plain(getattr(rotation, "scheme", "auto")))
+    spinquant = str(_plain(getattr(rotation, "mode", "quarot"))) == "spinquant"
+    hyper = analyzer.has_hyper_connections
+    if asked == "local" and spinquant:
+        raise AutoQuantConfigurationError("rotation.scheme=local is a scheme of rotation.mode=quarot.")
+    if hyper and (asked == "global" or spinquant):
+        raise AutoQuantConfigurationError(
+            "A model with hyper-connections has no rotation of its residual stream: every coordinate passes a gate of "
+            "its own that changes with the token, and only permutations and signs commute with such gates. "
+            "rotation.mode=quarot with rotation.scheme=auto or local rotates around the quantized linears instead."
+        )
+    if hyper or asked == "local":
+        return "local"
+    if analyzer.supports_rotation():
+        return "global"
+    problem = (
+        "the rotation of the residual stream supports RMSNorm causal LMs with the Llama / Qwen layout "
+        "(input_layernorm / post_attention_layernorm, self_attn.*, and a dense mlp.{gate,up,down}_proj or an MoE "
+        "with experts / shared_expert), which this model does not have"
+    )
+    if getattr(rotation, "required", True):
+        raise NotImplementedError(f"Rotation was requested, but {problem}. Switch it off with --no-rotate.")
+    logger.warning(
+        "Quantizing WITHOUT the rotation that is on by default: %s. Pass --no-rotate to choose this explicitly.", problem
+    )
+    config.rotation = dataclasses.replace(rotation, enabled=False)
+    return None
+
+
 def _maybe_rotate(model, config, device, device_map=None, calib_batches=None) -> None:
     rotation = getattr(config, "rotation", None)
     if rotation is None or not getattr(rotation, "enabled", False):
@@ -250,6 +297,7 @@ def _maybe_rotate(model, config, device, device_map=None, calib_batches=None) ->
         device=device,
         compute_devices=gpus,
         calib_batches=calib_batches,
+        checked=str(_plain(mode)) != "spinquant",  # by _exact_rotation_scheme
     )
 
 
@@ -322,11 +370,6 @@ def _warn_fused_experts(analyzer) -> None:
         )
 
 
-_QWEN4_CONTROL_MODULES = frozenset(
-    {"attn_hyper_connection", "mlp_hyper_connection", "hyper_connection_mixer", "ple", "index_qk_proj"}
-)
-
-
 def _skip(name: str, config) -> bool:
     if "lm_head" in name:
         return True
@@ -335,14 +378,11 @@ def _skip(name: str, config) -> bool:
         return True
     # MoE router / gating linears (e.g. ``mlp.gate``, ``block_sparse_moe.gate``,
     # Qwen2-MoE ``mlp.shared_expert_gate``) are tiny and accuracy-critical; keep
-    # them in full precision like the reference recipes do.
-    leaf = name.rsplit(".", 1)[-1]
-    if leaf in ("gate", "router", "shared_expert_gate"):
-        return True
-    # Qwen4: the linears that mix and weight the copies of the residual stream, the
-    # projections of the n-gram embedding and the sparse-attention index. They gate or
-    # route, hold about 1% of the backbone and stay in full precision, as in the vendor's build.
-    if not _QWEN4_CONTROL_MODULES.isdisjoint(name.split(".")):
+    # them in full precision like the reference recipes do. Qwen4: also the linears that
+    # mix and weight the copies of the residual stream, the projections of the n-gram
+    # embedding and the sparse-attention index. They gate or route, hold about 1% of the
+    # backbone and stay in full precision, as in the vendor's build.
+    if is_control_linear(name):
         return True
     return any(skip in name for skip in getattr(config, "ignore_layers", ()))
 
@@ -390,7 +430,10 @@ def _capture_fp_block_inputs(
     cache.add_hook(linears)
     try:
         for indices in _iter_index_batches(input_indices, ctx.batch_size):
-            with residual.teacher() if residual is not None and residual.sites else nullcontext():
+            rows = _bank_rows(indices)
+            # The outputs of the block go to the bank: its sum "y" need not go to the host twice.
+            stored = {"y": fp_inps[rows]} if isinstance(rows, slice) else {}
+            with residual.teacher(stored=stored) if residual is not None and residual.sites else nullcontext():
                 _forward_bank_batch(layer, fp_inps, indices, ctx, layer_idx, compute_device, update=True)
     finally:
         cache.clear_hook()
@@ -531,7 +574,7 @@ def _capture_block_inputs(
     store = {
         "rows": None,
         "inps": None,
-        "bank": lambda width: host_bank((hi - lo, seqlen, width), dtype, inps_device).zero_(),
+        "bank": lambda width: host_bank((hi - lo, seqlen, width), dtype, inps_device, near=dev).zero_(),
         "dst": inps_device,
         "context": ContextRecorder(hi - lo),
     }
@@ -580,16 +623,22 @@ def _bank_rows(indices: Sequence[int]):
     return indices
 
 
+_BANK_READER = BankReader()
+
+
 def _bank_batch(activations: torch.Tensor, rows, dev: torch.device) -> torch.Tensor:
     """Rows ``rows`` of an activation bank as a tensor the block may own.
 
     A slice is a view, so a bank on another device than ``dev`` is copied once
-    (by the block's ``.to(dev)``) instead of gathered first and copied again.
+    (from the host to a GPU by :class:`BankReader`, else by the block's ``.to(dev)``)
+    instead of gathered first and copied again.
     On ``dev`` itself the view is cloned, like the gather it replaces, so a
     block that writes into its input cannot corrupt the bank.
     """
     if not isinstance(rows, slice):
         return activations[rows]
+    if activations.device.type == "cpu" and dev.type == "cuda":
+        return _BANK_READER.read(activations, rows, dev)
     batch = activations[rows]
     return batch.clone() if batch.device == dev else batch
 
@@ -616,6 +665,7 @@ def _forward_bank_batch(layer, activations, indices, ctx, layer_idx, dev, *, upd
     output = _run_block(layer, _bank_batch(activations, rows, dev), extra_args, kwargs, dev)
     if update:
         if isinstance(rows, slice):
+            _BANK_READER.written(activations, rows)
             # Straight into the bank (one device-to-host copy, no temporary).
             activations[rows].copy_(output)
         else:
@@ -661,8 +711,9 @@ def _fasterquant(
     defer_requant: bool = False,
     linear_name: str = "",
     phase2: bool = True,
+    park: torch.device | None = None,
 ):
-    """Phase-1 solve of one wrapper (plus its ReQuant Phase-2 job when ``phase2``).
+    """Phase-1 solve of one wrapper (plus its ReQuant Phase-2 job when ``phase2``, waiting on ``park``: the CPU by default).
 
     ``phase2=False`` (q_proj / k_proj under joint Q/K refinement) runs Phase-1
     only: no ReQuant job is created, so ordinary ReQuant can never touch the
@@ -692,6 +743,7 @@ def _fasterquant(
             requant_compensation=policy.compensation,
             requant_compensation_bound=policy.compensation_bound,
             requant_solve_dtype="float64" if policy.precision in ("high", "mixed") else "float32",
+            park=park,
         )
     elif isinstance(wrapper, GPTAQ):
         wrapper.fasterquant(**common, alpha=getattr(config, "alpha", 0.25))
@@ -729,6 +781,17 @@ def _is_routed_expert_group(names: Sequence[str]) -> bool:
 
 
 _ROUTED_EXPERT_PREFIX_RE = re.compile(r"^(.*\.experts\.\d+)\.")
+
+
+def _in_moe(names: Sequence[str]) -> bool:
+    """Whether a group belongs to an expert, routed or shared."""
+    return all(projection_site(name).moe is not None for name in names)
+
+
+def _routed_experts(groups: Sequence[Sequence[str]]) -> set[int] | None:
+    """The numbers of the routed experts the groups belong to; ``None`` when a group belongs to none."""
+    found = [_ROUTED_EXPERT_PREFIX_RE.match(name) for names in groups for name in names]
+    return {int(match.group(1).rsplit(".", 1)[1]) for match in found} if found and all(found) else None
 
 
 def _routed_expert_key(names: Sequence[str]) -> str:
@@ -790,6 +853,7 @@ def _run_owned_fasterquant_parallel(
     workers: int,
     device: torch.device,
     defer_requant: bool = False,
+    park: torch.device | None = None,
 ) -> None:
     """Solve owned GPTQ-family groups on this rank.
 
@@ -828,6 +892,7 @@ def _run_owned_fasterquant_parallel(
                 config,
                 defer_requant=defer_requant,
                 linear_name=name,
+                **({} if park is None else {"park": park}),
             )
 
     if resolved <= 1 or len(owned_groups) <= 1:
@@ -930,6 +995,42 @@ def _assert_disk_ctx_supported(config, disk_ctx) -> None:
         )
 
 
+def _exact_rotation_scheme(scheme: str | None, model, analyzer, config, dev, disk_ctx) -> str | None:
+    """``scheme`` if that rotation cancels on this model (:mod:`...rotation.exactness`), checked before anything is changed.
+
+    If it does not, the model is treated like one without a supported rotation: refused if the rotation was asked
+    for, quantized unrotated with a warning if it is only the default, which has to be known to cancel. (SpinQuant,
+    never the default, checks itself.)
+    """
+    rotation = getattr(config, "rotation", None)
+    if scheme is None or str(_plain(getattr(rotation, "mode", "quarot"))) == "spinquant":
+        return scheme
+    asked = getattr(rotation, "required", True) or str(_plain(getattr(rotation, "scheme", "auto"))) == "local"
+    problem = None
+    if dp.is_main():
+        try:
+            problem = exactness.find_problem(model, analyzer, rotation, scheme, dev, disk_ctx, asked=asked)
+        except AutoQuantConfigurationError as error:
+            problem = error  # raised below, on every rank
+    problem = dp.broadcast_object(problem)
+    if problem is None:
+        return scheme
+    if isinstance(problem, AutoQuantConfigurationError):
+        raise problem
+    where = "around the quantized linears" if scheme == "local" else "of the residual stream"
+    if asked:
+        raise NotImplementedError(
+            f"Rotation was requested, but the rotation {where} is not exact for this model: {problem}. "
+            "Switch it off with --no-rotate."
+        )
+    logger.warning(
+        "Quantizing WITHOUT the rotation that is on by default: the rotation %s may change what this model computes: %s. "
+        "Pass --no-rotate to choose this explicitly.", where, problem,
+    )
+    config.rotation = dataclasses.replace(rotation, enabled=False)
+    return None
+
+
 def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     """Attach StreamingRotation to ``disk_ctx`` and rotate non-block modules."""
     rotation = getattr(config, "rotation", None)
@@ -941,7 +1042,6 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
         return
     from auto_quant.algorithms.transforms.rotation.transform import StreamingRotation
     from auto_quant.modeling.analyzer import ModelAnalyzer
-    from auto_quant.modeling.disk_layerwise import save_rotated_non_block
 
     analyzer = ModelAnalyzer(model)
     if not analyzer.supports_rotation():
@@ -952,9 +1052,104 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     stream = StreamingRotation(analyzer, rotation, seed=rotation.seed)
     stream.apply_non_block(device)
     disk_ctx.streaming_rotation = stream
-    if disk_ctx.save_dir is not None and dp.is_main():
-        save_rotated_non_block(model, disk_ctx.save_dir, disk_ctx.loader)
     logger.info("disk-layerwise: streaming QuaRot rotation enabled (rotate-on-hydrate).")
+
+
+def _store_rotation(session: _Session) -> None:
+    """Write what the checkpoint needs of this run's rotation next to its layer files, and nothing of another run's.
+
+    Called once the run may continue in this directory: a refused one must not leave its files behind.
+    """
+    disk_ctx = session.disk_ctx
+    if disk_ctx is None or disk_ctx.save_dir is None or not dp.is_main():
+        return
+    rotation = disk_ctx.streaming_rotation
+    local = isinstance(rotation, LocalRotation)
+    for name, own in ((LOCAL_ROTATION_FILE, local), (NON_BLOCK_FILE, rotation is not None and not local)):
+        path = disk_ctx.save_dir / name
+        if not own and path.is_file():
+            logger.warning("Removing %s: it belongs to a run with another rotation.", path)
+            path.unlink()
+    if local:
+        rotation.save(disk_ctx.save_dir)
+    elif rotation is not None:
+        R1 = None if rotation.skip_r1 else rotation.R1
+        save_rotated_non_block(session.model, disk_ctx.save_dir, disk_ctx.loader, residual_rotation=R1)
+
+
+def _setup_local_rotation(model, config, batches, seqlen, device, disk_ctx) -> LocalRotation:
+    """Rotate the inputs of the quantized linears (:class:`LocalRotation`): now, or block by block as they are read."""
+    rotation, analyzer = config.rotation, ModelAnalyzer(model)
+    sites, windows = parse_sites(rotation.local_sites), int(rotation.local_windows)
+    choice = {"equalize": bool(rotation.local_equalize), "center": bool(rotation.local_center)}
+    origin = {"seed": int(rotation.seed), "equalized": choice["equalize"], "centered": choice["center"]}
+    if any(choice.values()):
+        if not batches and not rotation.local_state_path:
+            raise AutoQuantConfigurationError(
+                "rotation.local_equalize and rotation.local_center measure the activations of the original model on "
+                "calibration windows, and this run has none. Pass calibration data or rotation.local_state_path, or set "
+                "both to false."
+            )
+        if batches:
+            tokens = torch.cat([batch.detach().cpu() for batch in batches])[:windows]
+            origin.update(windows=len(tokens), tokens=hashlib.sha256(tokens.long().numpy().tobytes()).hexdigest())
+    run_dir = None if disk_ctx is None else disk_ctx.save_dir
+    local = None
+    if rotation.local_state_path:
+        local = LocalRotation.load(analyzer, rotation.local_state_path)
+        if local.sites != sites:
+            raise AutoQuantConfigurationError(
+                f"{rotation.local_state_path} holds the transforms of {','.join(local.sites)}, "
+                f"rotation.local_sites asks for {','.join(sites)}."
+            )
+    elif disk_ctx is not None and disk_ctx.resume and run_dir is not None and LocalRotation.stored_in(run_dir):
+        # An interrupted run continues with its own transforms.
+        saved = LocalRotation.load(analyzer, run_dir)
+        local = saved if saved.sites == sites and saved.origin == origin else None
+    if local is None:
+        local = LocalRotation.random(analyzer, sites, rotation.seed)
+        if any(choice.values()):
+            parts = list(tokens.split(batches[0].shape[0]))
+            _fit_local_rotation(local, model, parts, seqlen, device, disk_ctx, **choice)
+        local.origin = origin
+        # One result for all ranks: they measured the same windows, but not necessarily to the last bit.
+        local.scales, local.means, local.offsets = dp.broadcast_object((local.scales, local.means, local.offsets))
+    if disk_ctx is None:
+        local.apply_model(device)
+        model._local_rotation = local
+    else:
+        disk_ctx.streaming_rotation = local
+    made = [name for name in ("equalized", "centered") if local.origin.get(name)]
+    logger.info(
+        "Local rotation: online Hadamard transforms at %s (%s). The checkpoint needs them at inference: its weights are "
+        "stored in rotated coordinates (%s).",
+        ", ".join(sites), f"{' and '.join(made)} on {local.origin.get('windows')} calibration windows" if made
+        else "random signs", LOCAL_ROTATION_FILE,
+    )
+    return local
+
+
+def _fit_local_rotation(local: LocalRotation, model, batches, seqlen, dev, disk_ctx, **choice) -> None:
+    """Fit every block of ``local`` on a pass of the original model over ``batches``, one block at a time."""
+    started = time.time()
+    analyzer, layers = local.analyzer, local.analyzer.get_layers()
+    if disk_ctx is not None:
+        disk_ctx.load_block(layers, 0, dev)
+    bank, extra_args, kwargs = _capture_block_inputs(
+        model, analyzer, batches, seqlen, dev, inps_device=torch.device("cpu")
+    )
+    ctx = _build_block_context(model, analyzer, batches, dev, extra_args, kwargs)
+    rows = list(range(len(bank)))
+    for i in range(len(layers)):
+        home = None if disk_ctx is not None else next(layers[i].parameters()).device
+        layer = layers[i].to(dev) if disk_ctx is None else disk_ctx.load_block(layers, i, dev)
+        local.fit(layer, i, lambda: _forward_calibration_batches(layer, bank, rows, ctx, i, dev, update=True), **choice)
+        if disk_ctx is None:
+            layer.to(home)
+        else:
+            release_module_(layer)
+        cleanup_memory(collect=False, empty_cache=True)
+    logger.info("Local rotation: measured %d windows in %d blocks in %.1fs.", len(rows), len(layers), time.time() - started)
 
 
 # Bump when the checkpoint run identity gains or changes fields. v2 adds the
@@ -991,6 +1186,11 @@ _CALIBRATION_ORDER_DEPENDENCY = "dependency"
 #: ``calibration_order`` of RTN + ReQuant: statistics are collected one
 #: dependency stage at a time, each after the stages that feed it were refined.
 _CALIBRATION_ORDER_RTN_STAGES = "rtn_dependency_stages"
+#: ``calibration_order`` of a GPTQ / GPTAQ run whose research scope or arm reads the residual sums, on a model where a
+#: gated shared expert writes them next to the routed experts: its ``down_proj`` is solved behind them (see
+#: :func:`_writers_last`), and earlier releases solved it before them. The complete objective, new to these
+#: initialisers, is told apart by its ``targets``.
+_CALIBRATION_ORDER_WRITER_LAST = "dependency_shared_writer_last"
 
 #: How Phase-2 treats a weight dtype coarser than its float32 solve (bfloat16 /
 #: float16 models), recorded in the run identity of such refining runs:
@@ -1053,6 +1253,15 @@ def _payload_digest(payload: dict) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+def _fingerprints(config, **rotation) -> dict:
+    """``config`` and ``config_effective`` of a run identity, with other values for the settings ``rotation`` of its rotation."""
+    payloads = _fingerprint_payload(config), _effective_fingerprint_payload(config)
+    for payload in payloads:
+        if isinstance(payload.get("rotation"), dict):
+            payload["rotation"].update(rotation)
+    return dict(zip(("config", "config_effective"), map(_payload_digest, payloads)))
+
+
 def _config_fingerprint(config) -> str:
     return _payload_digest(_fingerprint_payload(config))
 
@@ -1080,8 +1289,8 @@ def _effective_fingerprint_payload(config) -> dict:
             # Any rule without a paired linear computes what ``surrogate`` does.
             requant.pop("threshold", None)
         for key in (
-            "compensation", "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
-            "dir_comp_compensation", "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
+            "compensation", "residual_compensation", "compensation_bound", "token_weight", "precision",
+            "reference_scope", "reader_weight", "dir_comp_compensation", "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
             "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val",
             "cross_layer_val_tokens", "cross_layer_val_samples",
         ):
@@ -1110,6 +1319,12 @@ def _fingerprint_payload(config) -> dict:
         payload = dataclasses.asdict(config)
     else:
         payload = dict(vars(config))
+    if isinstance(payload.get("rotation"), dict):
+        # Added after checkpoints existed. The local scheme is recorded by its transforms (``online_rotation``).
+        for key in ("required", "scheme", *(key for key in payload["rotation"] if key.startswith("local_"))):
+            payload["rotation"].pop(key, None)
+        if not payload["rotation"].get("enabled"):
+            payload["rotation"]["online_compensation"] = True  # unread; what older checkpoints say: ``_as_written``
     if payload.get("clip_scale_search_dtype") in (None, "weight") or not payload.get("clip_scale_search", True):
         # Added after checkpoints existed; read by the clip search only.
         payload.pop("clip_scale_search_dtype", None)
@@ -1126,6 +1341,15 @@ def _fingerprint_payload(config) -> dict:
         # defaults the fingerprint is what it was.
         if requant.get("compensation") is None or float(requant["compensation"]) == REQUANT_COMPENSATION:
             requant.pop("compensation", None)
+        resolved, scope = resolve_requant_policy(config), str(_plain(requant.get("reference_scope", "default")))
+        if requant.get("residual_compensation") is None or (
+            resolved.residual_compensation is None and resolved.reference_scope == scope
+        ):
+            requant.pop("residual_compensation", None)  # unset, or what ``compensation`` says anyway
+        if str(_plain(payload.get("algorithm"))) in ("gptq", "gptaq") and (
+            scope == "paired"
+        ):
+            requant.pop("reference_scope")  # what these runs computed before the option; see ``_identity_targets``
         for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
                              ("reference_scope", "default"), ("reader_weight", "none"),
                              ("dir_comp", "none"), ("dir_comp_robust", "none"), ("cross_layer_val", "none")):
@@ -1163,14 +1387,23 @@ def _fingerprint_payload(config) -> dict:
     return payload
 
 
-#: ``requant_objective["targets"]`` of a paired run.
-#: What a paired run scores a refined linear against, by where it sits. Only
-#: RTN + ReQuant fits residual-stream writers against the residual sum; the
-#: GPTQ family refines them against their paired output like any other linear.
+#: ``requant_objective["targets"]`` of a paired run: what a refined linear is scored against, by where it sits.
+#: Residual-stream writers are fitted to the residual sum (True) or, like any other linear, to their paired output.
 _PHASE2_TARGETS = {
     True: "branch:paired_output,residual_writer:residual_sum,routed_expert:shared_input",
     False: "branch:paired_output,residual_writer:paired_output,routed_expert:shared_input",
 }
+
+
+def _identity_targets(policy) -> str:
+    """The targets of a paired run as its identity names them.
+
+    A research arm or experimental scope is recorded on its own, next to the text its initialiser had when these were
+    added: the residual sum for RTN, the paired output for GPTQ and GPTAQ.
+    """
+    if policy.algorithm == "rtn":
+        return _PHASE2_TARGETS[policy.residual_targets]
+    return _PHASE2_TARGETS[policy.reference_scope == "default" and not _ablation_arm()]
 
 
 def _requant_objective_identity(config) -> dict | None:
@@ -1189,7 +1422,7 @@ def _requant_objective_identity(config) -> dict | None:
         # The reference targets of the paired objective: the paired output
         # inside a branch, the residual sum where a projection writes the
         # residual stream. A solve fits W D + compensation * (T - W D).
-        "targets": _PHASE2_TARGETS[policy.staged_rtn] if policy.paired else None,
+        "targets": _identity_targets(policy) if policy.paired else None,
         # Recorded only where it enters (paired runs), so the identities of
         # runs that never read the reference stream are what they were.
         **({"compensation": float(policy.compensation)} if policy.paired else {}),
@@ -1220,12 +1453,26 @@ def _calibration_order_identity(analyzer: ModelAnalyzer, config) -> str | None:
     policy = resolve_requant_policy(config)
     if policy.algorithm == "rtn":
         return _CALIBRATION_ORDER_RTN_STAGES if policy.staged_rtn else None
+    gptq = _gptq_policy(config)
+    research = gptq.reads_residual_states and gptq.arm != "S-UR" and (
+        policy.reference_scope != "default" or bool(_ablation_arm())
+    )
+    order = None
     for block in analyzer.get_layers():
-        if _filtered_groups(analyzer.get_sequential_groups(block), config) != _filtered_groups(
-            analyzer.get_registration_groups(block), config
-        ):
-            return _CALIBRATION_ORDER_DEPENDENCY
-    return None
+        groups = _filtered_groups(analyzer.get_sequential_groups(block), config)
+        if research and _writers_last(
+            groups, find_residual_sites(analyzer, block, [name for names in groups for name in names])
+        ) != groups:
+            return _CALIBRATION_ORDER_WRITER_LAST
+        if groups != _filtered_groups(analyzer.get_registration_groups(block), config):
+            order = _CALIBRATION_ORDER_DEPENDENCY
+    return order
+
+
+def _writers_last(groups, sites) -> list:
+    """``groups`` with the writers of a sum that a parallel branch adds to at the end: their targets read what the refined branch adds."""
+    last = {name for name, site in sites.items() if site.parallel}
+    return sorted(groups, key=lambda names: not last.isdisjoint(names))
 
 
 def _filtered_groups(sequential, config) -> list:
@@ -1424,8 +1671,8 @@ def _full_compensation_resume_problem(saved: dict | None, current: dict | None) 
     )
 
 
-def _coefficient_free_identity(identity: dict, config) -> dict | None:
-    """``identity`` as the coefficient-free release (v7) recorded the same computation, if it had it.
+def _coefficient_free_identity(identity: dict, config, **rotation) -> dict | None:
+    """``identity`` as the coefficient-free release (v7) recorded the same computation, if it had it (``rotation``: see :func:`_fingerprints`).
 
     That release fitted the full reference target of every paired linear, and scaled both streams
     before subtracting them. ``requant.compensation=1`` with ``requant.arithmetic=historical`` is
@@ -1445,6 +1692,8 @@ def _coefficient_free_identity(identity: dict, config) -> dict | None:
         return None  # a namespace: its fingerprint does not list the fields
     for payload in (configured, effective):
         payload["requant"].pop("compensation", None)
+        if isinstance(payload.get("rotation"), dict):
+            payload["rotation"].update(rotation)
     return dict(
         identity,
         version=_COEFFICIENT_FREE_IDENTITY_VERSION,
@@ -1460,13 +1709,51 @@ def _coefficient_free_identity(identity: dict, config) -> dict | None:
 def _saved_run_identity(disk_ctx) -> dict | None:
     """Run identity of the generation manifest ``disk_ctx`` would resume from, if any."""
     path = getattr(disk_ctx, "manifest_path", None)
-    if path is None:
+    if path is None or not getattr(disk_ctx, "resume", True):
         return None
     try:
         manifest = read_manifest(path)
     except (ManifestError, OSError, ValueError):
         return None  # ``plan_resume`` reports unreadable manifests
     return manifest.run_identity if manifest is not None else None
+
+
+def _as_written(disk_ctx, identity: dict, config) -> tuple[dict, dict | None]:
+    """``identity`` and :func:`_coefficient_free_identity`, in the words of the checkpoint ``disk_ctx`` would resume from.
+
+    Fingerprints also cover ``rotation.online_compensation`` of unrotated runs, which do not read it. It used to be on
+    in the configuration class and off on the command line, so older checkpoints say either.
+    """
+    saved, words = _saved_run_identity(disk_ctx) or {}, [{}]
+    if not getattr(getattr(config, "rotation", None), "enabled", True):
+        words.append({"online_compensation": False})
+    for rotation in words:
+        own = dict(identity, **_fingerprints(config, **rotation))
+        both = own, _coefficient_free_identity(own, config, **rotation)
+        if any(each and each["config_effective"] == saved.get("config_effective") for each in both):
+            return both
+    return identity, _coefficient_free_identity(identity, config)
+
+
+#: Fields of the run identity that are only written where they apply, and what wrote a checkpoint without them.
+_COMPUTED_OTHERWISE = {
+    "online_rotation": "a run without rotations around the quantized linears",
+    "rotated_value_bias": "a release whose rotation left out the bias of v_proj, which changes the model",
+    "unquantized_inputs": (
+        "a release that also quantized the activations that the gates, hyper-connection mixers and routers read"
+    ),
+}
+
+
+def _computed_otherwise_resume_problem(saved: dict, current: dict) -> str | None:
+    """Why a checkpoint that lacks a field of :data:`_COMPUTED_OTHERWISE` is not resumed, whatever its identity version."""
+    for field, writer in _COMPUTED_OTHERWISE.items():
+        if field in current and field not in saved:
+            return (
+                f"it was written by {writer}. Its layers are not mixed with new ones. Start from an empty checkpoint "
+                "directory"
+            )
+    return None
 
 
 def _reconcile_resume_identity(disk_ctx, identity: dict, coefficient_free: dict | None = None) -> dict:
@@ -1509,9 +1796,12 @@ def _reconcile_resume_identity(disk_ctx, identity: dict, coefficient_free: dict 
                 _describe_objective(identity.get("requant_objective")),
             )
         identity = dict(identity, config=saved["config"])
-    if identity_changes(saved, identity):
+    if set(identity_changes(saved, identity)) - set(_COMPUTED_OTHERWISE):
         return identity  # another run altogether: the generic check explains what changed
-    problem = _stale_order_resume_problem(saved, identity) or _pre_fix_resume_problem(saved, identity)
+    problem = (
+        _computed_otherwise_resume_problem(saved, identity)
+        or _stale_order_resume_problem(saved, identity) or _pre_fix_resume_problem(saved, identity)
+    )
     if problem:
         raise RuntimeError(f"disk-layerwise resume: {disk_ctx.manifest_path} cannot be resumed: {problem}.")
     return identity
@@ -1540,10 +1830,39 @@ def _dir_comp_coefficient_hint(saved: dict, current: dict) -> str:
     )
 
 
-def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
-    """Explain a refused resume when the ReQuant objective is (or may be) what changed."""
+def _changed_default_hint(saved: dict, current: dict, config) -> str:
+    """How to continue a checkpoint that differs from this run by a default of an earlier release."""
+    hints = []
+    if config is not None and dataclasses.is_dataclass(config) and saved.get("config") != current.get("config"):
+        def written_with(**rotation) -> bool:
+            return all(saved.get(key) == value for key, value in _fingerprints(config, **rotation).items())
+
+        if config.rotation.enabled and any(written_with(enabled=False, online_compensation=online) for online in (True, False)):
+            hints.append(
+                "It was written without rotation, once the default: --no-rotate (rotation.enabled=false) continues it."
+            )
+        elif config.rotation.enabled and not config.rotation.online_compensation and written_with(online_compensation=True):
+            hints.append(
+                "It was written with the online Hadamard of down_proj, once the default of presets that rotate: "
+                "--online-compensation (rotation.online_compensation=true) continues it."
+            )
+    targets = [(identity.get("requant_objective") or {}).get("targets") for identity in (saved, current)]
+    if targets == [_PHASE2_TARGETS[False], _PHASE2_TARGETS[True]]:
+        hints.append(
+            "It refined the residual-stream writers against their own paired output, once the default of GPTQ / GPTAQ + "
+            "ReQuant: --requant-reference-scope paired (requant.reference_scope=paired) continues it."
+        )
+    return "".join(f" {hint}" for hint in hints)
+
+
+def _identity_hint(saved: dict | None, current: dict | None, changed, config=None) -> str:
+    """Explain a refused resume: a default that changed, or the ReQuant objective where that is (or may be) the reason."""
     if not saved or not current:
         return ""
+    return _changed_default_hint(saved, current, config) + _objective_hint(saved, current, changed)
+
+
+def _objective_hint(saved: dict, current: dict, changed) -> str:
     objective = current.get("requant_objective")
     if "calibration_order" in changed:
         return (
@@ -1583,7 +1902,7 @@ def _identity_hint(saved: dict | None, current: dict | None, changed) -> str:
 
 
 def _checkpoint_run_identity(
-    model, config, batches, seqlen, world_size, *, source=None, dtype=None, calibration_order=None
+    model, config, batches, seqlen, world_size, *, source=None, dtype=None, calibration_order=None, otherwise=None
 ) -> dict:
     """What a resume checkpoint depends on besides its layer index.
 
@@ -1595,7 +1914,8 @@ def _checkpoint_run_identity(
     resume. ``source`` is the content identity of the checkpoint the blocks
     are read from (:meth:`DiskLayerwiseContext.source_identity`); the model
     name alone does not change when the files at a path are replaced.
-    ``batches`` is ``None`` for runs that consume no calibration data.
+    ``batches`` is ``None`` for runs that consume no calibration data, and
+    ``otherwise`` what :func:`_computed_otherwise` returns.
     """
     tokens = hashlib.sha256()
     for batch in batches or ():
@@ -1607,8 +1927,7 @@ def _checkpoint_run_identity(
         "version": _RUN_IDENTITY_VERSION,
         "model": str(getattr(model_config, "_name_or_path", "") or ""),
         "revision": str(getattr(model_config, "_commit_hash", "") or ""),
-        "config": _config_fingerprint(config),
-        "config_effective": _effective_config_fingerprint(config),
+        **_fingerprints(config),
         "requant_objective": _requant_objective_identity(config),
         "phase2_statistics": _PHASE2_STATISTICS_REVISION if policy.enabled else None,
         "phase2_stored_weights": (
@@ -1628,7 +1947,24 @@ def _checkpoint_run_identity(
         "calibration_order": calibration_order,
         **({"phase2_residuals": _PHASE2_RESIDUALS} if policy.effective_arithmetic == "corrected" else {}),
         **({"research_environment": research} if research else {}),
+        **(otherwise or {}),
     }
+
+
+def _computed_otherwise(analyzer: ModelAnalyzer, config, rotation=None) -> dict:
+    """The fields of :data:`_COMPUTED_OTHERWISE` that apply to a run; ``rotation`` is the object that rotates its blocks, if any."""
+    fields = {}
+    if isinstance(rotation, LocalRotation):
+        fields["online_rotation"] = rotation.describe()
+    elif rotation is not None:
+        rotated = [block for block, R2 in zip(analyzer.get_layers(), rotation.R2s) if R2 is not None]
+        values = (analyzer.get_v_proj(block) for block in rotated if not analyzer.is_gated_attention(block))
+        if any(getattr(value, "bias", None) is not None for value in values):
+            fields["rotated_value_bias"] = True
+    policy = resolve_requant_policy(config)
+    if policy.use_requant and policy.calib_act_quant and policy.a_bits < 16 and analyzer.has_hyper_connections:
+        fields["unquantized_inputs"] = "control"
+    return fields
 
 
 def _describe_ids(ids: Sequence[int]) -> str:
@@ -1911,6 +2247,8 @@ class _Block:
     #: Token-weighted linears whose reference state has no scale: refined H-only
     #: (:meth:`ResidualTargets.zero_scale`).
     zero_scale: set = dataclasses.field(default_factory=set)
+    #: The inputs of the block's MLP while its routed experts are solved (see :func:`_expert_replay`).
+    mlp_replay: MLPReplay | None = None
 
 
 def _quantizer_key(layer_idx: int, name: str) -> str:
@@ -1977,29 +2315,47 @@ def _check_hyper_connections(analyzer, config) -> None:
         return
     policy = resolve_requant_policy(config)
     refused = []
-    if getattr(getattr(config, "rotation", None), "enabled", False):
-        refused.append(
-            "rotation (every coordinate of the stream has a gate of its own, so no rotation of it can be folded "
-            "into the weights without changing the model)"
-        )
     if policy.enabled:
         refused += [
             f"requant.{name}={value}"
             for name in ("token_weight", "reader_weight", "dir_comp", "cross_layer_val")
-            if (value := getattr(policy, name)) != "none"
+            if (value := getattr(policy, name)) not in ("none", "mismatch" if name == "token_weight" else "none")
         ]
-        if policy.paired and _ablation_arm() in ("R", "RP"):
-            refused.append("reference targets of the incoming stream error (requant.reference_scope, AQ_ABLATION_ARM)")
+        if policy.paired and _ablation_arm() in ("R", "RP") and policy.effective_arithmetic == "historical":
+            refused.append("the incoming stream error with requant.arithmetic=historical")
+        if policy.token_weight != "none" and _ablation_arm() in ("U", "S-U"):
+            refused.append(f"requant.token_weight={policy.token_weight} of writers scored against their paired output")
         if joint_qk_requested(config):
             refused.append("requant.qk.mode=alternating (its attention scores do not model the token index)")
     if refused:
         raise AutoQuantConfigurationError("not available for a model with hyper-connections: " + "; ".join(refused) + ".")
 
 
+def _check_local_rotation(config) -> None:
+    """Refuse the refinements that do not know the transforms in front of the linears, or a rotated branch output."""
+    policy = resolve_requant_policy(config)
+    if policy.enabled and joint_qk_requested(config):
+        raise AutoQuantConfigurationError(
+            "requant.qk.mode=alternating is not available with the local rotation: it rebuilds the attention scores from "
+            "the weights and the input of the attention, without the transforms in front of q_proj / k_proj."
+        )
+    if policy.enabled and policy.dir_comp != "none" and config.rotation.local_center:
+        raise AutoQuantConfigurationError(
+            f"requant.dir_comp={policy.dir_comp} is not available with a centred local rotation, which gives gate_proj / "
+            "up_proj an offset. Leave the centring out (rotation.local_center=false, --no-rotation-center)."
+        )
+    if "branch_output" in parse_sites(config.rotation.local_sites) and policy.enabled and policy.paired:
+        raise AutoQuantConfigurationError(
+            "rotation.local_sites=branch_output is not available with requant.mismatch=paired: its targets are sums in the "
+            "residual stream, which this site leaves in other coordinates than the weights that write it."
+        )
+
+
 def _open_session(
     model,
     config,
     batches,
+    seqlen,
     *,
     device,
     device_map,
@@ -2015,8 +2371,12 @@ def _open_session(
     _assert_disk_ctx_supported(config, disk_ctx)
     configure_hessian_device(hessian_device)
     configure_residual_arithmetic(resolve_requant_policy(config).effective_arithmetic)
+    refuse_rotated_source(model)
     analyzer = ModelAnalyzer(model)
+    scheme = _rotation_scheme(analyzer, config)
     _check_hyper_connections(analyzer, config)
+    if scheme == "local":
+        _check_local_rotation(config)
     if disk_ctx is None:
         pin_ngram_tables_(model)
     layers = analyzer.get_layers()
@@ -2035,7 +2395,10 @@ def _open_session(
             solve_intra_parallel,
             *log_args,
         )
-    if disk_ctx is None:
+    scheme = _exact_rotation_scheme(scheme, model, analyzer, config, plan.primary, disk_ctx)
+    if scheme == "local":
+        _setup_local_rotation(model, config, batches, seqlen, plan.primary, disk_ctx)
+    elif disk_ctx is None:
         _maybe_rotate(model, config, plan.primary, device_map=device_map, calib_batches=batches)
     else:
         _setup_streaming_rotation(model, config, plan.primary, disk_ctx)
@@ -2088,7 +2451,7 @@ def _capture_calibration(session: _Session, batches, seqlen, *, keep_fp: bool) -
     )
     session.ctx = _build_block_context(session.model, session.analyzer, batches, dev, extra_args, kwargs)
     session.inps = inps
-    session.fp_inps = host_bank(inps.shape, inps.dtype, inps.device).copy_(inps) if keep_fp else None
+    session.fp_inps = host_bank(inps.shape, inps.dtype, inps.device, near=dev).copy_(inps) if keep_fp else None
 
 
 def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bool) -> None:
@@ -2096,7 +2459,7 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
     disk_ctx = session.disk_ctx
     if disk_ctx is None:
         return
-    disk_ctx.identity_hint = _identity_hint
+    disk_ctx.identity_hint = functools.partial(_identity_hint, config=session.config)
     calibration_order = _calibration_order_identity(session.analyzer, session.config)
     if calibration_order is not None:
         disk_ctx.requires_identity = _UNIDENTIFIED_ORDER_RESUME
@@ -2111,10 +2474,9 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
         source=disk_ctx.source_identity(),
         dtype=disk_ctx.dtype,
         calibration_order=calibration_order,
+        otherwise=_computed_otherwise(session.analyzer, session.config, disk_ctx.streaming_rotation),
     )
-    disk_ctx.run_identity = _reconcile_resume_identity(
-        disk_ctx, identity, _coefficient_free_identity(identity, session.config)
-    )
+    disk_ctx.run_identity = _reconcile_resume_identity(disk_ctx, *_as_written(disk_ctx, identity, session.config))
     validate = None
     if needs_activations:
 
@@ -2131,6 +2493,7 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
 
     start = disk_ctx.plan_resume(session.n_layers, needs_activations=needs_activations, validate=validate)
     session.start_layer = start
+    _store_rotation(session)
     if start == 0:
         return
     if needs_activations and start < session.n_layers:
@@ -2278,6 +2641,55 @@ class _GPTQPolicy:
     token_weight: str = "none"
     #: Experimental token weights of Phase-2's paired input-side statistics (``none``: off).
     reader_weight: str = "none"
+    #: What the residual writers are refined against: a research arm (:func:`_ablation_arm`), or ``UR`` (the residual
+    #: sums) and ``""`` (their paired output) where none is asked for.
+    arm: str = ""
+    #: Shares of a residual writer's mismatch that are compensated, ``(its own, the incoming stream error)``, where
+    #: they differ (``requant.residual_compensation``).
+    shares: tuple[float, float] | None = None
+
+    @property
+    def reads_residual_states(self) -> bool:
+        """Phase-2 records the states of the residual stream: for the targets of its writers, or for token weights."""
+        return self.use_requant and self.use_phase2_dxxt and (
+            self.arm in ("UR", "R", "W", "RP", "S-UR") or _weighted_paired_sites(self, self.arm)
+            or self.reader_weight != "none"
+        )
+
+
+def _gptq_policy(config, workers=1, joint_qk: JointQKSettings | None = None) -> _GPTQPolicy:
+    """The switches of a GPTQ-family run, resolved from its configuration."""
+    # GPTAQ's Phase-1 correction is ``alpha * (...)``: at ``alpha = 0`` it is
+    # exactly zero and the solve is GPTQ's, so the statistic is not collected
+    # for it (bit-identical, tested).
+    use_phase1_dxxt = config.algorithm == "gptaq" and float(getattr(config, "alpha", 0.25)) != 0.0
+    # One Phase-2 objective for every initialiser: whether refinement scores
+    # the paired-input statistic follows from ``requant.mismatch``, not from
+    # the algorithm. GPTAQ's Phase-1 use (``alpha``) is independent.
+    # With neither consumer (and no joint Q/K solver) there is no reference
+    # capture and no FP bank.
+    rq_policy = resolve_requant_policy(config)
+    collect_dxxt = use_phase1_dxxt or rq_policy.paired
+    return _GPTQPolicy(
+        use_requant=bool(getattr(config, "use_requant", False)),
+        use_phase1_dxxt=use_phase1_dxxt,
+        use_phase2_dxxt=rq_policy.paired,
+        collect_dxxt=collect_dxxt,
+        needs_fp=collect_dxxt or joint_qk is not None,
+        calib_act_quant=rq_policy.calib_act_quant,
+        workers=workers,
+        share_plain_hessian=_env_flag("AUTOQUANT_GPTQ_SHARE_HESSIAN", True),
+        early_stop=_env_flag("AUTOQUANT_STATS_EARLY_STOP", True),
+        joint_qk=joint_qk,
+        exact_threshold=rq_policy.row_constant,
+        token_weight=rq_policy.effective_token_weight,
+        reader_weight=rq_policy.effective_reader_weight,
+        arm=_ablation_arm() or ("UR" if rq_policy.residual_targets else ""),
+        shares=(
+            None if rq_policy.residual_compensation is None
+            else (rq_policy.compensation, rq_policy.residual_compensation)
+        ),
+    )
 
 
 def _make_group_wrappers(session: _Session, policy: _GPTQPolicy, block: _Block, names, *, routed_expert: bool):
@@ -2389,7 +2801,7 @@ class _StatisticsPass:
 
     def __init__(
         self, linears, group_states, *, early_stop: bool, handles: list | None = None,
-        witness: ForwardOrderWitness | None = None, where: str = "",
+        witness: ForwardOrderWitness | None = None, where: str = "", on_batch=None,
     ):
         # Hook handles are appended to ``handles`` (owned by the caller's
         # removal context) as they are registered.
@@ -2397,6 +2809,8 @@ class _StatisticsPass:
         #: Checks the first forward (always a whole-block one) against the
         #: schedule: nothing still to be solved may feed a hooked linear.
         self._witness, self._where = witness, where
+        #: Called with a hooked linear's name once its batch is accumulated.
+        self._on_batch = on_batch
         self.forwards = 0
         self.early_stopped = 0
         self._early_stop_wanted = early_stop
@@ -2408,6 +2822,7 @@ class _StatisticsPass:
         # call round, the first input seen (released when the round is full).
         self._member_calls: dict[tuple, dict[str, int]] = {}
         self._rounds: dict[tuple, list] = {}
+        self._experts = _routed_experts([state[0] for state in group_states])
         for names, wrappers, shared, _collect_dxxt in group_states:
             for name in names[:1] if shared else names:
                 self._calls[name] = 0
@@ -2432,6 +2847,8 @@ class _StatisticsPass:
                 return
             wrapper.add_batch(inp[0].data, out.data)
             self._calls[name] += 1
+            if self._on_batch is not None:
+                self._on_batch(name)
             if self._early_stop and all(self._calls.values()):
                 self._stopped = True
                 raise StopStatistics
@@ -2477,12 +2894,22 @@ class _StatisticsPass:
                     "AUTOQUANT_GPTQ_SHARE_HESSIAN=0."
                 )
 
-    def run(self, layer, activations, input_indices, ctx, layer_idx, dev, *, recorder=None) -> None:
+    def run(self, layer, activations, input_indices, ctx, layer_idx, dev, *, recorder=None, replay=None) -> None:
         """``recorder`` (a ``ResidualTargets`` with kept reference batches): every statistics
         forward is recorded as a quantized-stream forward and paired with the next reference
         batch, so hooks may read both streams' residual states (reader weights)."""
         if recorder is not None:
             recorder.rewind()
+        if replay is not None and replay.ready:
+            # The order of this stage was checked in an earlier forward, a complete one.
+            for indices in _iter_index_batches(input_indices, ctx.batch_size):
+                self._member_calls.clear()
+                self._rounds.clear()
+                replay(indices, self._experts)
+                self.forwards += 1
+                self._check_complete_forward()
+            self._rounds.clear()
+            return
         for indices in _iter_index_batches(input_indices, ctx.batch_size):
             self._calls = dict.fromkeys(self._calls, 0)
             self._member_calls.clear()
@@ -2494,7 +2921,9 @@ class _StatisticsPass:
             witness = self._witness if not self._probed else None
             try:
                 with witness if witness is not None else nullcontext():
-                    with recorder.student() if recorder is not None else nullcontext():
+                    with recorder.student() if recorder is not None else nullcontext(), (
+                        replay.recording(indices) if replay is not None else nullcontext()
+                    ):
                         _run_block(layer, batch, extra_args, kwargs, dev)
             except StopStatistics:
                 self.early_stopped += 1
@@ -2536,9 +2965,12 @@ def _order_witness(block: _Block, collected: Sequence[str]) -> ForwardOrderWitne
 
 
 def _collect_statistics(
-    session: _Session, block: _Block, group_states, *, early_stop: bool, recorder=None,
+    session: _Session, block: _Block, group_states, *, early_stop: bool, recorder=None, replay: MLPReplay | None = None,
 ) -> None:
-    """Run the statistics forwards of one solve step over this rank's shard."""
+    """Run the statistics forwards of one solve step over this rank's shard.
+
+    ``replay`` (routed experts): run the MLP alone once its inputs are stored, else store them.
+    """
     collected = [name for names, _wrappers, _shared, _dxxt in group_states for name in names]
     with _removing_hooks([]) as handles:
         stats = _StatisticsPass(
@@ -2547,7 +2979,7 @@ def _collect_statistics(
         )
         stats.run(
             block.layer, session.inps, session.local_rows, session.ctx, block.index, block.dev,
-            recorder=recorder,
+            recorder=recorder, replay=replay,
         )
     block.timer.forwards += stats.forwards
     block.timer.early_stopped += stats.early_stopped
@@ -2727,7 +3159,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                 len(session.local_rows),
                 session.inps.shape[1],
             )
-    arm = _ablation_arm()
+    arm = policy.arm
     res_obj = getattr(block, "_ablation_residual", None)
     paired_site = _weighted_paired_sites(policy, arm)
     res_site = (
@@ -2796,6 +3228,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             # control lets each form its own).
             corrected = get_residual_arithmetic() == "corrected"
             stream_only = arm in ("R", "RP")  # the target is the own output plus the incoming stream error
+            shares = None if stream_only or paired_site else policy.shares
+            if shares is not None:
+                w_obj.residual_compensation = 1.0  # the residual of the statistics is the compensated one
             fp_x_list = (
                 list(block.fp_cache.fp_cache[first_name])
                 if (((stream_only and not corrected) or paired_site) and block.fp_cache is not None) else None
@@ -2810,12 +3245,20 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
             def _cap_in(_m, inp):
                 pending_box["in"] = inp[0].detach()
             h_res = mod_inner.register_forward_pre_hook(_cap_in)
+            # A forward may end behind the writer, unless parallel branches add to its sum after it.
+            stop = StopAfterRecording()
+            stop.expect(
+                [first_name, *(key for key in (res_site.start, res_site.inject) if key)],
+                eligible=policy.early_stop and not (res_site.parallel or res_site.gated),
+            )
+            res_obj.on_state["student"] = stop.seen
             try:
                 with _removing_hooks([]) as handles:
                     stats_pass = _StatisticsPass(
                         block.linears, [(names, wrappers, shared, collect_dxxt)],
                         early_stop=False, handles=handles,
                         witness=_order_witness(block, list(names)), where=f"layer {block.index}: ",
+                        on_batch=stop.seen,
                     )
                     b_idx = 0
                     for indices in _iter_index_batches(session.local_rows, session.ctx.batch_size):
@@ -2826,7 +3269,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                         extra_args, kwargs = session.ctx.resized(block.index, len(indices), indices)
                         batch = _bank_batch(session.inps, _bank_rows(indices), block.dev)
                         stats_pass.forwards += 1
-                        with res_obj.student():
+                        with res_obj.student(), stop.forward():
                             _run_block(block.layer, batch, extra_args, kwargs, block.dev)
                         feat, target = res_obj.target(res_site, pending_box.pop("in"))
                         gap = None
@@ -2860,9 +3303,11 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                             target = (x_f_2d @ W_f.t()).reshape_as(target).to(target.dtype)
                             if corrected:  # W (X_f - X_q), not the difference of two projections
                                 gap = (x_f_2d - feat.reshape(-1, W_f.shape[1]).float()) @ W_f.t()
+                        if shares is not None:
+                            gap = res_obj.compensated(res_site, gap, *shares)
                         if requant_diag.capture_layer() or requant_diag.token_dir():
                             ref_end, student_start = res_obj.states(res_site)
-                            if gap is not None and stream_only:
+                            if gap is not None and (stream_only or shares is not None):
                                 # The records keep the target the solve fits, not the raw residual sum.
                                 target = feat @ W_orig_ref.to(device=feat.device, dtype=feat.dtype).t() + gap
                             requant_diag.statistics_batch(
@@ -2880,8 +3325,10 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                         b_idx += 1
                         del batch
                     block.timer.forwards += stats_pass.forwards
+                    block.timer.early_stopped += stop.stopped
             finally:
                 h_res.remove()
+                res_obj.on_state["student"] = None
                 del H_target
         else:
             with joint.capture_student() if joint is not None else nullcontext():
@@ -2891,7 +3338,10 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                     [(names, wrappers, shared, collect_dxxt)],
                     early_stop=policy.early_stop and not routed_expert,
                     # Reader weights only: the default call is the one it always was.
-                    **({"recorder": res_obj} if reader_state is not None else {}),
+                    **(
+                        {"recorder": res_obj} if reader_state is not None
+                        else {"replay": _expert_replay(session, block)} if _in_moe(names) else {}
+                    ),
                 )
     _check_paired_statistics(block, [(names, wrappers, shared, collect_dxxt)])
     with timer.stage("merge"):
@@ -2901,6 +3351,9 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
     owners = {name: owner for name in names}
     qkeys = {name: _quantizer_key(block.index, name) for name in names}
     owned = (not session.ep_solve) or owner == dpc.rank
+    options = {}
+    if policy.use_requant and not session.ep_solve and _weights_of(names, wrappers) <= _SOLVED_TOGETHER:
+        options["park"] = block.dev  # the jobs run next, on this device
     with timer.stage("solve"):
         for name in names:
             if owned:
@@ -2910,7 +3363,7 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
                     defer_requant=policy.use_requant,
                     linear_name=name,
                     # q / k under joint mode: Phase-1 only (the joint solver is their Phase-2).
-                    **({"phase2": False} if name in joint_names else {}),
+                    **options, **({"phase2": False} if name in joint_names else {}),
                 )
             else:
                 _drop_solve_buffers({name: wrappers[name]})
@@ -2950,12 +3403,78 @@ def _solve_serial_group(session: _Session, policy: _GPTQPolicy, block: _Block, n
     _free_group_wrappers(wrappers, empty_cache=False)
 
 
+#: Weights that are solved, and wait for Phase-2 on the device, together (32 expert projections of 512 x 2048).
+_SOLVED_TOGETHER = 1 << 25
+
+
+def _weights_of(names, wrappers) -> int:
+    return sum(wrappers[name].rows * wrappers[name].columns for name in names)
+
+
+def _split_expert_stage(session: _Session, block: _Block, groups) -> list:
+    """A dependency stage in passes whose routed experts' Hessians fit into memory (every rank forms the same ones)."""
+    if sum(map(_is_routed_expert_group, groups)) < 2:
+        return [list(groups)]
+    budget = min(dp.all_gather_objects(statistics_budget(block.dev)))
+    element = 8 if resolve_requant_policy(session.config).precision == "high" else 4
+
+    def size_of(names) -> int:
+        columns = unwrap_weight_module(block.linears[names[0]]).weight.shape[1]
+        return element * columns**2
+
+    return split_routed(groups, _is_routed_expert_group, size_of, budget)
+
+
+def _expert_replay(session: _Session, block: _Block) -> MLPReplay | None:
+    """The replay of ``block``'s MLP for the passes over its experts, if there are routed ones and what feeds the MLP is final.
+
+    Only for activations on the host: where they are on the GPU a second copy costs more memory than it saves time.
+    """
+    if (
+        block.mlp_replay is None and session.plan.inps_device.type == "cpu" and session.local_rows
+        and any(map(_is_routed_expert_group, block.groups))
+    ):
+        mlp = session.analyzer._mlp(block.layer)
+        if mlp is None:
+            return None
+        inside = {id(module) for module in mlp.modules()}
+        for name, module in block.linears.items():
+            if id(module) not in inside and not _skip(name, session.config) and name not in block.finalized:
+                return None
+        block.mlp_replay = MLPReplay(mlp, len(session.local_rows), block.dev, session.plan.inps_device)
+    return block.mlp_replay
+
+
+def _expert_chunks(groups):
+    """``groups`` (``(names, wrappers)`` each) in runs of at most ``_SOLVED_TOGETHER`` weights."""
+    chunk, size = [], 0
+    for names, wrappers in groups:
+        weights = _weights_of(names, wrappers)
+        if chunk and size + weights > _SOLVED_TOGETHER:
+            yield chunk
+            chunk, size = [], 0
+        chunk.append((names, wrappers))
+        size += weights
+    if chunk:
+        yield chunk
+
+
+def _refine_expert_groups(policy: _GPTQPolicy, block: _Block, groups) -> None:
+    """Phase-2 of solved expert groups."""
+    jobs = _collect_pending_requant_jobs(groups)
+    _count_objectives(block, jobs, paired=policy.use_phase2_dxxt, owned_groups=groups)
+    if jobs:
+        with block.timer.stage("requant"):
+            _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
+
+
 def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, groups) -> None:
-    """One forward collects H for every routed expert group of a dependency stage.
+    """One pass collects H for routed expert groups of a dependency stage.
 
     Owned groups then run Phase-1 (intra-rank parallel) and the deferred
-    Phase-2 before the next stage's forward. Routing decides which experts a
-    forward calls, so these forwards always run the whole block.
+    Phase-2 before the next stage's pass. Routing decides which experts a
+    forward calls, so these forwards run the whole block, or its whole MLP on
+    the inputs an earlier pass stored (:class:`MLPReplay`).
     """
     dpc, config, timer = session.dpc, session.config, block.timer
     group_states = []
@@ -2965,9 +3484,29 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         )
         group_states.append((names, wrappers, shared, collect_dxxt))
     with timer.stage("stats"):
-        _collect_statistics(session, block, group_states, early_stop=False)
+        _collect_statistics(session, block, group_states, early_stop=False, replay=_expert_replay(session, block))
     with timer.stage("merge"):
         _merge_stage_hessians(dpc, group_states, block.dev)
+
+    if not session.ep_solve:
+        # Every group is solved here and nothing has to be synchronized: both phases of some experts,
+        # then of the next ones. The statistics of an expert never leave the device, and go with it.
+        for chunk in _expert_chunks([(names, wrappers) for names, wrappers, _, _ in group_states]):
+            with timer.stage("solve"):
+                _run_owned_fasterquant_parallel(
+                    chunk, config=config, workers=policy.workers, device=block.dev,
+                    defer_requant=policy.use_requant, park=block.dev if policy.use_requant else None,
+                )
+                for names, wrappers in chunk:
+                    for name in names:
+                        key = _quantizer_key(block.index, name)
+                        session.quantizers[key] = _solved_quantizer(wrappers[name], config, owned=True)
+                        block.qkeys.append(key)
+            if policy.use_requant:
+                _refine_expert_groups(policy, block, chunk)
+            for _names, wrappers in chunk:
+                _free_group_wrappers(wrappers, empty_cache=False)
+        return
 
     owned_groups = []
     sync_names = []
@@ -2979,7 +3518,7 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
             sync_names.append(name)
             owners[name] = owner
             qkeys[name] = _quantizer_key(block.index, name)
-        if not session.ep_solve or owner == dpc.rank:
+        if owner == dpc.rank:
             owned_groups.append((names, wrappers))
         else:
             _drop_solve_buffers(wrappers)
@@ -2994,37 +3533,28 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         )
         for names, wrappers, _, _ in group_states:
             for name in names:
-                owned = (not session.ep_solve) or owners[name] == dpc.rank
+                owned = owners[name] == dpc.rank
                 session.quantizers[qkeys[name]] = _solved_quantizer(wrappers[name], config, owned=owned)
     block.qkeys.extend(qkeys[name] for name in sync_names)
 
     with timer.stage("sync"):
         _sync_phase1(session, policy, block, sync_names, owners, qkeys)
     if policy.use_requant:
-        jobs = _collect_pending_requant_jobs(owned_groups)
-        _count_objectives(block, jobs, paired=policy.use_phase2_dxxt, owned_groups=owned_groups)
-        if jobs:
-            logger.debug(
-                "gptq Phase-2 shape-batched ReQuant: %d jobs on rank %d (workers=%s)",
-                len(jobs),
-                dpc.rank,
-                policy.workers,
-            )
-            with timer.stage("requant"):
-                _execute_requant_jobs(jobs, workers=policy.workers, device=block.dev)
+        _refine_expert_groups(policy, block, owned_groups)
         with timer.stage("sync"):
             _sync_phase2(session, policy, block, sync_names, owners)
     for _, wrappers, _, _ in group_states:
         _free_group_wrappers(wrappers, empty_cache=False)
 
 
-def _stream_error_writers() -> bool:
-    """The residual writers are solved against the incoming stream error, measured from the recorded states.
+def _stream_error_writers(residual_compensation: float | None = None) -> bool:
+    """The solves of the residual writers need the incoming stream error by itself, measured from the recorded states.
 
-    (Arms ``R`` / ``RP``. The historical arithmetic recovers that error from the full
-    target and the writer's own reference inputs instead.)
+    (Arms ``R`` / ``RP``, and a share of that error of its own. The historical arithmetic
+    recovers it for the arms from the full target and the writer's own reference inputs instead.)
     """
-    return _ablation_arm() in ("R", "RP") and get_residual_arithmetic() == "corrected"
+    alone = _ablation_arm() in ("R", "RP")
+    return (alone or residual_compensation is not None) and get_residual_arithmetic() == "corrected"
 
 
 def _weighted_paired_sites(policy, arm: str) -> bool:
@@ -3051,26 +3581,21 @@ def _weighted_paired_sites(policy, arm: str) -> bool:
 def _quantize_gptq_block(session: _Session, policy: _GPTQPolicy, block: _Block) -> None:
     """Quantize every group of ``block``, then advance the quantized activations."""
     requant_diag.set_layer(block.index)
-    arm = _ablation_arm()
-    use_res = bool(
-        policy.use_requant and policy.use_phase2_dxxt
-        and (
-            arm in ("UR", "R", "W", "RP", "S-UR") or _weighted_paired_sites(policy, arm)
-            or policy.reader_weight != "none"
-        )
-    )
+    arm = policy.arm
     residual = None
     fp_weights_stale = None
     if policy.use_requant and policy.use_phase2_dxxt and arm in ("S-U", "S-UR"):
         fp_weights_stale = _clone_requant_fp_weights(
             block.linears, block.index, session.config, session.dpc, session.ep_solve, keep_paired=True,
         )
-    if use_res:
+    if policy.reads_residual_states:
         residual = ResidualTargets(
             session.analyzer, block.layer, block.linears,
             [n for g in block.groups for n in g],
-            keep=True, store_device=session.plan.inps_device,
-            inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
+            keep=True, store_device=session.plan.inps_device, compute_device=block.dev,
+            inputs=policy.reader_weight != "none",
+            stream_only=_stream_error_writers(None if policy.shares is None else policy.shares[1]),
+            label=f"layer {block.index}: ",
         )
     block._ablation_residual = residual
     try:
@@ -3179,21 +3704,28 @@ def _solve_gptq_block(
                 residual=residual,
             ))
     else:
-        for kind, groups in _partition_sequential_groups(block.groups):
-            if kind == "serial":
-                _solve_serial_group(session, policy, block, groups[0])
-            else:
-                _solve_expert_stage(session, policy, block, groups)
-            block.finalized.update(name for names in groups for name in names)
+        ordered = _writers_last(block.groups, residual.sites if residual is not None else {})
+        for kind, groups in _partition_sequential_groups(ordered):
+            for part in [groups] if kind == "serial" else _split_expert_stage(session, block, groups):
+                if kind == "serial":
+                    _solve_serial_group(session, policy, block, part[0])
+                else:
+                    _solve_expert_stage(session, policy, block, part)
+                block.finalized.update(name for names in part for name in names)
+        block.mlp_replay = None
 
 
 def _in_reference_scope(run):
-    """Entry-point decorator: ``requant.reference_scope`` holds for the whole calibration."""
+    """Entry-point decorator: ``requant.reference_scope`` holds for the whole calibration (whose host memory goes back after it)."""
 
     @functools.wraps(run)
     def wrapper(model, config, *args, **kwargs):
-        with reference_scope_arm(resolve_requant_policy(config).reference_scope):
-            return run(model, config, *args, **kwargs)
+        try:
+            with reference_scope_arm(resolve_requant_policy(config).reference_scope):
+                return run(model, config, *args, **kwargs)
+        finally:
+            _BANK_READER.close()
+            release_unused()
 
     return wrapper
 
@@ -3292,33 +3824,9 @@ def _run_gptq_family(
     joint_qk = joint_qk_settings(config, driver="gptq_family")
     if bool(getattr(config, "use_requant", False)):
         _check_act_quant(config)
-    use_requant = bool(getattr(config, "use_requant", False))
-    # GPTAQ's Phase-1 correction is ``alpha * (...)``: at ``alpha = 0`` it is
-    # exactly zero and the solve is GPTQ's, so the statistic is not collected
-    # for it (bit-identical, tested).
-    use_phase1_dxxt = config.algorithm == "gptaq" and float(getattr(config, "alpha", 0.25)) != 0.0
-    # One Phase-2 objective for every initialiser: whether refinement scores
-    # the paired-input statistic follows from ``requant.mismatch``, not from
-    # the algorithm. GPTAQ's Phase-1 use (``alpha``) is independent.
-    # With neither consumer (and no joint Q/K solver) there is no reference
-    # capture and no FP bank.
     rq_policy = resolve_requant_policy(config)
-    collect_dxxt = use_phase1_dxxt or rq_policy.paired
-    policy = _GPTQPolicy(
-        use_requant=use_requant,
-        use_phase1_dxxt=use_phase1_dxxt,
-        use_phase2_dxxt=rq_policy.paired,
-        collect_dxxt=collect_dxxt,
-        needs_fp=collect_dxxt or joint_qk is not None,
-        calib_act_quant=rq_policy.calib_act_quant,
-        workers=solve_intra_parallel,
-        share_plain_hessian=_env_flag("AUTOQUANT_GPTQ_SHARE_HESSIAN", True),
-        early_stop=_env_flag("AUTOQUANT_STATS_EARLY_STOP", True),
-        joint_qk=joint_qk,
-        exact_threshold=rq_policy.row_constant,
-        token_weight=rq_policy.effective_token_weight,
-        reader_weight=rq_policy.effective_reader_weight,
-    )
+    policy = _gptq_policy(config, solve_intra_parallel, joint_qk)
+    use_requant = policy.use_requant
     if policy.reader_weight != "none" and joint_qk is not None:
         raise AutoQuantConfigurationError(
             "requant.reader_weight is not implemented together with joint Q/K refinement "
@@ -3331,12 +3839,12 @@ def _run_gptq_family(
         )
     if (
         policy.token_weight != "none"
-        and _ablation_arm() not in ("UR", "R", "W", "RP")
-        and not _weighted_paired_sites(policy, _ablation_arm())
+        and policy.arm not in ("UR", "R", "W", "RP")
+        and not _weighted_paired_sites(policy, policy.arm)
     ):
         raise AutoQuantConfigurationError(
             "requant.token_weight with GPTQ / GPTAQ is implemented for the residual-target "
-            "solves (AQ_ABLATION_ARM=UR, R, W or RP) and, with the symmetric or mismatch weights, for the residual "
+            "solves and, with the symmetric or mismatch weights, for the residual "
             "writers of the paired-only arm: the paired-output statistics of the other linears "
             "are shared with Phase-1 and stay unweighted."
         )
@@ -3348,6 +3856,7 @@ def _run_gptq_family(
         model,
         config,
         batches,
+        seqlen,
         device=device,
         device_map=device_map,
         disk_ctx=disk_ctx,
@@ -3368,7 +3877,7 @@ def _run_gptq_family(
             "Phase-2 objective: %s. Paired statistic dXXT=(X - U)U^T: phase1=%s phase2=%s "
             "(X: full-precision stream, U: quantized stream%s).",
             rq_policy.describe(),
-            "alpha=%g" % rq_policy.alpha if use_phase1_dxxt else "unused",
+            "alpha=%g" % rq_policy.alpha if policy.use_phase1_dxxt else "unused",
             "used" if policy.use_phase2_dxxt else "unused",
             " after activation fake-quant" if policy.calib_act_quant else "",
         )
@@ -3537,6 +4046,7 @@ def _requant_args(config, solve_intra_parallel) -> SimpleNamespace:
         requant_strategy=str(getattr(rq, "strategy", "cyclic")),
         requant_threshold=policy.threshold,
         requant_compensation=policy.compensation,
+        requant_residual_compensation=policy.residual_compensation,
         requant_compensation_bound=policy.compensation_bound,
         requant_token_weight=policy.token_weight,
         requant_reader_weight=policy.reader_weight,
@@ -3901,6 +4411,8 @@ def _refine_rtn_block_by_stage(
     stages = _rtn_stages(block, config, last=[name for name, site in sites.items() if site.parallel])
     if arm in ("S-U", "S-UR"):
         stages = [[g for st in stages for g in st]]
+    else:
+        stages = [part for stage in stages for part in _split_expert_stage(session, block, stage)]
     cached = block.fp_cache.fp_cache if block.fp_cache is not None else None
     streamed = policy.reference == "stream"
     paired = {tuple(names) for names in _reference_groups(block, config)} if streamed else set()
@@ -3911,16 +4423,25 @@ def _refine_rtn_block_by_stage(
         collected = [name for names in stage for name in names]
         witness = None if arm in ("S-U", "S-UR") else _order_witness(block, collected)
         probed = []
+        routed = [_is_routed_expert_group(names) for names in stage]
+        later = any(_is_routed_expert_group(names) for other in stages[k + 1 :] for names in other)
+        replay = _expert_replay(session, block) if any(routed) and (all(routed) or later) else None
 
-        def statistics_forward(indices, witness=witness, probed=probed) -> None:
-            if witness is None or probed:
-                _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
+        def statistics_forward(
+            indices, witness=witness, probed=probed, replay=replay, experts=_routed_experts(stage), later=later,
+        ) -> None:
+            if replay is not None and experts is not None and replay.ready:
+                replay(indices, experts)
                 return
-            # The stage's first forward is checked against the schedule: nothing
-            # that is still to be refined may feed what this stage collects.
-            probed.append(True)
-            with witness:
-                _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
+            with replay.recording(indices) if replay is not None and later else nullcontext():
+                if witness is None or probed:
+                    _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
+                    return
+                # The stage's first forward is checked against the schedule: nothing
+                # that is still to be refined may feed what this stage collects.
+                probed.append(True)
+                with witness:
+                    _forward_bank_batch(layer, session.inps, indices, session.ctx, i, dev)
             witness.check(f"layer {i}: ")
 
         reference, fp_inputs = None, cached
@@ -3955,6 +4476,7 @@ def _refine_rtn_block_by_stage(
                 times["ref_fwd"] += reference.seconds
         _add_objectives(objectives, solved)
         block.finalized.update(collected)
+    block.mlp_replay = None
     if streamed and advance_at is None and advance_fp:
         # No stage needed the reference: its stream still advances once.
         reference = _StreamedReference(session, block, fp_weights, [], advance=True)
@@ -3975,15 +4497,44 @@ def _refine_rtn_block_by_stage(
     return objectives
 
 
-def _round_to_grid(module: nn.Module, quantizer: WeightQuantizer, dtype: torch.dtype) -> None:
-    """Fit the grid of one weight and write the rounded weight back.
+#: Experts whose weights hold at most this many elements together are rounded together.
+_ROUND_TOGETHER = 1 << 22
+
+
+def _round_to_grid(modules: list[nn.Module], quantizers: list[WeightQuantizer], dtype: torch.dtype) -> None:
+    """Fit the grids of weights of one shape and write the rounded weights back.
+
+    Rows share nothing, so stacked weights give the bits of separate ones in fewer kernel launches.
 
     Nothing here outlives the call: the original weight of a routed expert is a view of the tensor its whole layer
     was loaded as (``disk_layerwise``), and a single reference would keep all of that on the device.
     """
-    weight = module.weight.data
-    quantizer.find_params(weight)
-    module.weight.data = quantizer.fake_quantize(weight)[0].to(dtype)
+    together, first = len(modules) > 1, quantizers[0]
+    weight = torch.cat([module.weight.data for module in modules]) if together else modules[0].weight.data
+    first.find_params(weight)
+    rounded = first.fake_quantize(weight)[0].to(dtype)
+    if not together:
+        replace_weight_(modules[0], rounded)
+        return
+    del weight
+    parts = [tensor.chunk(len(modules)) for tensor in (rounded, first.scale, first.zero)]
+    for module, quantizer, part, scale, zero in zip(modules, quantizers, *parts):
+        replace_weight_(module, part.clone())
+        quantizer.maxq, quantizer.scale, quantizer.zero, quantizer.g_idx = first.maxq, scale.clone(), zero.clone(), None
+
+
+def _round_all_to_grid(linears: list[tuple[str, nn.Module, WeightQuantizer]], dtype: torch.dtype) -> None:
+    """RTN on ``(name, module, quantizer)``: routed experts in stacks, every other linear alone."""
+    stacks: dict[tuple, list] = {}
+    for name, module, quantizer in linears:
+        weight = module.weight
+        key = (tuple(weight.shape), weight.dtype, weight.device) if ".experts." in name else (name,)
+        stack = stacks.setdefault(key, [])
+        stack.append((module, quantizer))
+        if (len(stack) + 1) * weight.numel() > _ROUND_TOGETHER:
+            _round_to_grid(*map(list, zip(*stacks.pop(key))), dtype)
+    for stack in stacks.values():
+        _round_to_grid(*map(list, zip(*stack)), dtype)
 
 
 def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) -> dict:
@@ -4027,7 +4578,8 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                 residual = ResidualTargets(
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
                     keep=policy.reference == "cache", store_device=session.plan.inps_device, compute_device=dev,
-                    inputs=policy.reader_weight != "none", stream_only=_stream_error_writers(),
+                    inputs=policy.reader_weight != "none",
+                    stream_only=_stream_error_writers(policy.rq_args.requant_residual_compensation),
                     work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                 )
             if policy.reference == "cache":
@@ -4062,6 +4614,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
         qkeys_by_name: dict[str, str] = {}
         name_to_owner: dict[str, int] = {}
         _t = time.time()
+        own = []
         for name, mod in full.items():
             if _skip(name, config):
                 continue
@@ -4072,8 +4625,10 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
             name_to_owner[name] = owner
             quantizer = _make_quantizer(config, weight_groupsize=policy.group_size)
             if (not session.ep_solve) or owner == dpc.rank:
-                _round_to_grid(mod, quantizer, layer_dtype)
+                own.append((name, mod, quantizer))
             quantizers[q_key] = quantizer
+        _round_all_to_grid(own, layer_dtype)
+        del own
         block.qkeys.extend(qkeys_by_name.values())
         times["rtn"] = time.time() - _t
 
@@ -4315,6 +4870,7 @@ def _run_rtn(
         model,
         config,
         batches,
+        seqlen,
         device=device,
         device_map=device_map,
         disk_ctx=disk_ctx,
@@ -4394,7 +4950,7 @@ def _run_rtn(
                 session.model, session.analyzer, val_b, session.plan.primary, val_args, val_kwargs
             )
             session.cross_layer_validator = CrossLayerValidator(
-                val_inps, val_ctx, batch_size=val_b[0].shape[0],
+                val_inps, val_ctx, batch_size=val_b[0].shape[0], device=session.plan.primary,
             )
             if dpc.is_main:
                 logger.info(

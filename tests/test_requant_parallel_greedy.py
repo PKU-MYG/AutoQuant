@@ -20,6 +20,7 @@ import torch
 import torch.nn as nn
 
 import auto_quant.kernels.requant as rq
+from auto_quant.algorithms.transforms.rotation import RotationConfig
 from auto_quant.config import REQUANT_COMPENSATION, ExperimentConfig, ReQuantHParams, ReQuantStrategy
 from auto_quant.kernels.requant import (
     ReQuantConfig,
@@ -280,7 +281,8 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     from auto_quant.calibration.driver import _config_fingerprint, _fingerprint_payload
 
     def h_only(**requant):
-        return GPTQConfig(use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate", **requant))
+        return GPTQConfig(use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate", **requant),
+                          rotation=RotationConfig(enabled=False, online_compensation=True))  # the defaults then
 
     config = h_only()
     legacy = dataclasses.asdict(config)
@@ -293,13 +295,17 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     del legacy["requant"]["calib_act_quant"]
     del legacy["requant"]["threshold"]  # the margin rule: omitted at ``surrogate``, the historical one
     # Experimental controls, omitted while they are off.
-    for key in ("compensation", "compensation_bound", "token_weight", "precision", "reference_scope", "reader_weight",
+    for key in ("compensation", "residual_compensation", "compensation_bound", "token_weight", "precision",
+                "reference_scope", "reader_weight",
                 "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
                 "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val", "cross_layer_val_tokens",
                 "cross_layer_val_samples",
                 "arithmetic"):  # recorded in the run identity instead (``phase2_residuals``)
         del legacy["requant"][key]
     del legacy["clip_scale_search_dtype"]  # omitted at ``weight``, what the search always did
+    # How a rotation is chosen: the transforms themselves are part of the run identity.
+    for key in ("required", "scheme", *(key for key in legacy["rotation"] if key.startswith("local_"))):
+        del legacy["rotation"][key]
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
     assert _config_fingerprint(h_only(strategy="parallel_greedy")) != legacy_hash

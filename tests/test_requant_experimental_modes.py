@@ -1207,7 +1207,8 @@ def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR",
     """Run GPTQ / GPTAQ + ReQuant on the toy decoder and record every Phase-2 job.
 
     Job tensors come back in the linear's own column order (a job of an
-    ``act_order`` solve stores them permuted).
+    ``act_order`` solve stores them permuted). ``arm=""`` are paired-only
+    writers, ``requant.reference_scope=paired``, unless a scope is given.
     """
     from unittest.mock import patch
 
@@ -1219,6 +1220,8 @@ def _gptq_family_run(algorithm, mode, monkeypatch, *, act_order=False, arm="UR",
     from test_rtn_calibration_schedule import MODELS, STEPS, _named_linears
 
     monkeypatch.setenv("AQ_ABLATION_ARM", arm)
+    if not arm and reference_scope == "default":
+        reference_scope = "paired"
     original = MODELS["native-dense"]() if original is None else original
     batches = calibration_batches(windows=7, steps=STEPS)
     model = clone(original)
@@ -1318,7 +1321,7 @@ def test_token_weights_on_the_gptq_family_path(algorithm, mode, act_order, monke
 
 @pytest.mark.parametrize("mode", ["rmsnorm", "rmsnorm_sym_radial"])
 def test_gptq_family_reference_only_weights_need_a_residual_target_arm(mode, monkeypatch):
-    """Native GPTQ arm: only the symmetric weights (no projection) reach the paired-only writers."""
+    """Paired-only GPTQ writers: only the symmetric weights (no projection) reach them."""
     from auto_quant.exceptions import AutoQuantConfigurationError
 
     with pytest.raises(AutoQuantConfigurationError, match="residual-target"):
@@ -1501,7 +1504,7 @@ def test_mismatch_token_weights_in_the_rtn_driver(arm, reference_mode, monkeypat
 @pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
 @pytest.mark.parametrize("arm", ["UR", ""])
 def test_mismatch_token_weights_on_the_gptq_family_path(algorithm, arm, monkeypatch):
-    """GPTQ / GPTAQ: residual-target (UR) and paired-only (native) writers under the mismatch weights."""
+    """GPTQ / GPTAQ: residual-target (UR) and paired-only writers under the mismatch weights."""
     from _dependency_models import linear_inputs, relative_error
     from _residual_models import expected_sites, residual_states
     from test_rtn_calibration_schedule import EXACT, _named_linears

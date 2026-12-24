@@ -14,6 +14,7 @@ import copy
 import logging
 import math
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ import torch.nn.functional as F
 
 from auto_quant import GPTQConfig
 from auto_quant.algorithms.quantization.act import ActQuantWrapper
+from auto_quant.algorithms.transforms.rotation import RotationConfig
 from auto_quant.calibration import driver
 from auto_quant.calibration.driver import (
     _checkpoint_run_identity,
@@ -314,7 +316,7 @@ def _greedy(**requant) -> QuantConfig:
     options = dict(num_sweeps=2, num_candidates=2, strategy="parallel_greedy", threshold="exact", min_gain_eps=0.2)
     return QuantConfig(
         algorithm="rtn", bits=3, group_size=16, sym=True, clip_scale_search=False, use_requant=True,
-        requant=ReQuantHParams(**{**options, **requant}),
+        requant=ReQuantHParams(**{**options, **requant}), rotation=RotationConfig(enabled=False),
     )
 
 
@@ -418,6 +420,19 @@ def test_a_run_stops_at_a_non_finite_activation(tiny, requant):
         base.model.embed_tokens.weight[int(batches[1][0, 3])] = float("inf")
     with pytest.raises(FloatingPointError, match="layer 0"):
         _refined(_greedy(**requant), base, batches)
+
+
+@pytest.mark.parametrize("algorithm", ["gptq", "gptaq"])
+@pytest.mark.parametrize("mismatch", ["none", "paired"])
+def test_a_refined_gptq_run_names_the_linear_before_it_factorizes(tiny, algorithm, mismatch, monkeypatch):
+    """The factorization would answer the NaN with ever more damping, and complain about a matrix that is not definite."""
+    base, batches = copy.deepcopy(tiny[0]), tiny[1]
+    with torch.no_grad():
+        base.model.embed_tokens.weight[int(batches[1][0, 3])] = float("inf")
+    monkeypatch.setattr("auto_quant.kernels.requant.factorize", None)
+    config = replace(_greedy(mismatch=mismatch), algorithm=algorithm)
+    with pytest.raises(FloatingPointError, match="q_proj|k_proj|v_proj"):
+        _refined(config, base, batches, run_gptq_family)
 
 
 # -- float64 statistics --------------------------------------------------------------

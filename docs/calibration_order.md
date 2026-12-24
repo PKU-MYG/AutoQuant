@@ -6,7 +6,7 @@ when every projection that feeds it has reached its final weights before they
 are collected: nothing upstream changes afterwards, so the input the
 statistics were collected on is the input the projection receives in the
 finished block. This page describes the collection order every run uses, how
-it maps to the GPTAQ reference loop, the targets RTN + ReQuant refines
+it maps to the GPTAQ reference loop, the targets ReQuant refines
 against, and what the order does and does not guarantee.
 
 No option selects another order. `requant.rtn_calibration_schedule` /
@@ -88,13 +88,16 @@ This changes the result of every GPTQ-family run on a model whose dependency
 order differs from its registration order, plain GPTQ included, and of no
 other run.
 
-With ReQuant, Phase-2 of the GPTQ family refines every non-routed linear,
-projections that write the residual stream included, against the paired
-reference output `W X` (`requant.mismatch: paired`) or against `W U`
-(`mismatch: none`). A paired solve fits `W U + 0.5 (W X - W U)`: the
-compensation `requant.compensation` (default 0.5) applies to every paired
-target, the residual-sum targets below included, which are used by RTN +
-ReQuant only.
+With ReQuant, Phase-2 of the GPTQ family uses the targets of RTN + ReQuant
+(`requant.mismatch: paired`): the paired reference output `W X` for a
+projection inside a branch, the residual sum below for one that writes the
+residual stream; `mismatch: none` refines against `W U`. A paired solve fits
+`W U + 0.5 (T - W U)`: `requant.compensation` (default 0.5) applies to every
+target. The residual states of the reference stream are recorded in the one
+teacher forward per block that also captures the reference inputs. A gated
+shared expert's `down_proj` is solved last, behind the routed experts whose
+sum its target subtracts. Up to 23 December 2026 the GPTQ family refined
+residual writers against `W X`; `requant.reference_scope: paired` still does.
 
 ## RTN + ReQuant: staged collection
 
@@ -238,13 +241,13 @@ For fixed statistics Phase-2 descends the row objective it is given, `L_i`.
   set there is no *reversal*: no later refinement changes the inputs an
   objective was descended on. This holds for RTN + ReQuant and for the GPTQ
   family.
-- With RTN + ReQuant and `mismatch: paired`, a verified residual writer is
-  refined against the residual sum, so its objective is the error of the
-  residual stream after the addition (see above).
+- With `mismatch: paired`, a verified residual writer is refined against the
+  residual sum, so its objective is the error of the residual stream after
+  the addition (see above).
 - A projection refined against its paired output `W X` (a projection inside
-  a branch; with the GPTQ family every non-routed projection; a residual
-  writer the probe did not confirm) controls the error of its own output, not
-  of the block's **output**. With `e` the error of the incoming states and
+  a branch; with `reference_scope: paired` every non-routed projection; a
+  residual writer the probe did not confirm) controls the error of its own
+  output, not of the block's **output**. With `e` the error of the incoming states and
   `d` the error of the block's increment,
 
   ```
@@ -265,8 +268,9 @@ the order, the targets, the compensation or the margin never resume each other.
 | run | `calibration_order` | `requant_objective.targets` with `mismatch: paired` |
 | --- | --- | --- |
 | RTN + ReQuant (refinement on) | `rtn_dependency_stages` | `branch:paired_output,residual_writer:residual_sum,routed_expert:shared_input` |
-| GPTQ / GPTAQ, dependency order ≠ registration order (Qwen3.5 linear attention) | `dependency` | `branch:paired_output,residual_writer:paired_output,routed_expert:shared_input` (with ReQuant) |
+| GPTQ / GPTAQ, dependency order ≠ registration order (Qwen3.5 linear attention) | `dependency` | the same with ReQuant; with `reference_scope: paired` `branch:paired_output,residual_writer:paired_output,routed_expert:shared_input` |
 | GPTQ / GPTAQ, orders coincide (Llama, dense Qwen3) | `null` | as above |
+| GPTQ / GPTAQ + ReQuant, `reference_scope` `writers`, `writers_stream` or `stream_and_readers`, gated shared expert | `dependency_shared_writer_last` | the scope is recorded with the experimental options |
 | plain RTN, or `num_sweeps: 0` | `null` | none |
 
 With `mismatch: none`, `targets` is `null`.
@@ -287,6 +291,10 @@ With `mismatch: none`, `targets` is `null`.
   run whose `calibration_order` is not `null` and by any run that refines
   with ReQuant (nothing tells which order or objective wrote it). A run that
   does neither still resumes such a directory, with a warning.
+- A GPTQ / GPTAQ + ReQuant directory written up to 23 December 2026 with
+  `mismatch: paired` refined its residual writers against `W X`: a run with
+  `requant.reference_scope: paired` continues it, the default is refused and
+  names that option.
 - For GPTQ / GPTAQ the order is derived from the model after `ignore_layers`:
   a configuration that skips every reordered projection records `null`.
 

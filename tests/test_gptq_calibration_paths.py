@@ -590,21 +590,26 @@ class _MLP(nn.Module):
         self.gate_proj = nn.Linear(d, h, bias=False)
         self.up_proj = nn.Linear(d, h, bias=False)
         self.down_proj = nn.Linear(h, d, bias=False)
+        self.act_fn = F.silu
 
     def forward(self, x):
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("max_rows", [1 << 15, 20])
 @pytest.mark.parametrize("n_tokens", [0, 1, 37])
-def test_qwen35_expert_dispatch_matches_previous_loop(n_tokens):
+def test_qwen35_expert_dispatch_matches_previous_loop(n_tokens, max_rows, dtype, monkeypatch):
     qwen35 = pytest.importorskip("auto_quant.modeling.fused_moe.qwen3_5_moe")
+    monkeypatch.setattr(qwen35, "_MAX_ROWS", max_rows)
     torch.manual_seed(3)
     E, top_k, d = 8, 3, 16
-    module = SimpleNamespace(num_experts=E, experts=nn.ModuleList(_MLP(d, 8) for _ in range(E)))
-    hidden = torch.randn(n_tokens, d)
+    module = SimpleNamespace(num_experts=E, experts=nn.ModuleList(_MLP(d, 8) for _ in range(E)).to(dtype))
+    hidden = torch.randn(n_tokens, d, dtype=dtype)
     logits = torch.randn(n_tokens, E)
     logits[:, 5] = -1e4  # an expert no token selects
     weights, index = torch.softmax(logits, -1).topk(top_k, dim=-1)
+    weights = weights.to(dtype)
 
     def record(seen):
         def hook(_m, args):
