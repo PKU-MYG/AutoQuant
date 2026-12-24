@@ -79,11 +79,16 @@ RTN + ReQuant (shared-input objective, 512 x 2048 calibration tokens, 177 window
 
 | Setting | Scheme | KL | PPL |
 | --- | --- | --- | --- |
+| W4A16 | no rotation | 0.0343 | 6.746 |
 | W4A16 | `quarot` | 0.0297 | 6.706 |
 | W4A16 | `online_hadamard`, balanced scales | 0.0242 | 6.657 |
+| W4A4 | `quarot`, clip 0.7 | 0.688 | 12.90 |
+| W4A4 | `online_hadamard`, balanced scales, clip 0.8 | 0.0633 | 6.901 |
 
 ReQuant recovers part of what `quarot` loses, so the W4A16 gain shrinks from 48% (RTN) to 19% in KL
-(paired difference -0.0055 +- 0.0003, better in 173 of 177 windows).
+(paired difference -0.0055 +- 0.0003, better in 173 of 177 windows). At W4A4 it does not close the gap: the paired
+difference is -0.624 +- 0.007, better in all 177 windows. The clip ratios were chosen with RTN on the 32 validation
+windows, which are part of the 177; the 145 test windows alone give the same differences.
 
 ## Cost and limits
 
