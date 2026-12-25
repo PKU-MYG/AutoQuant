@@ -390,6 +390,19 @@ class ModelAnalyzer:
             if attr in _ATTN_WRITER_LEAVES
         ]
 
+    def get_attn_head_outputs(self, block: nn.Module) -> list[tuple[nn.Module, str, nn.Module, int]]:
+        """``(owner, attribute, projection, heads)`` of the output projections that read several heads side by side.
+
+        The heads of a GatedDeltaNet are those of its values. A mixer without heads has none of them.
+        """
+        name, attn = self.get_attn_module(block)
+        heads = getattr(attn, "num_v_heads", None)
+        if heads is None and name not in ("linear_attn", "mixer"):
+            heads = getattr(self.text_config, "num_attention_heads", None)
+        if heads is None or int(heads) < 2:
+            return []
+        return [(owner, attr, child, int(heads)) for owner, attr, child in self.get_attn_writer_owners(block)]
+
     def get_attn_writers(self, block: nn.Module) -> list[nn.Linear]:
         """Attention linears that write the residual (rotate output by R1).
 
@@ -467,6 +480,14 @@ class ModelAnalyzer:
             return False
         expected = self.num_attention_heads * self.head_dim
         return q.out_features == 2 * expected
+
+    def rotates_values(self, block: nn.Module) -> bool:
+        """Whether an R2 fits between ``v_proj`` and ``o_proj`` of ``block``: it has both, and no gate behind the values."""
+        return (
+            self.get_v_proj(block) is not None
+            and self.get_o_proj(block) is not None
+            and not self.is_gated_attention(block)
+        )
 
     def is_moe(self, block: nn.Module) -> bool:
         """True when the block routes through more than one down projection."""

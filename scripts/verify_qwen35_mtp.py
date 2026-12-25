@@ -131,7 +131,7 @@ def main() -> None:
     if args.rotate_in_memory:
         from auto_quant.algorithms.transforms.rotation import RotationConfig, RotationTransform
 
-        rotation = RotationConfig(enabled=True, mode="quarot", online_compensation=True, seed=args.seed)
+        rotation = RotationConfig(seed=args.seed)
         RotationTransform(rotation).apply(model, device=args.rotate_device)
         rows.append(_metrics("rotated (in memory)", reference, _log_probs(model, ids), ids))
     del model

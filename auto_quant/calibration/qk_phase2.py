@@ -153,6 +153,11 @@ def joint_qk_settings(config, *, driver: str) -> Optional[JointQKSettings]:
             "(A16). With a_bits < 16 ReQuant aligns same-residual quantized activations, "
             "which the joint objective does not reproduce; W4A4 is not supported."
         )
+    if int(getattr(config, "k_bits", 16)) < 16:
+        raise NotImplementedError(
+            "requant.qk.mode=alternating models the attention scores of full-precision keys; quant.k_bits < 16 quantizes "
+            "the keys in the cache. Use requant.qk.mode=independent."
+        )
     rotation = getattr(config, "rotation", None)
     if rotation is not None and getattr(rotation, "enabled", False):
         mode = str(getattr(rotation, "mode", "quarot"))

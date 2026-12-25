@@ -699,7 +699,7 @@ class ReQuantHParams(BaseConfig):
 
     calib_act_quant: Optional[bool] = None
     """Low-bit activation fake-quant on the quantized calibration stream of a
-    ReQuant run (``quant.a_bits < 16`` only; A16 is always identity). ``None``
+    ReQuant run (``quant.a_bits`` or ``quant.k_bits`` below 16 only; otherwise identity). ``None``
     (auto) enables it, so the statistics see the deployed activations;
     ``False`` calibrates on unquantized activations. The full-precision
     reference stream is never activation-quantized. Evaluation is unaffected."""
@@ -857,6 +857,7 @@ class ReQuantPolicy:
     cross_layer_val_tokens: str = ""
     cross_layer_val_samples: int = 64
     arithmetic: str = ReQuantArithmetic.corrected.value
+    k_bits: int = 16
 
     @property
     def direction_aware(self) -> bool:
@@ -975,7 +976,7 @@ class ReQuantPolicy:
         collection have no earlier equivalent.
         """
         rtn = self.algorithm == "rtn"
-        legacy_calib = self.use_requant and self.a_bits < 16 and not rtn
+        legacy_calib = self.use_requant and self.a_bits < 16 <= self.k_bits and not rtn
         return self.calib_act_quant == legacy_calib and not self.paired and not self.staged_rtn
 
     def check_supported(self, config: Any) -> None:
@@ -1041,6 +1042,7 @@ class ReQuantPolicy:
             ),
             "alpha": self.alpha,
             "a_bits": self.a_bits,
+            "k_bits": self.k_bits,
             "calib_act_quant": self.calib_act_quant,
             "min_gain_eps": self.min_gain_eps,
             "threshold": self.effective_threshold,
@@ -1080,8 +1082,8 @@ class ReQuantPolicy:
         if self.alpha is not None:
             parts.append(f"alpha={self.alpha:g} (Phase 1 only)")
         parts.append(
-            f"a_bits={self.a_bits}, calibration act-quant="
-            + ("on" if self.calib_act_quant else "identity" if self.a_bits >= 16 else "off")
+            f"a_bits={self.a_bits}" + (f", k_bits={self.k_bits}" if self.k_bits < 16 else "") + ", calibration act-quant="
+            + ("on" if self.calib_act_quant else "identity" if min(self.a_bits, self.k_bits) >= 16 else "off")
         )
         if self.exact_threshold:
             parts.append("threshold=exact (margin relative to the complete row loss)")
@@ -1178,12 +1180,17 @@ def check_quant_config_supported(config: Any) -> None:
         raise AutoQuantConfigurationError(
             f"quant.clip_scale_search_dtype must be 'weight' or 'float32'; got {clip_dtype!r}"
         )
-    a_groupsize = getattr(config, "a_groupsize", -1)
-    if isinstance(a_groupsize, bool) or not isinstance(a_groupsize, int) or a_groupsize == 0 or a_groupsize < -1:
-        raise AutoQuantConfigurationError(
-            "quant.a_groupsize must be -1 (one activation range per token) or a positive "
-            f"feature-group size; got {a_groupsize!r}."
-        )
+    for name, what in (("a_groupsize", "activation"), ("k_groupsize", "key")):
+        size = getattr(config, name, -1)
+        if isinstance(size, bool) or not isinstance(size, int) or size == 0 or size < -1:
+            raise AutoQuantConfigurationError(
+                f"quant.{name} must be -1 (one {what} range per token) or a positive feature-group size; got {size!r}."
+            )
+    k_bits, k_clip = getattr(config, "k_bits", 16), getattr(config, "k_clip_ratio", 1.0)
+    if isinstance(k_bits, bool) or not isinstance(k_bits, int) or k_bits < 1:
+        raise AutoQuantConfigurationError(f"quant.k_bits must be a positive integer; got {k_bits!r}.")
+    if isinstance(k_clip, bool) or not isinstance(k_clip, (int, float)) or not 0.0 < float(k_clip) <= 1.0:
+        raise AutoQuantConfigurationError(f"quant.k_clip_ratio must be a number in (0, 1]; got {k_clip!r}.")
     if str(_enum_value(getattr(config, "algorithm", "rtn"))) in (Algorithm.gptq.value, Algorithm.gptaq.value):
         damp = getattr(config, "damp_percent", 0.01)
         if isinstance(damp, bool) or not isinstance(damp, (int, float)) or not 0.0 < float(damp) < 1.0:
@@ -1391,7 +1398,7 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
             "precision) need requant.strategy=parallel_greedy; got strategy="
             f"{strategy!r}."
         )
-    a_bits = int(getattr(config, "a_bits", 16))
+    a_bits, k_bits = int(getattr(config, "a_bits", 16)), int(getattr(config, "k_bits", 16))
     requested_calib = parse_calib_act_quant(getattr(rq, "calib_act_quant", None))
     # RTN runs block forwards only when it refines; the GPTQ family always does.
     runs_forwards = enabled if algorithm == "rtn" else use_requant
@@ -1403,7 +1410,8 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         paired=paired,
         alpha=float(getattr(config, "alpha", 0.25)) if algorithm == "gptaq" else None,
         a_bits=a_bits,
-        calib_act_quant=runs_forwards and a_bits < 16 and requested_calib is not False,
+        k_bits=k_bits,
+        calib_act_quant=runs_forwards and min(a_bits, k_bits) < 16 and requested_calib is not False,
         threshold=threshold,
         min_gain_eps=float(getattr(rq, "min_gain_eps", 0.2)),
         compensation=compensation,
@@ -1504,6 +1512,22 @@ class QuantConfig(BaseConfig):
 
     a_groupsize: int = -1
     """Activation group size; ``-1`` is per-token."""
+
+    k_bits: int = _option(16)
+    """Bit-width of the keys in the K cache, fake-quantized behind the position embedding
+    (:mod:`auto_quant.algorithms.quantization.key_cache`). ``>=16`` leaves them alone. Below, ``rotation.qk_hadamard``
+    (the R3 of QuaRot, on by default) rotates queries and keys first. Like ``a_bits`` it acts in the evaluation
+    and, with ReQuant, on the quantized calibration stream (``requant.calib_act_quant``). Values are not quantized."""
+
+    k_asym: bool = _option(False)
+    """Asymmetric ranges for the keys."""
+
+    k_clip_ratio: float = _option(1.0)
+    """Clip ratio of the key ranges."""
+
+    k_groupsize: int = _option(-1)
+    """Consecutive features of a token's keys that share a range: ``-1`` all heads together, the size of a head for
+    one range per head."""
 
     use_requant: bool = False
     """Enable the phase-2 ReQuant refinement."""

@@ -187,7 +187,10 @@ def test_the_api_restores_the_checkpoints_own_transforms(rotated, tmp_path):
         "rotate": True,
         "rotation_mode": "quarot",
         "online_compensation": True,
+        "cross_head_hadamard": False,  # a checkpoint of an earlier release: its settings do not mention it
+        "qk_hadamard": False,
         "a_bits": 16,
+        "k_bits": 16,
         "wrappers": ["online Hadamard (down_proj)"],
     }
 

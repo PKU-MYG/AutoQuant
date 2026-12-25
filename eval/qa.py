@@ -867,6 +867,8 @@ def run_qa_eval(
 
     import torch
 
+    from auto_quant.algorithms.transforms.rotation.record import mark_set_aside
+
     try:
         from lm_eval.models.huggingface import eval_logger
 
@@ -882,7 +884,8 @@ def run_qa_eval(
         hflm_kwargs["max_batch_size"] = cfg.max_batch_size
     if cfg.max_length is not None:
         hflm_kwargs["max_length"] = cfg.max_length
-    hflm = HFLM(**hflm_kwargs)
+    with mark_set_aside(model):  # which has its online transforms by now
+        hflm = HFLM(**hflm_kwargs)
     # Avoid lm-eval trying to resolve a Hub SHA for a local path.
     hflm.pretrained = "local-autoquant"
     meter = RequestMeter()

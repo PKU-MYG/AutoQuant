@@ -447,7 +447,7 @@ def _eval_load(path, dtype=torch.float64):
     from eval.checkpoint import EvalCheckpointConfig
     from eval.model_loader import load_eval_model
 
-    cfg = EvalCheckpointConfig(quant_model=str(path), rotate=True, online_compensation=True)
+    cfg = EvalCheckpointConfig(quant_model=str(path), rotate=True, online_compensation=True, cross_head_hadamard=True)
     model, _ = load_eval_model(path, dtype=dtype, ckpt_cfg=cfg)
     return model
 

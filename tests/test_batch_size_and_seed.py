@@ -32,8 +32,15 @@ class _IdentityBlock(nn.Module):
 
 class _RotationAnalyzer:
     tie_word_embeddings = False
+    head_dim = 2
 
     def supports_rotation(self):
+        return True
+
+    def get_layers(self):
+        return []
+
+    def rotates_values(self, block):
         return True
 
 
@@ -110,7 +117,7 @@ class BatchSizeAndSeedTest(unittest.TestCase):
                 side_effect=draw_rotation,
             ),
             patch(
-                "auto_quant.algorithms.transforms.rotation.transform._wrap_down_proj_online_hadamard",
+                "auto_quant.algorithms.transforms.rotation.transform._wrap_online_hadamard",
                 return_value=0,
             ),
         ):

@@ -22,10 +22,18 @@ class EvalCheckpointConfig:
     rotate: bool = False
     rotation_mode: str = "quarot"
     online_compensation: bool = False
+    #: Older checkpoints do not mention it, and do not have it.
+    cross_head_hadamard: bool = False
+    #: Whether queries and keys are rotated before the K cache is quantized (``k_bits`` below 16).
+    qk_hadamard: bool = False
     a_bits: int = 16
     a_asym: bool = False
     a_clip_ratio: float = 1.0
     a_groupsize: int = -1
+    k_bits: int = 16
+    k_asym: bool = False
+    k_clip_ratio: float = 1.0
+    k_groupsize: int = -1
     eval_seq_len: int = 2048
     eval_max_batches: int | None = 16
     eval_datasets: tuple[str, ...] = ("wikitext2", "ultrachat_2k", "numinamath")
@@ -35,17 +43,23 @@ class EvalCheckpointConfig:
         """Whether the weights compute the right function only behind online Hadamard wrappers."""
         if not self.rotate or self.rotation_mode == "spinquant":
             return False
-        return bool(self.online_compensation)
+        return bool(self.online_compensation or self.cross_head_hadamard)
 
     @property
     def act_quant_config(self) -> SimpleNamespace | None:
-        if int(self.a_bits) >= 16:
+        """Settings of the activation and K cache quantizers, ``None`` for a checkpoint without either."""
+        if min(int(self.a_bits), int(self.k_bits)) >= 16:
             return None
         return SimpleNamespace(
             a_bits=int(self.a_bits),
             a_asym=bool(self.a_asym),
             a_clip_ratio=float(self.a_clip_ratio),
             a_groupsize=int(self.a_groupsize),
+            k_bits=int(self.k_bits),
+            k_asym=bool(self.k_asym),
+            k_clip_ratio=float(self.k_clip_ratio),
+            k_groupsize=int(self.k_groupsize),
+            qk_hadamard=bool(self.rotate and self.qk_hadamard),
             enable_aq_calibration=True,
         )
 
@@ -89,15 +103,31 @@ def _use_rotation(cfg: EvalCheckpointConfig, rotation: dict[str, Any] | None) ->
             f"{cfg.quant_model} was quantized with rotation.mode=online_hadamard, which this version cannot run: without its "
             "transforms the weights compute something else. Use the branch exp/online-hadamard."
         )
-    cfg.online_compensation = bool(rotation.get("online_compensation", False))
+    for key in ("online_compensation", "cross_head_hadamard", "qk_hadamard"):
+        setattr(cfg, key, bool(rotation.get(key, False)))
     return True
+
+
+def _use_quantizers(cfg: EvalCheckpointConfig, quant: dict[str, Any]) -> None:
+    """Take over the settings of the activation and K cache quantizers from the ``quant`` section of a configuration."""
+    for prefix in ("a", "k"):
+        for name, kind in (("bits", int), ("asym", bool), ("clip_ratio", float), ("groupsize", int)):
+            key = f"{prefix}_{name}"
+            setattr(cfg, key, kind(quant.get(key, getattr(cfg, key))))
+
+
+def use_exported_settings(cfg: EvalCheckpointConfig, exported: dict[str, Any]) -> EvalCheckpointConfig:
+    """``cfg`` with the quantizers and the rotation in ``exported``, the contents of a ``quant_config.json``."""
+    _use_quantizers(cfg, exported)
+    _use_rotation(cfg, exported.get("rotation"))
+    return cfg
 
 
 def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig:
     """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON.
 
     The rotation is taken from ``quant_config.json``, if it names one: the export writes it together with the weights.
-    Without that file, ``config.json`` tells whether the weights need the online Hadamard in front of ``down_proj``.
+    Without that file, ``config.json`` tells which online Hadamard transforms the weights need.
     """
     from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, marked_rotation
 
@@ -118,10 +148,7 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
             )
             quant = raw.get("quant") or {}
             _use_rotation(cfg, quant.get("rotation"))
-            cfg.a_bits = int(quant.get("a_bits", cfg.a_bits))
-            cfg.a_asym = bool(quant.get("a_asym", cfg.a_asym))
-            cfg.a_clip_ratio = float(quant.get("a_clip_ratio", cfg.a_clip_ratio))
-            cfg.a_groupsize = int(quant.get("a_groupsize", cfg.a_groupsize))
+            _use_quantizers(cfg, quant)
             _use_rotation(cfg, rotation)
             logger.info("Loaded eval settings from %s", yaml_path)
             return cfg
@@ -135,16 +162,13 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
         logger.info("Loaded partial eval settings from run_summary.json")
 
     if exported:
-        cfg.a_bits = int(exported.get("a_bits", cfg.a_bits))
-        cfg.a_asym = bool(exported.get("a_asym", cfg.a_asym))
-        cfg.a_clip_ratio = float(exported.get("a_clip_ratio", cfg.a_clip_ratio))
-        cfg.a_groupsize = int(exported.get("a_groupsize", cfg.a_groupsize))
+        _use_quantizers(cfg, exported)
         logger.info("Loaded act-quant settings from quant_config.json")
 
     # run_summary.json holds the executed configuration, too (runs up to December 2026: only there).
     if not _use_rotation(cfg, rotation or (summary.get("quant_config") or {}).get("rotation")) and cfg.rotate:
         logger.warning(
-            "%s is rotated but does not record whether down_proj needs its online Hadamard; assuming it does not.", root
+            "%s is rotated but does not record whether its weights need online Hadamard transforms; assuming they do not.", root
         )
 
     spin = _read_json(root / "spinquant_config.json")

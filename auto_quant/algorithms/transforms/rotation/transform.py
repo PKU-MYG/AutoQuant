@@ -1,12 +1,26 @@
 """QuaRot / SpinQuant rotation.
 
 Fuses RMSNorm scales into the following linears and rotates the weights of
-RMSNorm causal LMs (Llama / Qwen2 / Qwen3.5 / Gemma-family dense and MoE),
-followed by wrapping ``down_proj`` with a runtime online Hadamard. Applied to
-the FP model *before* quantization. The transform is output-preserving in full
-precision (all rotations cancel) and improves the quantizability of the weights.
+RMSNorm causal LMs (Llama / Qwen2 / Qwen3.5 / Gemma-family dense and MoE).
+Applied to the FP model *before* quantization. The transform is
+output-preserving in full precision (all rotations cancel) and improves the
+quantizability of the weights.
 
-The default ``mode='quarot'`` is the in-tree QuaRot path.
+The default ``mode='quarot'`` follows the published method (https://github.com/spcl/QuaRot):
+
+* R1, a random Hadamard matrix on the residual stream, folded into the weights
+  that read and write it;
+* R2, one per block and the same for each of its heads, between ``v_proj`` and
+  ``o_proj``, folded into the two. An output gate rules it out;
+* across the heads, a Hadamard matrix in front of ``o_proj``: one half in the
+  weight, the other an online transform of its input. With R2 it is the full
+  Hadamard matrix of that input;
+* R4, a Hadamard matrix in front of ``down_proj``, half in the weight, half online;
+* R3, on queries and keys behind the position embedding, online and only for a
+  quantized K cache (:mod:`auto_quant.algorithms.quantization.key_cache`).
+
+It differs from the published code in two choices that change no function: R2 has
+random signs like R1, and the mean of the embeddings stays where it is.
 """
 
 from __future__ import annotations
@@ -256,6 +270,86 @@ def _staged(module, device, fn) -> None:
         module.to(home)
 
 
+def _untie_head(analyzer) -> None:
+    """Give ``lm_head`` a weight of its own if it shares the one of the embeddings, and let the configuration say so."""
+    import torch
+
+    if analyzer.tie_word_embeddings:
+        head = analyzer.get_lm_head()
+        head.weight = torch.nn.Parameter(head.weight.data.clone())
+        for config in (analyzer.model.config, analyzer.text_config):
+            config.tie_word_embeddings = False
+        logger.info("Untied lm_head from embeddings to enable rotation.")
+
+
+def available_rotation(analyzer, config: RotationConfig) -> RotationConfig:
+    """``config`` as this model can have it: without the online transforms that need a Hadamard matrix there is none of.
+
+    The rest of the rotation does not depend on them, so it stays, with a warning. A ``required`` rotation has R4 or
+    fails; the transform across the heads is for the models whose number of heads allows it.
+    """
+    from auto_quant.algorithms.transforms.rotation.hadamard import has_hadamard, is_pow2
+
+    layers, down, heads = analyzer.get_layers(), config.rotates_down_input, config.mixes_heads
+    tied = analyzer.tie_word_embeddings
+    applied = {
+        "scheme": "global",
+        "r1": not (tied and config.tie_gating),
+        "r2": bool(config.rotate_attention and is_pow2(analyzer.head_dim)) and any(map(analyzer.rotates_values, layers)),
+        "untied_head": tied and not config.tie_gating,
+    }
+    if down:
+        widths = {module.weight.shape[-1] for block in layers for module in analyzer.get_down_projs(block)}
+        if missing := sorted(width for width in widths if not has_hadamard(width)):
+            problem = f"no Hadamard matrix is known for the input of down_proj ({', '.join(map(str, missing))} features)"
+            if config.required:
+                raise AutoQuantConfigurationError(
+                    f"rotation.online_compensation, the R4 of QuaRot, is not available for this model: {problem}. "
+                    "--no-online-compensation (rotation.online_compensation=false) rotates it without."
+                )
+            logger.warning("Rotating WITHOUT R4, which is on by default: %s.", problem)
+            down = False
+    if heads:
+        found = {
+            (count, module.weight.shape[-1])
+            for block in layers for _, _, module, count in analyzer.get_attn_head_outputs(block)
+        }
+        if missing := sorted(pair for pair in found if pair[1] % pair[0] or not has_hadamard(pair[0])):
+            logger.warning(
+                "Rotating without the Hadamard transform across the attention heads: there is none for %s.",
+                ", ".join(f"{count} heads ({width} features)" for count, width in missing),
+            )
+        heads = bool(found) and not missing
+    config = dataclasses.replace(config, online_compensation=down, cross_head_hadamard=heads)
+    config.applied = applied
+    return config
+
+
+def describe_rotation(config: RotationConfig, k_bits: int = 16) -> str:
+    """One line on what a run applies, given what :func:`available_rotation` returned."""
+    parts = {
+        "R1 (residual stream)": config.applied["r1"],
+        "R2 (values, per head)": config.applied["r2"],
+        "R3 (queries and keys)": config.qk_hadamard if k_bits < 16 else None,
+        "R4 (down_proj)": config.online_compensation,
+        "across the attention heads (o_proj)": config.cross_head_hadamard,
+    }
+    said = {True: "on", False: "off", None: "not needed without K cache quantization"}
+    head = "; lm_head gets a weight of its own, since R1 cannot act on tied embeddings" if config.applied["untied_head"] else ""
+    return ", ".join(f"{name} {said[state]}" for name, state in parts.items()) + head
+
+
+def _rotate_attention_outputs(o_proj, outputs, R2, head_dim) -> None:
+    """The input side of the attention output projections: R2 (``None``: without) in ``o_proj``, the Hadamard matrix
+    across the heads in ``outputs``, given as ``[(projection, heads)]``."""
+    from auto_quant.algorithms.transforms.rotation.hadamard import apply_exact_had_to_linear, rotate_head_inputs
+
+    for projection, heads in outputs:
+        rotate_head_inputs(projection, heads, R2 if projection is o_proj else None)
+    if R2 is not None and not any(projection is o_proj for projection, _ in outputs):
+        apply_exact_had_to_linear(o_proj, had_dim=head_dim, output=False, R2=R2)
+
+
 def _rotate_model(
     analyzer,
     config: RotationConfig,
@@ -295,7 +389,6 @@ def _rotate_model(
 
     layers = analyzer.get_layers()
     can_r2 = config.rotate_attention and is_pow2(head_dim)
-    rotate_down = config.rotate_mlp and config.online_compensation
 
     # Single-threaded: resolve each block's module references and draw its R2.
     # All analyzer traversal + RNG happens here so the parallel workers below stay
@@ -306,14 +399,8 @@ def _rotate_model(
         o_proj = analyzer.get_o_proj(block)
         # head-wise R2 on value/output projections; see is_gated_attention for why
         # an output gate rules it out.
-        do_r2 = bool(
-            can_r2
-            and v_proj is not None
-            and o_proj is not None
-            and not analyzer.is_gated_attention(block)
-        )
         R2_cpu = None
-        if do_r2:
+        if can_r2 and analyzer.rotates_values(block):
             if ckpt is not None:
                 R2_cpu = ckpt[f"model.layers.{idx}.self_attn.R2"].to(device=cpu, dtype=torch.float64)
             else:
@@ -332,10 +419,15 @@ def _rotate_model(
                 "output_mods": [] if skip_r1 else [m for grp in analyzer.get_output_module_groups(block) for m in grp],
                 # down_proj input-side exact Hadamard (matched by the online
                 # wrapper); one per expert (+ shared) on MoE blocks.
-                "down_projs": list(analyzer.get_down_projs(block)) if rotate_down else [],
+                "down_projs": list(analyzer.get_down_projs(block)) if config.rotates_down_input else [],
                 "v_proj": v_proj,
                 "o_proj": o_proj,
                 "R2_cpu": R2_cpu,
+                # Attention output projections whose input is mixed across the
+                # heads, undone by an online wrapper as well.
+                "head_outputs": [
+                    (module, heads) for _, _, module, heads in analyzer.get_attn_head_outputs(block)
+                ] if config.mixes_heads else [],
             }
         )
 
@@ -348,10 +440,10 @@ def _rotate_model(
             _rotate_in_place_output(W, R1_dev)
         for down in plan["down_projs"]:
             apply_exact_had_to_linear(down, had_dim=-1, output=False)
-        if plan["R2_cpu"] is not None:
-            R2 = plan["R2_cpu"].to(dev)
+        R2 = None if plan["R2_cpu"] is None else plan["R2_cpu"].to(dev)
+        if R2 is not None:
             apply_exact_had_to_linear(plan["v_proj"], had_dim=head_dim, output=True, R2=R2)
-            apply_exact_had_to_linear(plan["o_proj"], had_dim=head_dim, output=False, R2=R2)
+        _rotate_attention_outputs(plan["o_proj"], plan["head_outputs"], R2, head_dim)
 
     # Pre-block R1 rotation of the (large) embedding + head, staged on ``device``.
     if not skip_r1:
@@ -413,14 +505,19 @@ def _rotate_mtp_head(model, config: RotationConfig, R1, head_scale, device) -> N
     )
 
 
-def _wrap_down_proj_online_hadamard(analyzer) -> int:
-    return sum(_wrap_block_down_proj_online_hadamard(analyzer, block) for block in analyzer.get_layers())
+def _wrap_online_hadamard(analyzer, *, down_proj: bool, cross_head: bool) -> int:
+    return sum(
+        _wrap_block_online_hadamard(analyzer, block, down_proj=down_proj, cross_head=cross_head)
+        for block in analyzer.get_layers()
+    )
 
 
-def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
-    """Wrap the down projections of a block: one in a dense MLP, one per expert plus the shared one in an MoE.
+def _wrap_block_online_hadamard(analyzer, block, *, down_proj: bool, cross_head: bool) -> int:
+    """Put the online halves of the rotations in front of the linears of a block that hold the other half.
 
-    They share one transform, which lets an MoE block run it for all experts at once.
+    ``down_proj``: R4, at the down projection of a dense MLP, or at those of the experts and the shared expert of an MoE.
+    They share one transform, which lets an MoE block run it for all experts at once. ``cross_head``: across the
+    attention heads, at the output projection.
     """
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         HadamardInput,
@@ -428,24 +525,44 @@ def _wrap_block_down_proj_online_hadamard(analyzer, block) -> int:
     )
 
     count, transform = 0, HadamardInput()
-    for owner, attr, down in analyzer.get_down_proj_owners(block):
-        if not isinstance(down, OnlineHadamardLinear):
-            setattr(owner, attr, OnlineHadamardLinear(down, transform))
+    sites = [(*owned, transform) for owned in analyzer.get_down_proj_owners(block)] if down_proj else []
+    if cross_head:
+        for owner, attr, linear, heads in analyzer.get_attn_head_outputs(block):
+            sites.append((owner, attr, linear, HadamardInput(heads=heads)))
+    for owner, attr, linear, transform in sites:
+        if not isinstance(linear, OnlineHadamardLinear):
+            setattr(owner, attr, OnlineHadamardLinear(linear, transform))
             count += 1
     return count
 
 
-def wrap_online_hadamard_for_inference(model: "torch.nn.Module") -> int:
-    """Re-wrap every ``down_proj`` after loading a rotated checkpoint.
+def wrap_online_hadamard_for_inference(
+    model: "torch.nn.Module", *, down_proj: Optional[bool] = None, cross_head: Optional[bool] = None
+) -> int:
+    """Put the online Hadamard transforms back after loading a rotated checkpoint, or after exporting a model.
 
     Disk-layerwise assemble writes standard Linear / fused-expert weights. After
-    unfuse, call this so the offline down_proj Hadamard is cancelled at runtime.
+    unfuse, call this so the Hadamard matrices in the weights are cancelled at runtime:
+    ``down_proj`` (R4) and ``cross_head`` (in front of the attention output projection)
+    as ``rotation.online_compensation`` and ``rotation.cross_head_hadamard`` of the checkpoint
+    say. Left out, they are what ``model`` was exported with or what the mark in its
+    ``config.json`` says; a checkpoint without the mark is older than ``cross_head`` and has R4.
     """
+    from auto_quant.algorithms.transforms.rotation.online_hadamard import OnlineHadamardLinear
+    from auto_quant.algorithms.transforms.rotation.record import online_transforms
     from auto_quant.modeling.analyzer import ModelAnalyzer
     from auto_quant.modeling.moe_unfuse import require_unfused_experts
 
     require_unfused_experts(model, "The online Hadamard")
-    return _wrap_down_proj_online_hadamard(ModelAnalyzer(model))
+    if down_proj is None and cross_head is None and any(isinstance(m, OnlineHadamardLinear) for m in model.modules()):
+        return 0  # it still has them
+    known = getattr(model, "_exported_hadamard", None) or online_transforms(getattr(model, "config", None))
+    known = known or {"down_proj": True, "cross_head": False}
+    return _wrap_online_hadamard(
+        ModelAnalyzer(model),
+        down_proj=known["down_proj"] if down_proj is None else bool(down_proj),
+        cross_head=known["cross_head"] if cross_head is None else bool(cross_head),
+    )
 
 
 def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
@@ -454,21 +571,24 @@ def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
     HF ``save_pretrained`` otherwise writes ``down_proj.module.weight``, which
     fails to reload as a plain ``down_proj.weight``. Callers that still need
     FP-equivalent forward after export should re-wrap with
-    :func:`wrap_online_hadamard_for_inference`.
+    :func:`wrap_online_hadamard_for_inference`, which finds out here what to put back.
     """
     from auto_quant.algorithms.transforms.rotation.local import OUTPUT_HOOK
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
 
-    count = 0
+    count, found = 0, {"down_proj": False, "cross_head": False}
     for module in model.modules():
         if (handle := module.__dict__.pop(OUTPUT_HOOK, None)) is not None:
             handle.remove()
         for name, child in list(module.named_children()):
             if isinstance(child, OnlineHadamardLinear):
                 setattr(module, name, child.module)
+                found["down_proj" if child.transform.heads is None else "cross_head"] = True
                 count += 1
+    if count:
+        model._exported_hadamard = found
     return count
 
 
@@ -503,7 +623,7 @@ class StreamingRotation:
         self.analyzer = analyzer
         self.skip_r1 = bool(config.tie_gating and analyzer.tie_word_embeddings)
         self.head_dim = analyzer.head_dim
-        self.rotate_down = bool(config.rotate_mlp and config.online_compensation)
+        self.rotate_down, self.mix_heads = config.rotates_down_input, config.mixes_heads
         self._non_block_done = False
         self._rotated_blocks: set[int] = set()
 
@@ -559,14 +679,10 @@ class StreamingRotation:
             if self.skip_r1:
                 logger.info(
                     "Streaming rotation (tie-gating): skipping LN fusion + R1 on "
-                    "embed/head; per-block R2 + down_proj Hadamard only."
+                    "embed/head; per-block R2 + online Hadamard transforms only."
                 )
             else:
-                if analyzer.tie_word_embeddings:
-                    head = analyzer.get_lm_head()
-                    head.weight = torch.nn.Parameter(head.weight.data.clone())
-                    analyzer.model.config.tie_word_embeddings = False
-                    logger.info("Untied lm_head from embeddings to enable rotation.")
+                _untie_head(analyzer)
                 head_scale = None
                 if config.fuse_layer_norms:
                     norm = analyzer.get_norm_before_head()
@@ -583,8 +699,8 @@ class StreamingRotation:
                 _rotate_vision_writers_(analyzer.model, R1, device)
         self._non_block_done = True
         logger.info(
-            "Streaming rotation: non-block transform done (skip_r1=%s, online=%s).",
-            self.skip_r1, self.rotate_down,
+            "Streaming rotation: non-block transform done (skip_r1=%s, online: down_proj=%s, across heads=%s).",
+            self.skip_r1, self.rotate_down, self.mix_heads,
         )
 
     def has_rotated(self, idx: int) -> bool:
@@ -604,8 +720,7 @@ class StreamingRotation:
         if idx in self._rotated_blocks:
             return
         # Already wrapped => this block was rotated earlier in the run.
-        downs = self.analyzer.get_down_projs(block)
-        if downs and isinstance(downs[0], OnlineHadamardLinear):
+        if any(isinstance(module, OnlineHadamardLinear) for module in block.modules()):
             self._rotated_blocks.add(idx)
             return
 
@@ -631,24 +746,18 @@ class StreamingRotation:
                 if self.rotate_down:
                     for down in analyzer.get_down_projs(block):
                         apply_exact_had_to_linear(down, had_dim=-1, output=False)
-                if R2 is not None:
-                    v_proj = analyzer.get_v_proj(block)
-                    o_proj = analyzer.get_o_proj(block)
-                    if (
-                        v_proj is not None
-                        and o_proj is not None
-                        and not analyzer.is_gated_attention(block)
-                    ):
-                        apply_exact_had_to_linear(
-                            v_proj, had_dim=self.head_dim, output=True, R2=R2
-                        )
-                        apply_exact_had_to_linear(
-                            o_proj, had_dim=self.head_dim, output=False, R2=R2
-                        )
+                per_head = R2 if analyzer.rotates_values(block) else None
+                if per_head is not None:
+                    apply_exact_had_to_linear(
+                        analyzer.get_v_proj(block), had_dim=self.head_dim, output=True, R2=per_head
+                    )
+                outputs = [(module, heads) for _, _, module, heads in analyzer.get_attn_head_outputs(block)]
+                _rotate_attention_outputs(
+                    analyzer.get_o_proj(block), outputs if self.mix_heads else [], per_head, self.head_dim
+                )
 
             _staged(block, device, _apply)
-            if self.rotate_down:
-                _wrap_block_down_proj_online_hadamard(analyzer, block)
+            _wrap_block_online_hadamard(analyzer, block, down_proj=self.rotate_down, cross_head=self.mix_heads)
         self._rotated_blocks.add(idx)
 
 
@@ -689,6 +798,11 @@ def rotation_config_to_spinquant_config(config: RotationConfig, *, device=None):
         SpinQuantConfig,
     )
 
+    if foreign := [name for name in ("cross_head_hadamard", "qk_hadamard") if getattr(config, name)]:
+        raise AutoQuantConfigurationError(
+            f"rotation.{' and rotation.'.join(foreign)} belong to rotation.mode=quarot. SpinQuant rotates queries and "
+            "keys with rotation.spinquant_r3 and has no transform across the attention heads."
+        )
     enable_r4 = bool(config.spinquant_r4 or config.online_compensation)
     return SpinQuantConfig(
         r1=bool(config.spinquant_r1),
@@ -763,6 +877,7 @@ class RotationTransform:
             )
 
         dev = _resolve_device(model, device)
+        self.config = available_rotation(analyzer, self.config)
         if not checked:
             problem = exactness.find_problem(model, analyzer, self.config, "global", dev, asked=True)
             if problem is not None:
@@ -774,24 +889,19 @@ class RotationTransform:
         # is reused for a normal forward (e.g. PPL eval or a later quantization pass).
         # For tied-embedding models, skip LN fusion and the entire R1 residual
         # rotation (embed/head/attn-mlp in&out), keeping only the R2 (OV) rotation
-        # + down_proj online Hadamard, so the same rotated model is quantized.
+        # + the online Hadamard transforms, so the same rotated model is quantized.
         tie_gated = bool(self.config.tie_gating and analyzer.tie_word_embeddings)
         head_scale = None
         with torch.no_grad():
             if tie_gated:
                 logger.info(
                     "Tie-gating active (tied embeddings): skipping LN fusion + "
-                    "R1 residual rotation; applying only R2 (OV) + down_proj Hadamard."
+                    "R1 residual rotation; applying only R2 (OV) + online Hadamard transforms."
                 )
             else:
                 # Fusing LN scales into following linears requires untied
                 # embeddings (rotating embed and head independently by R1).
-                if analyzer.tie_word_embeddings:
-                    head = analyzer.get_lm_head()
-                    head.weight = torch.nn.Parameter(head.weight.data.clone())
-                    model.config.tie_word_embeddings = False
-                    logger.info("Untied lm_head from embeddings to enable rotation.")
-
+                _untie_head(analyzer)
                 if self.config.fuse_layer_norms:
                     head_scale = rms_norm_scale(analyzer.get_norm_before_head()).clone()
                     _fuse_layer_norms(analyzer)
@@ -812,9 +922,11 @@ class RotationTransform:
                 _rotate_mtp_head(model, self.config, R1, head_scale, dev)
                 _rotate_vision_writers_(model, _compact(R1), dev)
                 model._residual_rotation = _compact(R1)  # the export rotates source tensors this class does not hold
-            n = _wrap_down_proj_online_hadamard(analyzer) if self.config.online_compensation else 0
+            n = _wrap_online_hadamard(
+                analyzer, down_proj=self.config.rotates_down_input, cross_head=self.config.mixes_heads
+            )
         logger.info(
-            "Applied QuaRot rotation (mode=%s) + online Hadamard on %d down_proj layers.",
+            "Applied QuaRot rotation (mode=%s) + online Hadamard transforms in front of %d linears.",
             self.config.mode, n,
         )
         return model

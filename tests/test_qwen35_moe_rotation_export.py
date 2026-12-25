@@ -115,6 +115,11 @@ def _streamed(source, save_dir=None):
     return model, ctx
 
 
+def _online(on):
+    """With the online transforms of QuaRot, or with what lives in the weights alone."""
+    return dict(online_compensation=on, cross_head_hadamard=on)
+
+
 def _assert_same_model(model, source, tol=REL_TOL):
     ids = _ids(1)
     ref_main, ref_mtp = _main_and_mtp(_text(source), ids)
@@ -139,7 +144,7 @@ def test_mtp_tower_has_the_released_layout(source):
 @pytest.mark.parametrize("online", [False, True])
 def test_rotation_keeps_main_and_mtp_logits(source, online):
     model = _text(source)
-    driver._maybe_rotate(model, SimpleNamespace(rotation=_rotation(online_compensation=online)), "cpu")
+    driver._maybe_rotate(model, SimpleNamespace(rotation=_rotation(**_online(online))), "cpu")
     assert model.mtp.rotation_adapter is not None
     _assert_same_model(model, source)
 
@@ -147,7 +152,7 @@ def test_rotation_keeps_main_and_mtp_logits(source, online):
 @pytest.mark.parametrize("online", [False, True])
 def test_streaming_rotation_keeps_main_and_mtp_logits(source, online):
     model, ctx = _streamed(source)
-    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(online_compensation=online)), CPU, ctx)
+    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(**_online(online))), CPU, ctx)
     layers = model.model.layers
     for i in range(len(layers)):
         ctx.load_block(layers, i, CPU)
@@ -166,7 +171,7 @@ def test_rotation_keeps_image_inputs(source):
 
 def test_disk_layerwise_export_keeps_text_mtp_and_image_inputs(source, tmp_path):
     model, ctx = _streamed(source, save_dir=tmp_path / "run" / "layers")
-    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(online_compensation=False)), CPU, ctx)
+    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(**_online(False))), CPU, ctx)
     ctx.plan_resume(len(LAYER_TYPES), needs_activations=False)
     driver._store_rotation(SimpleNamespace(model=model, disk_ctx=ctx))
     layers = model.model.layers
@@ -188,14 +193,14 @@ def test_disk_layerwise_export_keeps_text_mtp_and_image_inputs(source, tmp_path)
     assert _rel(_image_logits(_composite(out)), _image_logits(_composite(source))) < REL_TOL
 
 
-@pytest.mark.parametrize("rotation", [None, False, True], ids=["none", "offline", "online_down_proj"])
+@pytest.mark.parametrize("rotation", [None, False, True], ids=["none", "offline", "online"])
 def test_reload_quantizes_the_inputs_that_calibration_quantized(source, tmp_path, rotation):
     """Rotated and unrotated checkpoints are scored with the activation quantizers their calibration used."""
     from auto_quant.export import export_model
     from eval.model_loader import load_eval_model
 
     model = _text(source)
-    config = RTNConfig(a_bits=4, a_groupsize=32, rotation=None if rotation is None else _rotation(online_compensation=rotation))
+    config = RTNConfig(a_bits=4, a_groupsize=32, rotation=None if rotation is None else _rotation(**_online(rotation)))
     if rotation is not None:
         driver._maybe_rotate(model, config, "cpu")
     export_model(copy.deepcopy(model), str(tmp_path / "out"), "auto_quant", config)

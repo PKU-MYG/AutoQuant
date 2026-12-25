@@ -102,7 +102,7 @@ class _HFRunner:
             self.devices = (
                 [torch.device("cuda", local_rank)] if cfg.device_type == "cuda" else [torch.device("cpu")]
             )
-            self.wrappers = (0, 0)
+            self.wrappers = (0, 0, 0)
         else:
             from eval.model_loader import load_eval_model
 
@@ -204,7 +204,7 @@ class _HFRunner:
         if quant_cfg is not None and not isinstance(quant_cfg, dict):
             quant_cfg = quant_cfg.to_dict() if hasattr(quant_cfg, "to_dict") else {"repr": repr(quant_cfg)}
         path = Path(self.spec["model_path"])
-        hadamard, act_quant = self.wrappers
+        hadamard, act_quant, key_cache = self.wrappers
         return describe_runtime_format(
             backend="hf",
             parameter_dtypes=dict(counts),
@@ -212,6 +212,7 @@ class _HFRunner:
             autoquant=autoquant_quant_metadata(path),
             online_hadamard=hadamard,
             act_quant=act_quant,
+            key_cache=key_cache,
             int4_pack_present=(path / "int4" / "int4_manifest.json").is_file(),
         )
 
@@ -221,7 +222,10 @@ class _HFRunner:
             torch.distributed.destroy_process_group()
 
 
-def _count_wrappers(model) -> tuple[int, int]:
+def _count_wrappers(model) -> tuple[int, int, int]:
+    """Linears behind an online Hadamard, linears with quantized activations, attentions with a quantized K cache."""
+    from auto_quant.algorithms.quantization.key_cache import key_quantizers
+
     hadamard = act_quant = 0
     for module in model.modules():
         name = type(module).__name__
@@ -229,7 +233,7 @@ def _count_wrappers(model) -> tuple[int, int]:
             hadamard += 1
         elif "ActQuant" in name:
             act_quant += 1
-    return hadamard, act_quant
+    return hadamard, act_quant, len(key_quantizers(model))
 
 
 class _VLLMRunner:

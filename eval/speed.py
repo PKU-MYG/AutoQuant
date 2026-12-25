@@ -493,6 +493,7 @@ def describe_runtime_format(
     autoquant: dict | None = None,
     online_hadamard: int = 0,
     act_quant: int = 0,
+    key_cache: int = 0,
     int4_pack_present: bool = False,
     vllm_quantization: str | None = None,
 ) -> dict:
@@ -501,8 +502,15 @@ def describe_runtime_format(
     ``parameter_dtypes`` maps a dtype name to its parameter count. An AutoQuant
     fake-quant checkpoint stores weights on the low-bit grid in a dense dtype, so
     unless an integration supplies low-bit kernels (``hf_quantization`` /
-    ``vllm_quantization``) the GEMMs run in that dense dtype.
+    ``vllm_quantization``) the GEMMs run in that dense dtype. A mark of this
+    repository in ``config.json`` names online transforms and supplies none.
     """
+    from auto_quant.algorithms.transforms.rotation.record import ROTATION_METHODS
+
+    if (hf_quantization or {}).get("quant_method") in ROTATION_METHODS:
+        hf_quantization = None
+    if vllm_quantization in ROTATION_METHODS:
+        vllm_quantization = None
     dense = max(parameter_dtypes, key=parameter_dtypes.get) if parameter_dtypes else "unknown"
     kernel_quant = vllm_quantization if backend == "vllm" else (hf_quantization or {}).get("quant_method")
     if kernel_quant:
@@ -524,6 +532,8 @@ def describe_runtime_format(
         extras.append(f"online Hadamard on {online_hadamard} linears")
     if act_quant:
         extras.append(f"fake activation quantization on {act_quant} linears")
+    if key_cache:
+        extras.append(f"fake quantization of the K cache in {key_cache} attentions")
     summary = f"{weights}; {kernels}" + "".join(f"; {e}" for e in extras)
     return {
         "summary": summary,
@@ -535,6 +545,7 @@ def describe_runtime_format(
         "hf_quantization_config": hf_quantization,
         "online_hadamard_wrappers": int(online_hadamard),
         "act_quant_wrappers": int(act_quant),
+        "key_cache_quantizers": int(key_cache),
         "int4_pack": {
             "present": bool(int4_pack_present),
             "used": False,
@@ -570,6 +581,10 @@ def effective_checkpoint_config(model_path: str | Path, ckpt_cfg=None, rotate: b
     return cfg
 
 
+#: What :func:`needs_online_wrappers` calls the transforms of ``rotation.online_compensation`` and ``rotation.cross_head_hadamard``.
+QUAROT_ONLINE_WRAPPERS = ("online Hadamard (down_proj)", "online Hadamard across the attention heads (o_proj)")
+
+
 def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> list[str]:
     """Inference-time wrappers the eval loader restores under ``ckpt_cfg`` (resolved settings).
 
@@ -584,14 +599,17 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     elif ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
         wrappers.append("SpinQuant online rotations")
     elif ckpt_cfg.needs_runtime_hadamard:
-        wrappers.append("online Hadamard (down_proj)")
+        needed = (ckpt_cfg.online_compensation, ckpt_cfg.cross_head_hadamard)
+        wrappers += [wrapper for wrapper, is_needed in zip(QUAROT_ONLINE_WRAPPERS, needed) if is_needed]
     act_quant = ckpt_cfg.act_quant_config
     if act_quant is None and model_path is not None:
         from eval.model_loader import effective_act_quant_config
 
         act_quant = effective_act_quant_config(ckpt_cfg, model_path)
-    if act_quant is not None:
+    if act_quant is not None and act_quant.a_bits < 16:
         wrappers.append(f"activation quantization (a_bits={act_quant.a_bits})")
+    if act_quant is not None and act_quant.k_bits < 16:
+        wrappers.append(f"K cache quantization (k_bits={act_quant.k_bits})")
     return wrappers
 
 
@@ -601,7 +619,10 @@ def restore_settings(ckpt_cfg, model_path: str | Path) -> dict:
         "rotate": bool(ckpt_cfg.rotate),
         "rotation_mode": ckpt_cfg.rotation_mode,
         "online_compensation": bool(ckpt_cfg.online_compensation),
+        "cross_head_hadamard": bool(ckpt_cfg.cross_head_hadamard),
+        "qk_hadamard": bool(ckpt_cfg.qk_hadamard),
         "a_bits": int(ckpt_cfg.a_bits),
+        "k_bits": int(ckpt_cfg.k_bits),
         "wrappers": needs_online_wrappers(ckpt_cfg, model_path),
     }
 

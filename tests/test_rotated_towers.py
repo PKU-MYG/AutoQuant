@@ -32,6 +32,8 @@ from auto_quant.modeling.fused_moe.replace_modules import apply_replacements
 from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
 
 CPU = torch.device("cpu")
+#: The rotation without its online transforms: the exported weights alone are the model.
+OFFLINE = dict(online_compensation=False, cross_head_hadamard=False)
 EXPERTS = 4
 IMAGE, VIDEO, START, END = VOCAB - 1, VOCAB - 2, VOCAB - 3, VOCAB - 4
 _TOKENS = dict(image_token_id=IMAGE, video_token_id=VIDEO, vision_start_token_id=START, vision_end_token_id=END)
@@ -199,7 +201,7 @@ def test_spinquant_does_not_rotate_towers():
 def test_the_disk_export_rotates_what_the_text_model_does_not_hold(source, tmp_path, caplog, monkeypatch):
     layers_dir = tmp_path / "run" / "layers"
     model, context = _streamed(source, save_dir=layers_dir)
-    config = QuantConfig(rotation=_rotation(online_compensation=False))
+    config = QuantConfig(rotation=_rotation(**OFFLINE))
     driver._setup_streaming_rotation(model, config, CPU, context)
     context.plan_resume(len(LAYER_TYPES), needs_activations=False)
     driver._store_rotation(SimpleNamespace(model=model, disk_ctx=context))
@@ -238,7 +240,7 @@ def test_the_disk_export_rotates_what_the_text_model_does_not_hold(source, tmp_p
 
 def test_the_export_of_a_text_model_restores_a_rotated_tower(sources, tmp_path):
     """``AutoModelForCausalLM`` drops the tower of Qwen3.5; the export takes it from the source again."""
-    source, config = sources["qwen3_5"], QuantConfig(rotation=_rotation(online_compensation=False))
+    source, config = sources["qwen3_5"], QuantConfig(rotation=_rotation(**OFFLINE))
     model = _text(source)
     driver._maybe_rotate(model, config, "cpu")
     export_model(model, str(tmp_path), "auto_quant", config)
@@ -265,7 +267,7 @@ def test_the_mtp_layer_has_the_released_layout(sources):
 def test_rotation_keeps_main_and_mtp_logits(sources, online):
     source = sources["qwen3_5_moe"]
     model = _text(source)
-    driver._maybe_rotate(model, SimpleNamespace(rotation=_rotation(online_compensation=online)), "cpu")
+    driver._maybe_rotate(model, SimpleNamespace(rotation=_rotation(**({} if online else OFFLINE))), "cpu")
     assert model.mtp.rotation_adapter is not None
     _assert_same_text_and_mtp(model, source)
 
@@ -279,7 +281,7 @@ def test_streaming_rotation_keeps_main_and_mtp_logits(source):
 
 
 def test_the_export_keeps_the_mtp_logits(source, tmp_path):
-    config = QuantConfig(rotation=_rotation(online_compensation=False))
+    config = QuantConfig(rotation=_rotation(**OFFLINE))
     model = _text(source)
     driver._maybe_rotate(model, config, "cpu")
     export_model(model, str(tmp_path), "auto_quant", config)

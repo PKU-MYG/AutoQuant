@@ -1355,6 +1355,8 @@ def assemble_hf_checkpoint(
             )
         writer.add(key, loader.load(key, device="cpu"))
 
+    # A tied head is no parameter of its own, so this one is not tied (any more).
+    own_head = any(key.endswith("lm_head.weight") for key in non_block)
     # Untied lm_head (or other extras) present only in non_block.
     for key, tensor in non_block.items():
         if key in emitted:
@@ -1389,10 +1391,17 @@ def assemble_hf_checkpoint(
     else:
         (out_dir / LOCAL_ROTATION_FILE).unlink(missing_ok=True)
     mark_checkpoint(out_dir, online_rotation)
+    config_path = out_dir / "config.json"
+    if own_head:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        tied = [part for part in (config, config.get("text_config")) if isinstance(part, dict) and part.get("tie_word_embeddings")]
+        if tied:  # loaders would put the embeddings in its place
+            for part in (config, *tied):
+                part["tie_word_embeddings"] = False
+            config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if mtp_meta.get("rotation_adapter"):
         from auto_quant.modeling.qwen35_mtp import set_rotation_flag_in_config_dict
 
-        config_path = out_dir / "config.json"
         config = set_rotation_flag_in_config_dict(json.loads(config_path.read_text(encoding="utf-8")))
         config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     logger.info("Assembled quantized HF checkpoint at %s", out_dir)

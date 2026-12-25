@@ -14,7 +14,8 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
     Unwraps any :class:`OnlineHadamardLinear` wrappers first so checkpoints use
     ``down_proj.weight`` (not ``down_proj.module.weight``). Reloading for
-    rotated models must call ``wrap_online_hadamard_for_inference``, or
+    rotated models must call ``wrap_online_hadamard_for_inference`` (which reads
+    from ``config.json`` which transforms belong to the weights), or
     ``LocalRotation.of_checkpoint(...).wrap_model()`` where ``config.json``
     asks for online transforms (``eval.model_loader`` does both).
 
@@ -71,8 +72,8 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig, local_rotation=None) -> None:
     """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them.
 
-    Weights that need the online Hadamard in front of ``down_proj`` say so in ``config.json`` as well, for whatever
-    does not read this file. A local rotation is marked where it is saved.
+    Weights that need QuaRot's online Hadamard transforms say so in ``config.json`` as well, for whatever does not read
+    this file. A local rotation is marked where it is saved.
     """
     from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, mark_checkpoint
 
@@ -81,15 +82,22 @@ def write_quant_settings(output_path: Path, format: str, quant_config: QuantConf
     (output_path / "quant_config.json").write_text(settings, encoding="utf-8")
     online = local_rotation is None and getattr(rotation, "enabled", False) and rotation.needs_runtime_hadamard
     if online and (output_path / "config.json").is_file():
-        mark_checkpoint(output_path, _rotation_record(rotation), ONLINE_HADAMARD_METHOD)
+        mark_checkpoint(output_path, _rotation_record(quant_config), ONLINE_HADAMARD_METHOD)
 
 
-def _rotation_record(rotation, local_rotation=None) -> dict:
-    """The rotation of the exported weights: an online transform that is not restored silently breaks the model."""
+def _rotation_record(quant_config, local_rotation=None) -> dict:
+    """The rotation of the exported weights as it was applied: the run turned off what the model cannot have.
+
+    An online transform that is not restored silently breaks the model.
+    """
+    from auto_quant.algorithms.quantization.key_cache import key_cache_settings
     from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
 
+    rotation, keys = getattr(quant_config, "rotation", None), key_cache_settings(quant_config)
+    # R3 is a part of the quantization of the K cache, not of the weights.
+    r3 = {"qk_hadamard": keys["hadamard"] and keys["k_bits"] < 16}
     if local_rotation is not None:
-        return {"enabled": True, "scheme": "local", "file": STATE_FILE, **local_rotation.describe()}
+        return {"enabled": True, "scheme": "local", "file": STATE_FILE, **local_rotation.describe(), **r3}
     if rotation is None or not getattr(rotation, "enabled", False):
         return {"enabled": False}
     mode = getattr(rotation, "mode", "quarot")
@@ -98,7 +106,10 @@ def _rotation_record(rotation, local_rotation=None) -> dict:
         "enabled": True,
         "mode": mode,
         **({"scheme": "global"} if mode == "quarot" else {}),
-        "online_compensation": bool(getattr(rotation, "online_compensation", False)),
+        **(getattr(rotation, "applied", None) or {}),  # R1 and R2, which are in the weights: for the reader
+        **r3,
+        "online_compensation": bool(rotation.rotates_down_input),  # R4
+        "cross_head_hadamard": bool(rotation.mixes_heads),
         "seed": int(getattr(rotation, "seed", 0)),
     }
 
@@ -116,7 +127,11 @@ def _format_quant_config(format: str, quant_config: QuantConfig, local_rotation=
         "a_asym": bool(getattr(quant_config, "a_asym", True)),
         "a_clip_ratio": float(getattr(quant_config, "a_clip_ratio", 0.9)),
         "a_groupsize": int(getattr(quant_config, "a_groupsize", -1)),
-        "rotation": _rotation_record(getattr(quant_config, "rotation", None), local_rotation),
+        "k_bits": int(getattr(quant_config, "k_bits", 16)),
+        "k_asym": bool(getattr(quant_config, "k_asym", False)),
+        "k_clip_ratio": float(getattr(quant_config, "k_clip_ratio", 1.0)),
+        "k_groupsize": int(getattr(quant_config, "k_groupsize", -1)),
+        "rotation": _rotation_record(quant_config, local_rotation),
     }
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
 

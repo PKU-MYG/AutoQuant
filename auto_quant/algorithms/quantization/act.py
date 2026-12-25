@@ -11,6 +11,9 @@ Wrap innermost ``nn.Linear`` so a block can run two ways during calibration:
 * AQ enabled, on the quantized stream → the Linear sees ``U = fakequant(u)``
   (``X_q``), the input it will see when deployed.
 
+The quantizer of the K cache (:mod:`~auto_quant.algorithms.quantization.key_cache`)
+is switched on and off together with these wrappers.
+
 ``dXXT = (X_fp - X_q) X_qᵀ`` pairs the two. ``X_fp`` always comes from the
 full-precision stream (original weights, no activation quant), so at any
 ``a_bits`` the statistic holds the whole mismatch: upstream weight error and,
@@ -231,19 +234,22 @@ def unwrap_weight_module(mod: nn.Module) -> nn.Module:
     return cur
 
 
-def check_act_quant_settings(*, a_clip_ratio: float, a_bits: int | None = None, a_groupsize: int | None = None) -> None:
+def check_act_quant_settings(
+    *, a_clip_ratio: float, a_bits: int | None = None, a_groupsize: int | None = None, prefix: str = "a"
+) -> None:
     """Raise ``ValueError`` for activation-quant settings no quantizer accepts.
 
     Called before a block is wrapped, so a bad setting fails while the model
     is still untouched (``ActQuantizer.configure`` applies the same check).
+    ``prefix``: what the settings are called, ``k`` for those of the K cache.
     """
     if not (0.0 < float(a_clip_ratio) <= 1.0):
         raise ValueError(f"clip_ratio must be in (0, 1]; got {float(a_clip_ratio)}")
     if a_bits is not None and int(a_bits) < 1:
-        raise ValueError(f"a_bits must be at least 1; got {a_bits}")
+        raise ValueError(f"{prefix}_bits must be at least 1; got {a_bits}")
     if a_groupsize is not None and (int(a_groupsize) == 0 or int(a_groupsize) < -1):
         raise ValueError(
-            f"a_groupsize must be -1 (one range per token) or a positive feature-group size; got {a_groupsize}"
+            f"{prefix}_groupsize must be -1 (one range per token) or a positive feature-group size; got {a_groupsize}"
         )
 
 
@@ -288,11 +294,13 @@ def wrap_block_actquant(block: nn.Module) -> int:
 
 
 def unwrap_block_actquant(block: nn.Module) -> int:
-    """Restore inner Linear from ``ActQuantWrapper`` (keep OnlineHadamard)."""
+    """Restore inner Linear from ``ActQuantWrapper`` (keep OnlineHadamard) and take the quantizer of the K cache away."""
+    from auto_quant.algorithms.quantization.key_cache import unwrap_block_key_cache
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
         OnlineHadamardLinear,
     )
 
+    unwrap_block_key_cache(block)
     n = 0
     for name, module in list(block.named_modules()):
         if isinstance(module, OnlineHadamardLinear) and isinstance(
@@ -334,24 +342,28 @@ def configure_block_actquant(
     return n
 
 
+def act_quantizers(module: nn.Module) -> dict[str, ActQuantizer]:
+    """Every activation quantizer in ``module``: of what its linears read and return, and of the keys in the cache."""
+    from auto_quant.algorithms.quantization.key_cache import key_quantizers
+
+    found = {f"{name} (K cache)": quantizer for name, quantizer in key_quantizers(module).items()}
+    for name, child in module.named_modules():
+        if isinstance(child, ActQuantWrapper):
+            found.update({name: child.quantizer, f"{name} (output)": child.out_quantizer})
+    return found
+
+
 def disable_act_quant(module: nn.Module) -> dict:
+    """Let ``module`` run without activation fake-quant; returns what :func:`enable_act_quant` needs to undo it."""
     bits_config = {}
-    for name, m in module.named_modules():
-        if isinstance(m, ActQuantWrapper):
-            bits_config[name] = m.quantizer.bits
-            m.quantizer.bits = 16
-            if m.out_quantizer.bits != 16:
-                bits_config[name + "out"] = m.out_quantizer.bits
-                m.out_quantizer.bits = 16
+    for name, quantizer in act_quantizers(module).items():
+        bits_config[name], quantizer.bits = quantizer.bits, 16
     return bits_config
 
 
 def enable_act_quant(module: nn.Module, bits_config: dict) -> None:
-    for name, m in module.named_modules():
-        if isinstance(m, ActQuantWrapper):
-            m.quantizer.bits = bits_config[name]
-            if name + "out" in bits_config:
-                m.out_quantizer.bits = bits_config[name + "out"]
+    for name, quantizer in act_quantizers(module).items():
+        quantizer.bits = bits_config[name]
 
 
 @contextlib.contextmanager
@@ -369,21 +381,24 @@ def wrap_actquant_for_inference(model: nn.Module, aq_cfg) -> int:
 
     Packed experts are split into linears first: calibration quantized the inputs of
     every routed expert, with or without rotation, so inference has to as well.
+    ``k_bits`` below 16 also quantizes the K cache.
     """
+    from auto_quant.algorithms.quantization.key_cache import key_cache_settings, wrap_block_key_cache
     from auto_quant.modeling.analyzer import ModelAnalyzer
     from auto_quant.modeling.moe_unfuse import require_unfused_experts
 
-    if int(getattr(aq_cfg, "a_bits", 16)) < 16:
+    a_bits, n = int(getattr(aq_cfg, "a_bits", 16)), 0
+    if a_bits < 16:
         require_unfused_experts(model, "Activation quantization")
-    analyzer = ModelAnalyzer(model)
-    n = 0
-    for layer in analyzer.get_layers():
-        n += wrap_block_actquant(layer)
-        configure_block_actquant(
-            layer,
-            a_bits=int(getattr(aq_cfg, "a_bits", 16)),
-            a_asym=bool(getattr(aq_cfg, "a_asym", True)),
-            a_clip_ratio=float(getattr(aq_cfg, "a_clip_ratio", 0.9)),
-            a_groupsize=int(getattr(aq_cfg, "a_groupsize", -1)),
-        )
+    for layer in ModelAnalyzer(model).get_layers():
+        if a_bits < 16:
+            n += wrap_block_actquant(layer)
+            configure_block_actquant(
+                layer,
+                a_bits=a_bits,
+                a_asym=bool(getattr(aq_cfg, "a_asym", True)),
+                a_clip_ratio=float(getattr(aq_cfg, "a_clip_ratio", 0.9)),
+                a_groupsize=int(getattr(aq_cfg, "a_groupsize", -1)),
+            )
+        wrap_block_key_cache(layer, **key_cache_settings(aq_cfg))
     return n

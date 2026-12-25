@@ -21,7 +21,7 @@ from auto_quant import AutoQuant, CalibrationConfig
 from auto_quant.algorithms.quantization.act import ActQuantWrapper
 from auto_quant.algorithms.transforms.rotation import LocalRotation, RotationConfig, RotationTransform, exactness
 from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
-from auto_quant.algorithms.transforms.rotation.online_hadamard import SharedRows
+from auto_quant.algorithms.transforms.rotation.online_hadamard import OnlineHadamardLinear, SharedRows
 from auto_quant.algorithms.transforms.rotation.record import QUANT_METHOD, marked_rotation
 from auto_quant.algorithms.transforms.rotation.transform import StreamingRotation, wrap_online_hadamard_for_inference
 from auto_quant.calibration import driver
@@ -152,15 +152,15 @@ def test_spinquant_cancels(kind, tied):
     """Its R2 turns the bias of the values, too, and its R1 needs an embedding and a head of their own."""
     model = _model(kind, tied=tied)
     want = _logits(model)
-    for options in ({}, dict(spinquant_r3=True, spinquant_r4=True), dict(spinquant_online_r1=True), dict(tie_gating=False)):
+    for options in ({}, dict(spinquant_r3=True, spinquant_r4=True), dict(spinquant_online_r1=True), dict(tie_gating=True)):
         rotated = copy.deepcopy(model)
         RotationTransform(RotationConfig(mode="spinquant", **options)).apply(rotated, device="cpu")
         assert _change(rotated, want) < 1e-5, options
         untied = rotated.lm_head.weight is not rotated.model.embed_tokens.weight
-        assert untied == (not tied or "tie_gating" in options)
+        assert untied == (not tied or not options.keys() & {"tie_gating", "spinquant_online_r1"})
     if tied:
         with pytest.raises(AutoQuantConfigurationError, match="--no-tie-gating"):
-            RotationTransform(RotationConfig(mode="spinquant", spinquant_trainable=True)).apply(model, device="cpu")
+            RotationTransform(RotationConfig(mode="spinquant", spinquant_trainable=True, tie_gating=True)).apply(model, device="cpu")
 
 
 @pytest.mark.parametrize("kind", ("stablelm", "glm4", "olmo", "qwen2_moe"))
@@ -203,17 +203,22 @@ def test_a_size_without_a_hadamard_matrix_is_not_rotated(messages):
         _rtn(RotationConfig(required=True), **size)
 
 
-@pytest.mark.parametrize("switches", (
-    dict(rotate_embeddings=False), dict(rotate_head=False), dict(rotate_mlp=False, online_compensation=True),
-))
-def test_switches_that_leave_half_a_rotation_are_refused(switches):
-    name = next(iter(switches))
+@pytest.mark.parametrize("name", ("rotate_embeddings", "rotate_head"))
+def test_switches_that_leave_half_a_rotation_are_refused(name):
     with pytest.raises(NotImplementedError, match=f"rotation.{name}=false"):
-        RotationTransform(RotationConfig(**switches)).apply(_model("llama"), device="cpu")
-    if "online_compensation" not in switches:  # nothing reads them where the stream is not rotated
-        model = _model("llama", tied=True)
-        want = _logits(model)
-        assert _change(RotationTransform(RotationConfig(**switches)).apply(model, device="cpu"), want) < 1e-5
+        RotationTransform(RotationConfig(**{name: False})).apply(_model("llama"), device="cpu")
+    model = _model("llama", tied=True)  # nothing reads them where the stream is not rotated
+    want = _logits(model)
+    assert _change(RotationTransform(RotationConfig(tie_gating=True, **{name: False})).apply(model, device="cpu"), want) < 1e-5
+
+
+@pytest.mark.parametrize("name, kept", (("rotate_mlp", "o_proj"), ("rotate_attention", "down_proj")))
+def test_switches_leave_both_halves_of_a_rotation_out(name, kept):
+    model = _model("llama")
+    want = _logits(model)
+    rotated = RotationTransform(RotationConfig(**{name: False})).apply(model, device="cpu")
+    wrapped = {name.rpartition(".")[2] for name, module in rotated.named_modules() if isinstance(module, OnlineHadamardLinear)}
+    assert _change(rotated, want) < 1e-5 and wrapped == {kept}
 
 
 @pytest.mark.parametrize("requant, setting", (
@@ -544,8 +549,11 @@ def test_an_exported_model_can_be_wrapped_again(source, tmp_path, sites):
     from transformers import AutoModelForCausalLM
 
     reference = _logits(_loaded(source))
-    online = RotationConfig(online_compensation=True)
-    for rotation in (RotationConfig(scheme="local", local_windows=3, local_sites=sites), RotationConfig(), online, UNROTATED):
+    offline = RotationConfig(online_compensation=False, cross_head_hadamard=False)
+    for rotation, transforms in (
+        (RotationConfig(scheme="local", local_windows=3, local_sites=sites), None), (offline, 0), (RotationConfig(), 6),
+        (RotationConfig(cross_head_hadamard=False), 3), (UNROTATED, 0),
+    ):
         model = AutoModelForCausalLM.from_pretrained(source, dtype=torch.bfloat16).eval()
         run = AutoQuant(model, _config(rotation), CalibrationConfig(nsamples=5, seqlen=40), calib_data=list(IDS), device="cpu")
         run.quantize()
@@ -553,8 +561,8 @@ def test_an_exported_model_can_be_wrapped_again(source, tmp_path, sites):
         run.export(str(tmp_path))
         if LocalRotation.needed_by(tmp_path):
             assert LocalRotation.of_checkpoint(ModelAnalyzer(model), tmp_path).wrap_model()
-        elif rotation is online:
-            assert wrap_online_hadamard_for_inference(model) == 3
+        elif transforms:
+            assert wrap_online_hadamard_for_inference(model) == transforms
         assert torch.equal(_logits(model), want) and _divergence(want, reference) < 0.01
         assert torch.equal(_logits(_loaded(tmp_path)), want)
         recorded = json.loads((tmp_path / "quant_config.json").read_text())

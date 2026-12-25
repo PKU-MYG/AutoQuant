@@ -12,7 +12,7 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from auto_quant.modeling.ngram_embedding import pin_ngram_tables_
-from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config
+from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config, use_exported_settings
 
 logger = logging.getLogger("auto_quant.eval")
 
@@ -25,15 +25,7 @@ def _load_act_quant_config(path: str | Path) -> SimpleNamespace | None:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001
         return None
-    if int(data.get("a_bits", 16)) >= 16:
-        return None
-    return SimpleNamespace(
-        a_bits=int(data.get("a_bits", 16)),
-        a_asym=bool(data.get("a_asym", False)),
-        a_clip_ratio=float(data.get("a_clip_ratio", 1.0)),
-        a_groupsize=int(data.get("a_groupsize", -1)),
-        enable_aq_calibration=True,
-    )
+    return use_exported_settings(EvalCheckpointConfig(quant_model=str(path)), data).act_quant_config
 
 
 def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
@@ -79,14 +71,19 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
             wrap_online_hadamard_for_inference,
         )
 
-        n = wrap_online_hadamard_for_inference(model)
-        logger.info("Restored %d online Hadamard wrappers (mode=%s)", n, ckpt_cfg.rotation_mode)
+        n = wrap_online_hadamard_for_inference(
+            model, down_proj=ckpt_cfg.online_compensation, cross_head=ckpt_cfg.cross_head_hadamard
+        )
+        logger.info(
+            "Restored %d online Hadamard wrappers (mode=%s, down_proj=%s, across the attention heads=%s)",
+            n, ckpt_cfg.rotation_mode, ckpt_cfg.online_compensation, ckpt_cfg.cross_head_hadamard,
+        )
 
 
 def effective_act_quant_config(ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> SimpleNamespace | None:
-    """Activation-quantization settings :func:`load_eval_model` restores for ``path``.
+    """Settings of the activation and K cache quantizers :func:`load_eval_model` restores for ``path``.
 
-    The checkpoint config's ``a_bits`` first, else the ``quant_config.json``
+    Those of the checkpoint config first, else the ``quant_config.json``
     sidecar (which ``config.yaml`` checkpoints may also carry).
     """
     return ckpt_cfg.act_quant_config or _load_act_quant_config(path)
@@ -96,24 +93,24 @@ def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) 
     aq_cfg = effective_act_quant_config(ckpt_cfg, path)
     if aq_cfg is None:
         return
-    try:
-        from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
-    except ImportError:
-        logger.warning(
-            "Checkpoint requests a_bits=%s but AutoQuant-MoE has no act-quant "
-            "module; skipping ActQuant restore.",
-            aq_cfg.a_bits,
-        )
-        return
+    from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+    from auto_quant.algorithms.quantization.key_cache import key_quantizers
 
     n_aq = wrap_actquant_for_inference(model, aq_cfg)
-    logger.info(
-        "Restored ActQuant on %d linears (a_bits=%s a_asym=%s a_clip_ratio=%s)",
-        n_aq,
-        aq_cfg.a_bits,
-        aq_cfg.a_asym,
-        aq_cfg.a_clip_ratio,
-    )
+    if n_aq:
+        logger.info(
+            "Restored ActQuant on %d linears (a_bits=%s a_asym=%s a_clip_ratio=%s)",
+            n_aq,
+            aq_cfg.a_bits,
+            aq_cfg.a_asym,
+            aq_cfg.a_clip_ratio,
+        )
+    if n_keys := len(key_quantizers(model)):
+        logger.info(
+            "Restored the K cache quantization of %d attentions (k_bits=%s k_asym=%s k_clip_ratio=%s k_groupsize=%s, "
+            "queries and keys rotated=%s)",
+            n_keys, aq_cfg.k_bits, aq_cfg.k_asym, aq_cfg.k_clip_ratio, aq_cfg.k_groupsize, aq_cfg.qk_hadamard,
+        )
 
 
 def restore_inference_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:

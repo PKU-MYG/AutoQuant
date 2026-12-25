@@ -13,13 +13,18 @@ quant:
   algorithm: rtn
   bits: 4
   group_size: -1                      # per-channel
-  # Clip-scale search and rotation (QuaRot R1 + R2, folded into the weights) are on by default and
-  # written out here; set either to false for an ablation (CLI: --no-clip-scale-search, --no-rotate).
-  # `required: false`: a model without a supported rotation is quantized unrotated, with a warning.
+  # The settings all methods share, on by default and written out here. For an ablation, change them or pass the option
+  # in brackets: clip-scale search [--no-clip-scale-search] and QuaRot [--no-rotate], that is R1 and R2 folded into the
+  # weights, and the online Hadamard transforms below. `required: false`: what a model does not support is left out,
+  # with a warning.
   clip_scale_search: true
   rotation:
     enabled: true
     required: false
+    tie_gating: false           # R1 for tied embeddings, too: lm_head gets a weight of its own [--tie-gating]
+    online_compensation: true   # R4, in front of down_proj [--no-online-compensation]
+    cross_head_hadamard: true   # across the attention heads, in front of o_proj [--no-cross-head-hadamard]
+    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16) [--no-qk-hadamard]
 
 calibration:
   nsamples: 128

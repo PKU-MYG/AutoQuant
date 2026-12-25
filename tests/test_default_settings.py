@@ -1,7 +1,8 @@
 """What a run does when nothing special is asked for, whichever way it is started.
 
-Clip-scale search and rotation are on, ReQuant compensates with 0.5 (paired inputs and residual stream alike), and
-each can be switched off, for every algorithm, from the command line, a preset and Python.
+Clip-scale search and all of QuaRot are on (R1 and R2 in the weights, R4 and the transform across the heads online, R3
+while the K cache is quantized), ReQuant compensates with 0.5 (paired inputs and residual stream alike), and each can
+be switched off, for every algorithm, from the command line, a preset and Python.
 """
 from __future__ import annotations
 
@@ -35,6 +36,13 @@ REFINEMENTS = {
 }
 CLASSES = {"rtn": RTNConfig, "gptq": GPTQConfig, "gptaq": GPTAQConfig}
 METHODS = [(algorithm, refinement) for algorithm in CLASSES for refinement in REFINEMENTS]
+#: The parts of QuaRot and what leaves each of them out: the option of the command line and the setting.
+PARTS = {
+    "online_compensation": ("--no-online-compensation", False),
+    "cross_head_hadamard": ("--no-cross-head-hadamard", False),
+    "qk_hadamard": ("--no-qk-hadamard", False),
+    "tie_gating": ("--tie-gating", True),
+}
 
 
 @pytest.fixture(scope="module")
@@ -60,10 +68,15 @@ def _fields(value, name="") -> dict:
     return {k: v for key, inner in value.items() for k, v in _fields(inner, f"{name}.{key}" if name else key).items()}
 
 
+def _assert_quarot(rotation) -> None:
+    assert rotation.enabled is True and str(rotation.scheme) == "auto" and str(rotation.mode) == "quarot"
+    assert rotation.rotate_embeddings and rotation.rotate_attention and rotation.rotate_mlp and rotation.rotate_head
+    assert {name: getattr(rotation, name) for name in PARTS} == {name: not off for name, (_, off) in PARTS.items()}
+
+
 def _assert_default_settings(quant: QuantConfig) -> None:
-    assert quant.clip_scale_search is True
-    assert quant.rotation.enabled is True and str(quant.rotation.scheme) == "auto" and str(quant.rotation.mode) == "quarot"
-    assert quant.rotation.online_compensation is False
+    assert quant.clip_scale_search is True and (quant.a_bits, quant.k_bits) == (16, 16)
+    _assert_quarot(quant.rotation)
     assert quant.requant.compensation == 0.5 and quant.requant.residual_compensation is None
     if quant.use_requant and str(quant.requant.mismatch) == "paired":
         policy = resolve_requant_policy(quant)
@@ -106,7 +119,10 @@ def test_command_line_preset_and_python_share_their_defaults(cli, tmp_path, algo
 def test_presets_use_the_default_settings(cli, path):
     quant = _by_cli(cli, "--config", path).quant
     assert quant.clip_scale_search is True and quant.requant.compensation == 0.5
-    assert quant.rotation.enabled is (path.name not in CONTROLS)
+    if path.name in CONTROLS:
+        assert quant.rotation.enabled is False
+    else:
+        _assert_quarot(quant.rotation)
     off = _by_cli(cli, "--config", path, "--no-rotate", "--no-clip-scale-search", "--requant-compensation", 0.25).quant
     assert (off.rotation.enabled, off.clip_scale_search, off.requant.compensation) == (False, False, 0.25)
 
@@ -115,9 +131,55 @@ def test_presets_state_what_they_do():
     """A preset that says nothing about rotation or clip-scale search would change with the defaults."""
     import yaml
 
-    for path in PRESETS:
-        quant = yaml.safe_load(path.read_text())["quant"]
-        assert "clip_scale_search" in quant and "enabled" in quant["rotation"], path.name
+    settings = {path.name: yaml.safe_load(path.read_text())["quant"] for path in PRESETS}
+    for name, quant in settings.items():
+        assert "clip_scale_search" in quant and "enabled" in quant["rotation"], name
+        if name not in CONTROLS and quant["rotation"].get("scheme") is None:
+            assert PARTS.keys() <= quant["rotation"].keys(), name
+    # Every method is compared under the same ones.
+    methods = [settings[path.name] for path in PRESETS if path.parent.name == "w4a16"]
+    assert len(methods) == 6 and all(quant["rotation"] == methods[0]["rotation"] for quant in methods)
+
+
+@pytest.mark.parametrize("name", PARTS)
+def test_each_part_of_quarot_can_be_left_out(cli, tmp_path, name):
+    """And nothing else changes with it: on the command line, over a preset that has it, in a preset, and in Python."""
+    option, off = PARTS[name]
+    preset = tmp_path / "preset.yaml"
+    preset.write_text(json.dumps({"pretrained_model": "model", "output_dir": "out", "quant": {"rotation": {name: off}}}))
+    full = ROOT / "configs" / "w4a16" / "rtn.yaml"
+    for rotation in (
+        _by_cli(cli, option).quant.rotation, _by_cli(cli, "--config", full, option).quant.rotation,
+        _by_cli(cli, "--config", preset).quant.rotation, RTNConfig(rotation={name: off}).rotation,
+        RTNConfig().update_with(rotation={name: off}).rotation,
+    ):
+        expected = {part: not default for part, (_, default) in PARTS.items()} | {name: off}
+        assert rotation.enabled and {part: getattr(rotation, part) for part in PARTS} == expected
+    opposite = option.replace("--no-", "--") if option.startswith("--no-") else "--no-" + option[2:]
+    assert getattr(_by_cli(cli, "--config", preset, opposite).quant.rotation, name) is not off
+
+
+def test_the_online_transforms_are_those_of_quarot(cli):
+    """SpinQuant has switches of its own, also when it replaces the QuaRot of a preset."""
+    preset = ("--config", ROOT / "configs" / "w4a16" / "gptq.yaml")
+    for options in ((), preset):
+        rotation = _by_cli(cli, *options, "--rotation-mode", "spinquant").quant.rotation
+        assert not (rotation.online_compensation or rotation.cross_head_hadamard or rotation.qk_hadamard)
+        assert _by_cli(cli, *options, "--rotation-mode", "spinquant", "--online-compensation").quant.rotation.online_compensation
+        _assert_quarot(_by_cli(cli, *options, "--rotation-mode", "quarot").quant.rotation)
+
+
+@pytest.mark.parametrize("options, settings", [
+    ((), (16, False, 1.0, -1)), (("--k-bits", 4), (4, False, 1.0, -1)),
+    (("--k-bits", 8, "--k-asym", "--k-clip-ratio", 0.95, "--k-groupsize", 64), (8, True, 0.95, 64)),
+])
+def test_the_quantization_of_the_k_cache_can_be_set(cli, tmp_path, options, settings):
+    """With the defaults of the official code: off, symmetric, a range per token."""
+    path = tmp_path / "config.yaml"
+    _by_cli(cli, *options).save(str(path))
+    for quant in (_by_cli(cli, *options).quant, _by_cli(cli, "--config", path).quant):
+        assert (quant.k_bits, quant.k_asym, quant.k_clip_ratio, quant.k_groupsize) == settings
+        assert quant.rotation.qk_hadamard
 
 
 @pytest.fixture(scope="module")
@@ -152,8 +214,9 @@ def test_the_default_settings_take_effect(cli, tiny, algorithm, refinement):
 
     default = run()
     assert _same(default, run("--rotate", "--clip-scale-search", "--requant-compensation", 0.5))
-    assert not _same(default, run("--no-rotate"))
-    assert not _same(default, run("--no-clip-scale-search"))
+    for option in ("--no-rotate", "--no-clip-scale-search", "--no-online-compensation", "--no-cross-head-hadamard"):
+        assert not _same(default, run(option)), option
+    assert _same(default, run("--no-qk-hadamard"))  # no K cache is quantized
     assert _same(default, run("--requant-compensation", 1)) is (refinement != "requant")
     if refinement == "requant":
         assert not _same(default, run("--requant-reference-scope", "paired"))

@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -24,7 +25,7 @@ import torch
 import torch.nn as nn
 
 from auto_quant.algorithms.quantization.act import (
-    ActQuantWrapper,
+    act_quantizers,
     check_act_quant_settings,
     configure_block_actquant,
     disable_act_quant,
@@ -33,6 +34,7 @@ from auto_quant.algorithms.quantization.act import (
     unwrap_weight_module,
     wrap_block_actquant,
 )
+from auto_quant.algorithms.quantization.key_cache import check_key_cache, key_cache_settings, wrap_block_key_cache
 from auto_quant.calibration.bank_reader import BankReader
 from auto_quant.calibration.mlp_replay import MLPReplay, split_routed, statistics_budget
 from auto_quant.calibration.qk_phase2 import (
@@ -50,6 +52,7 @@ from auto_quant.algorithms.transforms.rotation.config import check_mode
 from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
 from auto_quant.algorithms.transforms.rotation.local import LocalRotation, parse_sites
 from auto_quant.algorithms.transforms.rotation.record import refuse_rotated_source
+from auto_quant.algorithms.transforms.rotation.transform import available_rotation, describe_rotation
 from auto_quant.kernels.hessian import (
     accumulate_target_,
     configure_residual_arithmetic,
@@ -246,7 +249,8 @@ def _rotation_scheme(analyzer, config) -> str | None:
 
     The rotation is on by default. A model it does not support is quantized unrotated with a warning, and
     ``config.rotation.enabled`` is cleared so that the checkpoint says so; a rotation asked for explicitly
-    (:func:`_rotation_asked_for`) raises instead.
+    (:func:`_rotation_asked_for`) raises instead. In the same way ``config.rotation`` loses the online transforms
+    this model does not get (:func:`available_rotation`).
     """
     rotation = getattr(config, "rotation", None)
     if rotation is None or not getattr(rotation, "enabled", False):
@@ -262,9 +266,13 @@ def _rotation_scheme(analyzer, config) -> str | None:
             "its own that changes with the token, and only permutations and signs commute with such gates. "
             "rotation.mode=quarot with rotation.scheme=auto or local rotates around the quantized linears instead."
         )
-    if hyper or asked == "local":
+    if hyper or asked == "local":  # its transforms are those of ``local_sites``
+        config.rotation = dataclasses.replace(rotation, online_compensation=False, cross_head_hadamard=False)
+        config.rotation.applied = {"scheme": "local"}
         return "local"
     if analyzer.supports_rotation():
+        if mode == "quarot":
+            config.rotation = available_rotation(analyzer, rotation)
         return "global"
     problem = (
         f"{exactness.rotation_name(rotation)} supports RMSNorm causal LMs with the Llama / Qwen layout "
@@ -1015,19 +1023,11 @@ def _exact_rotation_scheme(scheme: str | None, model, analyzer, config, dev, dis
     rotation = getattr(config, "rotation", None)
     if scheme is None or str(_plain(getattr(rotation, "mode", "quarot"))) == "spinquant":
         return scheme
-    asked, problem = _rotation_asked_for(rotation), None
-    if dp.is_main():
-        try:
-            problem = exactness.find_problem(model, analyzer, rotation, scheme, dev, disk_ctx, asked=asked)
-        except AutoQuantConfigurationError as error:
-            problem = error  # raised below, on every rank
-    problem = dp.broadcast_object(problem)
+    problem = _rotation_problem(scheme, model, analyzer, rotation, dev, disk_ctx)
     if problem is None:
         return scheme
-    if isinstance(problem, AutoQuantConfigurationError):
-        raise problem
     name = exactness.rotation_name(rotation, scheme)
-    if asked:
+    if _rotation_asked_for(rotation):
         raise NotImplementedError(
             f"Rotation was requested, but {name} is not exact for this model: {problem}. Switch it off with --no-rotate."
         )
@@ -1037,6 +1037,42 @@ def _exact_rotation_scheme(scheme: str | None, model, analyzer, config, dev, dis
     )
     config.rotation = dataclasses.replace(rotation, enabled=False)
     return None
+
+
+def _rotation_problem(scheme: str, model, analyzer, rotation, dev, disk_ctx) -> str | None:
+    """:func:`exactness.find_problem`, found out by the main rank for all of them."""
+    problem = None
+    if dp.is_main():
+        try:
+            problem = exactness.find_problem(
+                model, analyzer, rotation, scheme, dev, disk_ctx, asked=_rotation_asked_for(rotation)
+            )
+        except AutoQuantConfigurationError as error:
+            problem = error  # raised below, on every rank
+    problem = dp.broadcast_object(problem)
+    if isinstance(problem, AutoQuantConfigurationError):
+        raise problem
+    return problem
+
+
+def _settle_qk_rotation(model, analyzer, config, dev, disk_ctx) -> None:
+    """Rotate the queries and keys of a quantized K cache (R3) only if the attention scores of this model do not see it.
+
+    Otherwise the keys are quantized as they are, with a warning, or not at all if the rotation is ``required``.
+    """
+    settings, rotation = key_cache_settings(config), getattr(config, "rotation", None)
+    if settings["k_bits"] >= 16 or not settings["hadamard"]:
+        return
+    problem = _rotation_problem("queries_keys", model, analyzer, rotation, dev, disk_ctx)
+    if problem is None:
+        return
+    if rotation.required:
+        raise NotImplementedError(
+            f"rotation.qk_hadamard, the R3 of QuaRot, is not exact for this model: {problem}. "
+            "--no-qk-hadamard quantizes the K cache without it."
+        )
+    logger.warning("Quantizing the K cache WITHOUT the rotation of queries and keys (R3), on by default: %s.", problem)
+    rotation.qk_hadamard = False  # an object of this run: ``_rotation_scheme`` made it
 
 
 def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
@@ -1265,9 +1301,41 @@ def _fingerprints(config, **rotation) -> dict:
     """``config`` and ``config_effective`` of a run identity, with other values for the settings ``rotation`` of its rotation."""
     payloads = _fingerprint_payload(config), _effective_fingerprint_payload(config)
     for payload in payloads:
-        if isinstance(payload.get("rotation"), dict):
-            payload["rotation"].update(rotation)
+        _set_rotation(payload, rotation)
     return dict(zip(("config", "config_effective"), map(_payload_digest, payloads)))
+
+
+def _unread_rotation_settings(config) -> dict:
+    """Settings of the rotation that make no difference to a run with ``config``, and what its fingerprint says instead.
+
+    That is a former default, under which older checkpoints were written. They may say either: :func:`_as_written`.
+    """
+    rotation = getattr(config, "rotation", None)
+    applied = getattr(rotation, "applied", None) or {}
+    if not getattr(rotation, "enabled", True):
+        return {"online_compensation": True, "tie_gating": True}
+    if applied.get("scheme") == "local":
+        return {"online_compensation": False, "tie_gating": True}
+    if applied.get("r1") and not applied["untied_head"]:  # the embeddings of this model are not tied
+        return {"tie_gating": True}
+    return {}
+
+
+def _set_rotation(payload: dict, settings: dict) -> None:
+    """Change ``settings`` of the rotation in a fingerprint's ``payload``, and drop what is not read along with them.
+
+    The transform across the attention heads and R3 were added after checkpoints existed. A run without them computes
+    what it did before, under the fingerprint it had.
+    """
+    rotation = payload.get("rotation")
+    if not isinstance(rotation, dict):
+        return
+    rotation.update(settings)
+    rotates = bool(rotation.get("enabled"))
+    if not (rotates and rotation.get("cross_head_hadamard")):
+        rotation.pop("cross_head_hadamard", None)
+    if not (rotates and "k_bits" in payload):
+        rotation.pop("qk_hadamard", None)
 
 
 def _config_fingerprint(config) -> str:
@@ -1327,12 +1395,15 @@ def _fingerprint_payload(config) -> dict:
         payload = dataclasses.asdict(config)
     else:
         payload = dict(vars(config))
+    if payload.get("k_bits", 16) >= 16:
+        # Added after checkpoints existed; the keys are left alone.
+        for key in ("k_bits", "k_asym", "k_clip_ratio", "k_groupsize"):
+            payload.pop(key, None)
     if isinstance(payload.get("rotation"), dict):
         # Added after checkpoints existed. The local scheme is recorded by its transforms (``online_rotation``).
         for key in ("required", "scheme", *(key for key in payload["rotation"] if key.startswith("local_"))):
             payload["rotation"].pop(key, None)
-        if not payload["rotation"].get("enabled"):
-            payload["rotation"]["online_compensation"] = True  # unread; what older checkpoints say: ``_as_written``
+        _set_rotation(payload, _unread_rotation_settings(config))
     if payload.get("clip_scale_search_dtype") in (None, "weight") or not payload.get("clip_scale_search", True):
         # Added after checkpoints existed; read by the clip search only.
         payload.pop("clip_scale_search_dtype", None)
@@ -1437,6 +1508,7 @@ def _requant_objective_identity(config) -> dict | None:
         "min_gain_eps": policy.min_gain_eps if policy.enabled else None,
         "alpha": policy.alpha,
         "a_bits": policy.a_bits,
+        **({"k_bits": policy.k_bits} if policy.k_bits < 16 else {}),
         "calib_act_quant": policy.calib_act_quant,
         # The margin rule, recorded only where it differs from the historical
         # one, so identities of ``surrogate`` runs are what they were.
@@ -1700,8 +1772,7 @@ def _coefficient_free_identity(identity: dict, config, **rotation) -> dict | Non
         return None  # a namespace: its fingerprint does not list the fields
     for payload in (configured, effective):
         payload["requant"].pop("compensation", None)
-        if isinstance(payload.get("rotation"), dict):
-            payload["rotation"].update(rotation)
+        _set_rotation(payload, rotation)
     return dict(
         identity,
         version=_COEFFICIENT_FREE_IDENTITY_VERSION,
@@ -1729,13 +1800,13 @@ def _saved_run_identity(disk_ctx) -> dict | None:
 def _as_written(disk_ctx, identity: dict, config) -> tuple[dict, dict | None]:
     """``identity`` and :func:`_coefficient_free_identity`, in the words of the checkpoint ``disk_ctx`` would resume from.
 
-    Fingerprints also cover ``rotation.online_compensation`` of unrotated runs, which do not read it. It used to be on
-    in the configuration class and off on the command line, so older checkpoints say either.
+    Fingerprints also cover settings of the rotation that a run does not read (:func:`_unread_rotation_settings`), like
+    ``rotation.online_compensation`` without a rotation. It used to be on in the configuration class and off on the
+    command line, so older checkpoints say either.
     """
-    saved, words = _saved_run_identity(disk_ctx) or {}, [{}]
-    if not getattr(getattr(config, "rotation", None), "enabled", True):
-        words.append({"online_compensation": False})
-    for rotation in words:
+    saved, unread = _saved_run_identity(disk_ctx) or {}, _unread_rotation_settings(config)
+    for values in itertools.product(*((value, not value) for value in unread.values())):
+        rotation = dict(zip(unread, values))
         own = dict(identity, **_fingerprints(config, **rotation))
         both = own, _coefficient_free_identity(own, config, **rotation)
         if any(each and each["config_effective"] == saved.get("config_effective") for each in both):
@@ -1845,14 +1916,20 @@ def _changed_default_hint(saved: dict, current: dict, config) -> str:
         def written_with(**rotation) -> bool:
             return all(saved.get(key) == value for key, value in _fingerprints(config, **rotation).items())
 
-        if config.rotation.enabled and any(written_with(enabled=False, online_compensation=online) for online in (True, False)):
+        parts, either = ("online_compensation", "tie_gating", "cross_head_hadamard"), (True, False)
+        combinations = [dict(zip(parts, values)) for values in itertools.product(either, repeat=len(parts))]
+        read = set(parts) - set(_unread_rotation_settings(config))
+        if config.rotation.enabled and any(written_with(enabled=False, **settings) for settings in combinations):
             hints.append(
                 "It was written without rotation, once the default: --no-rotate (rotation.enabled=false) continues it."
             )
-        elif config.rotation.enabled and not config.rotation.online_compensation and written_with(online_compensation=True):
+        elif config.rotation.enabled and (settings := next((s for s in combinations if written_with(**s)), None)):
+            other = {name: value for name, value in settings.items() if name in read and getattr(config.rotation, name) != value}
+            options = " ".join(f"--{'' if value else 'no-'}{name.replace('_', '-')}" for name, value in other.items())
+            fields = ", ".join(f"rotation.{name}={str(value).lower()}" for name, value in other.items())
             hints.append(
-                "It was written with the online Hadamard of down_proj, once the default of presets that rotate: "
-                "--online-compensation (rotation.online_compensation=true) continues it."
+                f"It was written with other parts of the rotation, whose defaults have changed: {options} ({fields}) "
+                "continues it."
             )
     targets = [(identity.get("requant_objective") or {}).get("targets") for identity in (saved, current)]
     if targets == [_PHASE2_TARGETS[False], _PHASE2_TARGETS[True]]:
@@ -2381,6 +2458,8 @@ def _open_session(
     configure_residual_arithmetic(resolve_requant_policy(config).effective_arithmetic)
     refuse_rotated_source(model)
     analyzer = ModelAnalyzer(model)
+    keys = key_cache_settings(config)
+    check_key_cache(analyzer.get_layers(), **{key: keys[key] for key in ("k_bits", "k_clip_ratio", "k_groupsize")})
     scheme = _rotation_scheme(analyzer, config)
     _check_hyper_connections(analyzer, config)
     if scheme == "local":
@@ -2404,6 +2483,9 @@ def _open_session(
             *log_args,
         )
     scheme = _exact_rotation_scheme(scheme, model, analyzer, config, plan.primary, disk_ctx)
+    _settle_qk_rotation(model, analyzer, config, plan.primary, disk_ctx)
+    if dp.is_main() and scheme == "global" and config.rotation.applied is not None:  # not with SpinQuant
+        logger.info("Rotation: %s.", describe_rotation(config.rotation, k_bits=keys["k_bits"]))
     if scheme == "local":
         _setup_local_rotation(model, config, batches, seqlen, plan.primary, disk_ctx)
     elif disk_ctx is None:
@@ -2526,9 +2608,10 @@ def _open_block(
     ``actquant`` wraps the block's linears with activation fake-quant
     (the caller unwraps them once the block is returned, also on failure).
     The wrappers quantize at ``config.a_bits`` when ``calib_act_quant``, and
-    are identity otherwise. The settings are validated before anything is
-    wrapped, and a failure in here removes the wrappers it installed, so the
-    block never keeps wrappers the caller does not know about.
+    are identity otherwise. The same goes for the keys in the cache and
+    ``config.k_bits``. The settings are validated before anything is wrapped,
+    and a failure in here removes the wrappers it installed, so the block never
+    keeps wrappers the caller does not know about.
     """
     if actquant:
         _check_act_quant(session.config)
@@ -2550,6 +2633,8 @@ def _open_block(
                 a_clip_ratio=float(getattr(session.config, "a_clip_ratio", 0.9)),
                 a_groupsize=int(getattr(session.config, "a_groupsize", -1)),
             )
+            if calib_act_quant:
+                wrap_block_key_cache(layer, **key_cache_settings(session.config))
             if session.dpc.is_main and n_aq:
                 logger.info(
                     "layer %d: wrapped %d linears with ActQuant (a_bits=%d%s)",
@@ -4240,13 +4325,7 @@ class _StreamedReference:
                     f"{key}: a streamed reference forward needs its original weight, which this rank did not "
                     "keep. Run without expert_parallel_solve."
                 )
-        self.act_quantizers = [
-            quantizer
-            for module in block.layer.modules()
-            if isinstance(module, ActQuantWrapper)
-            for quantizer in (module.quantizer, module.out_quantizer)
-            if quantizer.bits < 16
-        ]
+        self.act_quantizers = [quantizer for quantizer in act_quantizers(block.layer).values() if quantizer.bits < 16]
         self.seconds = 0.0
 
     @property
