@@ -216,6 +216,11 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval --quant-model outputs/qwen35-35b-gpt
 python -m eval --quant-model outputs/llama2-7b-gptq-requant --eval-mode qa \
   --qa-backend vllm --qa-gpus 0,1,2,3 --qa-tp-size 1 --output-dir outputs/llama2-7b-gptq-requant/eval
 
+# a checkpoint with the default rotation: its online Hadamard transforms run inside the engines
+python -m eval --quant-model outputs/qwen3-8b-gptq-rotate-requant --eval-mode qa \
+  --qa-backend vllm --qa-gpus 0,1 --qa-tp-size 1 --qa-enforce-eager \
+  --output-dir outputs/qwen3-8b-gptq-rotate-requant/eval
+
 # 2 replicas x tensor parallelism over 2 GPUs each, an explicit worker interpreter
 python -m eval --quant-model outputs/qwen35-35b-rtn-rq-norotate --eval-mode qa \
   --qa-backend vllm --qa-num-gpus 4 --qa-tp-size 2 --qa-gpu-memory-utilization 0.92 \
@@ -230,7 +235,7 @@ python -m eval --quant-model outputs/qwen35-35b-rtn-rq-norotate --eval-mode qa \
 | `--qa-dp-size N` | Replicas (default: GPUs / tp_size, or 1); GPUs must equal tp_size x dp_size |
 | `--qa-dp-mode replicas\|harness` | `replicas` (default): one worker process and engine per GPU group; `harness`: the adapter's own `data_parallel_size` (Ray) |
 | `--qa-dtype` | Engine dtype (default `bfloat16`, like the HF eval model) |
-| `--qa-gpu-memory-utilization`, `--qa-max-num-seqs`, `--qa-max-num-batched-tokens`, `--qa-enforce-eager` | Engine residency and concurrency |
+| `--qa-gpu-memory-utilization`, `--qa-max-num-seqs`, `--qa-max-num-batched-tokens`, `--qa-enforce-eager` | Engine residency and concurrency; a checkpoint with the default rotation needs `--qa-enforce-eager` (see Compatibility) |
 | `--qa-vllm-arg KEY=VALUE` | Any other `vllm.LLM` argument (repeatable; JSON values) |
 | `--qa-vllm-env KEY=VALUE` | Extra worker environment (repeatable; overrides the defaults below) |
 | `--qa-vllm-python PATH` | Interpreter of the workers (default: `$AUTOQUANT_VLLM_PYTHON`, else the eval interpreter if it imports vLLM, else the `vllm` conda env's python; see below) |
@@ -276,19 +281,41 @@ parallelism instead: lm-eval then forces automatic batching and builds the
 engines (Ray actors) inside every request-type call, so engine construction
 is part of the measured inference time (`backend_config.effective` says so).
 
-**Compatibility.** vLLM loads the stored weights as they are and cannot apply
-the online rotations (QuaRot online Hadamard, the transforms of a local
-rotation in `online_rotation.safetensors`, SpinQuant) or the
-activation quantization the eval loader restores. Such checkpoints, from the
-resolved settings including a `quant_config.json` sidecar, are refused before
-any phase starts, by the same rule as
-`--speed-backend vllm` (`eval.speed.needs_online_wrappers`); use `--qa-backend
-hf` (the default), which restores the wrappers. vLLM itself refuses rotated
-checkpoints that need a transform, too: their `config.json` names a quantization
-method it does not know (R4 checkpoints written before 25 December 2026 do not).
-A rotation without online compensation is folded into the weights and is
-accepted, as is an explicit `--no-rotate`. The transforms of a local rotation
-are part of the checkpoint: `--no-rotate` does not switch them off. A dense fake-quant checkpoint runs
+**Compatibility.** vLLM loads the stored weights as they are. What else a
+checkpoint needs, by its resolved settings including a `quant_config.json`
+sidecar, is settled before any phase starts:
+
+* *QuaRot's online Hadamard transforms*, which the default rotation has in front
+  of every `down_proj` and across the heads in front of every attention output
+  projection, are applied inside the engine (`eval/vllm_online_hadamard.py`). The
+  checkpoint stores `Q(W Hᵀ)` for each of these linears and the eval loader
+  computes `Q(W Hᵀ) (H z)`. The worker registers a vLLM quantization method, under
+  the name the checkpoint's `config.json` gives, that keeps every weight dense and
+  transforms the input of exactly the linears the loader wraps, once, before the
+  GEMM. The transform is the loader's own function (`H = (factor ⊗ Sylvester) / √n`,
+  float32 arithmetic, cast back to the activation dtype), so its orientation is
+  right for sizes whose factor is not symmetric (12288 = 12 x 1024). The linears
+  are read back from the loader's restore code, the engine must report exactly
+  those as transformed, and every one of them must have transformed the same
+  positive number of tokens during the tasks; otherwise the phase fails
+  (`accuracy.online_hadamard` holds the plan and each replica's evidence). This
+  needs `--qa-enforce-eager` and `--qa-tp-size 1`: a sharded linear holds a slice
+  of each token's features on every rank, and the transform mixes all of them.
+  Several GPUs run as replicas (`--qa-dp-size`). Mixtures of experts are refused,
+  because vLLM computes the experts in fused kernels. A run that cannot have the
+  transforms stops and says why.
+* *Everything else the eval loader restores* is refused: SpinQuant's rotations, the
+  transforms of a local rotation (`online_rotation.safetensors`) and the
+  quantization of activations and of the K cache. Use `--qa-backend hf` (the
+  default).
+* A rotation without online transforms (`--no-online-compensation
+  --no-cross-head-hadamard`) is folded into the weights and needs nothing.
+  `--no-rotate` evaluates the stored weights without their transforms; vLLM itself
+  refuses that for a checkpoint whose `config.json` names them (written since 25
+  December 2026), and the transforms of a local rotation cannot be switched off.
+
+`--speed-backend vllm` refuses every checkpoint that needs one of these wrappers
+(`eval.speed.needs_online_wrappers`). A dense fake-quant checkpoint runs
 as dense weights: `accuracy.runtime_format` states the actual weights and
 kernels and `low_bit_kernels` is true only when vLLM itself loaded a low-bit
 format (e.g. a GPTQ export). The checkpoint's file manifest is pinned when the
@@ -333,13 +360,27 @@ limit, seeds, chat template) and the lm-eval / vLLM versions are in
 
 **Dependencies.** `pip install -e ".[eval-vllm]"` (lm-eval with its vLLM
 extra) in the environment that runs the workers; `[eval-vllm-ray]` adds Ray for
-`--qa-dp-mode harness`. Validated here on CPU only, with lm-eval 0.4.13 and the
+`--qa-dp-mode harness`. Validated on CPU with lm-eval 0.4.13 and the
 vLLM test double of `tests/_fake_vllm` (real adapter and evaluator, CPU
 engine): HF / vLLM-adapter parity of per-request log-likelihoods and
 generations, replica distribution, coverage, counters, cleanup. Real vLLM on
-GPUs (parity in bf16, tensor parallelism, replicas, Ray data parallelism,
-throughput) is covered by `tests/test_eval_qa_vllm_gpu.py`, which has not been
-run on GPUs yet.
+GPUs is covered by `tests/test_eval_qa_vllm_gpu.py`. Its tests for one GPU, parity
+in bf16 and the online transforms below, pass with vLLM 0.35.0 on an RTX 5090
+(25 December 2026). Those for two GPUs (tensor parallelism, replicas, Ray data
+parallelism) have not been run yet.
+
+QuaRot's online Hadamard transforms are validated on CPU at three levels: the
+transforms against the loader's wrappers, bit for bit, and a rotated tiny model
+against its unrotated original (`tests/test_eval_vllm_online_hadamard.py`); the
+worker path through lm-eval with the test double, including a control without the
+transforms (`tests/test_eval_vllm_online_hadamard_harness.py`); and the method on
+vLLM's own `LlamaMLP`, which its Qwen3 models use, and attention output layers, at
+the sizes of Qwen3-8B (`tests/test_eval_vllm_online_hadamard_vllm.py`, run with
+vLLM 0.35.0). The engine itself is covered by
+`test_online_hadamard_is_applied_like_the_hf_loader` in
+`tests/test_eval_qa_vllm_gpu.py`: on an RTX 5090 in float32, the log-likelihoods of a
+tiny model with the default rotation differ from the HF loader's by 2e-6 on average,
+and by 0.9 when the transforms are left out.
 
 ## Inference speed (`--eval-mode speed`)
 
@@ -467,6 +508,8 @@ eval/
   qa.py            # lm-eval tasks, result parsing, coverage, request accounting, hf backend
   qa_vllm.py       # vllm accuracy backend: GPU plan, workers, report
   qa_vllm_worker.py  # one vllm accuracy replica (lm-eval's vLLM adapter)
+  vllm_online_hadamard.py  # QuaRot's online transforms inside vLLM: plan and checks
+  vllm_online_hadamard_plugin.py  # the vLLM quantization method that applies them
   speed.py         # speed config, GPU / batch planning, aggregation, report
   speed_worker.py  # one speed-benchmark process (per replica / TP rank)
   kl.py            # run_kl_ppl / get_or_build_ref_cache

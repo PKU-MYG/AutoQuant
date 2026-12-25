@@ -2,7 +2,7 @@
 
 更新时间：2026-11-03 10:26:45 UTC。范围：本项目 `outputs/` 中全部已保存的量化运行及评测记录。数值来自现有 JSON；缺失指标以 `—` 表示，失败或部分完成的评测单独列出。
 
-**实验约定：所有量化运行必须开启 ClipSearch（`clip_scale_search=true`；命令行显式使用 `--clip-scale-search`）。** 下表分别标注基础算法、旋转、ReQuant 与 ClipSearch。ReQuant 是附加的 refinement，基础算法仍按 RTN / GPTQ / GPTAQ 记录；BF16 原始模型不适用这些量化选项。当前保存了 RTN、GPTQ 结果，未发现 GPTAQ 运行结果。
+**实验约定：所有量化运行必须开启 ClipSearch（`clip_scale_search=true`；命令行显式使用 `--clip-scale-search`）。** **自 2026-12-25 起，新的实验默认同时使用完整的 QuaRot（R1、R2、跨注意力头的 Hadamard 变换、R4；量化 K cache 时另加 R3）与 ClipSearch，消融实验须显式关闭；下表中的历史结果早于该约定，保持原样。** 下表分别标注基础算法、旋转、ReQuant 与 ClipSearch。ReQuant 是附加的 refinement，基础算法仍按 RTN / GPTQ / GPTAQ 记录；BF16 原始模型不适用这些量化选项。当前保存了 RTN、GPTQ 结果，未发现 GPTAQ 运行结果。
 
 GitHub 归档：[结果与运行记录](results/2026-11-03/README.md)保存下表引用的 JSON、配置、命令及 gzip 压缩日志；[清单](results/2026-11-03/manifest.json)包含原始文件与归档文件的 SHA-256。表中数值保留本次统计快照，模型权重和缓存不在该归档中。
 

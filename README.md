@@ -8,9 +8,9 @@ This repository extends [AutoQuant](https://github.com/PKU-MYG/AutoQuant) with:
 - **Disk-layerwise streaming** — quantize 35B+ models without a full CPU replica per rank
 - **Checkpoint resume** — restart from `layers/layer_*.pt` + per-rank activations
 - **Int4 packing** — pack fake-quant weights into compact `uint8` shards for deployment smoke tests
-- **Rotation that fits the architecture** — QuaRot by default; for Qwen4, whose gated hyper-connections leave the residual stream no rotation, exact transforms around the quantized linears ([theory](docs/QWEN4_ROTATION_THEORY.md), [implementation](docs/QWEN4_ROTATION_IMPLEMENTATION.md), [ablation](docs/QWEN4_ROTATION_ABLATION.md))
+- **Rotation that fits the architecture** — QuaRot by default, with every part of the [published method](https://github.com/spcl/QuaRot); for Qwen4, whose gated hyper-connections leave the residual stream no rotation, exact transforms around the quantized linears ([theory](docs/QWEN4_ROTATION_THEORY.md), [implementation](docs/QWEN4_ROTATION_IMPLEMENTATION.md), [ablation](docs/QWEN4_ROTATION_ABLATION.md))
 
-Clip-based scale search and rotation are **on by default**, and ReQuant compensates 0.5 of the mismatch: see [Defaults](#defaults) for the switches.
+Clip-based scale search and the complete QuaRot rotation are **on by default** for RTN, GPTQ, GPTAQ, CDQuant-style and ReQuant runs alike, and ReQuant compensates 0.5 of the mismatch: see [Defaults](#defaults) for the switches.
 
 Core numerics (weight quantizer, Hessian Cholesky, GPTQ / GPTAQ error feedback, ReQuant coordinate descent) are ported from the reference implementation and verified bit-identical in `tests/test_kernel_equivalence.py`.
 
@@ -130,7 +130,7 @@ Why `logit` is no longer the default: on Qwen2.5-1.5B (GPTQ W4), the `logit` obj
 6. o_proj statistics (these see the final q/k).
 7. The rest of the block.
 
-The teacher uses the FP weights on the FP stream. Under QuaRot both streams are the rotated model, including the online `down_proj` Hadamard. The solver's attention formula is checked against the attention module (mask, GQA, bias, RMSNorm, RoPE, scaling); unsupported variants raise.
+The teacher uses the FP weights on the FP stream. Under QuaRot both streams are the rotated model, including its online Hadamard transforms in front of `down_proj` and `o_proj`. The solver's attention formula is checked against the attention module (mask, GQA, bias, RMSNorm, RoPE, scaling); unsupported variants raise.
 
 Under `torchrun` each rank keeps its calibration shard. The solver's token sums are all-reduced, so every rank takes the same decisions, and a checksum confirms identical codes. Per-rank memory grows with the local tokens: the student inputs, fp32 teacher q*/k*, and the solver's fp32 working copy.
 
@@ -138,7 +138,7 @@ Settings:
 - `rounds`, `radius`, `block`, `objective`, `acceptance`, `topk`, `temperature`, `proj_weight`, `guard` apply only to the joint solver. Unset (`null`) options take the objective's defaults. Options that do not apply to the selected objective are rejected: `topk` / `temperature` (surrogate only), `proj_weight` (legacy only), `acceptance` (full objectives only). `teacher_topk_kl_surrogate` and `proj_weight > 0` reject per-head q/k RMSNorm (Qwen3); `logit`, `attention_kl` and `attention_prob_mse` support it.
 - `num_sweeps`, `num_candidates`, `min_gain_eps`, `lambda_anchor`, `strategy` apply only to the other linears. The joint solver accepts a move only when it strictly decreases its objective.
 
-Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, fused QKV and gated attention. Validate PPL before relying on it (see the saved-checkpoint results above).
+Not supported (rejected explicitly): A4 activations, a quantized K cache, RTN + ReQuant, SpinQuant, fused QKV and gated attention. Validate PPL before relying on it (see the saved-checkpoint results above).
 
 **Qwen3.5-35B-A3B.** The measured runs below are `RTN + ReQuant` without rotation (`configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml`). GPTQ, GPTAQ and rotation support its hybrid decoder as well (`configs/qwen3.5/qwen3.5-35b-rtn-rotate-requant.yaml`).
 
@@ -149,10 +149,11 @@ Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, f
 | Area | Support |
 | --- | --- |
 | **Algorithms** | RTN, GPTQ, GPTAQ — each optionally `+ ReQuant` |
-| **Rotation** | On by default and checked for exactness before every run: QuaRot (R1 / R2 folded into the weights, optional online R4), transforms around the quantized linears for Qwen4, SpinQuant; **disk-layerwise uses streaming rotate-on-hydrate** |
+| **Rotation** | On by default and checked for exactness before every run: QuaRot (R1 / R2 folded into the weights; Hadamard transforms in front of `down_proj` (R4) and across the attention heads, half of each online; R3 on queries and keys for a quantized K cache), transforms around the quantized linears for Qwen4, SpinQuant; **disk-layerwise uses streaming rotate-on-hydrate** |
 | **MoE** | Qwen3.5 / Qwen4 fused-expert unfuse → per-expert quant → re-fuse on export; router stays FP |
 | **Hybrid decoders** | Per-layer-type calibration kwargs (Qwen3.5 / Qwen4 mix of linear and full attention) |
 | **Hyper-connections** | Qwen4's four gated copies of the residual stream: activation banks of their width, residual-sum targets over all copies ([details](#what-gets-quantized-qwen4-moe)) |
+| **K cache** | Fake quantization of the keys behind the position embedding (`--k-bits`), in calibration and evaluation; values are not quantized |
 | **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards solves by expert; `solve_intra_parallel` runs owned experts concurrently per rank |
 | **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
 | **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
@@ -174,16 +175,20 @@ Not supported (rejected explicitly): A4 activations, RTN + ReQuant, SpinQuant, f
 
 ### Defaults
 
-The same for every method, in the configuration classes, on the command line and in the presets:
+The same for RTN, GPTQ, GPTAQ, H-only refinement (CDQuant-style) and ReQuant, in the configuration classes, on the command line and in the presets, so that methods are compared under one rotation and one scale search:
 
 | Setting | Default | Switch |
 | --- | --- | --- |
 | Clip-based scale search | on | `--no-clip-scale-search`, `quant.clip_scale_search: false` |
-| Rotation before quantization | on for every model with an exact one (next section) | `--no-rotate`, `quant.rotation.enabled: false` |
+| Rotation before quantization | QuaRot, on every model it is exact for (next section) | `--no-rotate`, `quant.rotation.enabled: false` |
+| — R1 and R2, in the weights | on; `lm_head` gets a weight of its own where it shares the one of the embeddings | `--tie-gating` (tied embeddings stay tied, without R1), `rotation.rotate_attention: false` (without R2 and the next) |
+| — Hadamard transform across the heads in front of `o_proj` | on | `--no-cross-head-hadamard`, `rotation.cross_head_hadamard: false` |
+| — R4 in front of `down_proj` | on | `--no-online-compensation`, `rotation.online_compensation: false` |
+| — R3 on queries and keys | on; acts when the K cache is quantized (`--k-bits` below 16) | `--no-qk-hadamard`, `rotation.qk_hadamard: false` |
 | ReQuant objective | complete: paired inputs and residual sums, after RTN, GPTQ and GPTAQ | `--requant-mismatch none` (H-only), `--requant-reference-scope paired` |
 | ReQuant compensation | 0.5 | `--requant-compensation`, `quant.requant.compensation` |
 
-Rotation was off, and GPTQ / GPTAQ + ReQuant left out the residual sums, up to 23 December 2026. How runs from that time are continued: [Resume from checkpoint](#resume-from-checkpoint).
+Rotation was off, and GPTQ / GPTAQ + ReQuant left out the residual sums, up to 23 December 2026. On 24 December rotation became the default with R1 and R2 alone; R4, the transform across the heads, R3 and R1 for tied embeddings followed on 25 December. How runs from before are continued: [Resume from checkpoint](#resume-from-checkpoint).
 
 ### Rotation
 
@@ -191,12 +196,38 @@ Rotation was off, and GPTQ / GPTAQ + ReQuant left out the residual sums, up to 2
 
 | Scheme | Models | Rotated | At inference |
 | --- | --- | --- | --- |
-| `global` | with a plain residual stream | residual stream (R1) and attention values (R2), folded into the weights | nothing; `--online-compensation` (R4) adds a Hadamard transform in front of every `down_proj` |
+| `global` | with a plain residual stream | the parts of [QuaRot](https://github.com/spcl/QuaRot) in the next table | Hadamard transforms in front of every `down_proj` and attention output projection |
 | `local` | with gated hyper-connections (Qwen4) | inputs of the quantized linears: branch input, attention output, input of `down_proj` | `H diag(d) (x - m)` in front of these linears, with `d` and `m` measured on the original model; stored in `online_rotation.safetensors` |
+
+| Part of `global` | Rotates | In the weights | Online |
+| --- | --- | --- | --- |
+| R1 | the residual stream | a Hadamard matrix with random signs in everything that reads or writes the stream | — |
+| R2 | the attention values, every head alike | a Hadamard matrix with random signs of a head's size, one per block, in `v_proj` and `o_proj` | — |
+| across the heads | the input of the attention output projection (`o_proj`; `out_proj` of a GatedDeltaNet) | `W_o (H ⊗ I)ᵀ` | `x -> (H ⊗ I) x` |
+| R4 | the input of every `down_proj`, experts included | `W_down Hᵀ` | `u -> H u` |
+| R3 | queries and keys behind the position embedding | — | `q -> H q`, `k -> H k`, while the K cache is quantized |
+
+R2 and the transform across the heads together are the full Hadamard matrix that the published code folds into `o_proj`. The input of `down_proj` needs a transform of its own, because `act(gate(x)) * up(x)` works on single coordinates and no other rotation passes through it: without R4 its outliers stay. No part changes the function of the model in full precision. The reference and the quantized stream both run the online transforms, so Phase 1 with its scale search, `H`, `dXXT`, the residual targets and the descent all work in the rotated coordinates; `tests/test_quarot.py` recomputes the statistics in double precision from independent matrices, and `tests/test_quarot_official.py` runs the published code itself next to this one: same weights, same inputs of every linear, same logits, with and without quantized activations and keys.
+
+A model gets the parts it can have, and the run logs which:
+
+- R2 needs a head size that is a power of two and values nothing gates on their way to `o_proj` (Qwen3.5 gates its full attention, a GatedDeltaNet has no values). The transform across the heads stands directly in front of the projection, behind the gate, and is exact there too.
+- A Hadamard matrix has to exist for the number of heads (there is none for the 14 of Qwen2.5-0.5B) and for the width of the MLP. Without one the run warns and leaves the transform out; an explicit `--rotate` insists on R4 and refuses.
+- R1 cannot act on tied embeddings. `lm_head` gets a weight of its own, which the checkpoint stores; `--tie-gating` keeps the embeddings tied and leaves R1 out.
+
+Differences from the published code:
+
+- R2 has random signs like R1.
+- The mean of the embeddings is not subtracted: that would change the function of a model with RMSNorm.
+- Of the cache only the keys are quantized, not the values.
+- Clip-based scale search has a grid of its own: it shrinks both ends of a range independently, each down to half in steps of 2 %. The published one shrinks them together, down to a fifth in steps of 1 %. The error, `|q - w|^2.4` per channel, is the same.
+- With `--a-bits` below 16 the range of the activations is clipped to 0.9 (`--a-clip-ratio`), where the published default is 1.0.
 
 Before a run the rotation is applied to a copy of one block of every kind, and what the copy adds to the stream is compared with what the original adds. A rotation that changes it is not used: an explicit `--rotate` (`rotation.enabled: true`) is refused with the reason, and the default goes on without rotation and warns. Where the comparison is impossible (blocks that do not run on the CPU) the default stays off as well, and `--rotate` goes on with a warning.
 
-**R4** (`--online-compensation`, `rotation.online_compensation: true`) is part of QuaRot as published, but off here unless asked for: it costs one Hadamard transform per block at inference, and other engines do not apply it. Without it the input of every `down_proj` keeps its outliers, because `act(gate(x)) * up(x)` works on single coordinates and no rotation passes through it. With it `W_down Hᵀ` is stored and `u -> H u` runs in front of `down_proj`, for the reference and the quantized stream alike: Phase 1, `H`, `dXXT`, the residual targets and the descent all work in the rotated coordinates (`tests/test_quarot_r4.py` recomputes them in double precision from an independent matrix). The stored weights are wrong without the online half. `quant_config.json` records it, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM refuses and transformers warns about; the loaders of this repository restore the transform, and such a checkpoint is refused as the source of another quantization. The published code also applies an online Hadamard across the attention heads in front of `o_proj`; this repository does not.
+**The checkpoint needs its online transforms.** They cost one Hadamard transform per attention and per MLP input at inference, and the stored weights are wrong without them. `quant_config.json` records every part that was applied, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM refuses and transformers warns about. The loaders of this repository restore the transforms, and the vLLM accuracy backend runs them inside the engine (`eval/README.md`); the tools that cannot apply them refuse the checkpoint, and so does another quantization run. For an engine that knows no online transforms, quantize with `--no-online-compensation --no-cross-head-hadamard`: R1 and R2 are in the weights and need nothing. Checkpoints of earlier releases keep their meaning (what they do not record they do not have). Earlier releases, though, know only R4: evaluate new checkpoints with this one.
+
+**K cache.** `--k-bits` below 16 fake-quantizes the keys behind the position embedding, where they enter the cache, in the evaluation and, with `--requant`, on the quantized calibration stream (like `--a-bits`). By default the range is symmetric and spans all keys of a token (`--k-asym`, `--k-clip-ratio`, `--k-groupsize`). R3 rotates queries and keys first, which the attention scores do not see. How few bits work depends on the model, so measure it: with nothing but the keys of Qwen3-0.6B quantized (WikiText-2, 8 × 1024 tokens; PPL 28.2 unquantized), 8 bits give 28.3 with R3 and 32.4 without, 6 bits 28.9 with R3 and a broken model without. 4 bits break it either way; one range per head (`--k-groupsize 128`) and R3 leave a PPL of 110.
 
 What stands next to the text model follows the stream: the last linear of the vision tower (Qwen2-VL to Qwen3.5; a tower of another kind speaks against the rotation) and the MTP head of Qwen3.5, dense and MoE, which gets an adapter (`mtp.rotation_adapter.*`). Only this repository applies the adapter: use `--no-rotate` for an engine that drafts with the MTP head. The main model needs nothing.
 
@@ -204,7 +235,7 @@ Up to 23 December 2026 there was no such check: rotation ignored the bias of `v_
 
 Another mode has to be asked for (`--rotation-mode`, `rotation.mode`):
 
-- `spinquant`: R1/R2 offline, optional R3/R4 online; dense and homogeneous MoE models with full attention; hybrid models and `--disk-layerwise` unsupported.
+- `spinquant`: R1/R2 offline, optional R3/R4 online (off by default; `--online-compensation` adds R4); dense and homogeneous MoE models with full attention; hybrid models and `--disk-layerwise` unsupported.
 
 Train learned R1/R2 (Meta-style Cayley) then quantize:
 
@@ -517,7 +548,7 @@ python scripts/run_quantization.py \
   --config configs/qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml
 ```
 
-The presets write the defaults out (clip-scale search and rotation on), so that a control run only needs one value changed. Precedence is explicit CLI flag > YAML value > default: a flag that is not given leaves the YAML value alone, including `0`, `false`, `null` and nested values. The resolved config is written to `{output_dir}/config.yaml` before the run, unless a finished checkpoint in this directory still needs its own, and again with the checkpoint; the same object configures the run, and `run_summary.json` records the quantization config that executed (`quant_config`). Every `quant.*` field of a preset is either honoured or refused by name before the model is touched: `quant.quant_lm_head: true` and a non-empty `quant.layer_config` are not implemented by the block-wise drivers and raise a configuration error instead of being dropped.
+The presets write the defaults out (clip-scale search and every part of the rotation on), so that a control run only needs one value changed. Precedence is explicit CLI flag > YAML value > default: a flag that is not given leaves the YAML value alone, including `0`, `false`, `null` and nested values. The resolved config is written to `{output_dir}/config.yaml` before the run, unless a finished checkpoint in this directory still needs its own, and again with the checkpoint; the same object configures the run, and `run_summary.json` records the quantization config that executed (`quant_config`). Every `quant.*` field of a preset is either honoured or refused by name before the model is touched: `quant.quant_lm_head: true` and a non-empty `quant.layer_config` are not implemented by the block-wise drivers and raise a configuration error instead of being dropped.
 
 ### Qwen3.5-35B-A3B (8× GPU, disk-layerwise)
 
@@ -568,7 +599,7 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
 - **Must match** the original run: same `torchrun` world size, `n_samples`, `seq_len`, and calibration data
 - The quantization settings must compute the same thing, not be spelled the same way: configurations whose effective Phase-2 objective and remaining settings agree resume each other (under `mismatch: none`, `threshold: exact` and `threshold: surrogate` are the same rule; `alpha` is not read outside GPTAQ). Anything that changes the computation is refused, with the two objectives named. Run identities record the Phase-2 targets and `min_gain_eps`, so runs that differ in the margin or the targets never resume each other
 - **Checkpoints written by an earlier release.** Run identities are version 8. A version-7 checkpoint (the coefficient-free commits, up to `203ebe7`) that refined paired linears fitted them to the full reference targets: it is refused unless the run computes the same, with `--requant-compensation 1 --requant-arithmetic historical`, and then continues under its own identity. One that never read a reference target (`mismatch: none`, or no ReQuant) resumes without an option. A version-8 checkpoint whose paired statistics were scaled before the subtraction (written before 23 December 2026) needs `--requant-arithmetic historical`. A checkpoint directory whose manifest records a version below 7 is refused before anything is adopted or pruned, for RTN, GPTQ and GPTAQ, with or without ReQuant: its configuration fingerprint covers the removed `requant.beta`, so it cannot be matched to a configuration of this release, and where it refined it did so under an objective that no longer exists (a coefficient-weighted paired target, block-wide RTN statistics). The message names the saved version; start from an empty checkpoint directory. This includes checkpoints from before the Phase-2 statistics fix, before the calibration order was recorded and before Phase-2 scored stored weights. The refusal has no override: `AUTOQUANT_RESUME_PRE_PHASE2_FIX=1` and `AUTOQUANT_RESUME_PRE_STORED_WEIGHT_FIX=1` do not lift it
-- **Defaults changed on 24 December 2026.** A directory written with the former defaults is continued by a run that states them: `--no-rotate` (rotation was off), `--requant-reference-scope paired` (GPTQ / GPTAQ + ReQuant without residual sums), `--online-compensation` (QuaRot through the Python classes, whose default was on). The refusal names the option. Three kinds of run from that time cannot be continued, because the remaining blocks would be computed differently: rotated models with a bias in `v_proj` (it was not rotated); Qwen4 refined with `--requant` below 16 activation bits (its control projections read quantized inputs); and GPTQ / GPTAQ + ReQuant with `reference_scope` `writers`, `writers_stream` or `stream_and_readers` on models with a gated shared expert (solved in another order)
+- **Defaults changed on 24 and 25 December 2026.** A directory written with the former defaults is continued by a run that states them: `--no-rotate` (rotation was off), `--requant-reference-scope paired` (GPTQ / GPTAQ + ReQuant without residual sums), `--no-online-compensation` and `--no-cross-head-hadamard` (QuaRot without the online transforms), `--tie-gating` (tied embeddings without R1). The refusal names the options. Three kinds of run from that time cannot be continued, because the remaining blocks would be computed differently: rotated models with a bias in `v_proj` (it was not rotated); Qwen4 refined with `--requant` below 16 activation bits (its control projections read quantized inputs); and GPTQ / GPTAQ + ReQuant with `reference_scope` `writers`, `writers_stream` or `stream_and_readers` on models with a gated shared expert (solved in another order)
 - The research switches of the environment that are in force (`AQ_ABLATION_ARM`, `AQ_EXP_DROP_MISMATCH`, `AQ_EXP_DROP_MISMATCH_AT`, `AQ_EXP_READER_WEIGHT_CLASS`) are part of the run identity: blocks solved under one are not completed without it
 - **Calibration order.** The run identity records how a block's statistics collection is ordered where that changes results: `rtn_dependency_stages` for RTN + ReQuant with refinement, `dependency` for GPTQ / GPTAQ on a model whose dependency order differs from its module registration order (Qwen3.5 linear attention), nothing otherwise. A run that records an order, and any run that refines with ReQuant, refuses a checkpoint directory that records no run identity at all (directories written before manifests included): nothing tells which order or objective wrote it
 - The source checkpoint is identified by content, once per run: each safetensors shard's size, header and a strided data sample (about 1 MiB read per shard), plus `config.json` and the shard index. Replacing the weights at the same path (even keeping the modification time) stops the resume before anything is adopted or pruned. The path the model was given by is compared as well, because the sample can miss a change in a few tensors: continue with the path of the first start, also when the files have moved (a link of that name is enough)
@@ -645,8 +676,10 @@ KL models are freed, by default tensor-parallel over every visible GPU in
 bfloat16 (`--qa-tp-size 1` makes one replica per GPU instead). The workers run
 the eval interpreter if it imports vLLM, else the python of the conda env named
 `vllm` (or `--qa-vllm-python`); that interpreter needs lm-eval as well.
-Checkpoints that need online rotation or activation quantization are refused
-for this backend; keep the default `--qa-backend hf` for them:
+For a checkpoint with the default rotation add `--qa-enforce-eager --qa-tp-size 1`:
+the engine then applies its online Hadamard transforms. Mixtures of experts with
+such transforms, Qwen4's transforms, SpinQuant and quantized activations or K
+cache are refused; keep the default `--qa-backend hf` for them:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval \
@@ -665,7 +698,7 @@ split, benchmark boundaries, report fields).
 outputs/my-run/
   config.yaml              # resolved run config
   run_summary.json         # timing, layer count, optional PPL subset
-  quant_config.json        # what the loaders need: activation quantization, rotation
+  quant_config.json        # what the loaders need: activation and K cache quantization, every part of the rotation
   online_rotation.safetensors  # local rotation (Qwen4) only: the transforms the checkpoint needs; also in layers/
   layers/
     layer_0000.pt          # quantized block state + quantizers
@@ -702,6 +735,8 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--a-bits` | `16` | Activation bits at evaluation (16 = off); also the calibration activation bits of a `--requant` run, see above |
 | `--a-asym` / `--no-a-asym` | on | Asymmetric / symmetric activation quantization (YAML: `quant.a_asym`) |
 | `--a-groupsize` | `-1` | Activation features per quantization group: `-1` one range per token, `N > 0` one range per token and group of `N` consecutive features (the last group may be shorter). Used identically at calibration and evaluation (YAML: `quant.a_groupsize`) |
+| `--k-bits` | `16` | Bits of the keys in the K cache (16 = off), at evaluation and in the calibration of a `--requant` run, like `--a-bits` (YAML: `quant.k_bits`). Values are not quantized |
+| `--k-asym` / `--no-k-asym`, `--k-clip-ratio`, `--k-groupsize` | off, `1.0`, `-1` | Ranges of the quantized keys: symmetric, unclipped, one per token over all heads; the size of a head as group gives one range per head (YAML: `quant.k_asym`, …) |
 | `--damp-percent` / `--block-size` | `0.01` / `128` | GPTQ / GPTAQ Hessian damping and lazy-update block (YAML: `quant.damp_percent`, `quant.block_size`) |
 | `--static-groups` / `--no-static-groups` | off | GPTQ / GPTAQ: fix group quantizer parameters before error feedback (YAML: `quant.static_groups`) |
 | `--ignore-layers` | none | Linear names (substring match) left in full precision (YAML: `quant.ignore_layers`) |
@@ -736,7 +771,10 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--rotation-equalize` / `--no-…`, `--rotation-center` / `--no-…` | on | `local` only: feature scales `d` and shift `m` measured on the original model; off: random signs, no shift |
 | `--rotation-windows` / `--rotation-state` | `32` / — | `local` only: calibration windows measured; transforms of an earlier run to use instead (its directory or file) |
 | `--rotation-mode` | `quarot` | `quarot` or `spinquant` |
-| `--online-compensation` | off | `global` only: QuaRot's R4, a Hadamard transform in front of every `down_proj`, needed at inference as well (the checkpoint says so) |
+| `--online-compensation` / `--no-…` | on | `global` only: QuaRot's R4, a Hadamard transform in front of every `down_proj`, needed at inference as well (the checkpoint says so). With `--rotation-mode spinquant`: SpinQuant's R4, off by default |
+| `--cross-head-hadamard` / `--no-…` | on | `global` only: a Hadamard transform across the attention heads in front of the output projection, needed at inference as well |
+| `--qk-hadamard` / `--no-…` | on | `quarot` only: R3, queries and keys are rotated before the keys are quantized; acts with `--k-bits` below 16 |
+| `--tie-gating` / `--no-tie-gating` | off | Keep tied embeddings tied, without R1. Off: `lm_head` gets a weight of its own and the rotation is complete |
 
 \*Not required when `--config` provides `pretrained_model` and `output_dir`.
 
@@ -800,7 +838,7 @@ configs/
   qwen3.5/        # Qwen3.5-35B-A3B (RTN+ReQuant, with/without rotation)
   qwen4/          # Qwen4-35B-A3B (RTN+ReQuant, W4 g128)
   llama2/         # Llama-2-7B (GPTQ+ReQuant, with/without rotation)
-  w4a16/          # any model, W4: RTN, GPTQ, GPTAQ, each default; + CDQuant-style and ReQuant refinement
+  w4a16/          # any model, W4: RTN, GPTQ, GPTAQ, each default; + CDQuant-style and ReQuant refinement; one rotation and scale search for all
 ```
 
 Example — Qwen3.5-35B, W4A16, per-channel, RTN + ReQuant, no rotation:
@@ -953,8 +991,11 @@ PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_rotation_exactness.py 
 # GPU kernels against the tensor operations, bit for bit; host memory (the CUDA cases run when CUDA is visible)
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_activation_kernel.py tests/test_column_solver.py \
   tests/test_mlp_replay.py tests/test_bank_reader.py tests/test_host_memory.py
-# QuaRot / Qwen3.5 rotation; R4 through every stage, against a double-precision reference (CPU, and CUDA when visible)
-PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_quarot_r4.py
+# QuaRot: every part against the formulas of the published code, through every stage against a double-precision
+# reference, export and reload, the K cache (CPU, and CUDA when visible); Qwen3.5 rotation
+PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_quarot.py
+# the same models through the published code itself (git clone https://github.com/spcl/QuaRot) (CPU)
+AUTOQUANT_QUAROT_DIR=/path/to/QuaRot PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_quarot_official.py
 PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
 # Dense + MoE SpinQuant
 PYTHONPATH=$PWD python tests/test_spinquant_dense.py
@@ -971,7 +1012,9 @@ PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 - SpinQuant dense + MoE full-attention is wired (``mode=spinquant``); hybrid / disk-layerwise SpinQuant still unsupported
 - A16W4 fake-quant for accuracy; int4 pack is a separate export step
 - lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'`` (``[eval-vllm]`` for the vLLM backend)
-- vLLM accuracy cannot evaluate checkpoints that need online rotation / activation-quantization wrappers
+- The default rotation leaves half of two transforms to the runtime: only the tools of this repository run such a checkpoint, and its vLLM accuracy backend only dense models, eagerly and with one GPU per engine. vLLM on its own refuses it, plain transformers loads it with a warning and computes something else, the vLLM speed backend and tensor parallelism refuse it
+- vLLM accuracy cannot evaluate checkpoints with quantized activations or K cache, SpinQuant's or Qwen4's transforms
+- K cache quantization covers the keys only, and attention with a `k_proj` whose forward applies the position embedding by `apply_rotary_pos_emb`; other models are refused
 - Qwen4: the command line needs `--disk-layerwise`; vision and MTP modules are not quantized; its rotated checkpoints need the online transforms, which only the tools of this repository apply (`--no-rotate` for other engines)
 - Rotation is checked on one block of every kind with random inputs; a model whose blocks do not run on the CPU is rotated with a warning that it was not checked
 - Resume: requires identical DP world size and calibration settings
