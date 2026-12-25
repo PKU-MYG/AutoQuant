@@ -69,9 +69,19 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
 
 def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig, local_rotation=None) -> None:
-    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them."""
+    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them.
+
+    Weights that need the online Hadamard in front of ``down_proj`` say so in ``config.json`` as well, for whatever
+    does not read this file. A local rotation is marked where it is saved.
+    """
+    from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, mark_checkpoint
+
+    output_path, rotation = Path(output_path), getattr(quant_config, "rotation", None)
     settings = _format_quant_config(format, quant_config, local_rotation)
-    (Path(output_path) / "quant_config.json").write_text(settings, encoding="utf-8")
+    (output_path / "quant_config.json").write_text(settings, encoding="utf-8")
+    online = local_rotation is None and getattr(rotation, "enabled", False) and rotation.needs_runtime_hadamard
+    if online and (output_path / "config.json").is_file():
+        mark_checkpoint(output_path, _rotation_record(rotation), ONLINE_HADAMARD_METHOD)
 
 
 def _rotation_record(rotation, local_rotation=None) -> dict:

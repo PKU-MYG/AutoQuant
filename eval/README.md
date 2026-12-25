@@ -113,7 +113,8 @@ with `phases.fp_ppl` / `phases.fp_qa` durations. This baseline is separate
 from the KL teacher, which is loaded again for the KL phase.
 `config.yaml` beside the quant checkpoint auto-fills rotate / dataset_root /
 eval_seqlen when present. The rotation recorded in `quant_config.json`, which is
-written with the weights, comes first.
+written with the weights, comes first. If that file is missing, `config.json` still
+tells whether the weights need QuaRot's online Hadamard.
 
 Teacher identities of in-memory models (all `--ref-cache-identity` modes)
 include the model class and a digest of its effective configuration, without
@@ -282,7 +283,9 @@ activation quantization the eval loader restores. Such checkpoints, from the
 resolved settings including a `quant_config.json` sidecar, are refused before
 any phase starts, by the same rule as
 `--speed-backend vllm` (`eval.speed.needs_online_wrappers`); use `--qa-backend
-hf` (the default), which restores the wrappers.
+hf` (the default), which restores the wrappers. vLLM itself refuses rotated
+checkpoints that need a transform, too: their `config.json` names a quantization
+method it does not know (R4 checkpoints written before 25 December 2026 do not).
 A rotation without online compensation is folded into the weights and is
 accepted, as is an explicit `--no-rotate`. The transforms of a local rotation
 are part of the checkpoint: `--no-rotate` does not switch them off. A dense fake-quant checkpoint runs

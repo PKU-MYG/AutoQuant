@@ -97,10 +97,14 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
     """Best-effort load of eval settings from ``config.yaml`` / sidecar JSON.
 
     The rotation is taken from ``quant_config.json``, if it names one: the export writes it together with the weights.
+    Without that file, ``config.json`` tells whether the weights need the online Hadamard in front of ``down_proj``.
     """
+    from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, marked_rotation
+
     root = Path(quant_model).resolve()
     cfg = EvalCheckpointConfig(quant_model=str(root))
     exported = _read_json(root / "quant_config.json")
+    rotation = exported.get("rotation") or marked_rotation(root, ONLINE_HADAMARD_METHOD)
 
     yaml_path = root / "config.yaml"
     if yaml_path.is_file():
@@ -118,7 +122,7 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
             cfg.a_asym = bool(quant.get("a_asym", cfg.a_asym))
             cfg.a_clip_ratio = float(quant.get("a_clip_ratio", cfg.a_clip_ratio))
             cfg.a_groupsize = int(quant.get("a_groupsize", cfg.a_groupsize))
-            _use_rotation(cfg, exported.get("rotation"))
+            _use_rotation(cfg, rotation)
             logger.info("Loaded eval settings from %s", yaml_path)
             return cfg
 
@@ -138,7 +142,7 @@ def load_eval_checkpoint_config(quant_model: str | Path) -> EvalCheckpointConfig
         logger.info("Loaded act-quant settings from quant_config.json")
 
     # run_summary.json holds the executed configuration, too (runs up to December 2026: only there).
-    if not _use_rotation(cfg, exported.get("rotation") or (summary.get("quant_config") or {}).get("rotation")) and cfg.rotate:
+    if not _use_rotation(cfg, rotation or (summary.get("quant_config") or {}).get("rotation")) and cfg.rotate:
         logger.warning(
             "%s is rotated but does not record whether down_proj needs its online Hadamard; assuming it does not.", root
         )

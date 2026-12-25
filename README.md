@@ -196,6 +196,8 @@ Rotation was off, and GPTQ / GPTAQ + ReQuant left out the residual sums, up to 2
 
 Before a run the rotation is applied to a copy of one block of every kind, and what the copy adds to the stream is compared with what the original adds. A rotation that changes it is not used: an explicit `--rotate` (`rotation.enabled: true`) is refused with the reason, and the default goes on without rotation and warns. Where the comparison is impossible (blocks that do not run on the CPU) the default stays off as well, and `--rotate` goes on with a warning.
 
+**R4** (`--online-compensation`, `rotation.online_compensation: true`) is part of QuaRot as published, but off here unless asked for: it costs one Hadamard transform per block at inference, and other engines do not apply it. Without it the input of every `down_proj` keeps its outliers, because `act(gate(x)) * up(x)` works on single coordinates and no rotation passes through it. With it `W_down Hᵀ` is stored and `u -> H u` runs in front of `down_proj`, for the reference and the quantized stream alike: Phase 1, `H`, `dXXT`, the residual targets and the descent all work in the rotated coordinates (`tests/test_quarot_r4.py` recomputes them in double precision from an independent matrix). The stored weights are wrong without the online half. `quant_config.json` records it, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM refuses and transformers warns about; the loaders of this repository restore the transform, and such a checkpoint is refused as the source of another quantization. The published code also applies an online Hadamard across the attention heads in front of `o_proj`; this repository does not.
+
 What stands next to the text model follows the stream: the last linear of the vision tower (Qwen2-VL to Qwen3.5; a tower of another kind speaks against the rotation) and the MTP head of Qwen3.5, dense and MoE, which gets an adapter (`mtp.rotation_adapter.*`). Only this repository applies the adapter: use `--no-rotate` for an engine that drafts with the MTP head. The main model needs nothing.
 
 Up to 23 December 2026 there was no such check: rotation ignored the bias of `v_proj` (Qwen2, Qwen2.5), left image features and the MTP head of Qwen3.5-MoE in the original basis, and SpinQuant did not preserve models with tied embeddings. Checkpoints made that way do not compute what their model computes and should be quantized again.
@@ -734,7 +736,7 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--rotation-equalize` / `--no-…`, `--rotation-center` / `--no-…` | on | `local` only: feature scales `d` and shift `m` measured on the original model; off: random signs, no shift |
 | `--rotation-windows` / `--rotation-state` | `32` / — | `local` only: calibration windows measured; transforms of an earlier run to use instead (its directory or file) |
 | `--rotation-mode` | `quarot` | `quarot` or `spinquant` |
-| `--online-compensation` | off | `global` only: a Hadamard transform in front of every `down_proj` (R4), needed at inference as well |
+| `--online-compensation` | off | `global` only: QuaRot's R4, a Hadamard transform in front of every `down_proj`, needed at inference as well (the checkpoint says so) |
 
 \*Not required when `--config` provides `pretrained_model` and `output_dir`.
 
@@ -951,7 +953,8 @@ PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_rotation_exactness.py 
 # GPU kernels against the tensor operations, bit for bit; host memory (the CUDA cases run when CUDA is visible)
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_activation_kernel.py tests/test_column_solver.py \
   tests/test_mlp_replay.py tests/test_bank_reader.py tests/test_host_memory.py
-# QuaRot / Qwen3.5 rotation
+# QuaRot / Qwen3.5 rotation; R4 through every stage, against a double-precision reference (CPU, and CUDA when visible)
+PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_quarot_r4.py
 PYTHONPATH=$PWD python tests/test_qwen35_rotation.py
 # Dense + MoE SpinQuant
 PYTHONPATH=$PWD python tests/test_spinquant_dense.py

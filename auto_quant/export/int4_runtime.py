@@ -167,10 +167,12 @@ def pack_model_from_layer_dir(
     """Pack int4 weights from incremental layer checkpoints (no full model load).
 
     The online transforms of a locally rotated run are copied along and named in the manifest: a model that
-    receives these weights needs them, too (``LocalRotation.load(...).wrap_model()``). The manifest also tells
+    receives these weights needs them, too (``LocalRotation.load(...).wrap_model()``). So is the online Hadamard in
+    front of ``down_proj``, which has no file (``wrap_online_hadamard_for_inference(model)``). The manifest also tells
     which layer files were packed (:func:`stale_int4_problem`).
     """
     from auto_quant.algorithms.transforms.rotation.local import STATE_FILE, stored_description
+    from auto_quant.algorithms.transforms.rotation.record import online_hadamard_record
 
     fake_quant_dir = Path(fake_quant_dir)
     output_dir = Path(output_dir)
@@ -222,6 +224,8 @@ def pack_model_from_layer_dir(
         manifest["rotation"] = {"file": STATE_FILE, **stored_description(output_dir / STATE_FILE)}
     else:
         (output_dir / STATE_FILE).unlink(missing_ok=True)
+        if (fake_quant_dir / "quant_config.json").is_file():  # not before the checkpoint is assembled
+            manifest["rotation"] = online_hadamard_record(fake_quant_dir)
     (output_dir / "int4_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     logger.info("packed %d int4 entries -> %s", total, output_dir)
     return output_dir
@@ -238,7 +242,7 @@ def stale_int4_problem(int4_dir: str | Path, fake_quant_dir: str | Path, layers_
     A later run in the same directory replaces the layer files and the checkpoint, not what was packed before. If the
     layer files are gone, only the online transforms are compared.
     """
-    from auto_quant.algorithms.transforms.rotation.record import marked_rotation
+    from auto_quant.algorithms.transforms.rotation.record import marked_rotation, online_hadamard_record
 
     int4_dir, fake_quant_dir = Path(int4_dir), Path(fake_quant_dir)
     try:
@@ -248,8 +252,12 @@ def stale_int4_problem(int4_dir: str | Path, fake_quant_dir: str | Path, layers_
     layer_files = sorted((fake_quant_dir / layers_subdir).glob("layer_*.pt"))
     if layer_files and manifest.get("packed_from") != {path.name: _stamp(path) for path in layer_files}:
         return f"it was not packed from the present files in {fake_quant_dir / layers_subdir}"
-    if (manifest.get("rotation") or {}).get("digest") != (marked_rotation(fake_quant_dir) or {}).get("digest"):
+    packed, online = manifest.get("rotation") or {}, online_hadamard_record(fake_quant_dir) is not None
+    if packed.get("digest") != (marked_rotation(fake_quant_dir) or {}).get("digest"):
         return "its weights are rotated differently"
+    # No entry: packed before the checkpoint was assembled, or before 25 December 2026.
+    if "rotation" in manifest and bool(packed.get("online_compensation")) != online:
+        return "one of the two needs the online Hadamard in front of down_proj, the other does not"
     return None
 
 
