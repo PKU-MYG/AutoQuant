@@ -5,8 +5,9 @@
   tensor-parallel over every visible GPU) maps onto physical GPU groups.
 * The worker interpreter: this one when it imports vLLM, else the ``vllm``
   conda environment's; a clear error when none imports vLLM and lm-eval.
-* Checkpoints needing online rotation or activation-quantization wrappers are
-  refused before any worker (or, in the runner, any phase) starts.
+* Checkpoints needing wrappers the engine does not have (activation quantization,
+  SpinQuant) are refused before any worker (or, in the runner, any phase) starts;
+  QuaRot's online Hadamard is in ``test_eval_vllm_online_hadamard.py``.
 * The replica exchange runs every request exactly once and propagates a
   replica's failure to the others (in-process ``TCPStore``, threads).
 * Worker processes and their process groups are stopped on a crash, a timeout,
@@ -337,14 +338,10 @@ def _resolved(path, ckpt=None, rotate=None):
     return effective_checkpoint_config(str(path), ckpt, rotate)
 
 
-@pytest.mark.parametrize("fixture, needs", [
-    ("rotated", "online Hadamard"),
-    ("w4a4", "activation quantization"),
-    ("sidecar_w4a4", "activation quantization"),
-])
-def test_wrapper_needing_checkpoints_are_refused(fixture, needs, request):
+@pytest.mark.parametrize("fixture", ["w4a4", "sidecar_w4a4"])
+def test_checkpoints_with_quantized_activations_are_refused(fixture, request):
     path = request.getfixturevalue(fixture)
-    with pytest.raises(ValueError, match=f"cannot evaluate .*{needs}"):
+    with pytest.raises(ValueError, match="cannot evaluate .*activation quantization"):
         qa_vllm.check_vllm_qa_support(path, _resolved(path))
 
 

@@ -12,7 +12,16 @@ the parent's ``TCPStore`` (:class:`ReplicaGroup`). Per-task records go to
 output per task. Any failure is posted to the store before exiting.
 
 Imports only the standard library, ``torch.distributed`` (the store), lm-eval,
-vLLM and :mod:`eval.qa`, so it runs under another environment's interpreter.
+vLLM, :mod:`eval.qa` and :mod:`eval.vllm_online_hadamard`, so it runs under
+another environment's interpreter.
+
+Online Hadamard transforms (``spec["online_hadamard"]``, see
+:mod:`eval.vllm_online_hadamard`): the worker registers the transform method
+(:mod:`eval.vllm_online_hadamard_plugin`) before it builds the engine. Before
+reporting ``ready`` it checks that the engine's transformed layers are exactly
+the planned linears; after the tasks it checks that each of them transformed
+the same positive number of tokens. A failed check fails the worker, so the
+phase never scores a rotated checkpoint without its transforms.
 """
 
 from __future__ import annotations
@@ -231,6 +240,62 @@ def _write_json(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+class OnlineHadamardEngine:
+    """The worker side of :mod:`eval.vllm_online_hadamard`: engine arguments and the two checks."""
+
+    #: Seconds to wait for the engine's counters to settle (it writes them once quiet).
+    SETTLE_S = 3.0
+
+    def __init__(self, settings: dict, record_prefix: Path):
+        from eval.vllm_online_hadamard import OnlineHadamardPlan
+
+        self.plan = OnlineHadamardPlan.from_json(settings["plan"])
+        self.record_prefix = record_prefix
+        self.inventory: dict | None = None
+        self.before: dict | None = None
+        self.record: dict = {}
+
+    def engine_kwargs(self, adapter_kwargs: dict) -> dict:
+        import eval.vllm_online_hadamard_plugin  # noqa: F401 - registers the vLLM quantization method
+        from eval.vllm_online_hadamard import engine_kwargs, inventory_path, runtime_path
+
+        for path in (inventory_path(self.record_prefix), runtime_path(self.record_prefix)):
+            path.unlink(missing_ok=True)
+        return engine_kwargs(adapter_kwargs, self.plan, self.record_prefix)
+
+    def check_engine(self) -> dict:
+        """Coverage of the planned linears (before the tasks); the engine's counters so far."""
+        from eval.vllm_online_hadamard import check_coverage, inventory_path, read_json, runtime_path
+
+        self.inventory = read_json(inventory_path(self.record_prefix))
+        self.record = {"plan": self.plan.summary(), "coverage": check_coverage(self.plan, self.inventory)}
+        time.sleep(self.SETTLE_S)
+        self.before = read_json(runtime_path(self.record_prefix))
+        return self.record
+
+    def check_tasks(self) -> dict:
+        """Every transformed layer transformed the same positive number of tokens during the tasks."""
+        from eval.vllm_online_hadamard import check_runtime, read_json, runtime_path
+
+        time.sleep(self.SETTLE_S)
+        after = read_json(runtime_path(self.record_prefix))
+        self.record["runtime"] = check_runtime(self.inventory, self.before, after)
+        return self.record
+
+
+def _short_overrides(engine: dict) -> dict:
+    """``describe_engine`` with the transform plan in ``hf_overrides`` replaced by its digest."""
+    from eval.vllm_online_hadamard import OVERRIDE_KEY
+
+    args = engine.get("model_args") or {}
+    overrides = args.get("hf_overrides")
+    if isinstance(overrides, dict) and OVERRIDE_KEY in overrides:
+        payload = json.dumps(overrides[OVERRIDE_KEY], sort_keys=True, default=str)
+        digest = hashlib.sha256(payload.encode()).hexdigest()
+        args["hf_overrides"] = {**overrides, OVERRIDE_KEY: f"<plan, sha256 {digest}>"}
+    return engine
+
+
 def run_worker(spec: dict, store) -> None:
     rank, world = int(spec["replica"]), int(spec["world"])
     _die_with_parent(int(spec["parent_pid"]))
@@ -245,8 +310,14 @@ def run_worker(spec: dict, store) -> None:
 
     group = ReplicaGroup(store, rank, world, float(spec["timeout_s"]))
     meter = RequestMeter(counts_generated=True)
-    adapter = make_adapter_class(VLLM, group, meter)(**spec["adapter"])
+    adapter_kwargs = spec["adapter"]
+    hadamard = None
+    if spec.get("online_hadamard") is not None:
+        hadamard = OnlineHadamardEngine(spec["online_hadamard"], Path.cwd() / f"replica{rank}.hadamard")
+        adapter_kwargs = hadamard.engine_kwargs(adapter_kwargs)
+    adapter = make_adapter_class(VLLM, group, meter)(**adapter_kwargs)
     engine_s = time.monotonic() - setup_start
+    hadamard_record = hadamard.check_engine() if hadamard is not None else None
 
     tasks_start = time.monotonic()
     include = spec.get("include_path")
@@ -256,13 +327,15 @@ def run_worker(spec: dict, store) -> None:
         "replica": rank,
         "pid": os.getpid(),
         "setup": {"start": setup_start, "engine_s": engine_s, "tasks_s": time.monotonic() - tasks_start},
-        "engine": describe_engine(adapter),
+        "engine": _short_overrides(describe_engine(adapter)) if hadamard is not None else describe_engine(adapter),
         "versions": {name: package_version(name) for name in ("lm_eval", "vllm", "torch", "transformers")},
         "resolved": names,
         "unmatched": unmatched,
         "task_config": task_config_report(cfg, simple_evaluate, include),
         "tasks": [],
     }
+    if hadamard is not None:
+        record["online_hadamard"] = hadamard_record
     store.add("ready", 1)
     store.wait(["go"])
 
@@ -291,6 +364,13 @@ def run_worker(spec: dict, store) -> None:
             task["entry"] = task_entry(name, output)
         record["tasks"].append(task)
 
+    if hadamard is not None:
+        try:
+            record["online_hadamard"] = hadamard.check_tasks()
+        except RuntimeError as exc:
+            if any(task["status"] == "completed" for task in record["tasks"]):
+                raise  # results exist: they must not be reported without proof of the transform
+            record["online_hadamard"] = {**hadamard.record, "runtime": {"error": str(exc)}}
     record["finished"] = time.monotonic()
     _write_json(Path.cwd() / f"replica{rank}.json", record)
     store.set(f"done:{rank}", "1")

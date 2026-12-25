@@ -98,10 +98,11 @@ def resolve_eval_settings(
         if rotate is None:
             rotate = ckpt_cfg.rotate
             logger.info(
-                "auto_config: rotate=%s rotation_mode=%s online_comp=%s",
+                "auto_config: rotate=%s rotation_mode=%s online_compensation=%s cross_head_hadamard=%s",
                 ckpt_cfg.rotate,
                 ckpt_cfg.rotation_mode,
                 ckpt_cfg.online_compensation,
+                ckpt_cfg.cross_head_hadamard,
             )
         if max_batches is None and not explicit_full_set and ckpt_cfg.eval_max_batches is not None:
             mb = ckpt_cfg.eval_max_batches
@@ -316,8 +317,10 @@ def _check_vllm_targets(targets, qa: QAConfig) -> None:
 
     for path, ckpt, rotate_override in targets:
         _, ref = checkpoint_source(path)
-        qa_vllm.check_vllm_qa_support(ref, effective_checkpoint_config(ref, ckpt, rotate_override))
-        qa_vllm.plan_vllm_qa(qa, ref)
+        resolved = effective_checkpoint_config(ref, ckpt, rotate_override)
+        qa_vllm.check_vllm_qa_support(ref, resolved)
+        planned, _workers = qa_vllm.plan_vllm_qa(qa, ref)
+        qa_vllm.plan_vllm_online_hadamard(ref, resolved, planned)
     qa_vllm.resolve_worker_python(qa)
 
 
@@ -356,8 +359,10 @@ def run_benchmark(
 
     ``qa`` (:class:`eval.qa.QAConfig`; default: the hf backend with
     ``lm_eval_batch_size``) selects the accuracy backend and its settings.
-    A ``vllm`` accuracy phase refuses checkpoints that need online rotation or
-    activation-quantization wrappers before any phase runs.
+    A ``vllm`` accuracy phase refuses, before any phase runs, checkpoints whose
+    wrappers its engine does not have: it has QuaRot's online Hadamard transforms
+    (:mod:`eval.vllm_online_hadamard`), no other rotations and no quantizers of
+    activations or of the K cache.
 
     ``ref_cache_identity`` / ``fp_model_generation`` select how FP reference
     caches identify the teacher (see :func:`eval.kl.checkpoint_identity`).
@@ -435,8 +440,12 @@ def run_benchmark(
             "pretrained_model": ckpt_cfg.pretrained_model,
             "rotation_mode": ckpt_cfg.rotation_mode,
             "online_compensation": ckpt_cfg.online_compensation,
+            "cross_head_hadamard": ckpt_cfg.cross_head_hadamard,
+            "qk_hadamard": ckpt_cfg.qk_hadamard,
             "a_bits": ckpt_cfg.a_bits,
             "a_asym": ckpt_cfg.a_asym,
+            "k_bits": ckpt_cfg.k_bits,
+            "k_asym": ckpt_cfg.k_asym,
         }
 
     tokenizer_src = quant_model or fp_model

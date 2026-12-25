@@ -9,6 +9,9 @@ its interpreter (lm-eval must be installed there too). Checks:
   log-likelihoods agree within a bf16 tolerance, at most 10% of the
   multiple-choice predictions change (the changed documents are printed), and
   the generative task scores within 10 points;
+* a copy with the default rotation, float32: vLLM's transform method covers exactly the linears
+  the eval loader wraps, in front of ``down_proj`` and across the heads, transforms tokens on every
+  one and agrees with the HF eval far more closely than the same weights without the transforms;
 * two replicas (2 GPUs): the same metrics as one, every request run once;
 * one tensor-parallel engine over 2 GPUs (NCCL): the same predictions as TP=1;
 * ``dp_mode="harness"`` (2 GPUs, needs Ray in the worker environment);
@@ -37,7 +40,7 @@ if importlib.util.find_spec("vllm") is None and not os.environ.get("AUTOQUANT_VL
     pytest.skip("needs vllm here, AUTOQUANT_VLLM_PYTHON or a conda env named vllm", allow_module_level=True)
 
 from eval.qa import QAConfig, run_qa_eval  # noqa: E402
-from eval.qa_vllm import run_vllm_qa  # noqa: E402
+from eval.qa_vllm import QABackendError, run_vllm_qa  # noqa: E402
 from _lm_eval_tasks import write_local_tasks  # noqa: E402
 from _tiny_lm import write_tiny_checkpoint  # noqa: E402
 
@@ -103,6 +106,79 @@ def test_hf_and_vllm_agree_on_one_gpu(setup, tmp_path):
     assert perf["durations"]["setup_s"] > 0 and perf["durations"]["inference_s"] > 0
     assert perf["throughput"]["requests_per_s"] > 0 and perf["throughput"]["generated_tokens_per_s"] > 0
     assert vllm.report["runtime_format"]["kernels"].startswith("dense bfloat16")
+
+
+def _mean_ll_gap(a: dict, b: dict) -> float:
+    gaps = [abs(x[0] - y[0]) for k in a if k[0] != "aq_gen" for x, y in zip(a[k], b[k], strict=True)]
+    return sum(gaps) / len(gaps)
+
+
+@requires_cuda
+def test_online_hadamard_is_applied_like_the_hf_loader(setup, tmp_path):
+    """A checkpoint with the default rotation (MLP width 1536 = 12 x 128 and 12 heads: non-symmetric
+    factors): vLLM agrees with the eval loader's wrappers (HF), the engine reports exact coverage and
+    transformed tokens on every layer, and the same weights without the transforms are another model.
+
+    Both engines run in IEEE float32 (``TRITON_F32_DEFAULT=ieee``: vLLM's Triton attention
+    otherwise uses TF32 for float32 inputs), so the comparison sees the transform and not
+    kernel rounding; the bfloat16 parity of unrotated models is the test above."""
+    import shutil
+
+    import torch
+    from transformers import AutoTokenizer
+
+    from auto_quant.algorithms.transforms.rotation.record import mark_checkpoint
+    from eval.model_loader import load_eval_model
+    from _tiny_lm import write_tiny_rotated_checkpoint
+
+    _, data = setup
+    rotated, _ = write_tiny_rotated_checkpoint(tmp_path / "rotated", seed=11, hidden=768, heads=12, kv_heads=6)
+    silent = tmp_path / "silent"  # the stored weights, without a word on what they need
+    shutil.copytree(rotated, silent)
+    (silent / "quant_config.json").unlink()
+    mark_checkpoint(silent, None)
+    tokenizer = AutoTokenizer.from_pretrained(rotated)
+    model, _ = load_eval_model(rotated, dtype=torch.float32)
+    hf = run_qa_eval(model.cuda().eval(), tokenizer, tasks=TASKS, dataset_root=data,
+                     config=QAConfig(log_samples=True), output_dir=tmp_path / "hf")
+    del model
+    torch.cuda.empty_cache()
+    with pytest.raises(ValueError, match="enforce-eager"):
+        _vllm((rotated, data), tmp_path / "lazy")
+    # a fresh Triton cache: kernels compiled earlier with the TF32 default are not reused
+    ieee = {"enforce_eager": True, "dtype": "float32",
+            "env": {"TRITON_F32_DEFAULT": "ieee", "TRITON_CACHE_DIR": str(tmp_path / "triton-ieee")}}
+    vllm = _vllm((rotated, data), tmp_path / "vllm", **ieee)
+    missing = _vllm((silent, data), tmp_path / "missing", **ieee)
+    with pytest.raises(QABackendError):  # vLLM does not know the method config.json names
+        run_vllm_qa(rotated, QAConfig(backend="vllm", num_gpus=1, gpu_memory_utilization=0.3, max_length=512, **ieee),
+                    tasks=TASKS, work_dir=tmp_path / "unknown", dataset_root=data, rotate=False)
+
+    record = vllm.report["online_hadamard"]
+    assert record["transformed_linears"] == 4 and record["vllm_method"] == "auto_quant_online_hadamard"
+    assert [(t["features"], t["block"], t["linears"], t["factor"], t["factor_symmetric"]) for t in record["transforms"]] \
+        == [(768, 64, 2, 12, False), (1536, 1, 2, 12, False)]
+    (replica,) = record["replicas"]
+    assert replica["coverage"]["coverage"] == "exact" and replica["coverage"]["vllm_layers_transformed"] == 4
+    assert replica["coverage"]["layer_kinds"] == ["RowParallelLinear"]
+    assert replica["coverage"]["tensor_parallel_sizes"] == [1]
+    assert replica["runtime"]["layers"] == 4 and replica["runtime"]["tokens_per_layer"] > 0
+    assert "online Hadamard on 4 linears" in vllm.report["runtime_format"]["summary"]
+    assert vllm.report["runtime_format"]["low_bit_kernels"] is False
+    assert missing.report["online_hadamard"] is None
+
+    hf_docs, vllm_docs = _samples(tmp_path / "hf"), _samples(tmp_path / "vllm" / "lm_eval")
+    missing_docs = _samples(tmp_path / "missing" / "lm_eval")
+    matched, control = _mean_ll_gap(hf_docs, vllm_docs), _mean_ll_gap(vllm_docs, missing_docs)
+    print(f"mean |loglikelihood| gap (float32): vLLM with the transforms vs HF loader {matched:.6f}; "
+          f"vLLM without the transforms vs with them {control:.6f}")
+    assert control > 20 * matched
+    hf_pred, vllm_pred = _predictions(hf_docs), _predictions(vllm_docs)
+    changed = sorted(k for k in hf_pred if hf_pred[k] != vllm_pred[k])
+    print(f"changed multiple-choice predictions, vLLM with the transforms vs HF loader: {len(changed)}/{len(hf_pred)} "
+          f"{changed}")
+    assert len(changed) <= 0.02 * len(hf_pred)
+    assert abs(vllm.report["tasks"]["aq_gen"]["percent"] - hf.report["tasks"]["aq_gen"]["percent"]) <= 10
 
 
 @requires_cuda_devices(2)

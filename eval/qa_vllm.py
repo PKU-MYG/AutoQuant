@@ -24,12 +24,19 @@ them (``tp_size`` = GPUs, one replica).
   batching and builds the engines inside every request-type call, so engine
   construction is part of the measured inference time (the report says so).
 
-Compatibility: vLLM loads the stored weights as they are. It cannot apply the
-online rotations (QuaRot online Hadamard, SpinQuant) or the activation
-quantization the eval loader restores, so such checkpoints are refused before
-any model or worker starts (:func:`check_vllm_qa_support`). A dense
-fake-quant checkpoint runs as dense weights; ``runtime_format`` states whether
-vLLM used low-bit kernels.
+Compatibility: vLLM loads the stored weights as they are, and what a checkpoint
+needs besides them is applied or refused before any model or worker starts.
+QuaRot's online Hadamard transforms, in front of ``down_proj`` and across the heads
+in front of ``o_proj``, are applied inside the engine
+(:mod:`eval.vllm_online_hadamard`): :func:`plan_vllm_online_hadamard` reads the
+wrapped linears back from the eval loader's own restore code, the workers run them
+through the transform method of :mod:`eval.vllm_online_hadamard_plugin` and fail the
+phase unless the engine transformed exactly those linears during the tasks. That needs
+``--qa-enforce-eager`` and ``--qa-tp-size 1``, and a model without routed experts.
+SpinQuant rotations, local rotations and the quantization of activations and of the
+K cache are refused (:func:`check_vllm_qa_support`). A dense fake-quant checkpoint runs
+as dense weights; ``runtime_format`` states whether vLLM used low-bit kernels and
+on how many linears it applied an online Hadamard.
 
 Interpreter (:func:`resolve_worker_python`): vLLM usually lives in another
 environment than ``python -m eval``. The workers run ``--qa-vllm-python`` /
@@ -101,20 +108,43 @@ class QABackendError(RuntimeError):
 
 
 def check_vllm_qa_support(model_path: str | Path, ckpt_cfg) -> None:
-    """Refuse a checkpoint whose evaluated model needs wrappers vLLM cannot apply.
+    """Refuse a checkpoint whose evaluated model needs wrappers the vLLM backend cannot apply.
 
     ``ckpt_cfg`` is the resolved restore configuration
-    (:func:`eval.speed.effective_checkpoint_config`).
+    (:func:`eval.speed.effective_checkpoint_config`). QuaRot's online Hadamard transforms pass
+    here and are planned, with their engine requirements, by :func:`plan_vllm_online_hadamard`.
     """
-    from eval.speed import needs_online_wrappers
+    from eval.speed import QUAROT_ONLINE_WRAPPERS, needs_online_wrappers
 
-    wrappers = needs_online_wrappers(ckpt_cfg, model_path)
-    if wrappers:
+    refused = [w for w in needs_online_wrappers(ckpt_cfg, model_path) if w not in QUAROT_ONLINE_WRAPPERS]
+    if refused:
         raise ValueError(
-            f"--qa-backend vllm cannot evaluate {model_path}: it needs {', '.join(wrappers)}, which "
+            f"--qa-backend vllm cannot evaluate {model_path}: it needs {', '.join(refused)}, which "
             "vLLM does not apply (it loads the stored weights only), so the accuracy would not be "
             "that of the evaluated model. Use --qa-backend hf (the default)."
         )
+
+
+def plan_vllm_online_hadamard(model_path: str | Path, ckpt_cfg, cfg: QAConfig):
+    """The online Hadamard transforms the workers must apply to ``model_path`` (``None``: it needs none).
+
+    ``ckpt_cfg`` is the resolved restore configuration and ``cfg`` the QA
+    configuration (its topology resolved by :func:`plan_vllm_qa` when the GPUs
+    are known). Raises ``ValueError`` when the engine settings or the model's
+    architecture do not allow the transforms
+    (:func:`eval.vllm_online_hadamard.online_hadamard_refusals`).
+    """
+    if not ckpt_cfg.needs_runtime_hadamard:
+        return None
+    from eval.vllm_online_hadamard import online_hadamard_refusals, plan_online_hadamard
+
+    problems = online_hadamard_refusals(cfg)
+    if problems:
+        raise ValueError(
+            f"--qa-backend vllm cannot apply the online Hadamard transforms of {model_path} with these settings: "
+            f"{'; '.join(problems)}. Change them, or use --qa-backend hf (the default)."
+        )
+    return plan_online_hadamard(model_path, ckpt_cfg)
 
 
 def check_tensor_parallel(model_path: str | Path, tp: int) -> None:
@@ -554,6 +584,7 @@ def run_vllm_qa(
     check_vllm_qa_support(model_ref, ckpt_cfg)
     requested = cfg
     cfg, workers = plan_vllm_qa(cfg, model_ref)
+    hadamard_plan = plan_vllm_online_hadamard(model_ref, ckpt_cfg, cfg)
     python, python_origin = resolve_worker_python(cfg)
     fingerprint = checkpoint_fingerprint(model_ref)
     if expected_fingerprint is not None and fingerprint["sha256"] != expected_fingerprint["sha256"]:
@@ -582,6 +613,9 @@ def run_vllm_qa(
         "include_path": include,
         "output_dir": str(raw_dir),
     }
+    if hadamard_plan is not None:
+        spec["online_hadamard"] = {"plan": hadamard_plan.to_json()}
+        logger.info("QA: vLLM applies the eval loader's online Hadamard transforms to %d linears", len(hadamard_plan.linears))
     logger.info(
         "QA: vLLM adapter, %d replica(s) x %d GPU(s) (dp_mode=%s) with %s (%s); logs in %s",
         dp, tp, cfg.dp_mode, python, python_origin, work_dir,
@@ -622,12 +656,20 @@ def run_vllm_qa(
         "files_unchanged_during_qa": checkpoint_fingerprint(model_ref)["sha256"] == fingerprint["sha256"],
     }
     local = Path(model_ref) if source == "local" else None
+    report["online_hadamard"] = None
+    if hadamard_plan is not None:
+        report["online_hadamard"] = {
+            **hadamard_plan.summary(),
+            "vllm_method": engine.get("quantization"),
+            "replicas": [r.get("online_hadamard") for r in records],
+        }
     report["runtime_format"] = describe_runtime_format(
         backend="vllm",
         parameter_dtypes={engine.get("dtype") or cfg.dtype: 0},
         autoquant=autoquant_quant_metadata(local) if local else None,
         int4_pack_present=bool(local and (local / "int4" / "int4_manifest.json").is_file()),
         vllm_quantization=engine.get("quantization"),
+        online_hadamard=len(hadamard_plan.linears) if hadamard_plan is not None else 0,
     )
     report["parallelism"] = {
         "dp_mode": cfg.dp_mode,
