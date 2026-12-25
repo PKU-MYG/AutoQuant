@@ -460,9 +460,7 @@ class ModelAnalyzer:
         attention output is multiplied by its own token-dependent ``sigmoid(gate)``
         before ``o_proj``.  An offline R2 (V into ``o_proj``) would have to commute
         with all these diagonal matrices, which only permutations and per-channel
-        scalings do, so a Hadamard R2 changes the function.  Behind the gate the
-        same mixing is exact as an online transform of the ``o_proj`` input
-        (``RotationMode.online_hadamard``).
+        scalings do, so a Hadamard R2 changes the function.
         """
         q = self._maybe(block, "self_attn.q_proj")
         if q is None:

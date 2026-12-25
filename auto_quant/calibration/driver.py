@@ -46,6 +46,7 @@ from auto_quant.calibration.qk_phase2 import (
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets, find_residual_sites
 from auto_quant.algorithms.transforms.rotation import exactness
+from auto_quant.algorithms.transforms.rotation.config import check_mode
 from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
 from auto_quant.algorithms.transforms.rotation.local import LocalRotation, parse_sites
 from auto_quant.algorithms.transforms.rotation.record import refuse_rotated_source
@@ -251,18 +252,10 @@ def _rotation_scheme(analyzer, config) -> str | None:
     if rotation is None or not getattr(rotation, "enabled", False):
         return None
     asked, mode = (str(_plain(getattr(rotation, key, value))) for key, value in (("scheme", "auto"), ("mode", "quarot")))
+    check_mode(mode)
     hyper = analyzer.has_hyper_connections
-    if (asked == "local" and mode != "quarot") or (asked == "global" and mode == "online_hadamard"):
+    if asked == "local" and mode != "quarot":
         raise AutoQuantConfigurationError(f"rotation.scheme={asked} is a scheme of rotation.mode=quarot.")
-    if getattr(rotation, "input_scale_path", None) is not None and mode != "online_hadamard":
-        raise AutoQuantConfigurationError(
-            "rotation.input_scale_path (--input-scale-path) holds the scales of rotation.mode=online_hadamard."
-        )
-    if hyper and mode == "online_hadamard":
-        raise AutoQuantConfigurationError(
-            "rotation.mode=online_hadamard does not know the blocks of a model with hyper-connections. rotation.mode=quarot "
-            "with rotation.scheme=auto or local transforms the inputs of its quantized linears in the same way."
-        )
     if hyper and (asked == "global" or mode == "spinquant"):
         raise AutoQuantConfigurationError(
             "A model with hyper-connections has no rotation of its residual stream: every coordinate passes a gate of "
@@ -1340,8 +1333,6 @@ def _fingerprint_payload(config) -> dict:
             payload["rotation"].pop(key, None)
         if not payload["rotation"].get("enabled"):
             payload["rotation"]["online_compensation"] = True  # unread; what older checkpoints say: ``_as_written``
-        elif str(_plain(payload["rotation"].get("mode"))) == "online_hadamard":
-            payload["rotation"]["online_compensation"] = False  # unread, too
     if payload.get("clip_scale_search_dtype") in (None, "weight") or not payload.get("clip_scale_search", True):
         # Added after checkpoints existed; read by the clip search only.
         payload.pop("clip_scale_search_dtype", None)
@@ -1384,13 +1375,6 @@ def _fingerprint_payload(config) -> dict:
         # Same for the q_proj / k_proj solver: ``independent`` is the original
         # behavior, and its rounds / radius / block are unused.
         requant.pop("qk", None)
-    rotation = payload.get("rotation")
-    if isinstance(rotation, dict):
-        # Added after checkpoints existed. The file's contents count: finished blocks were divided by them.
-        path = rotation.pop("input_scale_path", None)
-        if path is not None and rotation.get("enabled"):
-            with open(path, "rb") as f:
-                rotation["input_scales"] = hashlib.sha256(f.read()).hexdigest()
     policy = resolve_requant_policy(config)
     if policy.algorithm == "rtn":
         # ``quant.alpha`` joined the shared schema after RTN checkpoints

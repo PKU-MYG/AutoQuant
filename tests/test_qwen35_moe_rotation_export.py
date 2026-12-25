@@ -20,15 +20,7 @@ from test_qwen35_mtp_rotation import LAYER_TYPES, VOCAB, _ids, _load, _main_and_
 
 from auto_quant import RTNConfig
 from auto_quant.algorithms.quantization.act import ActQuantWrapper, configure_block_actquant, wrap_block_actquant
-from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
 from auto_quant.algorithms.transforms.rotation.hadamard import random_hadamard_matrix
-from auto_quant.algorithms.transforms.rotation.input_scales import (
-    balanced_scale,
-    compute_input_scales,
-    load_input_scales,
-    save_input_scales,
-)
-from auto_quant.algorithms.transforms.rotation.online_hadamard import OnlineHadamardLinear, OnlineHadamardNorm
 from auto_quant.calibration import driver
 from auto_quant.modeling.disk_layerwise import (
     DiskLayerwiseContext,
@@ -40,7 +32,6 @@ from auto_quant.modeling.fused_moe.replace_modules import apply_replacements
 from auto_quant.modeling.moe_unfuse import prepare_fused_moe_after_load
 
 HIDDEN, EXPERTS = 64, 4
-ONLINE = dict(mode="online_hadamard", online_compensation=False)  # residual stream unrotated, Hadamard at the inputs
 REL_TOL = 5e-5  # RMSNorm and RoPE compute in float32
 CPU = torch.device("cpu")
 
@@ -116,14 +107,6 @@ def _image_logits(model):
     return model(input_ids=ids, pixel_values=pixels.to(model.lm_head.weight.dtype), image_grid_thw=grid, **extra).logits.double()
 
 
-@pytest.fixture(scope="module")
-def scales(source, tmp_path_factory):
-    """Balanced input scales of the source model, computed from a few token batches."""
-    path = tmp_path_factory.mktemp("scales") / "scales.safetensors"
-    save_input_scales(compute_input_scales(_text(source), [_ids(s) for s in range(3)]), path)
-    return path
-
-
 def _streamed(source, save_dir=None):
     model = build_meta_model(source, dtype=torch.float64)
     apply_replacements(model)
@@ -161,57 +144,10 @@ def test_rotation_keeps_main_and_mtp_logits(source, online):
     _assert_same_model(model, source)
 
 
-def test_balanced_scale_reaches_the_cauchy_schwarz_bound():
-    torch.manual_seed(0)
-    m, c = torch.rand(64).double() + 0.05, torch.rand(64).double() ** 4 + 0.05
-    c[5] = 100.0  # a massive channel
-    noise = lambda s: float((m / s**2).sum() * (c * s**2).sum())  # noqa: E731
-    bound = float((m * c).sqrt().sum() ** 2)
-    assert noise(balanced_scale(m, c).double()) < 1.01 * bound < 0.3 * noise(torch.ones(64).double())
-
-
-@torch.no_grad()
-def test_input_scales_follow_the_calibration_moments(source, scales):
-    model, batches = _text(source), [_ids(s) for s in range(3)]
-    got = load_input_scales(scales)
-    assert len(got) == len(LAYER_TYPES) and all(len(block) == 2 + 1 + EXPERTS + 1 for block in got.values())
-    linear, seen = model.model.layers[0].linear_attn.out_proj, []
-    linear.register_forward_pre_hook(lambda _, args: seen.append(args[0].flatten(0, -2)))
-    for ids in batches:
-        model(ids)
-    x = torch.cat(seen)
-    want = (linear.weight.square().sum(0) / linear.weight.square().sum() / x.square().mean(0)) ** 0.25
-    want = want / want.square().mean().sqrt()
-    assert _rel(got[0]["linear_attn.out_proj"].double(), want) < 0.02  # bfloat16 and the energy floor
-
-
-@torch.no_grad()
-@pytest.mark.parametrize("scaled", [False, True])
-def test_online_hadamard_leaves_the_residual_stream_alone(source, scales, scaled):
-    """Same hidden states after every block, and nothing outside the blocks changes (embedding, head, MTP, norms)."""
-    model, reference = _text(source), _text(source)
-    settings = dict(ONLINE, input_scale_path=str(scales) if scaled else None)
-    driver._maybe_rotate(model, SimpleNamespace(rotation=_rotation(**settings)), "cpu")
-    saved, plain = model.state_dict(), reference.state_dict()
-    assert all(torch.equal(saved[k], v) for k, v in plain.items() if not k.startswith("model.layers."))
-    for block, ref in zip(model.model.layers, reference.model.layers):
-        for attr in ("input_layernorm", "post_attention_layernorm"):
-            norm = getattr(block, attr)
-            assert isinstance(norm, OnlineHadamardNorm) and norm.eps == getattr(ref, attr).eps
-            assert torch.equal(norm.weight, getattr(ref, attr).weight)
-        linears = [name for name, m in block.named_modules() if isinstance(m, OnlineHadamardLinear)]
-        assert len(linears) == EXPERTS + 2  # routed + shared down_proj, attention output
-    ids = _ids(1)
-    got = model.model(ids, output_hidden_states=True).hidden_states
-    want = reference.model(ids, output_hidden_states=True).hidden_states
-    assert max(_rel(a, b) for a, b in zip(got, want)) < REL_TOL
-    _assert_same_model(model, source)
-
-
-@pytest.mark.parametrize("settings", [{}, ONLINE], ids=["quarot", "online_hadamard"])
-def test_streaming_rotation_keeps_main_and_mtp_logits(source, settings):
+@pytest.mark.parametrize("online", [False, True])
+def test_streaming_rotation_keeps_main_and_mtp_logits(source, online):
     model, ctx = _streamed(source)
-    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(**settings)), CPU, ctx)
+    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(online_compensation=online)), CPU, ctx)
     layers = model.model.layers
     for i in range(len(layers)):
         ctx.load_block(layers, i, CPU)
@@ -252,82 +188,19 @@ def test_disk_layerwise_export_keeps_text_mtp_and_image_inputs(source, tmp_path)
     assert _rel(_image_logits(_composite(out)), _image_logits(_composite(source))) < REL_TOL
 
 
-@pytest.mark.parametrize("scaled", [False, True])
-def test_online_hadamard_export_changes_only_block_weights(source, tmp_path, scales, scaled):
-    from auto_quant.export.exporter import write_quant_settings
-    from eval.model_loader import load_eval_model
-
-    model, ctx = _streamed(source, save_dir=tmp_path / "run" / "layers")
-    config = RTNConfig(rotation=_rotation(**ONLINE, input_scale_path=str(scales) if scaled else None))
-    driver._setup_streaming_rotation(model, config, CPU, ctx)
-    ctx.plan_resume(len(LAYER_TYPES), needs_activations=False)
-    driver._store_rotation(SimpleNamespace(model=model, disk_ctx=ctx))
-    layers = model.model.layers
-    for i in range(len(layers)):
-        ctx.finalize_block(layers, i, ctx.load_block(layers, i, CPU), {})
-    ctx.checkpoint_boundary(len(layers) - 1, final=True)
-    ctx.close()
-
-    out = tmp_path / "assembled"
-    assemble_hf_checkpoint(source, tmp_path / "run" / "layers", out)
-    write_quant_settings(out, "auto_quant", config)
-    sidecar = out / INPUT_SCALES_NAME
-    assert sidecar.exists() == scaled
-    saved, src = _source_tensors(out), _source_tensors(source)
-    assert saved.keys() == src.keys()
-    changed = {k for k in src if not torch.equal(saved[k], src[k])}
-    assert changed and all(".language_model.layers." in k and "layernorm" not in k for k in changed)
-    loaded, settings = load_eval_model(out, dtype=torch.float64)
-    assert settings.needs_runtime_hadamard
-    _assert_same_model(loaded, source)
-    if scaled:
-        sidecar.unlink()
-        with pytest.raises(FileNotFoundError):  # without them the weights compute something else
-            load_eval_model(out, dtype=torch.float64)
-
-
-def test_only_the_scales_of_the_exported_weights_lie_next_to_them(scales, tmp_path):
-    from auto_quant.export.exporter import write_quant_settings
-    from eval.checkpoint import load_eval_checkpoint_config
-
-    sidecar = tmp_path / INPUT_SCALES_NAME
-    for path in (scales, sidecar):  # the second time the file that lies there already
-        write_quant_settings(tmp_path, "auto_quant", RTNConfig(rotation=_rotation(**ONLINE, input_scale_path=str(path))))
-        assert sidecar.read_bytes() == scales.read_bytes()
-        assert load_eval_checkpoint_config(tmp_path).input_scale_path == str(sidecar)
-    for other in (_rotation(**ONLINE), _rotation(), _rotation(enabled=False, input_scale_path=str(scales))):
-        sidecar.write_bytes(scales.read_bytes())
-        write_quant_settings(tmp_path, "auto_quant", RTNConfig(rotation=other))
-        assert not sidecar.exists() and load_eval_checkpoint_config(tmp_path).input_scale_path is None
-
-
-def test_resume_refuses_changed_input_scales(scales, tmp_path):
-    plain, path = RTNConfig(rotation=_rotation(**ONLINE)), tmp_path / "scales.safetensors"
-    assert "input_scale_path" not in driver._fingerprint_payload(plain)["rotation"]  # runs from before the field resume
-    path.write_bytes(scales.read_bytes())
-    config = RTNConfig(rotation=_rotation(**ONLINE, input_scale_path=str(path)))
-    before = driver._config_fingerprint(config)
-    assert before != driver._config_fingerprint(plain)
-    changed = {f"{i}.{name}": scale * 2 for i, block in load_input_scales(path).items() for name, scale in block.items()}
-    save_input_scales(changed, path)
-    assert driver._config_fingerprint(config) != before
-
-
-@pytest.mark.parametrize("rotation", [None, {}, ONLINE, "scaled"], ids=["none", "quarot", "online_hadamard", "scaled"])
-def test_reload_quantizes_the_inputs_that_calibration_quantized(source, tmp_path, rotation, scales):
+@pytest.mark.parametrize("rotation", [None, False, True], ids=["none", "offline", "online_down_proj"])
+def test_reload_quantizes_the_inputs_that_calibration_quantized(source, tmp_path, rotation):
     """Rotated and unrotated checkpoints are scored with the activation quantizers their calibration used."""
     from auto_quant.export import export_model
     from eval.model_loader import load_eval_model
 
-    if rotation == "scaled":
-        rotation = dict(ONLINE, input_scale_path=str(scales))
     model = _text(source)
-    config = RTNConfig(a_bits=4, a_groupsize=32, rotation=None if rotation is None else _rotation(**rotation))
+    config = RTNConfig(a_bits=4, a_groupsize=32, rotation=None if rotation is None else _rotation(online_compensation=rotation))
     if rotation is not None:
         driver._maybe_rotate(model, config, "cpu")
     export_model(copy.deepcopy(model), str(tmp_path / "out"), "auto_quant", config)
     loaded, settings = load_eval_model(tmp_path / "out", dtype=torch.float64)
-    assert (settings.rotate, settings.needs_runtime_hadamard) == ((rotation is not None,) * 2)
+    assert (settings.rotate, settings.needs_runtime_hadamard) == (rotation is not None, bool(rotation))
     for block in model.model.layers:
         wrap_block_actquant(block)
         configure_block_actquant(block, a_bits=4, a_asym=config.a_asym, a_clip_ratio=config.a_clip_ratio, a_groupsize=32)
@@ -341,7 +214,7 @@ def test_reload_quantizes_the_inputs_that_calibration_quantized(source, tmp_path
     assert {m.quantizer.groupsize for m in wrappers.values()} == {32}
 
 
-def test_packed_int4_evaluation_restores_the_wrappers(source, tmp_path, scales):
+def test_packed_int4_evaluation_restores_the_wrappers(source, tmp_path):
     """The packed weights are those of the transformed model: evaluating them needs its Hadamards and input quantizers."""
     from auto_quant import AutoQuant, CalibrationConfig
     from auto_quant.export.exporter import write_quant_settings
@@ -354,7 +227,7 @@ def test_packed_int4_evaluation_restores_the_wrappers(source, tmp_path, scales):
     apply_replacements(model)
     ctx = DiskLayerwiseContext(source, model, save_dir=out / "layers", dtype=torch.bfloat16)
     hydrate_non_block_modules_(model, ctx.loader, device="cpu", dtype=torch.bfloat16)
-    config = RTNConfig(bits=4, group_size=32, a_bits=4, rotation=_rotation(**ONLINE, input_scale_path=str(scales)))
+    config = RTNConfig(bits=4, group_size=32, a_bits=4, rotation=_rotation(online_compensation=True))
     ids = _ids(1)
     calibration = CalibrationConfig(nsamples=len(ids), seqlen=ids.shape[1], batch_size=len(ids))
     AutoQuant(model, config, calibration, calib_data=[ids], device="cpu", disk_ctx=ctx).quantize()
@@ -373,7 +246,7 @@ def test_packed_int4_evaluation_restores_the_wrappers(source, tmp_path, scales):
 
 
 @pytest.mark.parametrize("algorithm", ["rtn", "gptq"])
-def test_requant_solves_the_same_projections_behind_the_online_hadamard(source, scales, algorithm, caplog):
+def test_requant_solves_the_same_projections_behind_the_online_hadamard(source, algorithm, caplog):
     """No residual target or paired input is lost to the wrappers, and the result stays as close to the source."""
     import logging
     import re
@@ -394,7 +267,7 @@ def test_requant_solves_the_same_projections_behind_the_online_hadamard(source, 
             return jobs, _rel(model(_ids(1)).logits.double(), _text(source)(_ids(1)).logits)
 
     plain, _ = quantize()
-    jobs, error = quantize(rotation=_rotation(**ONLINE, input_scale_path=str(scales)))
+    jobs, error = quantize(rotation=_rotation(online_compensation=True))
     assert plain and jobs == plain
     assert error < 0.8  # one missing wrapper alone costs about 1 or more
 
@@ -425,7 +298,32 @@ def test_settings_survive_without_config_yaml(tmp_path):
     (tmp_path / "run_summary.json").write_text(json.dumps({"rotate": True, "quant_config": config.asdict()}))
     assert load_eval_checkpoint_config(tmp_path).online_compensation is True
 
-    (tmp_path / "quant_config.json").write_text(_format_quant_config("auto_quant", RTNConfig(rotation=_rotation(**ONLINE))))
-    got = load_eval_checkpoint_config(tmp_path)
-    assert got.rotation_mode == "online_hadamard" and got.needs_runtime_hadamard
-    assert needs_online_wrappers(got) == ["online Hadamard (every quantized input)"]  # e.g. vLLM must refuse it
+
+@pytest.mark.parametrize("record", ["quant_config.json", "config.yaml", "run_summary.json"])
+def test_checkpoints_of_the_online_hadamard_mode_are_refused(tmp_path, record):
+    """Their weights need transforms that only the branch exp/online-hadamard has."""
+    from eval.checkpoint import load_eval_checkpoint_config
+
+    rotation = {"enabled": True, "mode": "online_hadamard", "online_compensation": False}
+    content = {
+        "quant_config.json": {"rotation": rotation},
+        "config.yaml": {"quant": {"rotation": rotation}},
+        "run_summary.json": {"rotate": True, "quant_config": {"rotation": rotation}},
+    }[record]
+    (tmp_path / record).write_text(json.dumps(content))
+    with pytest.raises(ValueError, match="exp/online-hadamard"):
+        load_eval_checkpoint_config(tmp_path)
+
+
+def test_configurations_that_name_the_mode_are_refused_and_an_unset_scale_path_is_not(source):
+    from auto_quant.algorithms.transforms.rotation import RotationConfig, RotationTransform
+    from auto_quant.exceptions import AutoQuantConfigurationError
+
+    assert RotationConfig.new(input_scale_path=None, seed=3) == RotationConfig(seed=3)
+    with pytest.raises(AutoQuantConfigurationError, match="input_scale_path"):
+        RotationConfig.new(input_scale_path="scales.safetensors")
+    model, config = _text(source), RTNConfig.new(rotation={"mode": "online_hadamard"})
+    with pytest.raises(AutoQuantConfigurationError, match="exp/online-hadamard"):
+        driver._maybe_rotate(model, config, "cpu")
+    with pytest.raises(AutoQuantConfigurationError, match="exp/online-hadamard"):
+        RotationTransform(config.rotation).apply(model, device="cpu")

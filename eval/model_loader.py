@@ -79,7 +79,7 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
             wrap_online_hadamard_for_inference,
         )
 
-        n = wrap_online_hadamard_for_inference(model, ckpt_cfg.rotation_mode, ckpt_cfg.input_scale_path)
+        n = wrap_online_hadamard_for_inference(model)
         logger.info("Restored %d online Hadamard wrappers (mode=%s)", n, ckpt_cfg.rotation_mode)
 
 

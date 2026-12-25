@@ -289,7 +289,6 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     assert "beta" not in legacy["requant"] and "rtn_calibration_schedule" not in legacy["requant"]
     del legacy["requant"]["strategy"]
     del legacy["requant"]["qk"]  # added later, also omitted at its default
-    del legacy["rotation"]["input_scale_path"]  # likewise
     # Added later still, and omitted while the run computes what it did before
     # (H-only, no calibration activation quantization at A16).
     del legacy["requant"]["mismatch"]

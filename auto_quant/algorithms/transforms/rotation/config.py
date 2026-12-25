@@ -3,10 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from auto_quant.config import BaseConfig, StrEnum
-
-
-#: Input scales of a ``mode=online_hadamard`` checkpoint, next to its weights (:attr:`RotationConfig.input_scale_path`).
-INPUT_SCALES_NAME = "online_hadamard_scales.safetensors"
+from auto_quant.exceptions import AutoQuantConfigurationError
 
 
 class RotationMode(StrEnum):
@@ -18,10 +15,13 @@ class RotationMode(StrEnum):
     spinquant = "spinquant"
     """SpinQuant path (R1–R4 via SpinQuantPreprocessor; dense + MoE; hybrid unsupported)."""
 
-    online_hadamard = "online_hadamard"
-    """The residual stream keeps its basis and every RMSNorm its gains. The input of each quantized linear goes
-    through a Hadamard transform at run time instead: both norm outputs, the attention output projection and every
-    ``down_proj``. Embedding, head, vision tower and MTP head stay untouched; inference always needs the wrappers."""
+
+def check_mode(mode) -> None:
+    """Refuse a mode this version does not have, instead of rotating in another way than the configuration says."""
+    name = str(getattr(mode, "value", mode))
+    if name not in {known.value for known in RotationMode}:
+        where = " It is an experiment on the branch exp/online-hadamard." if name == "online_hadamard" else ""
+        raise AutoQuantConfigurationError(f"rotation.mode={name} is not available in this version.{where}")
 
 
 class RotationScheme(StrEnum):
@@ -99,17 +99,12 @@ class RotationConfig(BaseConfig):
     optimized_rotation_path: str | None = None
     """Path to a checkpoint of learned R1/R2 matrices (None = random Hadamard)."""
 
-    input_scale_path: str | None = None
-    """``mode=online_hadamard``: safetensors file with one scale per input channel of every online Hadamard, written by
-    ``scripts/balance_input_scales.py``. The input is multiplied by it before the transform and the weights are divided
-    by it. It moves noise between weights and activations and does not change the full-precision function (None = 1)."""
-
     online_compensation: bool = False
     """R4: wrap ``down_proj`` with a runtime online Hadamard so its input-side
     rotation is applied at inference time (CLI ``--online-compensation``). When
     False, as by default on the command line, only the offline rotations R1 and R2
-    act and the export runs without hooks in any engine. ``scheme=local`` and
-    ``mode=online_hadamard`` ignore it: they transform the input of ``down_proj`` anyway."""
+    act and the export runs without hooks in any engine. ``scheme=local`` ignores
+    it and transforms the input of ``down_proj`` anyway."""
 
     tie_gating: bool = True
     """For tied-embedding models, skip LN fusion and the R1 residual rotation,
@@ -149,12 +144,16 @@ class RotationConfig(BaseConfig):
     spinquant_train_lr: float = 1e-4
     """SGDG learning rate for trainable SpinQuant rotations."""
 
+    def _merge(self, overrides):
+        # A few configurations of December 2026 name this field of another mode, unset.
+        return super()._merge({k: v for k, v in overrides.items() if k != "input_scale_path" or v is not None})
+
     @property
     def needs_runtime_hadamard(self) -> bool:
         """Whether the exported weights compute the right function only behind online Hadamard wrappers.
 
         ``scheme=auto`` depends on the model; this is the answer for one with a plain residual stream.
         """
-        if self.mode == RotationMode.online_hadamard or self.scheme == RotationScheme.around_linears:
+        if self.scheme == RotationScheme.around_linears:
             return True
         return self.mode == RotationMode.quarot and bool(self.online_compensation)

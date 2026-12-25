@@ -8,7 +8,7 @@ import torch.nn as nn
 
 from auto_quant.algorithms.quantization.act import ActQuantizer, configure_block_actquant, wrap_block_actquant
 from auto_quant.algorithms.transforms.rotation.hadamard import online_hadamard
-from auto_quant.algorithms.transforms.rotation.online_hadamard import HadamardInput, OnlineHadamardLinear, OnlineHadamardNorm
+from auto_quant.algorithms.transforms.rotation.online_hadamard import HadamardInput, OnlineHadamardLinear
 from auto_quant.kernels import activation_triton as kernel
 
 cuda = pytest.mark.skipif(
@@ -150,8 +150,7 @@ def test_linears_that_read_one_activation_need_one_launch(monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_scales_may_have_a_dtype_of_their_own(dtype, monkeypatch):
     x, scale = _rows(37, 512, dtype), (torch.rand(512, device="cuda") + 0.5).bfloat16()
-    norm = OnlineHadamardNorm(nn.Identity(), scale)
-    got, want = _both(monkeypatch, lambda: norm(x))
+    got, want = _both(monkeypatch, lambda: online_hadamard(x, scale))
     assert torch.equal(got, want) and torch.equal(got, online_hadamard(x, scale.float()))
 
 

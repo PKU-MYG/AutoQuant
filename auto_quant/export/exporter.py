@@ -69,30 +69,9 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 
 
 def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig, local_rotation=None) -> None:
-    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them.
-
-    So are the input scales, without which the weights of ``rotation.mode=online_hadamard`` compute something else.
-    """
-    import shutil
-
-    from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
-
-    output_path = Path(output_path)
+    """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them."""
     settings = _format_quant_config(format, quant_config, local_rotation)
-    (output_path / "quant_config.json").write_text(settings, encoding="utf-8")
-    scales, copy = _input_scale_path(getattr(quant_config, "rotation", None)), output_path / INPUT_SCALES_NAME
-    if scales is None:
-        copy.unlink(missing_ok=True)
-    elif Path(scales).resolve() != copy.resolve():
-        shutil.copyfile(scales, copy)
-
-
-def _input_scale_path(rotation) -> str | None:
-    """The file with the scales the exported weights were divided by, if they were."""
-    mode = getattr(rotation, "mode", "quarot")
-    if not getattr(rotation, "enabled", False) or str(getattr(mode, "value", mode)) != "online_hadamard":
-        return None
-    return getattr(rotation, "input_scale_path", None)
+    (Path(output_path) / "quant_config.json").write_text(settings, encoding="utf-8")
 
 
 def _rotation_record(rotation, local_rotation=None) -> dict:
@@ -110,7 +89,6 @@ def _rotation_record(rotation, local_rotation=None) -> dict:
         "mode": mode,
         **({"scheme": "global"} if mode == "quarot" else {}),
         "online_compensation": bool(getattr(rotation, "online_compensation", False)),
-        "input_scales": _input_scale_path(rotation) is not None,
         "seed": int(getattr(rotation, "seed", 0)),
     }
 

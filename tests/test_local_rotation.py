@@ -561,15 +561,13 @@ def test_the_rotation_is_on_by_default_and_fits_the_architecture(source):
     assert QuantConfig().rotation.enabled and QuantConfig().clip_scale_search
     assert driver._rotation_scheme(ModelAnalyzer(model), QuantConfig()) == "local"
     assert driver._rotation_scheme(ModelAnalyzer(model), QuantConfig(rotation=RotationConfig(enabled=False))) is None
-    for rotation in (RotationConfig(scheme="global"), RotationConfig(mode="spinquant"), RotationConfig(mode="online_hadamard")):
+    for rotation in (RotationConfig(scheme="global"), RotationConfig(mode="spinquant")):
         with pytest.raises(AutoQuantConfigurationError, match="hyper-connections"):
             driver._rotation_scheme(ModelAnalyzer(model), QuantConfig(rotation=rotation))
 
 
 @pytest.mark.parametrize("settings", [
-    dict(mode="spinquant", scheme="local"), dict(mode="online_hadamard", scheme="local"),
-    dict(mode="online_hadamard", scheme="global"), dict(input_scale_path="scales.safetensors"),
-    dict(mode="spinquant", input_scale_path="scales.safetensors"),
+    dict(mode="spinquant", scheme="local"), dict(mode="online_hadamard"), dict(mode="online_hadamard", scheme="local"),
 ])
 def test_settings_of_another_mode_are_refused_not_ignored(source, settings):
     with pytest.raises(AutoQuantConfigurationError, match="rotation.mode="):
@@ -594,7 +592,7 @@ def test_a_model_without_a_rotation_is_never_left_unrotated_silently(caplog):
     finally:
         logger.removeHandler(caplog.handler)
     assert "WITHOUT the rotation" in caplog.text and not config.rotation.enabled
-    for rotation in (RotationConfig(required=True), RotationConfig(mode="online_hadamard"), RotationConfig(mode="spinquant")):
+    for rotation in (RotationConfig(required=True), RotationConfig(mode="spinquant")):
         with pytest.raises(NotImplementedError, match="--no-rotate"):
             driver._rotation_scheme(ModelAnalyzer(Odd()), QuantConfig(rotation=rotation))
 

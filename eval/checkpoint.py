@@ -22,7 +22,6 @@ class EvalCheckpointConfig:
     rotate: bool = False
     rotation_mode: str = "quarot"
     online_compensation: bool = False
-    input_scale_path: str | None = None
     a_bits: int = 16
     a_asym: bool = False
     a_clip_ratio: float = 1.0
@@ -36,7 +35,7 @@ class EvalCheckpointConfig:
         """Whether the weights compute the right function only behind online Hadamard wrappers."""
         if not self.rotate or self.rotation_mode == "spinquant":
             return False
-        return self.rotation_mode == "online_hadamard" or bool(self.online_compensation)
+        return bool(self.online_compensation)
 
     @property
     def act_quant_config(self) -> SimpleNamespace | None:
@@ -81,16 +80,16 @@ def _optional_int(raw: dict[str, Any], key: str, default: int | None) -> int | N
 
 def _use_rotation(cfg: EvalCheckpointConfig, rotation: dict[str, Any] | None) -> bool:
     """Take over the recorded ``rotation`` of a checkpoint; False if there is no record."""
-    from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
-
     if not isinstance(rotation, dict) or "enabled" not in rotation:
         return False
     cfg.rotate = bool(rotation["enabled"])
     cfg.rotation_mode = str(rotation.get("mode") or cfg.rotation_mode)
+    if cfg.rotate and cfg.rotation_mode == "online_hadamard":
+        raise ValueError(
+            f"{cfg.quant_model} was quantized with rotation.mode=online_hadamard, which this version cannot run: without its "
+            "transforms the weights compute something else. Use the branch exp/online-hadamard."
+        )
     cfg.online_compensation = bool(rotation.get("online_compensation", False))
-    # A copy of the scales lies next to the weights; settings written before the export name the original file.
-    scaled = rotation.get("input_scales") or rotation.get("input_scale_path")
-    cfg.input_scale_path = str(Path(cfg.quant_model) / INPUT_SCALES_NAME) if scaled else None
     return True
 
 

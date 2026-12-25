@@ -206,7 +206,7 @@ The rule for any layer is: go upstream from its input to the first operation tha
 
 Whether the stream can be rotated is thus decided by one property: whether the mixing weights are scalars per stream or vectors over coordinates. In the second case strategy R7 applies unchanged, because it never touches the stream.
 
-Where the stream can be rotated, online transforms may still be the better choice: a global rotation alone leaves every input behind a gate (attention output, `down_proj`) unmixed. A separate implementation of the same idea without means (`mode: online_hadamard`) gave on Qwen3.5-35B-A3B at W4A4 (RTN) a KL of 0.079, against 0.938 for the global rotation and 3.43 without one ([online_hadamard_rotation.md](online_hadamard_rotation.md), emulated on the CPU).
+Where the stream can be rotated, online transforms may still be the better choice: a global rotation alone leaves every input behind a gate (attention output, `down_proj`) unmixed. An experiment with the same idea without means, on the branch `exp/online-hadamard`, gave on Qwen3.5-35B-A3B at W4A4 (RTN) a KL of 0.079, against 0.938 for the global rotation and 3.43 without one (emulated on the CPU).
 
 ---
 
