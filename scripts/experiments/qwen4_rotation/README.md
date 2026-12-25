@@ -35,6 +35,7 @@ python diag_rot.py 6 4                              # all 40 blocks
 python diag_lowrank.py 12 4 1,3,11,20,31
 
 python rotation_report.py                           # rotation_results.csv, layerwise_rotation_diagnostics.csv, rotation_tables.md
+                                                    # (QWEN4_OTHER_SCORES names scores of another evaluator for sets that have none)
 
 # Cost
 python launch.py perf_rotation.py 8                 # prefill and decoding, original against rotated blocks in turns

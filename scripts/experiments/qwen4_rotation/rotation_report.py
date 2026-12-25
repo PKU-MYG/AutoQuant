@@ -8,6 +8,7 @@ rotation_tables.md                   the tables of QWEN4_ROTATION_ABLATION.md
 import csv
 import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -45,9 +46,15 @@ MEANING = {
 }
 
 
+# Scores of the same model from another evaluator stand in where chunk_eval.py has none: "R7_A16=/path/NAME.{set}.pt,R7_A4=...".
+ELSEWHERE = dict(pair.split("=", 1) for pair in os.environ.get("QWEN4_OTHER_SCORES", "").split(",") if pair)
+
+
 # The unquantized models (F_...) are scored on the first windows of the validation set only.
 def score(s, name):
-    return (controls_out if s.startswith("F_") else runs) / "scores" / f"{s}.{name}.pt"
+    path = (controls_out if s.startswith("F_") else runs) / "scores" / f"{s}.{name}.pt"
+    other = Path(ELSEWHERE[s].format(set=name)) if s in ELSEWHERE else path
+    return path if path.exists() or not other.exists() else other
 
 
 def load(s, name):
@@ -94,6 +101,7 @@ for name in plan["sets"]:
             "kl20": w[:, 2].sum() / n / SEQ,
             "top1_agreement": 100 * w[:, 3].sum() / n / POSITIONS if group != "BF16" else 100.0,
             "top1_accuracy": 100 * w[:, 4].sum() / n / POSITIONS,
+            "scored_by": "chunk_eval.py" if score(s, name).is_relative_to(WORK) else "other evaluator",
         }
         for ref in ("R7", "R0"):
             other = f"{ref}_A{bits}"

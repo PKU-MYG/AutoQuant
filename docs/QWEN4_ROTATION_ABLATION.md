@@ -144,7 +144,27 @@ These sets took no part in the choice. WikiText-2 test, 145 windows (BF16: PPL 7
 | R0, W4A4 | no rotation | 9.7151 | 0.5251 | 0.4265 | 70.82 | +0.2179 [+0.2116, +0.2242] | +0.3625 [+0.3556, +0.3694] |
 | R7, W4A4 | the default | 7.8131 | 0.1626 | 0.1422 | 84.14 | – | – |
 
-UltraChat and NuminaMath are complete for the original model and R0 only (`rotation_results.csv`). R1 to R6, R7a and R7b were scored on the validation set alone. The missing scores will be added.
+UltraChat, 64 windows (BF16: PPL 3.4458):
+
+| | Strategy | PPL | KL | KL@20 | top-1 | ΔNLL to R7 | ΔKL to R7 |
+|---|---|---:|---:|---:|---:|---|---|
+| R0, W4A16 | no rotation | 3.5714 | 0.0925 | 0.0848 | 87.91 | +0.0233 [+0.0196, +0.0270] | +0.0520 [+0.0494, +0.0547] |
+| R7, W4A16 | the default | 3.4892 | 0.0405 | 0.0370 | 92.35 | – | – |
+| R0, W4A4 | no rotation | 4.0388 | 0.2926 | 0.2498 | 78.69 | +0.1342 [+0.1289, +0.1395] | +0.2209 [+0.2131, +0.2287] |
+| R7, W4A4 | the default | 3.5316 | 0.0717 | 0.0655 | 89.70 | – | – |
+
+NuminaMath, 42 windows (BF16: PPL 2.3392):
+
+| | Strategy | PPL | KL | KL@20 | top-1 | ΔNLL to R7 | ΔKL to R7 |
+|---|---|---:|---:|---:|---:|---|---|
+| R0, W4A16 | no rotation | 2.4336 | 0.0928 | 0.0875 | 89.89 | +0.0310 [+0.0269, +0.0351] | +0.0497 [+0.0470, +0.0524] |
+| R7, W4A16 | the default | 2.3593 | 0.0431 | 0.0408 | 93.32 | – | – |
+| R0, W4A4 | no rotation | 2.6711 | 0.2308 | 0.2082 | 83.78 | +0.1090 [+0.1024, +0.1156] | +0.1598 [+0.1532, +0.1663] |
+| R7, W4A4 | the default | 2.3953 | 0.0710 | 0.0672 | 91.19 | – | – |
+
+On these two sets R7 was scored by another evaluator (`scored_by` in `rotation_results.csv`): the same checkpoint, windows and reference, but other kernels and batch shapes, which round differently. On WikiText-2, where both evaluators scored R7, they differ by at most 0.0014 in KL and 0.0003 in NLL.
+
+R1 to R6, R7a and R7b were scored on the validation set alone.
 
 ## Reproduction
 
