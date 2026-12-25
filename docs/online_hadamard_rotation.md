@@ -47,6 +47,38 @@ The scales are copied into the checkpoint (`online_hadamard_scales.safetensors`)
 their contents are part of the resume fingerprint. For A4, a clip ratio of 0.8 (`--a-clip-ratio 0.8`) was the best of
 0.7 / 0.8 / 0.9.
 
+## Fused input scales (`--fuse-input-scales`)
+
+Each scaled input is the output of a parameter that acts channel by channel, and that parameter can hold the scale:
+
+| Input | Computed as | The scale goes into |
+| --- | --- | --- |
+| both norm outputs | `g * rms(h)` | norm gains (`g`, or `g - 1` where the model stores that) |
+| every `down_proj` (dense, shared and routed experts) | `act(G h) * (U h)` | rows of `up_proj` |
+| `self_attn.o_proj` | `[sigmoid(gate) *] attention(V h)` | rows of `v_proj` |
+| `linear_attn.out_proj` | `g * rms(a) * silu(z)` | `linear_attn.norm.weight` |
+
+The checkpoint then has no scale file, and plain Hadamard transforms are all that is left at run time. A row of `up_proj` or
+`v_proj` takes the scale in its quantization step: integer codes, zero points, shapes and names stay as they are.
+
+One condition: query heads that read the same value head, and all heads of a GatedDeltaNet, share the parameter, so their
+scales must be equal. `--tied` computes the best scales under this condition (the energies of the tied channels are averaged)
+and matches the norm scales to gains that bfloat16 can store:
+
+```bash
+python scripts/balance_input_scales.py ... --tied --output tied.safetensors
+
+python scripts/run_quantization.py ... --rotate --rotation-mode online_hadamard \
+  --input-scale-path tied.safetensors --fuse-input-scales
+```
+
+`tied.safetensors` is an input of the quantization only. Calibration and solvers see the scales next to the weights, as
+without the option; they are moved when a finished block is stored. Scales that are not tied are refused before the first
+block. Supported models: Qwen3 and Qwen3.5-MoE. `config.json` lists the transforms under
+`quant_method: auto_quant_online_hadamard`, so that vLLM without the plugin refuses the checkpoint
+([vLLM](../eval/README.md#online-hadamard-in-vllm)). Plain `transformers` only prints a warning and computes
+something else: load it with `eval.load_eval_model`.
+
 ## Relation to `rotation.scheme: local`
 
 The default `mode: quarot` has a scheme of the same kind, made for Qwen4

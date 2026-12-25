@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: auto-quant-vllm-hadamard
+Version: 1
+Summary: Declares the vLLM plugin eval.vllm_hadamard of this repository for processes with this directory on PYTHONPATH

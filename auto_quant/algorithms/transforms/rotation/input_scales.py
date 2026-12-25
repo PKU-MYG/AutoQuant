@@ -67,12 +67,15 @@ def online_hadamard_sites(analyzer, block: nn.Module) -> list[HadamardSite]:
     return sites
 
 
-def balanced_scale(weight_energy: torch.Tensor, input_energy: torch.Tensor) -> torch.Tensor:
+def balanced_scale(weight_energy: torch.Tensor, input_energy: torch.Tensor, tie=None) -> torch.Tensor:
     """``(|W_j|^2 / E[x_j^2])^(1/4)``, normalised to mean square 1.
 
+    ``tie`` averages the energies of channels that have to share a scale: the best one under this constraint.
     Rounded to bfloat16 before the weights are divided by it: a wrapper cast to any dtype still cancels them exactly.
     """
     m, c = (e.double() + _ENERGY_FLOOR * e.double().mean() for e in (weight_energy, input_energy))
+    if tie is not None:
+        m, c = tie(m), tie(c)
     if not (m.min() > 0 and c.min() > 0):  # all-zero weight or input: nothing to balance
         return torch.ones_like(m, dtype=torch.bfloat16)
     scale = (m / c) ** 0.25
@@ -80,21 +83,27 @@ def balanced_scale(weight_energy: torch.Tensor, input_energy: torch.Tensor) -> t
 
 
 @torch.no_grad()
-def compute_input_scales(model: nn.Module, batches) -> dict[str, torch.Tensor]:
+def compute_input_scales(model: nn.Module, batches, tied: bool = False) -> dict[str, torch.Tensor]:
     """Balanced scale of every online Hadamard of a full-precision ``model`` (experts unfused), from token batches.
 
     The readers of a norm share its scale. Each counts with unit energy times the share of tokens it sees, so the scale
     minimises the sum of their relative errors. Routers and gates stay in full precision and do not count.
+
+    ``tied``: scales that the parameters of the model can hold (:mod:`.fuse_scales`, ``rotation.fuse_input_scales``).
     """
+    from auto_quant.algorithms.transforms.rotation.fuse_scales import fold_target, require_support
     from auto_quant.calibration.driver import _skip
     from auto_quant.modeling.analyzer import ModelAnalyzer
 
     analyzer = ModelAnalyzer(model)
-    sites = {
-        f"{i}.{site.name}": site
-        for i, block in enumerate(analyzer.get_layers())
-        for site in online_hadamard_sites(analyzer, block)
-    }
+    if tied:
+        require_support(analyzer)
+    sites, targets = {}, {}
+    for i, block in enumerate(analyzer.get_layers()):
+        for site in online_hadamard_sites(analyzer, block):
+            sites[f"{i}.{site.name}"] = site
+            if tied:
+                targets[f"{i}.{site.name}"] = fold_target(analyzer, block, site)
     energy: dict[str, torch.Tensor] = {}
     tokens: Counter = Counter()
 
@@ -136,7 +145,10 @@ def compute_input_scales(model: nn.Module, batches) -> dict[str, torch.Tensor]:
             column = linear.weight.float().square().sum(0).double().cpu()
             share = tokens[f"{key}/{name}"] / tokens[key] if site.is_norm else 1.0
             wanted += share * column / column.sum().clamp_min(torch.finfo(torch.float64).tiny)
-        scales[key] = balanced_scale(wanted, energy[key].cpu() / tokens[key])
+        target = targets.get(key)
+        scales[key] = balanced_scale(wanted, energy[key].cpu() / tokens[key], None if target is None else target.tie)
+        if target is not None and target.is_norm:
+            scales[key] = target.representable(scales[key])
     return scales
 
 

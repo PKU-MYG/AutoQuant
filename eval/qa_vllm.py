@@ -27,7 +27,9 @@ them (``tp_size`` = GPUs, one replica).
 Compatibility: vLLM loads the stored weights as they are. It cannot apply the
 online rotations (QuaRot online Hadamard, SpinQuant) or the activation
 quantization the eval loader restores, so such checkpoints are refused before
-any model or worker starts (:func:`check_vllm_qa_support`). A dense
+any model or worker starts (:func:`check_vllm_qa_support`). The exception is
+``rotation.mode=online_hadamard`` with fused input scales, whose transforms the
+plugin :mod:`eval.vllm_hadamard` applies (one GPU per engine). A dense
 fake-quant checkpoint runs as dense weights; ``runtime_format`` states whether
 vLLM used low-bit kernels.
 
@@ -60,6 +62,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Sequence
 
+from eval.vllm_hadamard import read_record
 from eval.qa import (
     VLLM_DEFAULT_MAX_MODEL_LEN,
     QAConfig,
@@ -104,13 +107,13 @@ def check_vllm_qa_support(model_path: str | Path, ckpt_cfg) -> None:
     ``ckpt_cfg`` is the resolved restore configuration
     (:func:`eval.speed.effective_checkpoint_config`).
     """
-    from eval.speed import needs_online_wrappers
+    from eval.speed import vllm_missing_wrappers
 
-    wrappers = needs_online_wrappers(ckpt_cfg, model_path)
+    wrappers = vllm_missing_wrappers(ckpt_cfg, model_path)
     if wrappers:
         raise ValueError(
             f"--qa-backend vllm cannot evaluate {model_path}: it needs {', '.join(wrappers)}, which "
-            "vLLM does not apply (it loads the stored weights only), so the accuracy would not be "
+            "vLLM does not apply here, so the accuracy would not be "
             "that of the evaluated model. Use --qa-backend hf (the default)."
         )
 
@@ -151,6 +154,11 @@ def plan_vllm_qa(cfg: QAConfig, model_ref: str | Path) -> tuple[QAConfig, list[d
     resolved = cfg.with_topology(visible)
     workers = plan_qa_workers(resolved, visible, os.environ.get("CUDA_VISIBLE_DEVICES"))
     check_tensor_parallel(model_ref, resolved.topology()[1])
+    if resolved.topology()[1] > 1 and read_record(model_ref) is not None:
+        raise ValueError(
+            f"{model_ref} needs an online Hadamard, which the vLLM plugin applies on one GPU per engine: use "
+            "--qa-tp-size 1 (with --qa-dp-size for more GPUs)"
+        )
     return resolved, workers
 
 
@@ -292,7 +300,7 @@ def _interpreter_env(python: str) -> dict:
 
 def worker_env(cfg: QAConfig, python: str, physical: Sequence[str] | None = None) -> dict:
     """The environment of a worker (and of the interpreter probe, without ``physical``)."""
-    from eval.speed import _DISTRIBUTED_ENV
+    from eval.speed import _DISTRIBUTED_ENV, vllm_worker_path
 
     env = dict(os.environ)
     for name in _DISTRIBUTED_ENV:
@@ -301,7 +309,7 @@ def worker_env(cfg: QAConfig, python: str, physical: Sequence[str] | None = None
     if physical is not None and cfg.device_type == "cuda":
         env["CUDA_VISIBLE_DEVICES"] = ",".join(physical)
     python_path = [str(_REPO_ROOT)] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(python_path))
+    env["PYTHONPATH"] = vllm_worker_path(python_path)
     for name, value in WORKER_ENV_DEFAULTS.items():
         env.setdefault(name, value)
     env.update(WORKER_ENV)

@@ -28,6 +28,7 @@ from eval.speed import (
     checkpoint_fingerprint,
     describe_runtime_format,
     needs_online_wrappers,
+    vllm_missing_wrappers,
 )
 
 
@@ -47,9 +48,9 @@ def _checkpoint_config(spec: dict):
     return EvalCheckpointConfig(**raw)
 
 
-def _refuse_wrappers(ckpt_cfg, path: str, backend: str) -> None:
+def _refuse_wrappers(ckpt_cfg, path: str, backend: str, check=needs_online_wrappers) -> None:
     """Worker-side copy of the parent's support check: no wrapper may be skipped silently."""
-    wrappers = needs_online_wrappers(ckpt_cfg, path)
+    wrappers = check(ckpt_cfg, path)
     if wrappers:
         raise RuntimeError(
             f"{backend} cannot apply the inference wrappers this checkpoint needs "
@@ -244,7 +245,7 @@ class _VLLMRunner:
     def load(self) -> None:
         from vllm import LLM, SamplingParams
 
-        _refuse_wrappers(_checkpoint_config(self.spec), self.spec["model_path"], "vLLM")
+        _refuse_wrappers(_checkpoint_config(self.spec), self.spec["model_path"], "vLLM", vllm_missing_wrappers)
         cfg = self.cfg
         shards = cfg.gpus_per_replica
         self.llm = LLM(

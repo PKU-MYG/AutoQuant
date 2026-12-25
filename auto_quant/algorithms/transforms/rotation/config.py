@@ -104,6 +104,11 @@ class RotationConfig(BaseConfig):
     ``scripts/balance_input_scales.py``. The input is multiplied by it before the transform and the weights are divided
     by it. It moves noise between weights and activations and does not change the full-precision function (None = 1)."""
 
+    fuse_input_scales: bool = False
+    """``mode=online_hadamard``: move the input scales into norm gains, ``up_proj`` and ``v_proj`` when a quantized block is
+    stored (:mod:`~auto_quant.algorithms.transforms.rotation.fuse_scales`). The checkpoint then has no scale file and needs
+    plain Hadamard transforms only. ``input_scale_path`` has to hold tied scales (``balance_input_scales.py --tied``)."""
+
     online_compensation: bool = False
     """R4: wrap ``down_proj`` with a runtime online Hadamard so its input-side
     rotation is applied at inference time (CLI ``--online-compensation``). When

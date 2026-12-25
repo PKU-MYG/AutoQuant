@@ -13,6 +13,9 @@ from pathlib import Path
 
 #: ``quantization_config.quant_method`` of a checkpoint that needs its online transforms.
 QUANT_METHOD = "auto_quant_local_rotation"
+#: The same for ``mode=online_hadamard`` with fused input scales: plain Hadamard transforms, which the vLLM plugin of this
+#: repository (``eval.vllm_hadamard``) applies.
+FUSED_HADAMARD_METHOD = "auto_quant_online_hadamard"
 
 
 def _read_json(path: Path) -> dict:
@@ -29,11 +32,11 @@ def marked_rotation(directory: str | Path) -> dict | None:
     return marker.get("rotation") if marker.get("quant_method") == QUANT_METHOD else None
 
 
-def mark_checkpoint(directory: str | Path, rotation: dict | None) -> None:
+def mark_checkpoint(directory: str | Path, rotation: dict | None, method: str = QUANT_METHOD) -> None:
     """Write ``rotation`` (:meth:`LocalRotation.describe`) to ``config.json``; ``None`` takes an earlier mark away."""
     path = Path(directory) / "config.json"
     config = _read_json(path)
-    marked = (config.get("quantization_config") or {}).get("quant_method") == QUANT_METHOD
+    marked = (config.get("quantization_config") or {}).get("quant_method") in (QUANT_METHOD, FUSED_HADAMARD_METHOD)
     if rotation is None and not marked:
         return
     if rotation is None:
@@ -41,7 +44,7 @@ def mark_checkpoint(directory: str | Path, rotation: dict | None) -> None:
     elif not config:
         raise FileNotFoundError(f"{path} is missing: nothing would say that the weights need their online transforms")
     else:
-        config["quantization_config"] = {"quant_method": QUANT_METHOD, "rotation": rotation}
+        config["quantization_config"] = {"quant_method": method, "rotation": rotation}
     path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
@@ -50,7 +53,7 @@ def refuse_rotated_source(model) -> None:
     from auto_quant.exceptions import AutoQuantConfigurationError
 
     marker = getattr(getattr(model, "config", None), "quantization_config", None)
-    if isinstance(marker, dict) and marker.get("quant_method") == QUANT_METHOD:
+    if isinstance(marker, dict) and marker.get("quant_method") in (QUANT_METHOD, FUSED_HADAMARD_METHOD):
         raise AutoQuantConfigurationError(
             "The model to quantize is itself the result of a run with online rotations: its weights are quantized and "
             "stored in rotated coordinates. Start from the original checkpoint."

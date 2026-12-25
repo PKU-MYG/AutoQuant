@@ -36,6 +36,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dataset", type=str, default="neuralmagic")
     p.add_argument("--dataset-root", type=str, default=None)
     p.add_argument("--tokens-cache", type=str, default=None, help="Token cache of the quantization run.")
+    p.add_argument(
+        "--tied", action="store_true",
+        help="Scales for --fuse-input-scales: equal for attention heads that share a value head (all heads of a "
+        "GatedDeltaNet), and matched to the rounding of the norm gains.",
+    )
     return p.parse_args()
 
 
@@ -58,7 +63,7 @@ def main() -> None:
         tokens_cache=args.tokens_cache,
     )
     batches = build_calibration_batches(raw, seqlen=args.seq_len, batch_size=args.batch_size, device="cpu")
-    scales = compute_input_scales(model, batches)
+    scales = compute_input_scales(model, batches, tied=args.tied)
     save_input_scales(scales, args.output)
     spread = max(float(s.max() / s.min()) for s in scales.values())
     print(f"[Info] {len(scales)} input scales from {len(batches)} batches (max / min up to {spread:.1f}) -> {args.output}")

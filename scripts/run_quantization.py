@@ -306,6 +306,13 @@ def get_args() -> argparse.Namespace:
         help="[rotation-mode online_hadamard] Per-channel input scales from scripts/balance_input_scales.py.",
     )
     parser.add_argument(
+        "--fuse-input-scales",
+        action="store_true",
+        help="[rotation-mode online_hadamard] Store the input scales inside norm gains, up_proj and v_proj: the checkpoint "
+        "needs plain Hadamard transforms only and runs in vLLM (eval/README.md). Needs --input-scale-path with the "
+        "scales of scripts/balance_input_scales.py --tied.",
+    )
+    parser.add_argument(
         "--no-tie-gating",
         action="store_true",
         help="Disable tie-gating: untie lm_head and apply full R1+R2 "
@@ -815,6 +822,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "online_compensation": e.quant.rotation.online_compensation,
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
         "input_scale_path": e.quant.rotation.input_scale_path,
+        "fuse_input_scales": e.quant.rotation.fuse_input_scales,
         "no_tie_gating": not e.quant.rotation.tie_gating,
         "spinquant_r1": e.quant.rotation.spinquant_r1,
         "spinquant_r2": e.quant.rotation.spinquant_r2,
@@ -994,6 +1002,7 @@ def _experiment_from_args(args: argparse.Namespace):
             "online_compensation": args.online_compensation,
             "optimized_rotation_path": args.optimized_rotation_path,
             "input_scale_path": args.input_scale_path,
+            "fuse_input_scales": args.fuse_input_scales,
             "tie_gating": not getattr(args, "no_tie_gating", False),
             "spinquant_r1": getattr(args, "spinquant_r1", True),
             "spinquant_r2": getattr(args, "spinquant_r2", True),
@@ -1454,7 +1463,8 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
                 wrap_online_hadamard_for_inference,
             )
 
-            n = wrap_online_hadamard_for_inference(model, args.rotation_mode, args.input_scale_path)
+            scales = None if args.fuse_input_scales else args.input_scale_path
+            n = wrap_online_hadamard_for_inference(model, args.rotation_mode, scales)
             print(f"[Info] restored {n} online Hadamard wrappers for PPL eval")
         if int(getattr(args, "a_bits", 16)) < 16:
             from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference

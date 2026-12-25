@@ -503,8 +503,13 @@ def describe_runtime_format(
     unless an integration supplies low-bit kernels (``hf_quantization`` /
     ``vllm_quantization``) the GEMMs run in that dense dtype.
     """
+    from eval.vllm_hadamard import METHOD
+
     dense = max(parameter_dtypes, key=parameter_dtypes.get) if parameter_dtypes else "unknown"
     kernel_quant = vllm_quantization if backend == "vllm" else (hf_quantization or {}).get("quant_method")
+    plugin = kernel_quant == METHOD  # dense weights; only the transforms are added
+    if plugin:
+        kernel_quant = None
     if kernel_quant:
         kernels = f"{kernel_quant} low-bit kernels ({'vLLM' if backend == 'vllm' else 'transformers'})"
     else:
@@ -520,6 +525,8 @@ def describe_runtime_format(
     else:
         weights = f"unquantized {dense}"
     extras = []
+    if plugin and backend == "vllm":
+        extras.append("online Hadamard at every quantized input (vLLM plugin, native transform)")
     if online_hadamard:
         extras.append(f"online Hadamard on {online_hadamard} linears")
     if act_quant:
@@ -570,6 +577,10 @@ def effective_checkpoint_config(model_path: str | Path, ckpt_cfg=None, rotate: b
     return cfg
 
 
+#: The wrappers of ``rotation.mode=online_hadamard`` in the list of :func:`needs_online_wrappers`.
+HADAMARD_WRAPPER = "online Hadamard (every quantized input)"
+
+
 def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> list[str]:
     """Inference-time wrappers the eval loader restores under ``ckpt_cfg`` (resolved settings).
 
@@ -584,8 +595,7 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     elif ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
         wrappers.append("SpinQuant online rotations")
     elif ckpt_cfg.needs_runtime_hadamard:
-        sites = "every quantized input" if ckpt_cfg.rotation_mode == "online_hadamard" else "down_proj"
-        wrappers.append(f"online Hadamard ({sites})")
+        wrappers.append(HADAMARD_WRAPPER if ckpt_cfg.rotation_mode == "online_hadamard" else "online Hadamard (down_proj)")
     act_quant = ckpt_cfg.act_quant_config
     if act_quant is None and model_path is not None:
         from eval.model_loader import effective_act_quant_config
@@ -594,6 +604,31 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     if act_quant is not None:
         wrappers.append(f"activation quantization (a_bits={act_quant.a_bits})")
     return wrappers
+
+
+def vllm_missing_wrappers(ckpt_cfg, model_path: str | Path) -> list[str]:
+    """The wrappers of :func:`needs_online_wrappers` that vLLM cannot apply.
+
+    The plugin :mod:`eval.vllm_hadamard` applies the transforms of ``rotation.mode=online_hadamard`` if the checkpoint has
+    them in its ``config.json``, which means that its weights hold the input scales (``rotation.fuse_input_scales``).
+    """
+    from eval.vllm_hadamard import read_record
+
+    wrappers = needs_online_wrappers(ckpt_cfg, model_path)
+    if read_record(model_path) is None:
+        return wrappers
+    if not (ckpt_cfg.needs_runtime_hadamard and ckpt_cfg.rotation_mode == "online_hadamard"):
+        return ["the online Hadamard its config.json asks for, which these settings switch off"]
+    if ckpt_cfg.input_scale_path is not None:
+        return ["input scales next to weights whose config.json says that they are fused"]
+    return [name for name in wrappers if name != HADAMARD_WRAPPER]
+
+
+def vllm_worker_path(python_path: list[str]) -> str:
+    """``PYTHONPATH`` of a process that runs vLLM: every process the engine starts finds the plugin."""
+    from eval.vllm_hadamard import ENTRY_POINT_PATH
+
+    return os.pathsep.join(dict.fromkeys([*python_path, str(ENTRY_POINT_PATH)]))
 
 
 def restore_settings(ckpt_cfg, model_path: str | Path) -> dict:
@@ -631,11 +666,13 @@ def check_speed_support(model_path: str | Path, cfg: SpeedConfig, ckpt_cfg=None)
             import vllm  # noqa: F401
         except ImportError as exc:
             raise RuntimeError("--speed-backend vllm needs the vllm package in this environment") from exc
-        if wrappers:
+        if missing := vllm_missing_wrappers(ckpt_cfg, model_path):
             raise ValueError(
-                f"vLLM cannot apply the inference wrappers this checkpoint needs ({', '.join(wrappers)}); "
+                f"vLLM cannot apply the inference wrappers this checkpoint needs ({', '.join(missing)}); "
                 "its speed would not be that of the evaluated model. Use --speed-backend hf."
             )
+        if wrappers and cfg.gpus_per_replica > 1:
+            raise ValueError("The online Hadamard of this checkpoint needs one GPU per vLLM engine (--speed-gpus-per-replica 1).")
     if cfg.backend == "hf" and cfg.model_sharding == "tensor_parallel":
         if wrappers:
             raise ValueError(
@@ -724,7 +761,7 @@ def _launch(layout: list[dict], spec: dict, work_dir: Path) -> list[dict]:
                     env.pop(name, None)
                 else:
                     env[name] = value
-            env["PYTHONPATH"] = os.pathsep.join(python_path)
+            env["PYTHONPATH"] = vllm_worker_path(python_path)
             tag = f"replica{proc['replica']}_rank{proc['rank']}"
             spec_path = work_dir / f"{tag}.json"
             spec_path.write_text(

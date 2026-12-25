@@ -90,6 +90,8 @@ def _use_rotation(cfg: EvalCheckpointConfig, rotation: dict[str, Any] | None) ->
     cfg.online_compensation = bool(rotation.get("online_compensation", False))
     # A copy of the scales lies next to the weights; settings written before the export name the original file.
     scaled = rotation.get("input_scales") or rotation.get("input_scale_path")
+    if rotation.get("fused_input_scales") or rotation.get("fuse_input_scales"):
+        scaled = False  # the weights hold them
     cfg.input_scale_path = str(Path(cfg.quant_model) / INPUT_SCALES_NAME) if scaled else None
     return True
 

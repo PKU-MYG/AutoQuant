@@ -30,6 +30,10 @@ rotation = ["fast-hadamard-transform>=1.1.0"]
 gptq-ref = ["sentencepiece", "requests", "loguru", "termcolor"]
 extras = ["protobuf", "einops", "matplotlib"]
 
+# vLLM loads these checkpoints (rotation.fuse_input_scales) only where this package is installed (eval/README.md).
+[project.entry-points."vllm.general_plugins"]
+auto_quant_online_hadamard = "eval.vllm_hadamard:register"
+
 [tool.setuptools.packages.find]
 include = ["auto_quant*", "eval*"]
 

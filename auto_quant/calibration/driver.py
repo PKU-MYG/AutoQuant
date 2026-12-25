@@ -258,6 +258,13 @@ def _rotation_scheme(analyzer, config) -> str | None:
         raise AutoQuantConfigurationError(
             "rotation.input_scale_path (--input-scale-path) holds the scales of rotation.mode=online_hadamard."
         )
+    if getattr(rotation, "fuse_input_scales", False) and (
+        mode != "online_hadamard" or getattr(rotation, "input_scale_path", None) is None
+    ):
+        raise AutoQuantConfigurationError(
+            "rotation.fuse_input_scales (--fuse-input-scales) moves the scales of rotation.mode=online_hadamard into the "
+            "weights; it needs rotation.input_scale_path with the output of scripts/balance_input_scales.py --tied."
+        )
     if hyper and mode == "online_hadamard":
         raise AutoQuantConfigurationError(
             "rotation.mode=online_hadamard does not know the blocks of a model with hyper-connections. rotation.mode=quarot "
@@ -1388,6 +1395,8 @@ def _fingerprint_payload(config) -> dict:
     if isinstance(rotation, dict):
         # Added after checkpoints existed. The file's contents count: finished blocks were divided by them.
         path = rotation.pop("input_scale_path", None)
+        if not rotation.get("fuse_input_scales"):
+            rotation.pop("fuse_input_scales", None)
         if path is not None and rotation.get("enabled"):
             with open(path, "rb") as f:
                 rotation["input_scales"] = hashlib.sha256(f.read()).hexdigest()
@@ -2594,6 +2603,27 @@ def _check_act_quant(config) -> None:
     )
 
 
+def _fuse_input_scales(session: _Session, block: _Block) -> None:
+    """``rotation.fuse_input_scales``: the finished block takes the input scales of its online transforms into its parameters.
+
+    Everything that is stored or returned from here on (weights, quantizers) belongs to plain transforms.
+    """
+    rotation = getattr(session.config, "rotation", None)
+    if not (getattr(rotation, "enabled", False) and getattr(rotation, "fuse_input_scales", False)):
+        return
+    from auto_quant.algorithms.transforms.rotation.fuse_scales import fuse_block
+
+    keys = {key.replace(".module", ""): key for key in block.qkeys}
+
+    def quantizer_of(name: str):
+        key = keys.get(_quantizer_key(block.index, name))
+        if key is None and not _skip(name, session.config):
+            raise RuntimeError(f"block {block.index}: {name} was quantized, but its grid is not known to this process")
+        return None if key is None else session.quantizers[key]
+
+    fuse_block(session.analyzer, block.layer, quantizer_of)
+
+
 def _persist_block(session: _Session, block: _Block) -> None:
     """Store the quantized block and release what it owned.
 
@@ -2606,6 +2636,7 @@ def _persist_block(session: _Session, block: _Block) -> None:
     if block.fp_cache is not None:
         block.fp_cache.clear_cache()
         block.fp_cache = None
+    _fuse_input_scales(session, block)
     disk_ctx = session.disk_ctx
     if disk_ctx is not None:
         disk_ctx.finalize_block(session.layers, i, block.layer, session.quantizers)

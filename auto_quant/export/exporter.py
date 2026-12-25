@@ -29,6 +29,10 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
         unwrap_online_hadamard_for_export,
     )
 
+    if _fuses_input_scales(getattr(quant_config, "rotation", None)):
+        from auto_quant.algorithms.transforms.rotation.fuse_scales import fuse_model
+
+        fuse_model(model)  # nothing left to do after a quantization run
     n_unwrapped = unwrap_online_hadamard_for_export(model)
     if n_unwrapped:
         import logging
@@ -71,26 +75,48 @@ def export_model(model: "torch.nn.Module", output_dir: str, format: str, quant_c
 def write_quant_settings(output_path: Path, format: str, quant_config: QuantConfig, local_rotation=None) -> None:
     """``quant_config.json``: what has to be known to load the weights in ``output_path``, written along with them.
 
-    So are the input scales, without which the weights of ``rotation.mode=online_hadamard`` compute something else.
+    So are the input scales, without which the weights of ``rotation.mode=online_hadamard`` compute something else. With
+    ``rotation.fuse_input_scales`` the weights hold them; ``config.json`` then names the plain transforms that are left.
     """
     import shutil
 
     from auto_quant.algorithms.transforms.rotation.config import INPUT_SCALES_NAME
+    from auto_quant.algorithms.transforms.rotation.record import FUSED_HADAMARD_METHOD, mark_checkpoint
 
     output_path = Path(output_path)
     settings = _format_quant_config(format, quant_config, local_rotation)
     (output_path / "quant_config.json").write_text(settings, encoding="utf-8")
-    scales, copy = _input_scale_path(getattr(quant_config, "rotation", None)), output_path / INPUT_SCALES_NAME
+    rotation = getattr(quant_config, "rotation", None)
+    if _fuses_input_scales(rotation):
+        mark_checkpoint(output_path, _fused_hadamard_record(quant_config), FUSED_HADAMARD_METHOD)
+    scales, copy = _input_scale_path(rotation), output_path / INPUT_SCALES_NAME
     if scales is None:
         copy.unlink(missing_ok=True)
     elif Path(scales).resolve() != copy.resolve():
         shutil.copyfile(scales, copy)
 
 
-def _input_scale_path(rotation) -> str | None:
-    """The file with the scales the exported weights were divided by, if they were."""
+def _is_online_hadamard(rotation) -> bool:
     mode = getattr(rotation, "mode", "quarot")
-    if not getattr(rotation, "enabled", False) or str(getattr(mode, "value", mode)) != "online_hadamard":
+    return bool(getattr(rotation, "enabled", False)) and str(getattr(mode, "value", mode)) == "online_hadamard"
+
+
+def _fuses_input_scales(rotation) -> bool:
+    return _is_online_hadamard(rotation) and bool(getattr(rotation, "fuse_input_scales", False))
+
+
+def _fused_hadamard_record(quant_config) -> dict:
+    """What an engine has to do for these weights: a Hadamard transform at each site, and the activation quantization."""
+    from auto_quant.algorithms.transforms.rotation.fuse_scales import site_record
+    from auto_quant.algorithms.transforms.rotation.input_scales import load_input_scales
+
+    scales = load_input_scales(quant_config.rotation.input_scale_path)
+    return {"format": 1, "sites": site_record(scales), "a_bits": int(getattr(quant_config, "a_bits", 16))}
+
+
+def _input_scale_path(rotation) -> str | None:
+    """The file with the scales the exported weights were divided by and still need, if there are any."""
+    if not _is_online_hadamard(rotation) or _fuses_input_scales(rotation):
         return None
     return getattr(rotation, "input_scale_path", None)
 
@@ -111,6 +137,7 @@ def _rotation_record(rotation, local_rotation=None) -> dict:
         **({"scheme": "global"} if mode == "quarot" else {}),
         "online_compensation": bool(getattr(rotation, "online_compensation", False)),
         "input_scales": _input_scale_path(rotation) is not None,
+        **({"fused_input_scales": True} if _fuses_input_scales(rotation) else {}),
         "seed": int(getattr(rotation, "seed", 0)),
     }
 

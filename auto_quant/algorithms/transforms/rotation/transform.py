@@ -419,17 +419,22 @@ def _wrap_down_proj_online_hadamard(analyzer) -> int:
     return sum(_wrap_block_down_proj_online_hadamard(analyzer, block) for block in analyzer.get_layers())
 
 
-def _hadamard_block_inputs(analyzer, block, scales: dict | None = None) -> int:
+def _hadamard_block_inputs(analyzer, block, scales: dict | None = None, fusible: bool = False) -> int:
     """Give every quantized linear of ``block`` a Hadamard-transformed input; returns the number of wrappers.
 
     :attr:`RotationMode.online_hadamard`: ``x`` becomes ``x @ diag(scale) @ H`` at run time and all weights that read
     it become ``W @ diag(1 / scale) @ H``, so the block computes the same function of the same residual stream.
+    ``fusible``: only with scales that the parameters of the block can take over later.
     """
     from auto_quant.algorithms.transforms.rotation.hadamard import matmul_hadU
     from auto_quant.algorithms.transforms.rotation.input_scales import online_hadamard_sites
 
     if analyzer.find_fused_expert_params(block):
         raise RuntimeError("The online Hadamard needs one nn.Linear per routed expert; unfuse the stacked experts.")
+    if fusible:
+        from auto_quant.algorithms.transforms.rotation.fuse_scales import check_scales
+
+        check_scales(analyzer, block, scales)
     for site in online_hadamard_sites(analyzer, block):
         for weight in site.weights:
             W = weight.data.double()
@@ -674,7 +679,10 @@ class StreamingRotation:
         if self.online_inputs:
             with torch.no_grad():
                 scales = None if self.input_scales is None else self.input_scales[idx]
-                _staged(block, device, lambda: _hadamard_block_inputs(self.analyzer, block, scales))
+                _staged(
+                    block, device,
+                    lambda: _hadamard_block_inputs(self.analyzer, block, scales, self.config.fuse_input_scales),
+                )
             self._rotated_blocks.add(idx)
             return
         # Already wrapped => this block was rotated earlier in the run.
@@ -845,11 +853,11 @@ class RotationTransform:
             from auto_quant.algorithms.transforms.rotation.input_scales import load_input_scales
 
             scales = load_input_scales(self.config.input_scale_path)
-            blocks = analyzer.get_layers()
+            blocks, fusible = analyzer.get_layers(), self.config.fuse_input_scales
             with torch.no_grad():
                 for i, block in enumerate(blocks):
                     of_block = None if scales is None else scales[i]
-                    _staged(block, dev, lambda b=block, s=of_block: _hadamard_block_inputs(analyzer, b, s))
+                    _staged(block, dev, lambda b=block, s=of_block: _hadamard_block_inputs(analyzer, b, s, fusible))
             logger.info(
                 "Online Hadamard on every quantized input of %d blocks (input scales: %s); residual stream unrotated.",
                 len(blocks), self.config.input_scale_path,

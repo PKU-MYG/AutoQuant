@@ -282,7 +282,8 @@ activation quantization the eval loader restores. Such checkpoints, from the
 resolved settings including a `quant_config.json` sidecar, are refused before
 any phase starts, by the same rule as
 `--speed-backend vllm` (`eval.speed.needs_online_wrappers`); use `--qa-backend
-hf` (the default), which restores the wrappers.
+hf` (the default), which restores the wrappers. One kind is accepted:
+[online Hadamard with fused input scales](#online-hadamard-in-vllm).
 A rotation without online compensation is folded into the weights and is
 accepted, as is an explicit `--no-rotate`. The transforms of a local rotation
 are part of the checkpoint: `--no-rotate` does not switch them off. A dense fake-quant checkpoint runs
@@ -300,6 +301,33 @@ the eval process terminates and then kills every worker's process group and
 reaps the workers; on Linux a worker also receives SIGTERM if the
 eval process dies. Worker specs, logs and per-replica records stay under
 `<output-dir>/qa_workers/<role>/`.
+
+### Online Hadamard in vLLM
+
+Checkpoints of `rotation.mode: online_hadamard` with `--fuse-input-scales`
+([how they are made](../docs/online_hadamard_rotation.md#fused-input-scales---fuse-input-scales)) need plain Hadamard
+transforms and nothing else. The plugin [`vllm_hadamard`](vllm_hadamard/__init__.py) adds them to vLLM's Qwen3 and
+Qwen3.5-MoE. The eval workers find it by themselves; other vLLM programs (`vllm serve`, `LLM(...)`) need the package in
+vLLM's environment:
+
+```bash
+pip install --no-deps -e /path/to/AutoQuant        # in the environment of vLLM
+vllm serve outputs/qwen3-8b-w4-fused
+```
+
+- The transform is vLLM's native `hadacore_transform`, once per vector: behind a norm it serves attention, router and all
+  experts. Widths that are no power of two (12288 in the MLP of Qwen3-8B) add one product with a 12 x 12 matrix.
+- Weights are dense bfloat16 values on the low-bit grid, as for every AutoQuant checkpoint in vLLM; there are no low-bit
+  kernels, and `runtime_format` says so.
+- The routed experts run on vLLM's Triton backend. The FlashInfer backends compute activation and both products in one
+  kernel, with no place for a transform in between; asking for one of them is an error.
+- One GPU per engine (`--qa-tp-size 1`, `--speed-gpus-per-replica 1`). Tensor, pipeline and expert parallelism, LoRA,
+  speculative decoding and quantized activations (`a_bits < 16`) are refused.
+- `config.json` lists the transforms with their widths and numbers of layers. The model that vLLM builds must have exactly
+  these, or loading fails. Without the plugin vLLM reports an unknown quantization method.
+- Experimental. Written for and checked with vLLM 0.31.0; other releases are refused, because their model code may call a
+  norm in a way that skips the transform (Qwen3.5 in vLLM 0.35 does). Checked on models cut down to one or two layers:
+  full-size models, accuracy and speed have not been measured.
 
 ### Accuracy throughput (`accuracy_performance`)
 
