@@ -106,8 +106,10 @@ class LLM:
         return text, tokens
 
     def generate(self, prompts, sampling_params=None, use_tqdm=False, lora_request=None):
+        from tqdm.auto import tqdm
+
         params = sampling_params if isinstance(sampling_params, list) else [sampling_params] * len(prompts)
-        outputs = []
+        outputs, bar, tokens_in = [], tqdm(total=len(prompts), desc="Processed prompts") if use_tqdm else None, 0
         for prompt, p in zip(prompts, params):
             ids = list(prompt["prompt_token_ids"])
             if self._boom is not None and self._boom in ids:
@@ -120,4 +122,8 @@ class LLM:
                 text, tokens = self._generate(ids, p)
                 outputs.append(SimpleNamespace(prompt_token_ids=ids, prompt_logprobs=None,
                                                outputs=[SimpleNamespace(text=text, token_ids=tokens)]))
+            if bar is not None:  # as in vLLM, which cannot do this with a disabled bar
+                tokens_in += len(ids)
+                bar.postfix = f"est. speed input: {tokens_in / bar.format_dict['elapsed']:.2f} toks/s"
+                bar.update(1)
         return outputs

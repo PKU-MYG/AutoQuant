@@ -24,12 +24,14 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
 import weakref
 from collections import OrderedDict
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -302,6 +304,28 @@ def test_workers_get_the_conda_environment_and_flashinfer_off(tmp_path, monkeypa
     assert qa_vllm.worker_env(QAConfig(backend="vllm"), sys.executable)["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
     override = qa_vllm.worker_env(QAConfig(backend="vllm", env={"VLLM_USE_FLASHINFER_SAMPLER": "1"}), sys.executable)
     assert override["VLLM_USE_FLASHINFER_SAMPLER"] == "1"
+
+
+def test_workers_keep_their_progress_bars(tmp_path, monkeypatch):
+    """vLLM divides by the elapsed time of its bar, which a disabled bar does not count."""
+    monkeypatch.setenv("TQDM_DISABLE", "1")  # the HF accuracy path sets it in this process
+    env = qa_vllm.worker_env(QAConfig(backend="vllm"), sys.executable)
+    assert "TQDM_DISABLE" not in env
+    ckpt = write_tiny_checkpoint(tmp_path / "tiny", seed=5)
+    generate = (
+        "import sys\n"
+        "from eval.qa_vllm_worker import quiet_harness\n"
+        "quiet_harness(progress_bars=True)\n"  # what the worker does first
+        "from vllm import LLM, SamplingParams, TokensPrompt\n"
+        "out = LLM(sys.argv[1]).generate([TokensPrompt([1, 2, 3])], SamplingParams(0.0, max_tokens=2), use_tqdm=True)\n"
+        "assert len(out) == 1\n"
+    )
+    fake_vllm = str(Path(__file__).resolve().parent / "_fake_vllm")
+    paths = {"PYTHONPATH": os.pathsep.join([fake_vllm, env["PYTHONPATH"]])}
+    run = partial(subprocess.run, [sys.executable, "-c", generate, str(ckpt)], capture_output=True, text=True)
+    done = run(env={**env, **paths})
+    assert done.returncode == 0, done.stderr
+    assert "ZeroDivisionError" in run(env={**env, **paths, "TQDM_DISABLE": "1"}).stderr
 
 
 # -- compatibility ----------------------------------------------------------------------------

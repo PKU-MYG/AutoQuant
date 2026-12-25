@@ -779,11 +779,15 @@ def _resolve_custom_task_dir(dataset_root: str | Path | None) -> str | None:
     return None
 
 
-def quiet_harness() -> None:
-    """The harness environment / log levels of the historical HF path."""
+def quiet_harness(*, progress_bars: bool = False) -> None:
+    """The harness environment / log levels of the historical HF path.
+
+    ``progress_bars`` keeps them on: vLLM divides by the elapsed time of its bar, 0 for a disabled one.
+    """
     os.environ.setdefault("HF_DATASETS_TRUST_REMOTE_CODE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    os.environ.setdefault("TQDM_DISABLE", "1")
+    if not progress_bars:
+        os.environ.setdefault("TQDM_DISABLE", "1")
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     for name in ("lm_eval", "datasets", "huggingface_hub", "transformers"):
         logging.getLogger(name).setLevel(logging.ERROR)

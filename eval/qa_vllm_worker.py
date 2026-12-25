@@ -235,7 +235,7 @@ def run_worker(spec: dict, store) -> None:
     rank, world = int(spec["replica"]), int(spec["world"])
     _die_with_parent(int(spec["parent_pid"]))
     cfg = QAConfig.from_json(spec["config"])
-    quiet_harness()
+    quiet_harness(progress_bars=True)
 
     setup_start = time.monotonic()
     from lm_eval import utils as lm_eval_utils

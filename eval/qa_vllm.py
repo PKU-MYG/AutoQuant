@@ -78,12 +78,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 #: Set in each worker (only ``--qa-vllm-env`` overrides them). FlashInfer's sampler
 #: JIT-compiles with nvcc; greedy decoding and prompt log-probabilities never use it.
 WORKER_ENV = {"VLLM_USE_FLASHINFER_SAMPLER": "0"}
-#: Set in each worker unless the caller's environment already sets them.
+#: Set in each worker unless the caller's environment already sets them. The bars go to a log file: one line in 30 s.
 WORKER_ENV_DEFAULTS = {
     "TOKENIZERS_PARALLELISM": "false",
     "HF_DATASETS_TRUST_REMOTE_CODE": "1",
-    "TQDM_DISABLE": "1",
+    "TQDM_MININTERVAL": "30",
 }
+#: Taken out of the workers' environment: vLLM divides by the elapsed time of its progress bar, 0 for a disabled one.
+WORKER_ENV_REMOVED = ("TQDM_DISABLE",)
 #: Conda environment whose python runs the workers when this interpreter cannot import vLLM.
 VLLM_CONDA_ENV = "vllm"
 #: Modules the worker interpreter must import.
@@ -295,7 +297,7 @@ def worker_env(cfg: QAConfig, python: str, physical: Sequence[str] | None = None
     from eval.speed import _DISTRIBUTED_ENV
 
     env = dict(os.environ)
-    for name in _DISTRIBUTED_ENV:
+    for name in (*_DISTRIBUTED_ENV, *WORKER_ENV_REMOVED):
         env.pop(name, None)
     env.update(_interpreter_env(python))
     if physical is not None and cfg.device_type == "cuda":
