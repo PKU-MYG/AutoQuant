@@ -116,11 +116,7 @@ def hadamard_matrix(size: int, device) -> torch.Tensor:
 def transform_rows(
     x: torch.Tensor, scale: Optional[torch.Tensor] = None, shift: Optional[torch.Tensor] = None, block: int = 1
 ) -> torch.Tensor:
-    """:func:`online_hadamard` as tensor operations, on any device.
-
-    The vLLM accuracy backend loads this file alone and calls it (:mod:`eval.vllm_online_hadamard`): the file imports
-    nothing of the package at its top level.
-    """
+    """:func:`online_hadamard` as tensor operations, on any device. What engines compute instead is tested against it."""
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))
     if shift is not None:

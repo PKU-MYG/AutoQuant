@@ -505,11 +505,11 @@ def describe_runtime_format(
     ``vllm_quantization``) the GEMMs run in that dense dtype. A mark of this
     repository in ``config.json`` names online transforms and supplies none.
     """
-    from auto_quant.algorithms.transforms.rotation.record import ROTATION_METHODS
+    from auto_quant.algorithms.transforms.rotation.record import MARKS
 
-    if (hf_quantization or {}).get("quant_method") in ROTATION_METHODS:
+    if (hf_quantization or {}).get("quant_method") in MARKS:
         hf_quantization = None
-    if vllm_quantization in ROTATION_METHODS:
+    if vllm_quantization in MARKS:
         vllm_quantization = None
     dense = max(parameter_dtypes, key=parameter_dtypes.get) if parameter_dtypes else "unknown"
     kernel_quant = vllm_quantization if backend == "vllm" else (hf_quantization or {}).get("quant_method")
@@ -581,10 +581,6 @@ def effective_checkpoint_config(model_path: str | Path, ckpt_cfg=None, rotate: b
     return cfg
 
 
-#: What :func:`needs_online_wrappers` calls the transforms of ``rotation.online_compensation`` and ``rotation.cross_head_hadamard``.
-QUAROT_ONLINE_WRAPPERS = ("online Hadamard (down_proj)", "online Hadamard across the attention heads (o_proj)")
-
-
 def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> list[str]:
     """Inference-time wrappers the eval loader restores under ``ckpt_cfg`` (resolved settings).
 
@@ -599,8 +595,10 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     elif ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
         wrappers.append("SpinQuant online rotations")
     elif ckpt_cfg.needs_runtime_hadamard:
-        needed = (ckpt_cfg.online_compensation, ckpt_cfg.cross_head_hadamard)
-        wrappers += [wrapper for wrapper, is_needed in zip(QUAROT_ONLINE_WRAPPERS, needed) if is_needed]
+        if ckpt_cfg.online_compensation:
+            wrappers.append("online Hadamard (down_proj)")
+        if ckpt_cfg.cross_head_hadamard:
+            wrappers.append("online Hadamard across the attention heads (o_proj)")
     act_quant = ckpt_cfg.act_quant_config
     if model_path is not None:
         from eval.model_loader import effective_act_quant_config
@@ -651,11 +649,10 @@ def check_speed_support(model_path: str | Path, cfg: SpeedConfig, ckpt_cfg=None)
             import vllm  # noqa: F401
         except ImportError as exc:
             raise RuntimeError("--speed-backend vllm needs the vllm package in this environment") from exc
-        if wrappers:
-            raise ValueError(
-                f"vLLM cannot apply the inference wrappers this checkpoint needs ({', '.join(wrappers)}); "
-                "its speed would not be that of the evaluated model. Use --speed-backend hf."
-            )
+        from eval.vllm_serving import check_ranks, plan_vllm
+
+        check_ranks(plan_vllm(model_path, ckpt_cfg, option="--speed-backend"),
+                    cfg.gpus_per_replica if cfg.sharding == "tensor" else 1)
     if cfg.backend == "hf" and cfg.model_sharding == "tensor_parallel":
         if wrappers:
             raise ValueError(

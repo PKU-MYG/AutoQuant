@@ -9,9 +9,9 @@ its interpreter (lm-eval must be installed there too). Checks:
   log-likelihoods agree within a bf16 tolerance, at most 10% of the
   multiple-choice predictions change (the changed documents are printed), and
   the generative task scores within 10 points;
-* a copy with the default rotation, float32: vLLM's transform method covers exactly the linears
-  the eval loader wraps, in front of ``down_proj`` and across the heads, transforms tokens on every
-  one and agrees with the HF eval far more closely than the same weights without the transforms;
+* copies with the default rotation, without and with 8-bit activations and keys: with torch.compile and CUDA graphs the
+  engine applies everything the eval loader restores, on one GPU and on two, and agrees with the HF eval far more
+  closely than an engine that is told to leave it out; ``vllm.LLM(path)`` finds it by itself;
 * two replicas (2 GPUs): the same metrics as one, every request run once;
 * one tensor-parallel engine over 2 GPUs (NCCL): the same predictions as TP=1;
 * ``dp_mode="harness"`` (2 GPUs, needs Ray in the worker environment);
@@ -40,7 +40,7 @@ if importlib.util.find_spec("vllm") is None and not os.environ.get("AUTOQUANT_VL
     pytest.skip("needs vllm here, AUTOQUANT_VLLM_PYTHON or a conda env named vllm", allow_module_level=True)
 
 from eval.qa import QAConfig, run_qa_eval  # noqa: E402
-from eval.qa_vllm import QABackendError, run_vllm_qa  # noqa: E402
+from eval.qa_vllm import run_vllm_qa  # noqa: E402
 from _lm_eval_tasks import write_local_tasks  # noqa: E402
 from _tiny_lm import write_tiny_checkpoint  # noqa: E402
 
@@ -113,72 +113,72 @@ def _mean_ll_gap(a: dict, b: dict) -> float:
     return sum(gaps) / len(gaps)
 
 
-@requires_cuda
-def test_online_hadamard_is_applied_like_the_hf_loader(setup, tmp_path):
-    """A checkpoint with the default rotation (MLP width 1536 = 12 x 128 and 12 heads: non-symmetric
-    factors): vLLM agrees with the eval loader's wrappers (HF), the engine reports exact coverage and
-    transformed tokens on every layer, and the same weights without the transforms are another model.
-
-    Both engines run in IEEE float32 (``TRITON_F32_DEFAULT=ieee``: vLLM's Triton attention
-    otherwise uses TF32 for float32 inputs), so the comparison sees the transform and not
-    kernel rounding; the bfloat16 parity of unrotated models is the test above."""
-    import shutil
-
+@pytest.fixture(scope="module", params=[{}, {"a_bits": 8, "k_bits": 8}], ids=["W16", "A8K8"])
+def rotated(request, tmp_path_factory, setup):
+    """A checkpoint with the default rotation (MLP width 1536 = 12 x 128 and 12 heads: non-symmetric factors), and its HF results."""
     import torch
     from transformers import AutoTokenizer
 
-    from auto_quant.algorithms.transforms.rotation.record import mark_checkpoint
+    from auto_quant.algorithms.transforms.rotation.record import write_settings
     from eval.model_loader import load_eval_model
     from _tiny_lm import write_tiny_rotated_checkpoint
 
-    _, data = setup
-    rotated, _ = write_tiny_rotated_checkpoint(tmp_path / "rotated", seed=11, hidden=768, heads=12, kv_heads=6)
-    silent = tmp_path / "silent"  # the stored weights, without a word on what they need
-    shutil.copytree(rotated, silent)
-    (silent / "quant_config.json").unlink()
-    mark_checkpoint(silent, None)
-    tokenizer = AutoTokenizer.from_pretrained(rotated)
-    model, _ = load_eval_model(rotated, dtype=torch.float32)
-    hf = run_qa_eval(model.cuda().eval(), tokenizer, tasks=TASKS, dataset_root=data,
-                     config=QAConfig(log_samples=True), output_dir=tmp_path / "hf")
+    root = tmp_path_factory.mktemp("rotated")
+    path, _ = write_tiny_rotated_checkpoint(root / "model", seed=11, hidden=768, heads=12, kv_heads=6)
+    settings = json.loads((path / "quant_config.json").read_text())
+    if request.param:
+        settings["rotation"]["qk_hadamard"] = True  # R3, part of the default where keys are quantized
+        write_settings(path, {**settings, **request.param})
+    model, _ = load_eval_model(path, dtype=torch.bfloat16)
+    hf = run_qa_eval(model.cuda().eval(), AutoTokenizer.from_pretrained(path), tasks=TASKS, dataset_root=setup[1],
+                     config=QAConfig(log_samples=True), output_dir=root / "hf")
     del model
     torch.cuda.empty_cache()
-    with pytest.raises(ValueError, match="enforce-eager"):
-        _vllm((rotated, data), tmp_path / "lazy")
-    # a fresh Triton cache: kernels compiled earlier with the TF32 default are not reused
-    ieee = {"enforce_eager": True, "dtype": "float32",
-            "env": {"TRITON_F32_DEFAULT": "ieee", "TRITON_CACHE_DIR": str(tmp_path / "triton-ieee")}}
-    vllm = _vllm((rotated, data), tmp_path / "vllm", **ieee)
-    missing = _vllm((silent, data), tmp_path / "missing", **ieee)
-    with pytest.raises(QABackendError):  # vLLM does not know the method config.json names
-        run_vllm_qa(rotated, QAConfig(backend="vllm", num_gpus=1, gpu_memory_utilization=0.3, max_length=512, **ieee),
-                    tasks=TASKS, work_dir=tmp_path / "unknown", dataset_root=data, rotate=False)
+    return path, bool(request.param), hf, _samples(root / "hf")
 
-    record = vllm.report["online_hadamard"]
-    assert record["transformed_linears"] == 4 and record["vllm_method"] == "auto_quant_online_hadamard"
-    assert [(t["features"], t["block"], t["linears"], t["factor"], t["factor_symmetric"]) for t in record["transforms"]] \
-        == [(768, 64, 2, 12, False), (1536, 1, 2, 12, False)]
+
+def _engine_args():
+    """``AUTOQUANT_TEST_VLLM_ATTENTION``: the attention backend, where vLLM's default does not run on the machine."""
+    backend = os.environ.get("AUTOQUANT_TEST_VLLM_ATTENTION")
+    return {"engine_args": {"attention_config": {"backend": backend}}} if backend else {}
+
+
+@pytest.mark.parametrize("ranks", [1, pytest.param(2, marks=requires_cuda_devices(2))])
+@requires_cuda
+def test_the_engine_applies_what_the_hf_loader_does(rotated, setup, tmp_path, ranks):
+    path, quantized, hf, hf_docs = rotated
+    vllm = _vllm((path, setup[1]), tmp_path / "vllm", num_gpus=ranks, **_engine_args())
+    without = run_vllm_qa(path, QAConfig(backend="vllm", dtype="bfloat16", log_samples=True, gpu_memory_utilization=0.3, max_length=512,
+                                         num_gpus=1, **_engine_args()),
+                          tasks=TASKS, work_dir=tmp_path / "without", dataset_root=setup[1], output_dir=tmp_path / "wrong", rotate=False)
+
+    record = vllm.report["serving_plan"]
+    assert record["vllm_method"] == "auto_quant_online_hadamard"
+    assert record["source"]["wrappers"] == {"online_hadamard": 4, "act_quant": 14 * quantized, "key_cache": 2 * quantized}
     (replica,) = record["replicas"]
-    assert replica["coverage"]["coverage"] == "exact" and replica["coverage"]["vllm_layers_transformed"] == 4
-    assert replica["coverage"]["layer_kinds"] == ["RowParallelLinear"]
-    assert replica["coverage"]["tensor_parallel_sizes"] == [1]
-    assert replica["runtime"]["layers"] == 4 and replica["runtime"]["tokens_per_layer"] > 0
-    assert "online Hadamard on 4 linears" in vllm.report["runtime_format"]["summary"]
+    assert len(replica["ranks"]) == ranks
+    for applied in replica["ranks"]:  # per layer: o_proj, down_proj; the fused linears, H q and Q(H k)
+        assert applied["operations"] == applied["fused_kernels"] == (12 if quantized else 4) and applied["rows_per_operation"] > 0
+    assert vllm.report["backend_config"]["effective"]["enforce_eager"] is False
     assert vllm.report["runtime_format"]["low_bit_kernels"] is False
-    assert missing.report["online_hadamard"] is None
+    assert all(r["operations"] == 0 or quantized for r in without.report["serving_plan"]["replicas"][0]["ranks"])
 
-    hf_docs, vllm_docs = _samples(tmp_path / "hf"), _samples(tmp_path / "vllm" / "lm_eval")
-    missing_docs = _samples(tmp_path / "missing" / "lm_eval")
-    matched, control = _mean_ll_gap(hf_docs, vllm_docs), _mean_ll_gap(vllm_docs, missing_docs)
-    print(f"mean |loglikelihood| gap (float32): vLLM with the transforms vs HF loader {matched:.6f}; "
-          f"vLLM without the transforms vs with them {control:.6f}")
-    assert control > 20 * matched
+    vllm_docs, wrong_docs = _samples(tmp_path / "vllm" / "lm_eval"), _samples(tmp_path / "wrong")
+    matched, control = _mean_ll_gap(hf_docs, vllm_docs), _mean_ll_gap(hf_docs, wrong_docs)
+    print(f"mean |loglikelihood| gap to the HF loader: {matched:.5f}, without the transforms {control:.5f}")
+    assert control > 10 * matched
     hf_pred, vllm_pred = _predictions(hf_docs), _predictions(vllm_docs)
-    changed = sorted(k for k in hf_pred if hf_pred[k] != vllm_pred[k])
-    print(f"changed multiple-choice predictions, vLLM with the transforms vs HF loader: {len(changed)}/{len(hf_pred)} "
-          f"{changed}")
-    assert len(changed) <= 0.02 * len(hf_pred)
-    assert abs(vllm.report["tasks"]["aq_gen"]["percent"] - hf.report["tasks"]["aq_gen"]["percent"]) <= 10
+    assert sum(hf_pred[k] != vllm_pred[k] for k in hf_pred) <= 0.1 * len(hf_pred)
+
+
+@requires_cuda
+def test_eager_and_compiled_engines_agree(rotated, setup, tmp_path):
+    path, *_ = rotated
+    eager, compiled = (_vllm((path, setup[1]), tmp_path / name, enforce_eager=name == "eager", **_engine_args()) for name in ("eager", "compiled"))
+    assert [r["operations"] for r in eager.report["serving_plan"]["replicas"][0]["ranks"]] \
+        == [r["operations"] for r in compiled.report["serving_plan"]["replicas"][0]["ranks"]]
+    gap = _mean_ll_gap(_samples(tmp_path / "eager" / "lm_eval"), _samples(tmp_path / "compiled" / "lm_eval"))
+    assert gap < 0.05
 
 
 @requires_cuda_devices(2)

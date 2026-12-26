@@ -385,16 +385,16 @@ def test_a_checkpoint_says_that_it_needs_its_transforms(source, checkpoint, capl
 
 @pytest.mark.parametrize("without", ((STATE_FILE,), (STATE_FILE, "config.yaml", "quant_config.json")))
 def test_a_checkpoint_without_its_transforms_is_not_evaluated(checkpoint, without, monkeypatch):
-    from eval.qa_vllm import check_vllm_qa_support
     from eval.speed import SpeedConfig, check_speed_support, effective_checkpoint_config
+    from eval.vllm_serving import plan_vllm
 
     monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
 
     def engines_refuse():
-        with pytest.raises(ValueError, match="wrappers"):
+        with pytest.raises(ValueError, match="scheme=local"):
             check_speed_support(checkpoint, SpeedConfig(backend="vllm"))
-        with pytest.raises(ValueError, match="does not apply"):
-            check_vllm_qa_support(checkpoint, effective_checkpoint_config(checkpoint))
+        with pytest.raises(ValueError, match="scheme=local"):
+            plan_vllm(checkpoint, effective_checkpoint_config(checkpoint))
 
     engines_refuse()
     for name in without:

@@ -678,6 +678,7 @@ def test_a_checkpoint_of_a_tied_model_has_a_head_of_its_own(write, tmp_path):
 
 @pytest.mark.parametrize("write", (_memory, _disk))
 def test_the_k_cache_is_quantized_after_loading(write, source, tmp_path):
+    from auto_quant.serving.plan import serving_plan
     from eval.speed import SpeedConfig, check_speed_support
 
     out, quantized = write(source, tmp_path / "out", QUAROT, k_bits=4), []
@@ -694,7 +695,9 @@ def test_the_k_cache_is_quantized_after_loading(write, source, tmp_path):
     assert not torch.equal(_logits(plain), quantized[0])
     wrap_actquant_for_inference(plain, config)
     assert torch.equal(_logits(plain), quantized[0])
-    with patch.dict(sys.modules, vllm=SimpleNamespace(__version__="0")), pytest.raises(ValueError, match="K cache quantization"):
+    keys = serving_plan(out).keys  # what vLLM is told
+    assert len(keys) == 3 and all(key.hadamard and key.quantizer.bits == 4 and key.quantizer.sym for key in keys.values())
+    with patch.dict(sys.modules, vllm=SimpleNamespace(__version__="0")):
         check_speed_support(out, SpeedConfig(backend="vllm"))
 
 

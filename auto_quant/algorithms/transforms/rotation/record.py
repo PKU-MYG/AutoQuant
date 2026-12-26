@@ -41,6 +41,12 @@ ONLINE_HADAMARD_METHOD = "auto_quant_online_hadamard"
 SPINQUANT_METHOD = "auto_quant_spinquant"
 #: Marks of this repository: they name transforms, not a format the weights are stored in.
 ROTATION_METHODS = (QUANT_METHOD, ONLINE_HADAMARD_METHOD, SPINQUANT_METHOD)
+#: The mark of a checkpoint whose weights need no transform, but which was made for quantized activations or a quantized K
+#: cache. An engine that knows nothing of them would load it and evaluate another model.
+QUANTIZERS_METHOD = "auto_quant_input_quantizers"
+
+#: Every mark of this repository.
+MARKS = (*ROTATION_METHODS, QUANTIZERS_METHOD)
 
 #: Where ``config.json`` repeats the settings of the quantizers below 16 bits. Engines ignore the key.
 QUANTIZERS_KEY = "auto_quant_input_quantizers"
@@ -69,9 +75,18 @@ def _read_json(path: Path) -> dict:
     )
 
 
-def _mark(section) -> dict | None:
-    """``section``, a ``quantization_config``, if it is a mark of this repository."""
-    return section if isinstance(section, dict) and section.get("quant_method") in ROTATION_METHODS else None
+def _mark(section, methods=ROTATION_METHODS) -> dict | None:
+    """``section``, a ``quantization_config``, if it is a mark of this repository with one of ``methods``."""
+    return section if isinstance(section, dict) and section.get("quant_method") in methods else None
+
+
+def _any_mark(section) -> dict | None:
+    return _mark(section, MARKS)
+
+
+def serving_method(directory: str | Path) -> str | None:
+    """The quantization method ``config.json`` names if it is one of this repository, else ``None``."""
+    return (_any_mark(_read_json(Path(directory) / "config.json").get("quantization_config")) or {}).get("quant_method")
 
 
 def marked_rotation(directory: str | Path, method: str = QUANT_METHOD) -> dict | None:
@@ -87,7 +102,7 @@ def mark_checkpoint(directory: str | Path, rotation: dict | None, method: str = 
     """Write ``rotation`` (see :func:`marked_rotation`) to ``config.json``; ``None`` takes an earlier mark of any kind away."""
     path = Path(directory) / "config.json"
     config = _read_json(path)
-    if rotation is None and _mark(config.get("quantization_config")) is None:
+    if rotation is None and _any_mark(config.get("quantization_config")) is None:
         return
     if rotation is None:
         del config["quantization_config"]
@@ -126,6 +141,8 @@ def write_settings(directory: str | Path, settings: dict) -> None:
     }
     if quantizers:
         config[QUANTIZERS_KEY] = quantizers
+        if method is None:
+            config["quantization_config"] = {"quant_method": QUANTIZERS_METHOD}
     elif config.pop(QUANTIZERS_KEY, None) is None:
         return
     _write_json(path, config)
@@ -174,7 +191,7 @@ def mark_set_aside(model) -> Iterator[None]:
     an error there. Afterwards the mark is back: the model is still no original to quantize.
     """
     config = getattr(model, "config", None)
-    if (marker := _mark(getattr(config, "quantization_config", None))) is None:
+    if (marker := _any_mark(getattr(config, "quantization_config", None))) is None:
         yield
         return
     del config.quantization_config

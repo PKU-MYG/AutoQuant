@@ -30,8 +30,15 @@ rotation = ["fast-hadamard-transform>=1.1.0"]
 gptq-ref = ["sentencepiece", "requests", "loguru", "termcolor"]
 extras = ["protobuf", "einops", "matplotlib"]
 
+# vLLM finds the quantization method of our checkpoints here, in every process it starts.
+[project.entry-points."vllm.general_plugins"]
+auto_quant = "auto_quant.serving.vllm_plugin:register"
+
 [tool.setuptools.packages.find]
 include = ["auto_quant*", "eval*"]
+
+[tool.setuptools.package-data]
+auto_quant = ["**/*.pt"]
 
 [tool.black]
 line-length = 120

@@ -225,7 +225,7 @@ Differences from the published code:
 
 Before a run the rotation is applied to a copy of one block of every kind, and what the copy adds to the stream is compared with what the original adds. A rotation that changes it is not used: an explicit `--rotate` (`rotation.enabled: true`) is refused with the reason, and the default goes on without rotation and warns. Where the comparison is impossible (blocks that do not run on the CPU) the default stays off as well, and `--rotate` goes on with a warning.
 
-**The checkpoint needs its online transforms.** They cost one Hadamard transform per attention and per MLP input at inference, and the stored weights are wrong without them. `quant_config.json` records every part that was applied, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM refuses and transformers warns about. The loaders of this repository restore the transforms, and the vLLM accuracy backend runs them inside the engine (`eval/README.md`); the tools that cannot apply them refuse the checkpoint, and so does another quantization run. For an engine that knows no online transforms, quantize with `--no-online-compensation --no-cross-head-hadamard`: R1 and R2 are in the weights and need nothing. Checkpoints of earlier releases keep their meaning (what they do not record they do not have). Earlier releases, though, know only R4: evaluate new checkpoints with this one. How the records are read: [Exporting and loading](#exporting-and-loading).
+**The checkpoint needs its online transforms.** They cost one Hadamard transform per attention and per MLP input at inference, and the stored weights are wrong without them. `quant_config.json` records every part that was applied, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM runs with AutoQuant's plugin and refuses without it, and which transformers warns about. The loaders of this repository restore the transforms; in an environment with AutoQuant installed, `vllm serve CHECKPOINT` applies them by itself ([Serving with vLLM](eval/README.md#serving-with-vllm)). The tools that cannot apply them refuse the checkpoint, and so does another quantization run. For an engine that knows no online transforms, quantize with `--no-online-compensation --no-cross-head-hadamard`: R1 and R2 are in the weights and need nothing. Checkpoints of earlier releases keep their meaning (what they do not record they do not have). Earlier releases, though, know only R4: evaluate new checkpoints with this one. How the records are read: [Exporting and loading](#exporting-and-loading).
 
 **K cache.** `--k-bits` below 16 fake-quantizes the keys behind the position embedding, where they enter the cache, in the evaluation and, with `--requant`, on the quantized calibration stream (like `--a-bits`). By default the range is symmetric and spans all keys of a token (`--k-asym`, `--k-clip-ratio`, `--k-groupsize`); one bit needs `--k-asym` (weights: `--w-asym`), because the levels of a symmetric grid would be −1 and 0. R3 rotates queries and keys first, which the attention scores do not see. How few bits work depends on the model, so measure it: with nothing but the keys of Qwen3-0.6B quantized (WikiText-2, 8 × 1024 tokens; PPL 28.2 unquantized), 8 bits give 28.3 with R3 and 32.4 without, 6 bits 28.9 with R3 and a broken model without. 4 bits break it either way; one range per head (`--k-groupsize 128`) and R3 leave a PPL of 110.
 
@@ -690,10 +690,9 @@ KL models are freed, by default tensor-parallel over every visible GPU in
 bfloat16 (`--qa-tp-size 1` makes one replica per GPU instead). The workers run
 the eval interpreter if it imports vLLM, else the python of the conda env named
 `vllm` (or `--qa-vllm-python`); that interpreter needs lm-eval as well.
-For a checkpoint with the default rotation add `--qa-enforce-eager --qa-tp-size 1`:
-the engine then applies its online Hadamard transforms. Mixtures of experts with
-such transforms, Qwen4's transforms, SpinQuant and quantized activations or K
-cache are refused; keep the default `--qa-backend hf` for them:
+The engine applies QuaRot's online Hadamard transforms and the fake quantizers of
+activations and of the K cache, for dense models and mixtures of experts. Qwen4's
+transforms and SpinQuant are refused; keep the default `--qa-backend hf` for them:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m eval \
@@ -1030,8 +1029,8 @@ PYTHONPATH=$PWD python tests/test_rmsnorm_fuse.py
 - SpinQuant dense + MoE full-attention is wired (``mode=spinquant``); hybrid / disk-layerwise SpinQuant still unsupported
 - A16W4 fake-quant for accuracy; int4 pack is a separate export step
 - lm-eval QA requires optional ``pip install 'auto-quant-moe[eval]'`` (``[eval-vllm]`` for the vLLM backend)
-- The default rotation leaves half of two transforms to the runtime: only the tools of this repository run such a checkpoint, and its vLLM accuracy backend only dense models, eagerly and with one GPU per engine. vLLM on its own refuses it, plain transformers loads it with a warning and computes something else, the vLLM speed backend and tensor parallelism refuse it
-- vLLM accuracy cannot evaluate checkpoints with quantized activations or K cache, SpinQuant's or Qwen4's transforms
+- The default rotation leaves half of two transforms to the runtime: only the tools of this repository and vLLM with AutoQuant's plugin run such a checkpoint. vLLM without the plugin refuses it, plain transformers loads it with a warning and computes something else, tensor parallelism of the HF speed backend refuses it
+- vLLM with the plugin computes with fake-quantized values in bf16, so it needs the memory and time of the unquantized model and those of the transforms and quantizers. SpinQuant's and Qwen4's transforms, LoRA and speculative decoding are refused
 - K cache quantization covers the keys only, and attention with a `k_proj` whose forward applies the position embedding by `apply_rotary_pos_emb`; other models are refused
 - Qwen4: the command line needs `--disk-layerwise`; vision and MTP modules are not quantized; its rotated checkpoints need the online transforms, which only the tools of this repository apply (`--no-rotate` for other engines)
 - Rotation is checked on one block of every kind with random inputs; a model whose blocks do not run on the CPU is rotated with a warning that it was not checked

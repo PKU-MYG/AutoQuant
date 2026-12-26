@@ -30,6 +30,8 @@ from eval.speed import (
     needs_online_wrappers,
 )
 
+from eval.vllm_serving import wrapper_counts
+
 
 def _digest(tokens: torch.Tensor) -> str:
     return hashlib.sha256(tokens.to(device="cpu", dtype=torch.int64).contiguous().numpy().tobytes()).hexdigest()
@@ -47,12 +49,12 @@ def _checkpoint_config(spec: dict):
     return EvalCheckpointConfig(**raw)
 
 
-def _refuse_wrappers(ckpt_cfg, path: str, backend: str) -> None:
-    """Worker-side copy of the parent's support check: no wrapper may be skipped silently."""
+def _refuse_wrappers(ckpt_cfg, path: str) -> None:
+    """Worker-side copy of the parent's check for tensor-parallel loading: no wrapper may be skipped silently."""
     wrappers = needs_online_wrappers(ckpt_cfg, path)
     if wrappers:
         raise RuntimeError(
-            f"{backend} cannot apply the inference wrappers this checkpoint needs "
+            "tensor-parallel loading cannot apply the inference wrappers this checkpoint needs "
             f"({', '.join(wrappers)}); its timing would not be that of the evaluated model"
         )
 
@@ -73,7 +75,7 @@ class _HFRunner:
         path = self.spec["model_path"]
         ckpt_cfg = _checkpoint_config(self.spec)
         if self.tensor_parallel:
-            _refuse_wrappers(ckpt_cfg, path, "tensor-parallel loading")
+            _refuse_wrappers(ckpt_cfg, path)
             local_rank = int(os.environ.get("LOCAL_RANK", self.rank))
             if cfg.device_type == "cuda":
                 torch.cuda.set_device(local_rank)
@@ -248,10 +250,12 @@ class _VLLMRunner:
     def load(self) -> None:
         from vllm import LLM, SamplingParams
 
-        _refuse_wrappers(_checkpoint_config(self.spec), self.spec["model_path"], "vLLM")
+        from eval.vllm_serving import EngineEvidence, engine_kwargs, plan_vllm
+
         cfg = self.cfg
         shards = cfg.gpus_per_replica
-        self.llm = LLM(
+        self.plan = plan_vllm(self.spec["model_path"], _checkpoint_config(self.spec), option="--speed-backend")
+        self.llm = LLM(**engine_kwargs(self.plan, dict(
             model=self.spec["model_path"],
             tensor_parallel_size=shards if cfg.sharding == "tensor" else 1,
             pipeline_parallel_size=shards if cfg.sharding == "layers" else 1,
@@ -263,7 +267,8 @@ class _VLLMRunner:
             max_num_seqs=max(cfg.batch_size, 1),
             trust_remote_code=True,
             seed=0,
-        )
+        )))
+        self.evidence = None if self.plan is None else EngineEvidence(self.llm, self.plan)
         self.SamplingParams = SamplingParams
         self.devices = [torch.device("cuda", i) for i in range(torch.cuda.device_count())]
 
@@ -297,13 +302,17 @@ class _VLLMRunner:
         quantization = getattr(model_config, "quantization", None)
         dtype = str(getattr(model_config, "dtype", self.cfg.dtype)).removeprefix("torch.")
         path = Path(self.spec["model_path"])
-        return describe_runtime_format(
+        runtime = describe_runtime_format(
             backend="vllm",
             parameter_dtypes={dtype: 0},
             autoquant=autoquant_quant_metadata(path),
             int4_pack_present=(path / "int4" / "int4_manifest.json").is_file(),
             vllm_quantization=quantization,
+            **wrapper_counts(self.plan),
         )
+        if self.evidence is not None:
+            runtime["serving_plan"] = self.evidence.finish()
+        return runtime
 
     def close(self) -> None:
         del self.llm

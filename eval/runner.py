@@ -310,17 +310,16 @@ def _run_vllm_qa_phase(
 
 
 def _check_vllm_targets(targets, qa: QAConfig) -> None:
-    """Refuse, before any phase runs, what the vLLM accuracy backend cannot run: checkpoints that
-    need online wrappers, a GPU split vLLM would reject, and no interpreter importing vLLM + lm-eval."""
+    """Refuse, before any phase runs, what the vLLM accuracy backend cannot run: checkpoints whose
+    online wrappers it cannot apply, a GPU split vLLM would reject, and no interpreter importing vLLM + lm-eval."""
     import eval.qa_vllm as qa_vllm
     from eval.speed import checkpoint_source, effective_checkpoint_config
 
     for path, ckpt, rotate_override in targets:
         _, ref = checkpoint_source(path)
         resolved = effective_checkpoint_config(ref, ckpt, rotate_override)
-        qa_vllm.check_vllm_qa_support(ref, resolved)
         planned, _workers = qa_vllm.plan_vllm_qa(qa, ref)
-        qa_vllm.plan_vllm_online_hadamard(ref, resolved, planned)
+        qa_vllm.plan_vllm_checkpoint(ref, resolved, planned)
     qa_vllm.resolve_worker_python(qa)
 
 
@@ -360,9 +359,9 @@ def run_benchmark(
     ``qa`` (:class:`eval.qa.QAConfig`; default: the hf backend with
     ``lm_eval_batch_size``) selects the accuracy backend and its settings.
     A ``vllm`` accuracy phase refuses, before any phase runs, checkpoints whose
-    wrappers its engine does not have: it has QuaRot's online Hadamard transforms
-    (:mod:`eval.vllm_online_hadamard`), no other rotations and no quantizers of
-    activations or of the K cache.
+    wrappers its engine does not have: it has QuaRot's online Hadamard transforms and
+    the quantizers of activations and of the K cache (:mod:`eval.vllm_serving`), no
+    other online rotations.
 
     ``ref_cache_identity`` / ``fp_model_generation`` select how FP reference
     caches identify the teacher (see :func:`eval.kl.checkpoint_identity`).
