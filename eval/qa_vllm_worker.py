@@ -12,7 +12,13 @@ the parent's ``TCPStore`` (:class:`ReplicaGroup`). Per-task records go to
 output per task. Any failure is posted to the store before exiting.
 
 Imports only the standard library, ``torch.distributed`` (the store), lm-eval,
-vLLM and :mod:`eval.qa`, so it runs under another environment's interpreter.
+vLLM and :mod:`eval.qa`, so it runs under another environment's interpreter. A
+checkpoint with a serving plan needs that environment to import ``auto_quant`` too.
+
+Online transforms and quantizers (``spec["serving_plan"]``, see :mod:`eval.vllm_serving`): the
+engine gets the plan, and before ``ready`` every rank has to confirm that its model has all of
+it. After the tasks every operation must have processed the same positive number of rows. A
+failed check fails the worker: no score of a checkpoint without what it needs is reported.
 """
 
 from __future__ import annotations
@@ -197,6 +203,7 @@ def describe_engine(adapter) -> dict:
         "engine_in_worker": llm is not None,
         "quantization": getattr(model_config, "quantization", None),
         "dtype": str(dtype).removeprefix("torch.") if dtype is not None else None,
+        "enforce_eager": getattr(model_config, "enforce_eager", None),
         "max_model_len": getattr(model_config, "max_model_len", None),
         "enable_prefix_caching": getattr(cache, "enable_prefix_caching", None),
         "max_num_seqs": getattr(scheduler, "max_num_seqs", None),
@@ -235,7 +242,7 @@ def run_worker(spec: dict, store) -> None:
     rank, world = int(spec["replica"]), int(spec["world"])
     _die_with_parent(int(spec["parent_pid"]))
     cfg = QAConfig.from_json(spec["config"])
-    quiet_harness()
+    quiet_harness(progress_bars=True)
 
     setup_start = time.monotonic()
     from lm_eval import utils as lm_eval_utils
@@ -245,8 +252,20 @@ def run_worker(spec: dict, store) -> None:
 
     group = ReplicaGroup(store, rank, world, float(spec["timeout_s"]))
     meter = RequestMeter(counts_generated=True)
-    adapter = make_adapter_class(VLLM, group, meter)(**spec["adapter"])
+    adapter_kwargs = spec["adapter"]
+    plan = evidence = None
+    if spec.get("serving_plan") is not None:
+        from auto_quant.serving.plan import Plan
+        from eval.vllm_serving import EngineEvidence, engine_kwargs, short_overrides
+
+        plan = Plan.from_json(spec["serving_plan"])
+        adapter_kwargs = engine_kwargs(plan, adapter_kwargs)
+    adapter = make_adapter_class(VLLM, group, meter)(**adapter_kwargs)
     engine_s = time.monotonic() - setup_start
+    engine = describe_engine(adapter)
+    if plan is not None:
+        engine["model_args"] = short_overrides(engine["model_args"], plan)
+        evidence = EngineEvidence(adapter.model, plan)
 
     tasks_start = time.monotonic()
     include = spec.get("include_path")
@@ -256,7 +275,7 @@ def run_worker(spec: dict, store) -> None:
         "replica": rank,
         "pid": os.getpid(),
         "setup": {"start": setup_start, "engine_s": engine_s, "tasks_s": time.monotonic() - tasks_start},
-        "engine": describe_engine(adapter),
+        "engine": engine,
         "versions": {name: package_version(name) for name in ("lm_eval", "vllm", "torch", "transformers")},
         "resolved": names,
         "unmatched": unmatched,
@@ -291,6 +310,13 @@ def run_worker(spec: dict, store) -> None:
             task["entry"] = task_entry(name, output)
         record["tasks"].append(task)
 
+    if evidence is not None:
+        try:
+            record["serving_plan"] = evidence.finish()
+        except RuntimeError as exc:
+            if any(task["status"] == "completed" for task in record["tasks"]):
+                raise  # results exist: they must not be reported without this proof
+            record["serving_plan"] = {"plan": plan.digest, "error": str(exc)}
     record["finished"] = time.monotonic()
     _write_json(Path.cwd() / f"replica{rank}.json", record)
     store.set(f"done:{rank}", "1")

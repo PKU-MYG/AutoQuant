@@ -289,8 +289,25 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--online-compensation",
-        action="store_true",
-        help="With --rotate (QuaRot), keep the down_proj online Hadamard compensation.",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="R4 of QuaRot: a Hadamard matrix in front of every down_proj, half in the weight, half an online "
+        "transform of its input. On by default with --rotation-mode quarot (--no-online-compensation for "
+        "ablations), off with spinquant.",
+    )
+    parser.add_argument(
+        "--cross-head-hadamard",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="[rotation-mode quarot] A Hadamard matrix across the attention heads in front of the output "
+        "projection, half in the weight, half online (on by default).",
+    )
+    parser.add_argument(
+        "--qk-hadamard",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="[rotation-mode quarot] R3: with --k-bits < 16, rotate queries and keys behind the position "
+        "embedding before the keys are quantized (on by default).",
     )
     parser.add_argument(
         "--optimized-rotation-path",
@@ -299,10 +316,11 @@ def get_args() -> argparse.Namespace:
         help="Path to a fixed R1/R2 rotation checkpoint.",
     )
     parser.add_argument(
-        "--no-tie-gating",
-        action="store_true",
-        help="Disable tie-gating: untie lm_head and apply full R1+R2 "
-        "rotation (recommended for Qwen3 dense models).",
+        "--tie-gating",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="For a model with tied embeddings, keep them tied and leave R1 out. By default lm_head gets a weight of "
+        "its own and the whole rotation is applied.",
     )
     parser.add_argument(
         "--spinquant-r1",
@@ -329,8 +347,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--spinquant-online-r1",
         action="store_true",
-        help="[rotation-mode spinquant] Use online (hooked) R1 instead of offline-fused R1. "
-        "Online R1 is NOT serialized by save_pretrained.",
+        help="[rotation-mode spinquant] Online (hooked) R1 instead of offline-fused R1. Refused here: a checkpoint cannot "
+        "hold the hooks. For a model that stays in memory (AutoQuant.quantize) only.",
     )
     parser.add_argument(
         "--spinquant-train",
@@ -389,6 +407,27 @@ def get_args() -> argparse.Namespace:
         "per token and group of N consecutive features (YAML: quant.a_groupsize).",
     )
     parser.add_argument(
+        "--k-bits",
+        type=int,
+        default=None,
+        help="Bits of the keys in the K cache (default 16 = off; YAML: quant.k_bits). Used like --a-bits: in the "
+        "evaluation and, with --requant, on the quantized calibration stream. Values are not quantized.",
+    )
+    parser.add_argument(
+        "--k-asym",
+        default=None,
+        action=argparse.BooleanOptionalAction,
+        help="Asymmetric ranges for the keys (default: symmetric).",
+    )
+    parser.add_argument("--k-clip-ratio", type=float, default=None, help="Clip ratio of the key ranges (default 1.0).")
+    parser.add_argument(
+        "--k-groupsize",
+        type=int,
+        default=None,
+        help="Key quantization range: -1 (default) one range per token over all heads; the size of a head for one "
+        "range per head.",
+    )
+    parser.add_argument(
         "--damp-percent",
         type=float,
         default=None,
@@ -442,9 +481,9 @@ def get_args() -> argparse.Namespace:
         choices=("auto", "on", "off"),
         default="auto",
         help="Activation fake-quant on the quantized calibration stream of a --requant run "
-        "with --a-bits < 16. auto/on: calibrate on the deployed (quantized) activations; "
+        "with --a-bits or --k-bits < 16. auto/on: calibrate on the deployed (quantized) activations; "
         "off: calibrate on unquantized activations. The full-precision reference stream is "
-        "never activation-quantized; evaluation always uses --a-bits.",
+        "never activation-quantized; evaluation always uses --a-bits and --k-bits.",
     )
     parser.add_argument(
         "--requant-min-gain-eps",
@@ -745,7 +784,13 @@ def get_args() -> argparse.Namespace:
         # fields without a CLI option keep their YAML value (see
         # ``_experiment_from_args``).
         parser.set_defaults(preset_experiment=_apply_config_defaults(parser, pre.config))
-    return parser.parse_args()
+    args = parser.parse_args()
+    preset = getattr(args, "preset_experiment", None)
+    if preset is not None and args.rotation_mode != str(preset.quant.rotation.mode):
+        # The online rotations a preset names are those of its own mode.
+        parser.set_defaults(online_compensation=None, cross_head_hadamard=None, qk_hadamard=None)
+        args = parser.parse_args()
+    return args
 
 
 def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
@@ -805,9 +850,10 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "rotation_windows": e.quant.rotation.local_windows,
         "rotation_state": e.quant.rotation.local_state_path,
         "rotation_mode": str(e.quant.rotation.mode),
-        "online_compensation": e.quant.rotation.online_compensation,
+        # Only as far as the preset says so: their defaults depend on the rotation mode, which an option may change.
+        **{name: raw_rotation.get(name) for name in ("online_compensation", "cross_head_hadamard", "qk_hadamard")},
         "optimized_rotation_path": e.quant.rotation.optimized_rotation_path,
-        "no_tie_gating": not e.quant.rotation.tie_gating,
+        "tie_gating": e.quant.rotation.tie_gating,
         "spinquant_r1": e.quant.rotation.spinquant_r1,
         "spinquant_r2": e.quant.rotation.spinquant_r2,
         "spinquant_r3": e.quant.rotation.spinquant_r3,
@@ -909,6 +955,10 @@ def _resolve_solve_intra_parallel_arg(args: argparse.Namespace) -> int:
 #: value (or the schema default) stays unless the option is on the command line.
 _QUANT_PASSTHROUGH_OPTIONS = {
     "a_groupsize": "a_groupsize",
+    "k_bits": "k_bits",
+    "k_asym": "k_asym",
+    "k_clip_ratio": "k_clip_ratio",
+    "k_groupsize": "k_groupsize",
     "damp_percent": "damp_percent",
     "block_size": "block_size",
     "static_groups": "static_groups",
@@ -983,9 +1033,11 @@ def _experiment_from_args(args: argparse.Namespace):
             "local_windows": getattr(args, "rotation_windows", 32),
             "local_state_path": getattr(args, "rotation_state", None),
             "mode": args.rotation_mode,
-            "online_compensation": args.online_compensation,
+            "online_compensation": getattr(args, "online_compensation", None),
+            "cross_head_hadamard": getattr(args, "cross_head_hadamard", None),
+            "qk_hadamard": getattr(args, "qk_hadamard", None),
             "optimized_rotation_path": args.optimized_rotation_path,
-            "tie_gating": not getattr(args, "no_tie_gating", False),
+            "tie_gating": getattr(args, "tie_gating", False),
             "spinquant_r1": getattr(args, "spinquant_r1", True),
             "spinquant_r2": getattr(args, "spinquant_r2", True),
             "spinquant_r3": getattr(args, "spinquant_r3", False),
@@ -1088,6 +1140,7 @@ def _build_standalone_quant_config(args: argparse.Namespace):
 
     from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig
     from auto_quant.config import check_quant_config_supported
+    from auto_quant.exceptions import AutoQuantConfigurationError
 
     quant = _experiment_from_args(args).quant
     values = {f.name: copy.deepcopy(getattr(quant, f.name)) for f in dataclasses.fields(quant)}
@@ -1104,6 +1157,11 @@ def _build_standalone_quant_config(args: argparse.Namespace):
     check_quant_config_supported(config)
     _validate_joint_qk(config)
     resolve_requant_policy(config).check_supported(config)
+    if config.rotation.enabled and config.rotation.mode == "spinquant" and config.rotation.spinquant_online_r1:
+        raise AutoQuantConfigurationError(
+            "--spinquant-online-r1 keeps R1 in hooks in front of the linears, which no checkpoint can hold: what this script "
+            "writes could not be used. Leave it out: R1 is then folded into the weights."
+        )
     return config
 
 
@@ -1238,13 +1296,12 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     import inspect
 
     from auto_quant import AutoQuant, CalibrationConfig
-    from auto_quant.algorithms.transforms.rotation.local import LocalRotation
-    from auto_quant.export.exporter import write_quant_settings
-
+    from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
     from auto_quant.modeling.moe_unfuse import (
         patch_fused_moe_loading,
         prepare_fused_moe_after_load,
     )
+    from eval.model_loader import load_eval_model
 
     device = args.device or "cuda:0"
     device_map = _standalone_device_map(args)
@@ -1346,23 +1403,19 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         if disk_ctx is not None:
             disk_ctx.close()
     elapsed_min = (time.time() - tick) / 60.0
-    # As it was executed: without the default rotation if the model does not support it.
+    # As it was executed: without the default rotation, or the parts of it, that the model does not support.
     quant_config = quant.quant_config
-    args.rotate = bool(quant_config.rotation.enabled)
+    rotation = quant_config.rotation
+    args.rotate, args.qk_hadamard = bool(rotation.enabled), rotation.qk_hadamard
+    if (rotation.applied or {}).get("scheme") == "global":
+        args.online_compensation, args.cross_head_hadamard = rotation.online_compensation, rotation.cross_head_hadamard
 
     if not dp.is_main():
         return {"backend": "standalone", "device": device, "quantized_layers": len(quantizers)}
 
     print(f"Elapsed time: {elapsed_min:.2f} minutes. Quantized {len(quantizers)} layers.")
 
-    if disk_layerwise:
-        from auto_quant.modeling.disk_layerwise import assemble_hf_checkpoint
-
-        assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
-        local = disk_ctx.streaming_rotation if isinstance(disk_ctx.streaming_rotation, LocalRotation) else None
-        write_quant_settings(out_dir, args.format, quant_config, local)
-    else:
-        quant.export(str(out_dir))
+    quant.export(str(out_dir), format=args.format)
     # From here on config.yaml describes these weights, whatever happens to the evaluation.
     for path in {out_dir / "config.yaml", Path(args.save_config or out_dir / "config.yaml")}:
         _experiment_from_args(args).save(str(path))
@@ -1388,8 +1441,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         device_map = ",".join(str(i) for i in range(dp.get_world_size()))
 
     if args.eval_ppl:
-        # Export unwraps OnlineHadamardLinear for HF-compatible keys; re-wrap
-        # before PPL so rotated down_proj stays FP-equivalent.
+        # The model in memory has its online rotations, the assembled checkpoint gets them from its loader.
         if disk_layerwise:
             del model
             torch.cuda.empty_cache()
@@ -1398,15 +1450,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
                 f"[Info] disk-layerwise: reloading assembled checkpoint from "
                 f"{out_dir} (device_map={reload_map})"
             )
-            model = AutoModelForCausalLM.from_pretrained(
-                str(out_dir),
-                config=AutoConfig.from_pretrained(str(out_dir), trust_remote_code=True),
-                dtype=torch.bfloat16,
-                device_map=reload_map,
-                trust_remote_code=True,
-            )
-            if LocalRotation.needed_by(out_dir):  # the other wrappers split packed experts themselves
-                prepare_fused_moe_after_load(model, False)
+            model, _ = load_eval_model(out_dir, dtype=torch.bfloat16, device_map=reload_map)
             eval_device = _resolve_eval_device(model, device)
         elif device_map:
             try:
@@ -1427,33 +1471,11 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         else:
             eval_device = _resolve_eval_device(model, device)
 
-        if LocalRotation.needed_by(out_dir):
-            from auto_quant.modeling.analyzer import ModelAnalyzer
-
-            n = LocalRotation.of_checkpoint(ModelAnalyzer(model), out_dir).wrap_model()
-            print(f"[Info] restored the online rotations of {n} linears for PPL eval")
-        elif args.rotate and getattr(args, "rotation_mode", "quarot") == "spinquant":
-            from auto_quant.algorithms.transforms.rotation.spinquant import (
-                restore_spinquant_hooks_for_inference,
-            )
-
-            n = restore_spinquant_hooks_for_inference(model)
-            if n:
-                print(f"[Info] restored SpinQuant online hooks ({n}) for PPL eval")
-        elif args.rotate and args.online_compensation:
-            from auto_quant.algorithms.transforms.rotation.transform import (
-                wrap_online_hadamard_for_inference,
-            )
-
-            n = wrap_online_hadamard_for_inference(model)
-            print(f"[Info] restored {n} online Hadamard wrappers for PPL eval")
-        if int(getattr(args, "a_bits", 16)) < 16:
-            from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
-
+        if not disk_layerwise and min(quant_config.a_bits, quant_config.k_bits) < 16:
             n_aq = wrap_actquant_for_inference(model, quant_config)
             print(
                 f"[Info] restored ActQuant on {n_aq} linears for PPL eval "
-                f"(a_bits={args.a_bits})"
+                f"(a_bits={quant_config.a_bits}, k_bits={quant_config.k_bits})"
             )
 
         eval_seqlen = int(getattr(args, "eval_seq_len", 2048) or 2048)

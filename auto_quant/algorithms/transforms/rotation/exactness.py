@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Callable
 import torch
 import torch.nn as nn
 
+from auto_quant.algorithms.quantization.key_cache import key_attention, replace_rotary, rotated
+from auto_quant.algorithms.transforms.rotation.hadamard import has_hadamard
 from auto_quant.algorithms.transforms.rotation.local import LocalRotation, kind_of
 from auto_quant.algorithms.transforms.rotation.transform import StreamingRotation, _fuse_ln_linears, towers
 from auto_quant.exceptions import AutoQuantConfigurationError
@@ -40,6 +42,12 @@ _CPU = torch.device("cpu")
 def rotation_name(config: "RotationConfig", scheme: str = "global") -> str:
     """The rotation of a run, for messages."""
     return "the rotation around the quantized linears" if scheme == "local" else "the rotation of the residual stream"
+
+
+def _rotate_queries_and_keys(block: nn.Module) -> None:
+    attention = key_attention(block)
+    if attention is not None:
+        replace_rotary(attention, lambda rotary: lambda *args, **kwargs: tuple(map(rotated, rotary(*args, **kwargs))))
 
 
 class CannotCheck(RuntimeError):
@@ -155,8 +163,6 @@ def global_problem(
     except ValueError as error:  # no Hadamard matrix of this size
         return str(error)
     R1 = None if rotation.skip_r1 else rotation.R1
-    if config.online_compensation and not config.rotate_mlp:
-        return "rotation.online_compensation transforms the input of down_proj, whose weights rotation.rotate_mlp=false leaves"
     if R1 is not None:
         if not (config.rotate_embeddings and config.rotate_head):
             return "rotation.rotate_embeddings=false or rotation.rotate_head=false leaves an end of the residual stream unrotated"
@@ -225,6 +231,24 @@ def local_problem(
 
 
 @torch.no_grad()
+def qk_problem(
+    analyzer: "ModelAnalyzer", config: "RotationConfig", first: torch.Tensor, context, disk_ctx=None
+) -> str | None:
+    """Why rotating queries and keys behind the position embedding (R3) changes what this model computes, or ``None``.
+
+    Attention scores are products of the two. Something else might read them, though, or act on them feature by feature.
+    """
+    if not has_hadamard(analyzer.head_dim):
+        return f"no Hadamard matrix is known for attention heads of {analyzer.head_dim} features"
+    probe = _Probe(analyzer, first, context, disk_ctx)
+    for index in representatives(analyzer):
+        change = probe.change(index, _rotate_queries_and_keys)
+        if _inexact(change):
+            return _describe(analyzer, index, change)
+    return None
+
+
+@torch.no_grad()
 def spinquant_problem(model: nn.Module, analyzer: "ModelAnalyzer", config: "RotationConfig") -> str | None:
     """Why SpinQuant's rotations are not exact on ``model`` (in memory), or ``None``.
 
@@ -268,7 +292,7 @@ def spinquant_problem(model: nn.Module, analyzer: "ModelAnalyzer", config: "Rota
 def find_problem(
     model, analyzer: "ModelAnalyzer", config: "RotationConfig", scheme: str, device, disk_ctx=None, *, asked: bool = False
 ) -> str | None:
-    """Why the rotation ``scheme`` (``global`` or ``local``) should not be used on ``model``, or ``None``.
+    """Why the rotation ``scheme`` (``global``, ``local`` or ``queries_keys``) should not be used on ``model``, or ``None``.
 
     It must be exact. Where that cannot be checked, because the original blocks do not run on the CPU, a rotation the
     user ``asked`` for goes on with a warning (the layout of the model is a known one); the default rotation does not.
@@ -279,7 +303,8 @@ def find_problem(
     try:
         first, args, kwargs = _capture_block_inputs(model, analyzer, tokens, PROBE_TOKENS, device, inps_device=_CPU)
         context = _build_block_context(model, analyzer, tokens, device, args, kwargs)
-        return (local_problem if scheme == "local" else global_problem)(analyzer, config, first, context, disk_ctx)
+        check = {"global": global_problem, "local": local_problem, "queries_keys": qk_problem}[scheme]
+        return check(analyzer, config, first, context, disk_ctx)
     except AutoQuantConfigurationError:
         raise
     except Exception as error:  # noqa: BLE001 - see above

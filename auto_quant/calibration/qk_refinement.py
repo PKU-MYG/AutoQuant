@@ -55,6 +55,7 @@ from auto_quant.calibration.qk_phase2 import (
 )
 from auto_quant.calibration.qk_phase2 import attention_output as _chunked_output
 from auto_quant.config import REQUANT_COMPENSATION
+from auto_quant.utils.checkpoint_files import replaced_checkpoint, weight_map
 from auto_quant.kernels.hessian import accumulate_hessian_
 from auto_quant.kernels.qk_refine import (
     DEFAULT_QK_OBJECTIVE,
@@ -289,11 +290,16 @@ def load_checkpoint_tensors(ckpt_dir) -> Dict[str, torch.Tensor]:
     from safetensors.torch import load_file
 
     tensors: Dict[str, torch.Tensor] = {}
-    for path in sorted(Path(ckpt_dir).glob("*.safetensors")):
-        tensors.update(load_file(str(path)))
-    if not tensors:
-        raise FileNotFoundError(f"no *.safetensors weights in {ckpt_dir}")
+    for name in _weight_files(ckpt_dir):
+        tensors.update(load_file(str(Path(ckpt_dir) / name)))
     return tensors
+
+
+def _weight_files(ckpt_dir) -> list[str]:
+    """The files a loader takes the weights from, not those of an earlier checkpoint in the same directory."""
+    if not (files := sorted(set(weight_map(ckpt_dir).values()))):
+        raise FileNotFoundError(f"no *.safetensors weights in {ckpt_dir}")
+    return files
 
 
 def load_quantizers(ckpt_dir) -> dict:
@@ -664,26 +670,27 @@ def refine_checkpoint(
 
 
 def save_refined_checkpoint(src_dir, out_dir, updates: Dict[str, torch.Tensor]) -> None:
-    """Copy ``src_dir`` (same format) with the refined q/k weights substituted."""
+    """Copy ``src_dir`` (same format) with the refined q/k weights substituted, in place of a checkpoint in ``out_dir``."""
     from safetensors.torch import load_file, save_file
 
-    src_dir, out_dir = Path(src_dir), Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for path in src_dir.iterdir():
-        if path.is_file() and path.suffix != ".safetensors":
-            shutil.copy2(path, out_dir / path.name)
-    pending = dict(updates)
-    for path in sorted(src_dir.glob("*.safetensors")):
-        tensors = load_file(str(path))
-        for key in list(tensors):
-            if key in pending:
-                new = pending.pop(key)
-                if new.shape != tensors[key].shape or new.dtype != tensors[key].dtype:
-                    raise ValueError(f"refined {key} does not match the saved tensor")
-                tensors[key] = new.contiguous()
-        save_file(tensors, str(out_dir / path.name), metadata={"format": "pt"})
-    if pending:
-        raise KeyError(f"refined tensors missing from the checkpoint: {sorted(pending)[:4]}")
+    from auto_quant.algorithms.transforms.rotation.record import checkpoint_settings
+
+    src_dir, pending = Path(src_dir), dict(updates)
+    with replaced_checkpoint(out_dir, checkpoint_settings(src_dir)) as staged:
+        for path in src_dir.iterdir():
+            if path.is_file() and path.suffix != ".safetensors":
+                shutil.copy2(path, staged / path.name)
+        for name in _weight_files(src_dir):
+            tensors = load_file(str(src_dir / name))
+            for key in list(tensors):
+                if key in pending:
+                    new = pending.pop(key)
+                    if new.shape != tensors[key].shape or new.dtype != tensors[key].dtype:
+                        raise ValueError(f"refined {key} does not match the saved tensor")
+                    tensors[key] = new.contiguous()
+            save_file(tensors, str(staged / name), metadata={"format": "pt"})
+        if pending:
+            raise KeyError(f"refined tensors missing from the checkpoint: {sorted(pending)[:4]}")
 
 
 @torch.no_grad()

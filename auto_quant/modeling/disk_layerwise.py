@@ -49,6 +49,7 @@ from auto_quant.modeling.resume_checkpoints import (
 )
 from auto_quant.utils import distributed as dp
 from auto_quant.utils.atomic_io import atomic_torch_save, checkpoint_fsync_enabled
+from auto_quant.utils.checkpoint_files import WEIGHTS_FILE, WEIGHTS_INDEX, replaced_checkpoint, weight_map
 from auto_quant.utils.tensor_stream import write_tensor_file
 
 logger = logging.getLogger("auto_quant")
@@ -71,20 +72,12 @@ class ShardedSafetensorsLoader:
 
     def __init__(self, model_dir: str | Path):
         self.model_dir = Path(model_dir)
-        index_file = self.model_dir / "model.safetensors.index.json"
-        if index_file.is_file():
-            self.weight_map: dict[str, str] = json.loads(index_file.read_text())["weight_map"]
-        else:
-            single = self.model_dir / "model.safetensors"
-            if not single.is_file():
-                raise FileNotFoundError(
-                    f"No model.safetensors(.index.json) under {self.model_dir}; "
-                    "disk-layerwise loading requires a safetensors checkpoint."
-                )
-            from safetensors import safe_open
-
-            with safe_open(str(single), framework="pt") as f:
-                self.weight_map = {k: single.name for k in f.keys()}
+        self.weight_map = weight_map(self.model_dir)
+        if not self.weight_map:
+            raise FileNotFoundError(
+                f"No model.safetensors(.index.json) under {self.model_dir}; "
+                "disk-layerwise loading requires a safetensors checkpoint."
+            )
         self._handles: dict[tuple[str, str], object] = {}
 
     def has(self, key: str) -> bool:
@@ -142,7 +135,7 @@ class ShardedSafetensorsLoader:
 # Strided data sample per shard read by :meth:`ShardedSafetensorsLoader.content_identity`.
 _SOURCE_SAMPLE_BLOCKS = 16
 _SOURCE_SAMPLE_BYTES = 64 * 2**10
-_SOURCE_META_FILES = ("config.json", "model.safetensors.index.json")
+_SOURCE_META_FILES = ("config.json", WEIGHTS_INDEX)
 
 
 def _sampled_file_digest(path: Path) -> str:
@@ -1039,21 +1032,18 @@ class _ShardWriter:
     def finalize(self) -> None:
         self._flush()
         n = len(self._shards)
-        weight_map: dict[str, str] = {}
+        files: dict[str, str] = {}
         for idx, (tmp_name, keys) in enumerate(self._shards):
             final = (
-                "model.safetensors"
+                WEIGHTS_FILE
                 if n == 1
                 else f"model-{idx + 1:05d}-of-{n:05d}.safetensors"
             )
             os.replace(self.out_dir / tmp_name, self.out_dir / final)
-            for k in keys:
-                weight_map[k] = final
+            files.update(dict.fromkeys(keys, final))
         if n > 1:
-            index = {"metadata": {"total_size": self._total_bytes}, "weight_map": weight_map}
-            (self.out_dir / "model.safetensors.index.json").write_text(
-                json.dumps(index, indent=2), encoding="utf-8"
-            )
+            index = {"metadata": {"total_size": self._total_bytes}, "weight_map": files}
+            (self.out_dir / WEIGHTS_INDEX).write_text(json.dumps(index, indent=2), encoding="utf-8")
 
 
 def _refuse_layer_entries(
@@ -1248,16 +1238,65 @@ def committed_layer_files(layers_dir: str | Path, model_path: str | Path) -> lis
     return files
 
 
+def _recorded_settings(layers_dir: Path, quant_config, format: str | None) -> dict:
+    """The settings of the run that wrote ``layers_dir``, which the weights are of no use without.
+
+    The run left them in ``quant_config.json`` next to its layers. Earlier releases did not; for their directories the
+    caller has the executed ``quant_config``, or resumes the run, which records it.
+    """
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE, stored_description
+    from auto_quant.algorithms.transforms.rotation.record import SETTINGS_FILE, checkpoint_settings
+    from auto_quant.export.exporter import quant_settings, rotation_record
+
+    path = layers_dir / SETTINGS_FILE
+    local = stored_description(layers_dir / STATE_FILE) if (layers_dir / STATE_FILE).is_file() else None
+    given = None
+    if quant_config is not None:
+        given = quant_settings(format or "auto_quant", quant_config, rotation_record(quant_config, local))
+    if not path.is_file():
+        if given is None and (local is not None or (layers_dir / NON_BLOCK_FILE).is_file()):
+            raise RuntimeError(
+                f"Cannot export {layers_dir}: its weights are rotated, and {SETTINGS_FILE}, which says what they need at "
+                "inference, is missing (earlier releases did not write it). Resume the run, which records it, or pass "
+                "quant_config=, the configuration as it was executed."
+            )
+        if given is None:
+            logger.warning(
+                "%s has no %s (earlier releases did not write it): the checkpoint will not say how its weights were quantized, "
+                "nor whether activations or the K cache are to be quantized. Pass quant_config= to record it.", layers_dir, SETTINGS_FILE,
+            )
+        return given or {}
+    checkpoint_settings(layers_dir)  # that it can be read
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    if given is not None and {**given, "format": None} != {**settings, "format": None}:
+        differing = sorted(key for key in given.keys() | settings.keys() if given.get(key) != settings.get(key) and key != "format")
+        raise RuntimeError(
+            f"Cannot export {layers_dir}: quant_config= is not the configuration of the run that wrote it, which left {path} "
+            f"behind (they differ in {', '.join(differing)})."
+        )
+    if (settings["rotation"].get("digest") if settings["rotation"].get("scheme") == "local" else None) != (local or {}).get("digest"):
+        raise RuntimeError(f"Cannot export {layers_dir}: {SETTINGS_FILE} and {STATE_FILE} are of different runs.")
+    return {**settings, "format": format or settings["format"]}
+
+
 def assemble_hf_checkpoint(
     model_path: str | Path,
     layers_dir: str | Path,
     out_dir: str | Path,
     max_shard_bytes: int = 4 * 1024**3,
+    *,
+    format: str | None = None,
+    quant_config=None,
 ) -> None:
     """Assemble the final HF checkpoint from the incremental layer checkpoints.
 
     The layer files must form a completed run (:func:`committed_layer_files`,
-    checked before anything is written). Streams one layer at a time:
+    checked before anything is written). The checkpoint says what its weights
+    need at inference (:func:`_recorded_settings`); one that could not is
+    refused. It takes the place of a checkpoint that is in ``out_dir`` once
+    it is complete.
+
+    Streams one layer at a time:
     quantized blocks come from ``layers/layer_XXXX.pt`` (per-expert weights
     re-fused into the checkpoint's stacked format); every other tensor
     (embeddings, norm, lm_head, vision / MTP towers of multimodal
@@ -1268,23 +1307,32 @@ def assemble_hf_checkpoint(
     ``non_block.pt`` is never refilled from the source. The online transforms
     of a locally rotated run (``online_rotation.safetensors``) go along with
     the weights they belong to. Aux files
-    (config/tokenizer/...) are copied as-is; ``config.json`` additionally
+    (config/tokenizer/...) are copied as-is, except those that say how the
+    source itself was quantized; ``config.json`` additionally
     records the MTP rotation adapter and online transforms the weights need.
     """
+    layer_files = committed_layer_files(layers_dir, model_path)
+    settings = _recorded_settings(Path(layers_dir), quant_config, format)
+    logger.info("Assembling HF checkpoint from %d layer checkpoint(s) -> %s", len(layer_files), out_dir)
+    with replaced_checkpoint(out_dir, settings) as staged:
+        _write_assembled(Path(model_path), Path(layers_dir), layer_files, staged, max_shard_bytes, settings)
+    logger.info("Assembled quantized HF checkpoint at %s", out_dir)
+
+
+def _write_assembled(
+    model_path: Path, layers_dir: Path, layer_files, out_dir: Path, max_shard_bytes: int, settings: dict
+) -> None:
+    """Write the checkpoint of :func:`assemble_hf_checkpoint` into the empty directory ``out_dir``."""
     from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
-    from auto_quant.algorithms.transforms.rotation.local import stored_description
-    from auto_quant.algorithms.transforms.rotation.record import mark_checkpoint
+    from auto_quant.algorithms.transforms.rotation.record import (
+        RUN_RECORDS,
+        SETTINGS_FILE,
+        SPINQUANT_FILE,
+        write_settings,
+    )
     from auto_quant.algorithms.transforms.rotation.transform import towers
 
-    model_path = Path(model_path)
-    layers_dir = Path(layers_dir)
-    out_dir = Path(out_dir)
-
     loader = ShardedSafetensorsLoader(model_path)
-    layer_files = committed_layer_files(layers_dir, model_path)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    logger.info("Assembling HF checkpoint from %d layer checkpoint(s) -> %s", len(layer_files), out_dir)
-
     writer = _ShardWriter(out_dir, max_shard_bytes=max_shard_bytes)
     emitted: set[str] = set()
     quantizers: dict = {}
@@ -1355,6 +1403,8 @@ def assemble_hf_checkpoint(
             )
         writer.add(key, loader.load(key, device="cpu"))
 
+    # A tied head is no parameter of its own, so this one is not tied (any more).
+    own_head = any(key.endswith("lm_head.weight") for key in non_block)
     # Untied lm_head (or other extras) present only in non_block.
     for key, tensor in non_block.items():
         if key in emitted:
@@ -1373,26 +1423,23 @@ def assemble_hf_checkpoint(
         # One merged dict (compact group metadata); per-layer copies stay in layers/.
         atomic_torch_save(quantizers, out_dir / "quantizers.pt")
 
+    of_the_source = {WEIGHTS_INDEX, SETTINGS_FILE, SPINQUANT_FILE, "qk_refinement.json", MANIFEST_NAME, *RUN_RECORDS}
     for item in model_path.iterdir():
-        if not item.is_file():
-            continue
-        if item.name.endswith(_AUX_SKIP_SUFFIXES) or item.name == "model.safetensors.index.json":
-            continue
-        target = out_dir / item.name
-        if target.resolve() == item.resolve():
-            continue
-        shutil.copy2(item, target)
-    online_rotation = None
+        if item.is_file() and not item.name.endswith(_AUX_SKIP_SUFFIXES) and item.name not in of_the_source:
+            shutil.copy2(item, out_dir / item.name)
     if (layers_dir / LOCAL_ROTATION_FILE).is_file():
         shutil.copy2(layers_dir / LOCAL_ROTATION_FILE, out_dir / LOCAL_ROTATION_FILE)
-        online_rotation = stored_description(out_dir / LOCAL_ROTATION_FILE)
-    else:
-        (out_dir / LOCAL_ROTATION_FILE).unlink(missing_ok=True)
-    mark_checkpoint(out_dir, online_rotation)
+    write_settings(out_dir, settings)
+    config_path = out_dir / "config.json"
+    if own_head:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        tied = [part for part in (config, config.get("text_config")) if isinstance(part, dict) and part.get("tie_word_embeddings")]
+        if tied:  # loaders would put the embeddings in its place
+            for part in (config, *tied):
+                part["tie_word_embeddings"] = False
+            config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if mtp_meta.get("rotation_adapter"):
         from auto_quant.modeling.qwen35_mtp import set_rotation_flag_in_config_dict
 
-        config_path = out_dir / "config.json"
         config = set_rotation_flag_in_config_dict(json.loads(config_path.read_text(encoding="utf-8")))
         config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    logger.info("Assembled quantized HF checkpoint at %s", out_dir)

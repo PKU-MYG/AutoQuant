@@ -126,6 +126,41 @@ def test_hf_and_vllm_adapter_agree(setup, tmp_path, fake_vllm):
     assert vllm.report["backend_config"]["effective"]["max_model_len"] == 4096
 
 
+def test_lm_eval_takes_a_model_with_online_transforms(tmp_path, monkeypatch):
+    """Its config.json names a method that only this repository knows. lm-eval 0.4.13 builds transformers' configuration
+    of the method from the model it is given, where that is an error; for older releases the test does the same."""
+    import torch
+    from lm_eval.models import huggingface
+    from transformers import AutoTokenizer
+    from transformers.quantizers import AutoQuantizationConfig
+
+    from _tiny_lm import write_tiny_rotated_checkpoint
+    from auto_quant.algorithms.transforms.rotation.record import mark_set_aside, refuse_rotated_source
+    from auto_quant.exceptions import AutoQuantConfigurationError
+    from eval.model_loader import load_eval_model
+
+    class LikeNewReleases(huggingface.HFLM):
+        def __init__(self, pretrained, **kwargs):
+            if isinstance(method := getattr(pretrained.config, "quantization_config", None), dict):
+                AutoQuantizationConfig.from_dict(method)
+            super().__init__(pretrained=pretrained, **kwargs)
+
+    monkeypatch.setattr(huggingface, "HFLM", LikeNewReleases)
+    rotated, _ = write_tiny_rotated_checkpoint(tmp_path / "rotated", seed=11)
+    model, _ = load_eval_model(rotated, dtype=torch.float32)
+    tokenizer = AutoTokenizer.from_pretrained(rotated)
+    with pytest.raises(ValueError, match="Unknown quantization type, got auto_quant_online_hadamard"):
+        huggingface.HFLM(pretrained=model, tokenizer=tokenizer)
+    result = run_qa_eval(model.eval(), tokenizer, tasks=["aq_mc"], dataset_root=write_local_tasks(tmp_path / "data"),
+                         config=QAConfig())
+    assert result.report["tasks"]["aq_mc"]["examples"]["effective"] == 12
+    with pytest.raises(RuntimeError, match="lost"), mark_set_aside(model):
+        assert getattr(model.config, "quantization_config", None) is None
+        raise RuntimeError("lost")
+    with pytest.raises(AutoQuantConfigurationError):  # the mark is back: this is no original to quantize
+        refuse_rotated_source(model)
+
+
 def test_two_replicas_match_one_and_split_every_request(setup, tmp_path, fake_vllm):
     one = _vllm(setup, tmp_path, fake_vllm)
     two = _vllm(setup, tmp_path, fake_vllm, dp_size=2)

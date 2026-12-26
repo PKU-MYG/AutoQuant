@@ -1,5 +1,4 @@
-# W4A16 RTN + QuaRot Hadamard rotation + phase-2 ReQuant. Rotation is on by default; this preset adds the
-# online Hadamard before down_proj (R4), which the exported checkpoint then needs at inference.
+# W4A16 RTN + QuaRot Hadamard rotation + phase-2 ReQuant.
 run_name: w4a16-rtn-rotate-requant
 pretrained_model: /path/to/model
 dataset_root: /home/mayongge/dataset
@@ -13,7 +12,6 @@ quant:
   algorithm: requant                  # RTN phase-1 + ReQuant phase-2 preset
   bits: 4
   group_size: -1
-  clip_scale_search: true
   use_requant: true
   requant:
     num_sweeps: 4
@@ -24,10 +22,18 @@ quant:
     # linear on shared inputs (H-only).
     mismatch: paired
     compensation: 0.5
+  # The settings all methods share, on by default and written out here. For an ablation, change them or pass the option
+  # in brackets: clip-scale search [--no-clip-scale-search] and QuaRot [--no-rotate], that is R1 and R2 folded into the
+  # weights, and the online Hadamard transforms below. `required: false`: what a model does not support is left out,
+  # with a warning.
+  clip_scale_search: true
   rotation:
     enabled: true
-    mode: quarot
-    online_compensation: true
+    required: false
+    tie_gating: false           # R1 for tied embeddings, too: lm_head gets a weight of its own [--tie-gating]
+    online_compensation: true   # R4, in front of down_proj [--no-online-compensation]
+    cross_head_hadamard: true   # across the attention heads, in front of o_proj [--no-cross-head-hadamard]
+    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16) [--no-qk-hadamard]
 
 calibration:
   nsamples: 128

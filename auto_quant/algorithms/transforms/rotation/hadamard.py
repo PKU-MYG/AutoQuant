@@ -10,8 +10,6 @@ from typing import Optional
 
 import torch
 
-from auto_quant.kernels import activation_triton
-
 _HAD_MAT_PATH = Path(__file__).parent / "had_mat.pt"
 _had_mat_cache = None
 
@@ -40,13 +38,28 @@ def get_hadK(n: int, transpose: bool = False):
     raise ValueError(f"Can't find appropriate Hadamard for size {n}!")
 
 
-def matmul_hadU(X: torch.Tensor, transpose: bool = False) -> torch.Tensor:
-    """Normalized Walsh-Hadamard transform along the last dim of ``X``."""
-    n = X.shape[-1]
+def has_hadamard(n: int) -> bool:
+    """Whether :func:`matmul_hadU` has a Hadamard matrix of order ``n``."""
+    try:
+        get_hadK(n)
+    except ValueError:
+        return False
+    return True
+
+
+def matmul_hadU(X: torch.Tensor, transpose: bool = False, block: int = 1) -> torch.Tensor:
+    """Normalized Walsh-Hadamard transform along the last dim of ``X``.
+
+    ``block`` > 1 transforms runs of so many consecutive features as one, ``H ⊗ I_block``: with the features of
+    attention heads side by side and ``block`` the size of a head, it mixes the heads and no features within a head.
+    """
+    n, rest = divmod(X.shape[-1], block)
+    if rest:
+        raise ValueError(f"{X.shape[-1]} features are no whole number of blocks of {block}")
     hadK, K = get_hadK(n, transpose)
     if X.numel() == 0:
         return X.clone()
-    input = X.clone().reshape(-1, n, 1)
+    input = X.clone().reshape(-1, n, block)
     output = input.clone()
     while input.shape[1] > K:
         input = input.view(input.shape[0], input.shape[1] // 2, 2, input.shape[2])
@@ -100,32 +113,42 @@ def hadamard_matrix(size: int, device) -> torch.Tensor:
     return matmul_hadU(Q).to(device)
 
 
-def _online_hadamard(x: torch.Tensor, scale: Optional[torch.Tensor], shift: Optional[torch.Tensor]) -> torch.Tensor:
+def transform_rows(
+    x: torch.Tensor, scale: Optional[torch.Tensor] = None, shift: Optional[torch.Tensor] = None, block: int = 1
+) -> torch.Tensor:
+    """:func:`online_hadamard` as tensor operations, on any device. What engines compute instead is tested against it."""
     dtype = x.dtype
     x = x.to(torch.promote_types(dtype, torch.float32))
     if shift is not None:
         x = x - shift.to(x.dtype)
     if scale is not None:
         x = x * scale.to(x.dtype)
-    return matmul_hadU(x).to(dtype)
+    return matmul_hadU(x, block=block).to(dtype)
 
 
 def online_hadamard(
     x: torch.Tensor, scale: Optional[torch.Tensor] = None, quantizer=None, shift: Optional[torch.Tensor] = None,
+    block: int = 1,
 ) -> torch.Tensor:
     """Runtime Hadamard transform on activations (matches the offline weight rotation).
 
     ``shift`` is subtracted from the features and ``scale`` multiplies them before the transform, in the same
     float32 pass (float64 inputs are transformed in float64). A ``quantizer`` (:class:`~auto_quant.algorithms.quantization.act.ActQuantizer`)
     then quantizes every row. On CUDA all of it is one kernel launch with the same bits
-    (:mod:`auto_quant.kernels.activation_triton`).
+    (:mod:`auto_quant.kernels.activation_triton`), except for a transform of whole ``block``s (:func:`matmul_hadU`),
+    which the kernel does not have.
     """
+    from auto_quant.kernels import activation_triton
+
+    if block > 1:
+        y = transform_rows(x, scale, shift, block)
+        return y if quantizer is None else quantizer.quantize_rows(y)
     options = {} if quantizer is None else quantizer.kernel_options
     if options is None:
         return quantizer.quantize_rows(online_hadamard(x, scale, None, shift))
 
     def by_tensor_operations(rows: torch.Tensor) -> torch.Tensor:
-        rows = _online_hadamard(rows, scale, shift)
+        rows = transform_rows(rows, scale, shift)
         return rows if quantizer is None else quantizer.quantize_rows(rows)
 
     y = None
@@ -173,3 +196,20 @@ def apply_exact_had_to_linear(module, had_dim: int = -1, output: bool = False, R
         b = module.bias.data.to(torch.promote_types(dtype, torch.float32))
         b = matmul_hadU(b) if had_dim == -1 else (b.reshape(-1, had_dim).to(torch.float64) @ hadK).reshape(-1)
         module.bias.data = b.to(device=dev, dtype=module.bias.dtype)
+
+
+@torch.no_grad()
+def rotate_head_inputs(module, heads: int, R2: Optional[torch.Tensor] = None) -> None:
+    """Fuse the cross-head Hadamard, behind ``R2`` if there is one, into the input side of an attention output projection.
+
+    The projection reads the outputs of ``heads`` heads side by side. ``W`` becomes ``W (I ⊗ R2) (H ⊗ I)^T``, rounded to
+    its dtype once; the values ``v`` already come as ``(I ⊗ R2)^T v`` (R2 in ``v_proj``), and ``H ⊗ I`` acts on them at
+    runtime (:class:`~auto_quant.algorithms.transforms.rotation.online_hadamard.HadamardInput`). For heads of a power-of-two
+    size and an R2 without signs, the two together are the full Hadamard matrix that QuaRot fuses into ``o_proj``.
+    """
+    W = module.weight.data
+    size = W.shape[-1] // heads
+    rows = W.to(torch.float64)
+    if R2 is not None:
+        rows = (rows.reshape(-1, heads, size) @ R2.to(rows)).reshape(W.shape)
+    module.weight.data = matmul_hadU(rows, block=size).to(W.dtype)

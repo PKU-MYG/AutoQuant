@@ -41,3 +41,43 @@ def write_tiny_checkpoint(
     )
     tokenizer.save_pretrained(path)
     return path
+
+
+#: What a run of an earlier release left beside weights with QuaRot's R4 in them.
+ROTATED_YAML = "quant:\n  bits: 16\n  rotation:\n    enabled: true\n    mode: quarot\n    online_compensation: true\n"
+
+
+def write_tiny_rotated_checkpoint(
+    path: Path, *, seed: int = 0, hidden: int = 48, heads: int = 12, kv_heads: int = 6, scale: float = 5.0
+):
+    """A tiny checkpoint with the default rotation, QuaRot's, exported like the result of a run (weights not quantized).
+
+    ``hidden=48`` gives an MLP width of 96 = 12 x 8 and there are 12 heads, so the Hadamard matrices in
+    front of ``down_proj`` and across the heads both have a non-symmetric factor. The norm scales are
+    random and the projection weights are ``scale`` times the tiny model's, so both norm fusions, the
+    attentions and the MLPs matter. Returns ``(path, original)``; ``original`` is the unrotated float32 model.
+    """
+    import copy
+
+    from transformers import AutoModelForCausalLM
+
+    from auto_quant.algorithms.transforms.rotation.transform import RotationTransform
+    from auto_quant.config import QuantConfig
+    from auto_quant.export.exporter import export_model
+
+    path = write_tiny_checkpoint(path, seed=seed, hidden=hidden, heads=heads, kv_heads=kv_heads)
+    original = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32).eval()
+    generator = torch.Generator().manual_seed(seed)
+    for name, parameter in original.named_parameters():
+        # own memory: loaded tensors may map the weight file, which is overwritten below
+        parameter.data = parameter.data.clone()
+        if "norm" in name:
+            parameter.data.copy_(torch.rand(parameter.shape, generator=generator) + 0.5)
+        elif "embed" not in name and "lm_head" not in name:
+            parameter.data.mul_(scale)
+    model, config = copy.deepcopy(original), QuantConfig()
+    rotation = RotationTransform(config.rotation)
+    rotation.apply(model, device="cpu")
+    config.rotation = rotation.config
+    export_model(model, str(path), "auto_quant", config)
+    return path, original

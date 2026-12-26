@@ -105,6 +105,20 @@ class AutoQuant:
         )
 
     def export(self, output_dir: str, format: str = "auto_quant") -> None:
-        from auto_quant.export import export_model
+        """Write the quantized checkpoint, with a record of what its weights need at inference.
 
-        export_model(self.model, output_dir, format=format, quant_config=self.quant_config)
+        The model stays as it is, with its online rotations. A disk-layerwise run has its results in the files of its
+        layers instead, which are assembled.
+        """
+        if self.disk_ctx is None:
+            from auto_quant.export import export_model
+
+            export_model(self.model, output_dir, format=format, quant_config=self.quant_config)
+            return
+        if self.disk_ctx.save_dir is None:
+            raise RuntimeError("Nothing to export: this disk-layerwise run was not given a save_dir to keep its layers in.")
+        from auto_quant.modeling.disk_layerwise import assemble_hf_checkpoint
+
+        assemble_hf_checkpoint(
+            self.disk_ctx.model_path, self.disk_ctx.save_dir, output_dir, format=format, quant_config=self.quant_config
+        )

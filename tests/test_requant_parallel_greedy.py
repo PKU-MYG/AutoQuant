@@ -282,7 +282,7 @@ def test_default_strategy_keeps_the_resume_fingerprint():
 
     def h_only(**requant):
         return GPTQConfig(use_requant=True, requant=ReQuantHParams(mismatch="none", threshold="surrogate", **requant),
-                          rotation=RotationConfig(enabled=False, online_compensation=True))  # the defaults then
+                          rotation=RotationConfig(enabled=False, online_compensation=True, tie_gating=True))  # the defaults then
 
     config = h_only()
     legacy = dataclasses.asdict(config)
@@ -306,6 +306,11 @@ def test_default_strategy_keeps_the_resume_fingerprint():
     # How a rotation is chosen: the transforms themselves are part of the run identity.
     for key in ("required", "scheme", *(key for key in legacy["rotation"] if key.startswith("local_"))):
         del legacy["rotation"][key]
+    # The later parts of QuaRot, and the quantization of the K cache, which is off.
+    for key in ("cross_head_hadamard", "qk_hadamard"):
+        del legacy["rotation"][key]
+    for key in ("k_bits", "k_asym", "k_clip_ratio", "k_groupsize"):
+        del legacy[key]
     legacy_hash = hashlib.sha256(json.dumps(legacy, sort_keys=True, default=str).encode()).hexdigest()
     assert _config_fingerprint(config) == legacy_hash
     assert _config_fingerprint(h_only(strategy="parallel_greedy")) != legacy_hash

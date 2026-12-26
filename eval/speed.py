@@ -56,7 +56,7 @@ import statistics
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Sequence
@@ -67,6 +67,11 @@ logger = logging.getLogger("auto_quant.eval")
 
 SPEED_REPORT_SCHEMA = "autoquant-speed-v1"
 BACKENDS = ("hf", "vllm")
+#: Engine arguments that the speed options, or the measurement itself, determine.
+VLLM_FIXED_ARGS = frozenset({
+    "model", "tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size", "dtype", "max_model_len", "max_num_seqs",
+    "gpu_memory_utilization", "enforce_eager", "enable_prefix_caching", "seed",
+})
 SHARDINGS = ("tensor", "layers")
 DEVICE_TYPES = ("cuda", "cpu")
 DTYPES = ("bfloat16", "float16", "float32")
@@ -118,6 +123,8 @@ class SpeedConfig:
     vllm_max_model_len: int | None = None
     vllm_gpu_memory_utilization: float = 0.9
     vllm_enforce_eager: bool = False
+    #: Extra ``vllm.LLM`` engine arguments, like ``QAConfig.engine_args``.
+    vllm_engine_args: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name, value, allowed in (
@@ -138,6 +145,12 @@ class SpeedConfig:
             raise ValueError(f"speed warmup must be a non-negative integer, got {self.warmup!r}")
         if self.timeout_s <= 0:
             raise ValueError("speed timeout_s must be positive")
+        self.vllm_engine_args = dict(self.vllm_engine_args or {})
+        if self.vllm_engine_args and self.backend != "vllm":
+            raise ValueError("speed vllm_engine_args apply to the vllm backend")
+        fixed = sorted(VLLM_FIXED_ARGS & self.vllm_engine_args.keys())
+        if fixed:
+            raise ValueError(f"the vLLM engine arguments {fixed} follow from the other speed options")
         if self.gpus is not None:
             gpus = tuple(int(g) for g in self.gpus)
             if not gpus or min(gpus) < 0 or len(set(gpus)) != len(gpus):
@@ -493,6 +506,7 @@ def describe_runtime_format(
     autoquant: dict | None = None,
     online_hadamard: int = 0,
     act_quant: int = 0,
+    key_cache: int = 0,
     int4_pack_present: bool = False,
     vllm_quantization: str | None = None,
 ) -> dict:
@@ -501,8 +515,15 @@ def describe_runtime_format(
     ``parameter_dtypes`` maps a dtype name to its parameter count. An AutoQuant
     fake-quant checkpoint stores weights on the low-bit grid in a dense dtype, so
     unless an integration supplies low-bit kernels (``hf_quantization`` /
-    ``vllm_quantization``) the GEMMs run in that dense dtype.
+    ``vllm_quantization``) the GEMMs run in that dense dtype. A mark of this
+    repository in ``config.json`` names online transforms and supplies none.
     """
+    from auto_quant.algorithms.transforms.rotation.record import MARKS
+
+    if (hf_quantization or {}).get("quant_method") in MARKS:
+        hf_quantization = None
+    if vllm_quantization in MARKS:
+        vllm_quantization = None
     dense = max(parameter_dtypes, key=parameter_dtypes.get) if parameter_dtypes else "unknown"
     kernel_quant = vllm_quantization if backend == "vllm" else (hf_quantization or {}).get("quant_method")
     if kernel_quant:
@@ -524,6 +545,8 @@ def describe_runtime_format(
         extras.append(f"online Hadamard on {online_hadamard} linears")
     if act_quant:
         extras.append(f"fake activation quantization on {act_quant} linears")
+    if key_cache:
+        extras.append(f"fake quantization of the K cache in {key_cache} attentions")
     summary = f"{weights}; {kernels}" + "".join(f"; {e}" for e in extras)
     return {
         "summary": summary,
@@ -535,6 +558,7 @@ def describe_runtime_format(
         "hf_quantization_config": hf_quantization,
         "online_hadamard_wrappers": int(online_hadamard),
         "act_quant_wrappers": int(act_quant),
+        "key_cache_quantizers": int(key_cache),
         "int4_pack": {
             "present": bool(int4_pack_present),
             "used": False,
@@ -573,8 +597,8 @@ def effective_checkpoint_config(model_path: str | Path, ckpt_cfg=None, rotate: b
 def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> list[str]:
     """Inference-time wrappers the eval loader restores under ``ckpt_cfg`` (resolved settings).
 
-    ``model_path`` adds the ``quant_config.json`` activation-quantization
-    fallback the loader also applies.
+    ``model_path`` adds the quantizers recorded with the checkpoint that
+    ``ckpt_cfg`` does not name, as in the loader.
     """
     from auto_quant.algorithms.transforms.rotation.local import LocalRotation
 
@@ -584,14 +608,19 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
     elif ckpt_cfg.rotate and ckpt_cfg.rotation_mode == "spinquant":
         wrappers.append("SpinQuant online rotations")
     elif ckpt_cfg.needs_runtime_hadamard:
-        wrappers.append("online Hadamard (down_proj)")
+        if ckpt_cfg.online_compensation:
+            wrappers.append("online Hadamard (down_proj)")
+        if ckpt_cfg.cross_head_hadamard:
+            wrappers.append("online Hadamard across the attention heads (o_proj)")
     act_quant = ckpt_cfg.act_quant_config
-    if act_quant is None and model_path is not None:
+    if model_path is not None:
         from eval.model_loader import effective_act_quant_config
 
         act_quant = effective_act_quant_config(ckpt_cfg, model_path)
-    if act_quant is not None:
+    if act_quant is not None and act_quant.a_bits < 16:
         wrappers.append(f"activation quantization (a_bits={act_quant.a_bits})")
+    if act_quant is not None and act_quant.k_bits < 16:
+        wrappers.append(f"K cache quantization (k_bits={act_quant.k_bits})")
     return wrappers
 
 
@@ -601,7 +630,10 @@ def restore_settings(ckpt_cfg, model_path: str | Path) -> dict:
         "rotate": bool(ckpt_cfg.rotate),
         "rotation_mode": ckpt_cfg.rotation_mode,
         "online_compensation": bool(ckpt_cfg.online_compensation),
+        "cross_head_hadamard": bool(ckpt_cfg.cross_head_hadamard),
+        "qk_hadamard": bool(ckpt_cfg.qk_hadamard),
         "a_bits": int(ckpt_cfg.a_bits),
+        "k_bits": int(ckpt_cfg.k_bits),
         "wrappers": needs_online_wrappers(ckpt_cfg, model_path),
     }
 
@@ -630,11 +662,12 @@ def check_speed_support(model_path: str | Path, cfg: SpeedConfig, ckpt_cfg=None)
             import vllm  # noqa: F401
         except ImportError as exc:
             raise RuntimeError("--speed-backend vllm needs the vllm package in this environment") from exc
-        if wrappers:
-            raise ValueError(
-                f"vLLM cannot apply the inference wrappers this checkpoint needs ({', '.join(wrappers)}); "
-                "its speed would not be that of the evaluated model. Use --speed-backend hf."
-            )
+        from eval.vllm_serving import check_ranks, engine_conflicts, plan_vllm
+
+        plan = plan_vllm(model_path, ckpt_cfg, option="--speed-backend")
+        check_ranks(plan, cfg.gpus_per_replica if cfg.sharding == "tensor" else 1)
+        if plan is not None:
+            engine_conflicts(cfg.vllm_engine_args)
     if cfg.backend == "hf" and cfg.model_sharding == "tensor_parallel":
         if wrappers:
             raise ValueError(
@@ -679,7 +712,9 @@ class _Coordinator:
                     f"{self.store.get(key).decode('utf-8', 'replace')}"
                 )
             code = proc["popen"].poll()
-            if code not in (None, 0):
+            if code and self.store.check([f"final:{proc['replica']}:{proc['rank']}"]):  # an engine may abort while the interpreter shuts down
+                logger.warning("speed: worker %s:%s exited with %s after its last result; log %s", proc["replica"], proc["rank"], code, proc["log"])
+            elif code not in (None, 0):
                 raise SpeedBenchmarkError(
                     f"speed worker (replica {proc['replica']}, rank {proc['rank']}) exited with {code}; "
                     f"log {proc['log']}:\n{_log_tail(proc['log'])}"

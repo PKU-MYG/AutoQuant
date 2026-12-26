@@ -20,6 +20,7 @@ from auto_quant.export.int4_pack import (
     pack_linear_weight,
 )
 from auto_quant.modeling.analyzer import ModelAnalyzer
+from auto_quant.utils.checkpoint_files import weight_map
 
 logger = logging.getLogger("auto_quant")
 
@@ -167,18 +168,23 @@ def pack_model_from_layer_dir(
     """Pack int4 weights from incremental layer checkpoints (no full model load).
 
     The online transforms of a locally rotated run are copied along and named in the manifest: a model that
-    receives these weights needs them, too (``LocalRotation.load(...).wrap_model()``). The manifest also tells
-    which layer files were packed (:func:`stale_int4_problem`).
+    receives these weights needs them, too (``LocalRotation.load(...).wrap_model()``). So are QuaRot's online Hadamard
+    transforms, which have no file: ``wrap_online_hadamard_for_inference(model, down_proj=..., cross_head=...)`` with
+    ``online_compensation`` and ``cross_head_hadamard`` of ``rotation`` in the manifest. The manifest also tells which
+    layer files were packed (:func:`stale_int4_problem`).
     """
     from auto_quant.algorithms.transforms.rotation.local import STATE_FILE, stored_description
+    from auto_quant.algorithms.transforms.rotation.record import SETTINGS_FILE, online_hadamard_record
 
     fake_quant_dir = Path(fake_quant_dir)
     output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     layers_dir = fake_quant_dir / layers_subdir
     layer_files = sorted(layers_dir.glob("layer_*.pt"))
     if not layer_files:
         raise FileNotFoundError(f"No layer checkpoints under {layers_dir}")
+    if (problem := _other_run_problem(layer_files, fake_quant_dir)) is not None:
+        raise RuntimeError(f"Cannot pack {fake_quant_dir}: {problem}. Pack the directory of the run that wrote them.")
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     manifest: dict[str, object] = {
         "format": "autoquant-int4-v1",
@@ -217,14 +223,48 @@ def pack_model_from_layer_dir(
             if len(entry_symmetries) == 1
             else None
         )
+    # What the layer files were made with, or, for a run of an earlier release, what their checkpoint says.
+    recorded = next((path for path in (layers_dir, fake_quant_dir) if (path / SETTINGS_FILE).is_file()), None)
     if (layers_dir / STATE_FILE).is_file():
         shutil.copy2(layers_dir / STATE_FILE, output_dir / STATE_FILE)
         manifest["rotation"] = {"file": STATE_FILE, **stored_description(output_dir / STATE_FILE)}
     else:
         (output_dir / STATE_FILE).unlink(missing_ok=True)
+        if recorded is not None:
+            manifest["rotation"] = online_hadamard_record(recorded)
+        elif (layers_dir / "non_block.pt").is_file():
+            logger.warning(
+                "%s holds rotated weights without a record of the online transforms they need (earlier releases wrote it "
+                "with the assembled checkpoint only), so the manifest cannot name them.", layers_dir,
+            )
     (output_dir / "int4_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     logger.info("packed %d int4 entries -> %s", total, output_dir)
     return output_dir
+
+
+@torch.no_grad()
+def _other_run_problem(layer_files: list[Path], fake_quant_dir: Path) -> str | None:
+    """Why the checkpoint next to the layer files was not assembled from them, or ``None`` (also before it is assembled).
+
+    An export from memory into the directory of an earlier disk-layerwise run replaces its checkpoint and leaves its layer
+    files. One matrix of every layer is compared.
+    """
+    from safetensors import safe_open
+
+    if not (stored := weight_map(fake_quant_dir)):
+        return None
+    for path in layer_files:
+        blob = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+        prefix = f"{blob.get('block_prefix', 'model.layers')}.{blob['layer_index']}."
+        weights = [(prefix + name, tensor) for name, tensor in blob["state_dict"].items() if tensor.dim() == 2]
+        name, weight = next(((name, tensor) for name, tensor in weights if name in stored), (None, None))
+        if name is None:
+            continue
+        with safe_open(str(fake_quant_dir / stored[name]), framework="pt") as handle:
+            other = handle.get_tensor(name)
+        if other.shape != weight.shape or not torch.equal(other, weight.to(other.dtype)):
+            return f"the weights of its checkpoint are not those in {path.parent}, which another run left there"
+    return None
 
 
 def _stamp(path: Path) -> list[int]:
@@ -238,7 +278,11 @@ def stale_int4_problem(int4_dir: str | Path, fake_quant_dir: str | Path, layers_
     A later run in the same directory replaces the layer files and the checkpoint, not what was packed before. If the
     layer files are gone, only the online transforms are compared.
     """
-    from auto_quant.algorithms.transforms.rotation.record import marked_rotation
+    from auto_quant.algorithms.transforms.rotation.record import (
+        hadamard_sites,
+        marked_rotation,
+        online_hadamard_record,
+    )
 
     int4_dir, fake_quant_dir = Path(int4_dir), Path(fake_quant_dir)
     try:
@@ -248,8 +292,14 @@ def stale_int4_problem(int4_dir: str | Path, fake_quant_dir: str | Path, layers_
     layer_files = sorted((fake_quant_dir / layers_subdir).glob("layer_*.pt"))
     if layer_files and manifest.get("packed_from") != {path.name: _stamp(path) for path in layer_files}:
         return f"it was not packed from the present files in {fake_quant_dir / layers_subdir}"
-    if (manifest.get("rotation") or {}).get("digest") != (marked_rotation(fake_quant_dir) or {}).get("digest"):
+    if (problem := _other_run_problem(layer_files, fake_quant_dir)) is not None:
+        return problem
+    packed, online = manifest.get("rotation") or {}, online_hadamard_record(fake_quant_dir)
+    if packed.get("digest") != (marked_rotation(fake_quant_dir) or {}).get("digest"):
         return "its weights are rotated differently"
+    # No entry: packed before the checkpoint was assembled, or before 25 December 2026.
+    if "rotation" in manifest and "digest" not in packed and hadamard_sites(packed) != hadamard_sites(online):
+        return "the two need different online Hadamard transforms (rotation.online_compensation, rotation.cross_head_hadamard)"
     return None
 
 
@@ -289,15 +339,18 @@ def apply_int4_from_quantizers(
     dtype: torch.dtype = torch.bfloat16,
 ) -> int:
     """Pack fake-quant weights currently in ``model`` to int4 and write back dequantized values."""
+    from auto_quant.export.exporter import plain_linears
+
     block_prefix = _ckpt_block_prefix(model)
     by_layer: dict[int, dict[str, Int4LinearEntry]] = {}
     name_to_module: dict[str, nn.Linear] = {}
 
-    for layer_idx, layer in enumerate(ModelAnalyzer(model).get_layers()):
-        for name, mod in layer.named_modules():
-            if isinstance(mod, nn.Linear):
-                full = f"{block_prefix}.{layer_idx}.{name}" if name else f"{block_prefix}.{layer_idx}"
-                name_to_module[full] = mod
+    with plain_linears(model):  # quantizers go by the names of the linears, not of what wraps them
+        for layer_idx, layer in enumerate(ModelAnalyzer(model).get_layers()):
+            for name, mod in layer.named_modules():
+                if isinstance(mod, nn.Linear):
+                    full = f"{block_prefix}.{layer_idx}.{name}" if name else f"{block_prefix}.{layer_idx}"
+                    name_to_module[full] = mod
 
     for key, quantizer in quantizers.items():
         m = re.match(rf"^{re.escape(block_prefix)}\.(\d+)\.(.+)$", key)

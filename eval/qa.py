@@ -779,11 +779,15 @@ def _resolve_custom_task_dir(dataset_root: str | Path | None) -> str | None:
     return None
 
 
-def quiet_harness() -> None:
-    """The harness environment / log levels of the historical HF path."""
+def quiet_harness(*, progress_bars: bool = False) -> None:
+    """The harness environment / log levels of the historical HF path.
+
+    ``progress_bars`` keeps them on: vLLM divides by the elapsed time of its bar, 0 for a disabled one.
+    """
     os.environ.setdefault("HF_DATASETS_TRUST_REMOTE_CODE", "1")
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
-    os.environ.setdefault("TQDM_DISABLE", "1")
+    if not progress_bars:
+        os.environ.setdefault("TQDM_DISABLE", "1")
     os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     for name in ("lm_eval", "datasets", "huggingface_hub", "transformers"):
         logging.getLogger(name).setLevel(logging.ERROR)
@@ -863,6 +867,8 @@ def run_qa_eval(
 
     import torch
 
+    from auto_quant.algorithms.transforms.rotation.record import mark_set_aside
+
     try:
         from lm_eval.models.huggingface import eval_logger
 
@@ -878,7 +884,8 @@ def run_qa_eval(
         hflm_kwargs["max_batch_size"] = cfg.max_batch_size
     if cfg.max_length is not None:
         hflm_kwargs["max_length"] = cfg.max_length
-    hflm = HFLM(**hflm_kwargs)
+    with mark_set_aside(model):  # which has its online transforms by now
+        hflm = HFLM(**hflm_kwargs)
     # Avoid lm-eval trying to resolve a Hub SHA for a local path.
     hflm.pretrained = "local-autoquant"
     meter = RequestMeter()

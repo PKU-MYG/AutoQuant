@@ -24,11 +24,11 @@ quant:
     min_gain_eps: 0.2
   rotation:
     enabled: true
-    mode: quarot
-    online_compensation: true
-    # false = untie lm_head + full QuaRot (LN fusion + R1 + R2). Do NOT set true
-    # unless you intentionally want tie-gating (R1 skipped, R2 only).
-    tie_gating: false
+    mode: quarot                # all of it, as by default: R1 and R2 in the weights, the rest online
+    tie_gating: false           # R1 for tied embeddings, too: lm_head gets a weight of its own
+    online_compensation: true   # R4, in front of down_proj
+    cross_head_hadamard: true   # across the attention heads, in front of o_proj
+    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16)
 
 calibration:
   dataset: neuralmagic

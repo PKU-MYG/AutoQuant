@@ -138,14 +138,10 @@ def main() -> None:
         import lm_eval
         from lm_eval.models.huggingface import HFLM
 
-        lm = HFLM(
-            pretrained=str(model_dir),
-            dtype="bfloat16",
-            trust_remote_code=True,
-            parallelize=True,
-        )
-        # Replace underlying model with our int4-patched copy.
-        lm._model = model
+        from auto_quant.algorithms.transforms.rotation.record import mark_set_aside
+
+        with mark_set_aside(model):  # which has its online transforms by now
+            lm = HFLM(pretrained=model, tokenizer=tokenizer)
         results = lm_eval.simple_evaluate(
             model=lm,
             tasks=args.tasks.split(","),

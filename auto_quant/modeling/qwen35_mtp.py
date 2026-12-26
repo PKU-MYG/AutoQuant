@@ -57,6 +57,8 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
+from auto_quant.utils.checkpoint_files import WEIGHTS_FILE, WEIGHTS_INDEX, weight_map
+
 logger = logging.getLogger("auto_quant")
 
 _INSTALL_FLAG = "_autoquant_mtp_installed"
@@ -548,6 +550,13 @@ def _local_source_dir(model: nn.Module, output_dir: Path) -> Path | None:
     return source_dir
 
 
+def note_export(model: nn.Module, output_dir: str | Path) -> None:
+    """An export in the place of its source: what the model does not hold is there in the basis of the model from now on."""
+    source = getattr(getattr(model, "config", None), "_name_or_path", None)
+    if source and Path(str(source)).resolve() == Path(output_dir).resolve():
+        model._source_basis = getattr(model, "_residual_rotation", None)
+
+
 def preserve_source_mtp_weights(model: nn.Module, output_dir: str | Path) -> int:
     """Copy ``mtp.*`` tensors that ``save_pretrained`` did not write.
 
@@ -609,10 +618,10 @@ def restore_qwen35_source_layout(model: nn.Module, output_dir: str | Path) -> bo
 
     towers = _missing_source_keys(source_dir, output_dir, lambda key: key.startswith("model.visual."))
     if towers:
-        _copy_source_tensors(
-            source_dir, output_dir, towers, "visual.safetensors",
-            residual_rotation=getattr(model, "_residual_rotation", None),
-        )
+        rotation = getattr(model, "_residual_rotation", None)
+        if rotation is getattr(model, "_source_basis", None):  # by an export that took the place of the source
+            rotation = None
+        _copy_source_tensors(source_dir, output_dir, towers, "visual.safetensors", residual_rotation=rotation)
     logger.info(
         "Restored the composite Qwen3.5 config (%s) and %d vision tensor(s) in %s.",
         merged.get("architectures"),
@@ -623,14 +632,14 @@ def restore_qwen35_source_layout(model: nn.Module, output_dir: str | Path) -> bo
 
 
 def _missing_source_keys(source_dir: Path, output_dir: Path, select) -> list[str]:
-    saved = _read_weight_map(output_dir)
-    return [key for key in _read_weight_map(source_dir) if select(key) and key not in saved]
+    saved = weight_map(output_dir)
+    return [key for key in weight_map(source_dir) if select(key) and key not in saved]
 
 
 def _copy_source_tensors(
     source_dir: Path, output_dir: Path, keys: list[str], shard_name: str, residual_rotation: torch.Tensor | None = None
 ) -> int:
-    source_map = _read_weight_map(source_dir)
+    source_map = weight_map(source_dir)
     tensors: dict[str, torch.Tensor] = {}
     by_shard: dict[str, list[str]] = {}
     for key in keys:
@@ -654,19 +663,6 @@ def _copy_source_tensors(
     return len(tensors)
 
 
-def _read_weight_map(model_dir: Path) -> dict[str, str]:
-    index_file = model_dir / "model.safetensors.index.json"
-    if index_file.is_file():
-        return json.loads(index_file.read_text(encoding="utf-8")).get("weight_map", {})
-    single = model_dir / "model.safetensors"
-    if not single.is_file():
-        return {}
-    from safetensors import safe_open
-
-    with safe_open(str(single), framework="pt", device="cpu") as handle:
-        return {key: single.name for key in handle.keys()}
-
-
 #: Name a lone ``model.safetensors`` takes once extra shards are indexed.
 _INDEXED_SINGLE_SHARD = "model-00001-of-00001.safetensors"
 
@@ -677,19 +673,19 @@ def _add_keys_to_index(output_dir: Path, new_map: dict[str, str], tensors: dict[
     transformers loads a lone ``model.safetensors`` in preference to the
     index, so that file is renamed to an indexed shard first.
     """
-    index_file = output_dir / "model.safetensors.index.json"
-    single = output_dir / "model.safetensors"
+    index_file = output_dir / WEIGHTS_INDEX
+    single = output_dir / WEIGHTS_FILE
     if index_file.is_file():
         payload = json.loads(index_file.read_text(encoding="utf-8"))
     else:
         payload = {"metadata": {"total_size": _file_nbytes(single)}, "weight_map": {}}
-    weight_map = payload.setdefault("weight_map", {})
+    files = payload.setdefault("weight_map", {})
     metadata = payload.setdefault("metadata", {})
     if single.is_file():
         keys = _safetensors_keys(single)
         os.replace(single, output_dir / _INDEXED_SINGLE_SHARD)
-        weight_map.update(dict.fromkeys(keys, _INDEXED_SINGLE_SHARD))
-    weight_map.update(new_map)
+        files.update(dict.fromkeys(keys, _INDEXED_SINGLE_SHARD))
+    files.update(new_map)
     added = sum(tensor.numel() * tensor.element_size() for tensor in tensors.values())
     metadata["total_size"] = int(metadata.get("total_size", 0)) + int(added)
     index_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")

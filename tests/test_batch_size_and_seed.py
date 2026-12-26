@@ -32,8 +32,15 @@ class _IdentityBlock(nn.Module):
 
 class _RotationAnalyzer:
     tie_word_embeddings = False
+    head_dim = 2
 
     def supports_rotation(self):
+        return True
+
+    def get_layers(self):
+        return []
+
+    def rotates_values(self, block):
         return True
 
 
@@ -101,7 +108,7 @@ class BatchSizeAndSeedTest(unittest.TestCase):
         def draw_rotation(*args, **kwargs):
             draws.append(torch.randint(0, 2**20, (4,)))
 
-        model = nn.Linear(2, 2)
+        models = [nn.Linear(2, 2) for _ in range(3)]
         rng_before = torch.random.get_rng_state()
         with (
             patch("auto_quant.modeling.analyzer.ModelAnalyzer", return_value=_RotationAnalyzer()),
@@ -110,16 +117,16 @@ class BatchSizeAndSeedTest(unittest.TestCase):
                 side_effect=draw_rotation,
             ),
             patch(
-                "auto_quant.algorithms.transforms.rotation.transform._wrap_down_proj_online_hadamard",
+                "auto_quant.algorithms.transforms.rotation.transform._wrap_online_hadamard",
                 return_value=0,
             ),
         ):
             config = RotationConfig(enabled=True, fuse_layer_norms=False, seed=17, online_compensation=True)
-            RotationTransform(config).apply(model, device="cpu", checked=True)
-            RotationTransform(config).apply(model, device="cpu", checked=True)
+            RotationTransform(config).apply(models[0], device="cpu", checked=True)
+            RotationTransform(config).apply(models[1], device="cpu", checked=True)
             RotationTransform(
                 RotationConfig(enabled=True, fuse_layer_norms=False, seed=18, online_compensation=True)
-            ).apply(model, device="cpu", checked=True)
+            ).apply(models[2], device="cpu", checked=True)
 
         torch.testing.assert_close(draws[0], draws[1])
         self.assertFalse(torch.equal(draws[0], draws[2]))

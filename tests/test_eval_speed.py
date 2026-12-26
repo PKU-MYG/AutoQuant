@@ -22,6 +22,7 @@ Runs on CPU; no model download.
 from __future__ import annotations
 
 import json
+import sys
 
 import pytest
 import torch
@@ -84,12 +85,48 @@ def test_unknown_or_empty_eval_modes_are_rejected(spec):
         (dict(gpus=()), "distinct"),
         (dict(dtype="int8"), "dtype"),
         (dict(device_type="cpu", backend="vllm"), "vllm"),
+        (dict(vllm_engine_args={"swap_space": 1}), "vllm backend"),
+        (dict(backend="vllm", vllm_engine_args={"seed": 1, "tensor_parallel_size": 2}), "seed.*tensor_parallel_size"),
         (dict(device_type="cpu", sharding="layers", gpus_per_replica=2, num_gpus=2), "layer"),
     ],
 )
 def test_invalid_speed_configs_are_rejected(kwargs, message):
     with pytest.raises(ValueError, match=message):
         SpeedConfig(**kwargs)
+
+
+def test_engine_arguments_reach_the_vllm_engine(monkeypatch, tmp_path):
+    """Without them the backend cannot run where vLLM's default attention kernels do not."""
+    import types
+
+    from eval import speed_worker, vllm_serving
+    from eval.__main__ import _parse_args, build_speed_config
+
+    cfg = build_speed_config(_parse_args(["--output-dir", str(tmp_path), "--speed-backend", "vllm", "--speed-vllm-arg",
+                                          'attention_config={"backend": "TRITON_ATTN"}', "--speed-vllm-arg", "trust_remote_code=false"]))
+    cfg = SpeedConfig.from_json(json.loads(json.dumps(cfg.to_json())))
+    seen = {}
+    monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(LLM=lambda **kwargs: seen.update(kwargs), SamplingParams=None))
+    monkeypatch.setattr(vllm_serving, "plan_vllm", lambda *args, **kwargs: None)
+    monkeypatch.setattr(speed_worker, "_checkpoint_config", lambda spec: None)
+    speed_worker._VLLMRunner({"model_path": str(tmp_path)}, cfg).load()
+    assert seen["attention_config"] == {"backend": "TRITON_ATTN"} and seen["trust_remote_code"] is False
+    assert seen["tensor_parallel_size"] == 1 and seen["enable_prefix_caching"] is False
+
+
+def test_only_a_worker_without_its_last_result_fails_the_benchmark(tmp_path):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from torch.distributed import TCPStore
+
+    store = TCPStore("127.0.0.1", 0, is_master=True, timeout=timedelta(seconds=30), wait_for_workers=False)
+    aborted = {"replica": 0, "rank": 0, "popen": SimpleNamespace(poll=lambda: -6), "log": tmp_path / "log"}
+    coordinator = speed._Coordinator(store, [aborted], 60)
+    with pytest.raises(speed.SpeedBenchmarkError, match="exited with -6"):
+        coordinator._check_workers()
+    store.set("final:0:0", "{}")
+    coordinator._check_workers()
 
 
 def test_config_round_trips_through_json():
@@ -379,14 +416,16 @@ def test_effective_settings_come_from_the_checkpoint_when_not_given(tmp_path):
 
 
 def test_quant_config_sidecar_activation_quantization_counts_as_a_wrapper(tmp_path):
-    """The loader also restores act-quant from quant_config.json next to a config.yaml."""
+    """The settings in quant_config.json count next to a config.yaml that does not mention them."""
     ckpt = _write_yaml(tmp_path / "q")
     (ckpt / "quant_config.json").write_text(json.dumps({"a_bits": 8}), encoding="utf-8")
     resolved = speed.effective_checkpoint_config(ckpt)
-    assert resolved.a_bits == 16  # config.yaml wins for the dataclass field ...
-    assert speed.needs_online_wrappers(resolved, ckpt) == ["activation quantization (a_bits=8)"]
-    with pytest.raises(ValueError, match="activation quantization"):  # ... the loader's fallback still counts
-        speed.check_speed_support(ckpt, SpeedConfig(device_type="cpu", num_gpus=2, gpus_per_replica=2), resolved)
+    assert resolved.a_bits == 8
+    # Also for a caller whose settings do not name them: the loader restores what is recorded.
+    for settings in (resolved, EvalCheckpointConfig(quant_model=str(ckpt))):
+        assert speed.needs_online_wrappers(settings, ckpt) == ["activation quantization (a_bits=8)"]
+        with pytest.raises(ValueError, match="activation quantization"):
+            speed.check_speed_support(ckpt, SpeedConfig(device_type="cpu", num_gpus=2, gpus_per_replica=2), settings)
 
 
 def test_support_check_resolves_settings_when_none_are_given(tmp_path):

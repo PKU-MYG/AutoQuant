@@ -5,8 +5,10 @@
   tensor-parallel over every visible GPU) maps onto physical GPU groups.
 * The worker interpreter: this one when it imports vLLM, else the ``vllm``
   conda environment's; a clear error when none imports vLLM and lm-eval.
-* Checkpoints needing online rotation or activation-quantization wrappers are
-  refused before any worker (or, in the runner, any phase) starts.
+* Checkpoints needing wrappers the engine does not have (SpinQuant), and settings with
+  which it could not prove to have the others, are refused before any worker (or, in the
+  runner, any phase) starts; the plan of the others reaches the worker. What is in it:
+  ``test_serving_plan.py``.
 * The replica exchange runs every request exactly once and propagates a
   replica's failure to the others (in-process ``TCPStore``, threads).
 * Worker processes and their process groups are stopped on a crash, a timeout,
@@ -24,12 +26,14 @@ from __future__ import annotations
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
 import weakref
 from collections import OrderedDict
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -304,6 +308,28 @@ def test_workers_get_the_conda_environment_and_flashinfer_off(tmp_path, monkeypa
     assert override["VLLM_USE_FLASHINFER_SAMPLER"] == "1"
 
 
+def test_workers_keep_their_progress_bars(tmp_path, monkeypatch):
+    """vLLM divides by the elapsed time of its bar, which a disabled bar does not count."""
+    monkeypatch.setenv("TQDM_DISABLE", "1")  # the HF accuracy path sets it in this process
+    env = qa_vllm.worker_env(QAConfig(backend="vllm"), sys.executable)
+    assert "TQDM_DISABLE" not in env
+    ckpt = write_tiny_checkpoint(tmp_path / "tiny", seed=5)
+    generate = (
+        "import sys\n"
+        "from eval.qa_vllm_worker import quiet_harness\n"
+        "quiet_harness(progress_bars=True)\n"  # what the worker does first
+        "from vllm import LLM, SamplingParams, TokensPrompt\n"
+        "out = LLM(sys.argv[1]).generate([TokensPrompt([1, 2, 3])], SamplingParams(0.0, max_tokens=2), use_tqdm=True)\n"
+        "assert len(out) == 1\n"
+    )
+    fake_vllm = str(Path(__file__).resolve().parent / "_fake_vllm")
+    paths = {"PYTHONPATH": os.pathsep.join([fake_vllm, env["PYTHONPATH"]])}
+    run = partial(subprocess.run, [sys.executable, "-c", generate, str(ckpt)], capture_output=True, text=True)
+    done = run(env={**env, **paths})
+    assert done.returncode == 0, done.stderr
+    assert "ZeroDivisionError" in run(env={**env, **paths, "TQDM_DISABLE": "1"}).stderr
+
+
 # -- compatibility ----------------------------------------------------------------------------
 
 
@@ -313,38 +339,71 @@ def _resolved(path, ckpt=None, rotate=None):
     return effective_checkpoint_config(str(path), ckpt, rotate)
 
 
-@pytest.mark.parametrize("fixture, needs", [
-    ("rotated", "online Hadamard"),
-    ("w4a4", "activation quantization"),
-    ("sidecar_w4a4", "activation quantization"),
-])
-def test_wrapper_needing_checkpoints_are_refused(fixture, needs, request):
-    path = request.getfixturevalue(fixture)
-    with pytest.raises(ValueError, match=f"cannot evaluate .*{needs}"):
-        qa_vllm.check_vllm_qa_support(path, _resolved(path))
+def _plan(path, cfg=None, rotate=None):
+    return qa_vllm.plan_vllm_checkpoint(path, _resolved(path, rotate=rotate), cfg or QAConfig(backend="vllm", num_gpus=1))
 
 
-def test_spinquant_is_refused(tmp_path):
-    path = write_tiny_checkpoint(tmp_path / "spin", seed=5)
-    _with_config(path, json.dumps({"online_r4": True}), "spinquant_config.json")
-    with pytest.raises(ValueError, match="SpinQuant"):
-        qa_vllm.check_vllm_qa_support(path, _resolved(path))
+@pytest.fixture(scope="module")
+def spin(tmp_path_factory):
+    path = write_tiny_checkpoint(tmp_path_factory.mktemp("qa-spin") / "quant", seed=5)
+    return _with_config(path, json.dumps({"online_r4": True}), "spinquant_config.json")
 
 
-def test_plain_and_explicitly_unrotated_checkpoints_are_accepted(tiny, rotated):
-    qa_vllm.check_vllm_qa_support(tiny, _resolved(tiny))
-    qa_vllm.check_vllm_qa_support(rotated, _resolved(rotated, rotate=False))
+@pytest.mark.parametrize("fixture", ["w4a4", "sidecar_w4a4", "rotated"])
+def test_what_the_engine_has_to_apply(fixture, request):
+    plan = _plan(request.getfixturevalue(fixture))
+    turned = {name for name, spec in plan.linears.items() if spec.size}
+    quantized = {spec.quantizer.bits for spec in plan.linears.values() if spec.quantizer is not None}
+    assert turned == ({f"layers.{i}.mlp.down_proj" for i in range(2)} if fixture == "rotated" else set())
+    assert quantized == (set() if fixture == "rotated" else {4})
 
 
-def test_run_vllm_qa_refuses_before_any_worker_starts(rotated, tmp_path, monkeypatch):
+def test_spinquant_is_refused(spin):
+    with pytest.raises(ValueError, match="cannot evaluate .*SpinQuant"):
+        _plan(spin)
+
+
+def test_plain_and_explicitly_unrotated_checkpoints_need_nothing(tiny, rotated):
+    assert _plan(tiny, QAConfig(backend="vllm", num_gpus=2, engine_args={"quantization": "x"})) is None
+    assert _plan(rotated, rotate=False) is None
+
+
+def test_settings_without_proof_are_refused(rotated):
+    with pytest.raises(ValueError, match="tensor parallelism over 3 GPUs"):
+        _plan(rotated, QAConfig(backend="vllm", num_gpus=3))
+    with pytest.raises(ValueError, match="engine arguments quantization cannot be combined"):
+        _plan(rotated, QAConfig(backend="vllm", num_gpus=1, engine_args={"quantization": "fp8"}))
+    with pytest.raises(ValueError, match="--qa-dp-mode harness"):
+        _plan(rotated, QAConfig(backend="vllm", num_gpus=2, dp_size=2, dp_mode="harness"))
+
+
+def test_run_vllm_qa_refuses_before_any_worker_starts(spin, tmp_path, monkeypatch):
     def _no_launch(*args, **kwargs):
         raise AssertionError("a worker was started")
 
     monkeypatch.setattr(qa_vllm.subprocess, "Popen", _no_launch)
-    with pytest.raises(ValueError, match="online Hadamard"):
-        qa_vllm.run_vllm_qa(rotated, QAConfig(backend="vllm", device_type="cpu"), tasks=["piqa"],
+    with pytest.raises(ValueError, match="SpinQuant"):
+        qa_vllm.run_vllm_qa(spin, QAConfig(backend="vllm", device_type="cpu"), tasks=["piqa"],
                             work_dir=tmp_path / "w")
     assert not (tmp_path / "w").exists()
+
+
+@pytest.mark.parametrize("fixture", ["rotated", "w4a4", "tiny"])
+def test_the_plan_reaches_the_worker(fixture, request, tmp_path, monkeypatch):
+    monkeypatch.setattr(qa_vllm, "resolve_worker_python", lambda cfg: (cfg.python, "test"))
+    worker = tmp_path / "capture.sh"  # python -m eval.qa_vllm_worker <spec.json>
+    worker.write_text(f'#!/bin/sh\ncp "$3" "{tmp_path}/spec.json"\nexit 3\n', encoding="utf-8")
+    worker.chmod(worker.stat().st_mode | stat.S_IXUSR)
+    path = request.getfixturevalue(fixture)
+    cfg = QAConfig(backend="vllm", device_type="cpu", python=str(worker), timeout_s=60)
+    with pytest.raises(qa_vllm.QABackendError, match="exited with 3"):
+        qa_vllm.run_vllm_qa(path, cfg, tasks=["piqa"], work_dir=tmp_path / "w")
+    spec = json.loads((tmp_path / "spec.json").read_text(encoding="utf-8"))
+    # the worker, which has vLLM, turns it into arguments of the engine
+    assert not {"quantization", "hf_overrides", "worker_extension_cls"} & set(spec["adapter"])
+    assert spec["adapter"]["enforce_eager"] is False
+    plan = _plan(path)
+    assert spec.get("serving_plan") == (None if plan is None else json.loads(json.dumps(plan.to_json())))
 
 
 # -- replica exchange ---------------------------------------------------------------------------
@@ -651,9 +710,9 @@ def test_fp_only_vllm_accuracy(checkpoints, events, tmp_path):
     assert summary["metrics"]["accuracy"]["acc_avg"] == 50.0 and _read(out / "fp_results.json")["qa"]["piqa"] == 50.0
 
 
-def test_unsupported_checkpoints_are_refused_before_any_phase(rotated, events, tmp_path):
-    with pytest.raises(ValueError, match="online Hadamard"):
-        _run(tmp_path, "both", quant=rotated)
+def test_unsupported_checkpoints_are_refused_before_any_phase(spin, events, tmp_path):
+    with pytest.raises(ValueError, match="SpinQuant"):
+        _run(tmp_path, "both", quant=spin)
     assert events == []
 
 
@@ -717,6 +776,22 @@ store.add("done", 1)
 open(os.path.join(os.environ["PIDS"], f"{os.getpid()}.pid"), "w").write(str(os.getpid()))
 time.sleep(3600)  # an engine that never shuts down
 '''
+
+
+def test_a_worker_that_aborts_after_reporting_does_not_discard_the_results(tiny, tmp_path, caplog):
+    """Real engines do this while the interpreter shuts down; it was fatal only if another replica was still running."""
+    import sys
+
+    end = "time.sleep(3600)  # an engine that never shuts down\n"
+    assert _PROTOCOL_ONLY_WORKER.endswith(end)
+    worker = tmp_path / "worker.py"
+    worker.write_text(_PROTOCOL_ONLY_WORKER.removesuffix(end) + "time.sleep(2 * rank)\nos.abort()\n", encoding="utf-8")
+    python = _script(tmp_path / "py.sh", f'exec "{sys.executable}" "{worker}" "$@"\n')
+    cfg, _ = _cfg(tmp_path, python, dp_size=2)
+    with caplog.at_level("WARNING", logger=qa_vllm.logger.name):
+        result = qa_vllm.run_vllm_qa(tiny, cfg, tasks=["nothing"], work_dir=tmp_path / "w")
+    assert result.report["coverage"]["unmatched"] == ["nothing"]
+    assert caplog.text.count("exited with -6 after it had written its results") == 2
 
 
 def test_a_worker_that_never_exits_after_reporting_is_killed(tiny, tmp_path, monkeypatch):

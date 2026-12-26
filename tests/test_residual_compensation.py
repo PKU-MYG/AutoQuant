@@ -480,8 +480,15 @@ def test_a_changed_default_is_explained(algorithm):
     current = driver._checkpoint_run_identity(model, rotated, batches, 4, 1)
     hint = driver._identity_hint(old, current, driver.identity_changes(old, current), rotated)
     assert "--no-rotate" in hint and "--requant-reference-scope" not in hint
-    rotated.rotation = RotationConfig(online_compensation=True)
-    before = driver._checkpoint_run_identity(model, rotated, batches, 4, 1)
-    rotated.rotation = RotationConfig()
-    hint = driver._identity_hint(before, current, driver.identity_changes(before, current), rotated)
-    assert "--online-compensation" in hint and "--no-rotate" not in hint
+    # Parts of the rotation that were not on by default, or did not exist, until 25 December 2026.
+    for former, options in (
+        (dict(online_compensation=False, cross_head_hadamard=False), "--no-online-compensation --no-cross-head-hadamard"),
+        (dict(cross_head_hadamard=False), "--no-cross-head-hadamard"),
+        (dict(online_compensation=False, cross_head_hadamard=False, tie_gating=True),
+         "--no-online-compensation --tie-gating --no-cross-head-hadamard"),
+    ):
+        rotated.rotation = RotationConfig(**former)
+        before = driver._checkpoint_run_identity(model, rotated, batches, 4, 1)
+        rotated.rotation = RotationConfig()
+        hint = driver._identity_hint(before, current, driver.identity_changes(before, current), rotated)
+        assert f": {options} (" in hint and "--no-rotate" not in hint

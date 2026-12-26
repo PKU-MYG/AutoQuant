@@ -24,12 +24,12 @@ them (``tp_size`` = GPUs, one replica).
   batching and builds the engines inside every request-type call, so engine
   construction is part of the measured inference time (the report says so).
 
-Compatibility: vLLM loads the stored weights as they are. It cannot apply the
-online rotations (QuaRot online Hadamard, SpinQuant) or the activation
-quantization the eval loader restores, so such checkpoints are refused before
-any model or worker starts (:func:`check_vllm_qa_support`). A dense
-fake-quant checkpoint runs as dense weights; ``runtime_format`` states whether
-vLLM used low-bit kernels.
+Compatibility: vLLM loads the stored weights as they are. The online transforms and fake quantizers that the eval
+loader restores around them are planned (:func:`eval.vllm_serving.plan_vllm`) before any model or worker starts, applied
+inside the engine by :mod:`auto_quant.serving.vllm_plugin`, and proven afterwards: a phase fails unless every rank ran
+the whole plan during the tasks (:class:`eval.vllm_serving.EngineEvidence`). SpinQuant's and local rotations are
+refused. A dense fake-quant checkpoint runs as dense weights; ``runtime_format`` states whether vLLM used low-bit
+kernels and what was applied.
 
 Interpreter (:func:`resolve_worker_python`): vLLM usually lives in another
 environment than ``python -m eval``. The workers run ``--qa-vllm-python`` /
@@ -78,12 +78,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 #: Set in each worker (only ``--qa-vllm-env`` overrides them). FlashInfer's sampler
 #: JIT-compiles with nvcc; greedy decoding and prompt log-probabilities never use it.
 WORKER_ENV = {"VLLM_USE_FLASHINFER_SAMPLER": "0"}
-#: Set in each worker unless the caller's environment already sets them.
+#: Set in each worker unless the caller's environment already sets them. The bars go to a log file: one line in 30 s.
 WORKER_ENV_DEFAULTS = {
     "TOKENIZERS_PARALLELISM": "false",
     "HF_DATASETS_TRUST_REMOTE_CODE": "1",
-    "TQDM_DISABLE": "1",
+    "TQDM_MININTERVAL": "30",
 }
+#: Taken out of the workers' environment: vLLM divides by the elapsed time of its progress bar, 0 for a disabled one.
+WORKER_ENV_REMOVED = ("TQDM_DISABLE",)
 #: Conda environment whose python runs the workers when this interpreter cannot import vLLM.
 VLLM_CONDA_ENV = "vllm"
 #: Modules the worker interpreter must import.
@@ -98,21 +100,27 @@ class QABackendError(RuntimeError):
     """A vLLM accuracy worker failed; the message carries its error and log tail."""
 
 
-def check_vllm_qa_support(model_path: str | Path, ckpt_cfg) -> None:
-    """Refuse a checkpoint whose evaluated model needs wrappers vLLM cannot apply.
+def plan_vllm_checkpoint(model_path: str | Path, ckpt_cfg, cfg: QAConfig):
+    """What the workers' engines have to apply to ``model_path`` (:func:`eval.vllm_serving.plan_vllm`), ``None`` for nothing.
 
-    ``ckpt_cfg`` is the resolved restore configuration
-    (:func:`eval.speed.effective_checkpoint_config`).
+    ``ckpt_cfg`` is the resolved restore configuration (:func:`eval.speed.effective_checkpoint_config`) and ``cfg`` the QA
+    configuration with its topology resolved by :func:`plan_vllm_qa`. Raises ``ValueError`` for a checkpoint or a setting
+    with which the accuracy would not be that of the evaluated model.
     """
-    from eval.speed import needs_online_wrappers
+    from eval.vllm_serving import check_ranks, engine_conflicts, plan_vllm
 
-    wrappers = needs_online_wrappers(ckpt_cfg, model_path)
-    if wrappers:
+    plan = plan_vllm(model_path, ckpt_cfg)
+    if plan is None:
+        return None
+    _, tp, dp = cfg.topology()
+    check_ranks(plan, tp)
+    engine_conflicts(cfg.engine_args)
+    if cfg.dp_mode == "harness" and dp > 1:
         raise ValueError(
-            f"--qa-backend vllm cannot evaluate {model_path}: it needs {', '.join(wrappers)}, which "
-            "vLLM does not apply (it loads the stored weights only), so the accuracy would not be "
-            "that of the evaluated model. Use --qa-backend hf (the default)."
+            "--qa-dp-mode harness builds the engines where nothing can check that they apply the online transforms and "
+            "quantizers of this checkpoint; use --qa-dp-mode replicas (the default)"
         )
+    return plan
 
 
 def check_tensor_parallel(model_path: str | Path, tp: int) -> None:
@@ -295,7 +303,7 @@ def worker_env(cfg: QAConfig, python: str, physical: Sequence[str] | None = None
     from eval.speed import _DISTRIBUTED_ENV
 
     env = dict(os.environ)
-    for name in _DISTRIBUTED_ENV:
+    for name in (*_DISTRIBUTED_ENV, *WORKER_ENV_REMOVED):
         env.pop(name, None)
     env.update(_interpreter_env(python))
     if physical is not None and cfg.device_type == "cuda":
@@ -450,7 +458,7 @@ class _Coordinator:
                     f"{self.store.get(key).decode('utf-8', 'replace')}\nlog {proc['log']}"
                 )
             code = _exit_status(proc)
-            if code is not None and (code != 0 or not self.store.check([f"done:{replica}"])):
+            if code is not None and not self.store.check([f"done:{replica}"]):
                 raise QABackendError(
                     f"vLLM accuracy worker (replica {replica}) exited with {code}; "
                     f"log {proc['log']}:\n{_log_tail(proc['log'])}"
@@ -469,6 +477,9 @@ class _Coordinator:
         while time.monotonic() < deadline and any(_exit_status(p) is None for p in self.processes):
             self.check()
             time.sleep(0.05)
+        for proc in self.processes:
+            if code := _exit_status(proc):  # vLLM and PyTorch may abort while the interpreter shuts down
+                logger.warning("QA: worker %s exited with %s after it had written its results; log %s", proc["replica"], code, proc["log"])
 
     def release(self, key: str) -> None:
         self.store.set(key, "1")
@@ -542,6 +553,7 @@ def run_vllm_qa(
         effective_checkpoint_config,
         restore_settings,
     )
+    from eval.vllm_serving import wrapper_counts
 
     if cfg.backend != "vllm":
         raise ValueError("run_vllm_qa needs QAConfig(backend='vllm')")
@@ -549,9 +561,9 @@ def run_vllm_qa(
     source, model_ref = checkpoint_source(model_path)
     _, tokenizer_ref = checkpoint_source(tokenizer_source or model_path)
     ckpt_cfg = effective_checkpoint_config(model_ref, ckpt_cfg, rotate)
-    check_vllm_qa_support(model_ref, ckpt_cfg)
     requested = cfg
     cfg, workers = plan_vllm_qa(cfg, model_ref)
+    plan = plan_vllm_checkpoint(model_ref, ckpt_cfg, cfg)
     python, python_origin = resolve_worker_python(cfg)
     fingerprint = checkpoint_fingerprint(model_ref)
     if expected_fingerprint is not None and fingerprint["sha256"] != expected_fingerprint["sha256"]:
@@ -580,6 +592,9 @@ def run_vllm_qa(
         "include_path": include,
         "output_dir": str(raw_dir),
     }
+    if plan is not None:
+        spec["serving_plan"] = plan.to_json()
+        logger.info("QA: vLLM applies the eval loader's wrappers (plan %s): %s", plan.digest, wrapper_counts(plan))
     logger.info(
         "QA: vLLM adapter, %d replica(s) x %d GPU(s) (dp_mode=%s) with %s (%s); logs in %s",
         dp, tp, cfg.dp_mode, python, python_origin, work_dir,
@@ -620,12 +635,18 @@ def run_vllm_qa(
         "files_unchanged_during_qa": checkpoint_fingerprint(model_ref)["sha256"] == fingerprint["sha256"],
     }
     local = Path(model_ref) if source == "local" else None
+    report["serving_plan"] = None
+    if plan is not None:
+        report["serving_plan"] = {
+            **plan.summary(), "vllm_method": engine.get("quantization"), "replicas": [r["serving_plan"] for r in records]
+        }
     report["runtime_format"] = describe_runtime_format(
         backend="vllm",
         parameter_dtypes={engine.get("dtype") or cfg.dtype: 0},
         autoquant=autoquant_quant_metadata(local) if local else None,
         int4_pack_present=bool(local and (local / "int4" / "int4_manifest.json").is_file()),
         vllm_quantization=engine.get("quantization"),
+        **wrapper_counts(plan),
     )
     report["parallelism"] = {
         "dp_mode": cfg.dp_mode,

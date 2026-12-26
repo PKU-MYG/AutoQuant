@@ -15,13 +15,17 @@ class HadamardInput:
     """``x -> H (scale * (x - shift))`` at runtime, computed once for all linears that read the same activation.
 
     ``H`` is the normalized Walsh-Hadamard matrix of the last dimension. Without ``scale``
-    and ``shift`` this is QuaRot's online transform of ``down_proj`` inputs. A ``quantizer``
+    and ``shift`` this is QuaRot's online transform of ``down_proj`` inputs, and with ``heads``,
+    where ``H`` mixes the so many heads whose outputs the features are and leaves every feature
+    at its place within its head, the one of ``o_proj`` inputs. A ``quantizer``
     quantizes the transformed rows in the same step. Every row is processed on its own with
     the same operations, so the result does not depend on how rows are batched.
     """
 
-    def __init__(self, scale: torch.Tensor | None = None, shift: torch.Tensor | None = None) -> None:
-        self.scale, self.shift = scale, shift
+    def __init__(
+        self, scale: torch.Tensor | None = None, shift: torch.Tensor | None = None, heads: int | None = None
+    ) -> None:
+        self.scale, self.shift, self.heads = scale, shift, heads
         self.memo = LastInput()
 
     def __call__(self, x: torch.Tensor, quantizer=None) -> torch.Tensor:
@@ -32,7 +36,8 @@ class HadamardInput:
     def transform(self, x: torch.Tensor, quantizer=None) -> torch.Tensor:
         if any(vector is not None and vector.device != x.device for vector in (self.scale, self.shift)):
             self.scale, self.shift = (None if v is None else v.to(x.device) for v in (self.scale, self.shift))
-        return online_hadamard(x, self.scale, quantizer, self.shift)
+        block = 1 if self.heads is None else x.shape[-1] // self.heads
+        return online_hadamard(x, self.scale, quantizer, self.shift, block)
 
 
 class OnlineHadamardLinear(nn.Module):
@@ -41,7 +46,8 @@ class OnlineHadamardLinear(nn.Module):
     Matches QuaRot's ``online_full_had`` down_proj: the offline weight rotation
     (`apply_exact_had_to_linear(..., output=False)`) is cancelled at inference by
     Hadamard-transforming the activation entering the linear, so the FP output is
-    preserved while the (rotated) weight quantizes better.
+    preserved while the (rotated) weight quantizes better. With a transform across
+    ``heads`` it is the ``online_partial_had`` o_proj (`rotate_head_inputs`).
 
     ``transform``: the :class:`HadamardInput` this linear shares with the others that
     read the same activation, or the channel scales of one of its own (default: a plain

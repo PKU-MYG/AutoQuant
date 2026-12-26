@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 import torch
 import torch.nn as nn
+
+from auto_quant.exceptions import AutoQuantConfigurationError
 
 logger = logging.getLogger("auto_quant.spinquant")
 
@@ -58,32 +62,55 @@ def export_optimized_rotations(
     return path
 
 
+#: What has to be the same for two models to have the same online rotations.
+_ONLINE_PARTS = ("r3", "r4", "random_r3", "random_r4", "rotation_size")
+
+
 def restore_spinquant_hooks_for_inference(
     model: nn.Module,
     config: Any = None,
 ) -> int:
-    """Re-register online R3/R4 hooks after load / for PPL eval.
+    """Register the online rotations (R3, R4) that a loaded checkpoint needs; returns the number of hooks.
 
-    Works with standard ``nn.Linear`` fake-quant checkpoints (not only QuantLinear).
+    ``config``: the contents of its ``spinquant_config.json`` (``spinquant`` in the record of its rotation), or an object
+    with these attributes. A model that SpinQuant rotated in this process has its hooks, also behind an export, and keeps
+    them. Works with standard ``nn.Linear`` fake-quant checkpoints (not only QuantLinear).
     """
-    if config is None:
-        config = getattr(model, "_spinquant_config", None)
-    if config is None:
-        return 0
-    if not (getattr(config, "r3", False) or getattr(config, "r4", False)):
-        return 0
-
+    from auto_quant.algorithms.quantization.key_cache import key_quantizers
     from auto_quant.algorithms.transforms.rotation.spinquant.inplace.apply import (
         register_spinquant_hooks,
-    )
-    from auto_quant.algorithms.transforms.rotation.spinquant.preprocessor import (
-        remove_spinquant_hooks_from_model,
     )
     from auto_quant.algorithms.transforms.rotation.spinquant.rotation_utils import (
         get_model_arch_info,
     )
+    from auto_quant.modeling.analyzer import ModelAnalyzer
 
-    remove_spinquant_hooks_from_model(model)
+    present = getattr(model, "_spinquant_config", None)
+    config = SimpleNamespace(**config) if isinstance(config, Mapping) else config or present
+    if not hasattr(config, "r4"):
+        raise AutoQuantConfigurationError(
+            "Nothing says which rotations of SpinQuant these weights have: the spinquant_config.json of the checkpoint is "
+            "missing or was changed. Behind R4 they compute something else without its hooks."
+        )
+    if present is not None:
+        # One that is not mentioned is off: the fields of a RotationConfig do not include the random matrices.
+        if any((getattr(config, key, None) or None) != (getattr(present, key, None) or None) for key in _ONLINE_PARTS):
+            raise AutoQuantConfigurationError("This model has other online rotations of SpinQuant than those asked for.")
+        return 0
+    if getattr(config, "r1", True) and getattr(config, "online_r1_rotation", False):
+        raise AutoQuantConfigurationError(
+            "This checkpoint was made with rotation.spinquant_online_r1, whose hooks in front of the linears no loader "
+            "restores: its weights cannot be used. Quantize the model again with R1 folded into the weights (the default)."
+        )
+    for part, matrix in (("r3", "spinquant_R3_head"), ("r4", "spinquant_R4_matrix")):
+        if getattr(config, part, False) and getattr(config, f"random_{part}", False) and getattr(model, matrix, None) is None:
+            raise AutoQuantConfigurationError(f"random_{part} of SpinQuant needs its matrix, {matrix}, on the model.")
+    if getattr(config, "r3", False) and key_quantizers(model):
+        raise AutoQuantConfigurationError("The rotations of SpinQuant have to be restored before the K cache is quantized.")
+    model._spinquant_config = config  # for its next export
+    if not (getattr(config, "r3", False) or config.r4):
+        return 0
+
     info = get_model_arch_info(model)
     handles = register_spinquant_hooks(
         model,
@@ -95,6 +122,12 @@ def restore_spinquant_hooks_for_inference(
         ),
     )
     n = len(handles)
+    analyzer = ModelAnalyzer(model)
+    downs = sum(len(analyzer.get_down_projs(block)) for block in analyzer.get_layers()) if config.r4 else 0
+    if (found := sum(not isinstance(handle, tuple) for handle in handles)) != downs:
+        raise RuntimeError(
+            f"Only {found} of {downs} down projections got the online rotation R4 of SpinQuant that is in their weights."
+        )
     logger.info("[SpinQuant] Restored %d online hook handle(s) for inference", n)
     return n
 

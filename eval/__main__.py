@@ -177,7 +177,9 @@ def _parse_args(argv: list[str] | None = None):
         "(lm-eval's official vLLM adapter, model 'vllm': the same tasks, log-likelihood scoring for "
         "multiple choice; loaded from the checkpoint in fresh worker processes after the PPL / KL "
         "models are freed, bfloat16, no image / video inputs, VLLM_USE_FLASHINFER_SAMPLER=0). vllm "
-        "refuses checkpoints that need online rotation or activation-quantization wrappers (use hf). "
+        "applies QuaRot's online Hadamard transforms to a checkpoint that needs them, which takes "
+        "--qa-enforce-eager --qa-tp-size 1. It refuses mixtures of experts with such transforms, other online "
+        "rotations, and quantized activations or K cache (use hf). "
         "vllm GPUs: --qa-gpus / --qa-num-gpus, else all visible; one engine is tensor-parallel over "
         "them unless --qa-dp-size / --qa-tp-size split them into replicas.",
     )
@@ -265,6 +267,8 @@ def _parse_args(argv: list[str] | None = None):
     s.add_argument("--speed-vllm-max-model-len", type=int, default=None)
     s.add_argument("--speed-vllm-gpu-memory-utilization", type=float, default=0.9)
     s.add_argument("--speed-vllm-enforce-eager", action="store_true")
+    s.add_argument("--speed-vllm-arg", action="append", default=None, metavar="KEY=VALUE",
+                   help="vllm: extra engine argument (repeatable; VALUE parsed as JSON when possible)")
     return p.parse_args(argv)
 
 
@@ -292,6 +296,7 @@ def build_speed_config(args):
         vllm_max_model_len=args.speed_vllm_max_model_len,
         vllm_gpu_memory_utilization=args.speed_vllm_gpu_memory_utilization,
         vllm_enforce_eager=args.speed_vllm_enforce_eager,
+        vllm_engine_args=_key_values(args.speed_vllm_arg, json_values=True),
     )
 
 

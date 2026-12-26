@@ -43,8 +43,11 @@ quant:
     mismatch: paired
   rotation:
     enabled: true
-    mode: quarot
-    online_compensation: true
+    mode: quarot                # all of it, as by default: R1 and R2 in the weights, the rest online
+    tie_gating: false           # R1 for tied embeddings, too: lm_head gets a weight of its own
+    online_compensation: true   # R4, in front of down_proj
+    cross_head_hadamard: true   # across the attention heads, in front of o_proj
+    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16)
 
 calibration:
   dataset: neuralmagic

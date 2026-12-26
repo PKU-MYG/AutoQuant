@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+import dataclasses
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,37 +12,23 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
 from auto_quant.modeling.ngram_embedding import pin_ngram_tables_
-from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config
+from eval.checkpoint import EvalCheckpointConfig, load_eval_checkpoint_config, use_exported_settings
 
 logger = logging.getLogger("auto_quant.eval")
 
 
-def _load_act_quant_config(path: str | Path) -> SimpleNamespace | None:
-    cfg_path = Path(path) / "quant_config.json"
-    if not cfg_path.is_file():
-        return None
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return None
-    if int(data.get("a_bits", 16)) >= 16:
-        return None
-    return SimpleNamespace(
-        a_bits=int(data.get("a_bits", 16)),
-        a_asym=bool(data.get("a_asym", False)),
-        a_clip_ratio=float(data.get("a_clip_ratio", 1.0)),
-        a_groupsize=int(data.get("a_groupsize", -1)),
-        enable_aq_calibration=True,
-    )
-
-
 def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
     from auto_quant.algorithms.transforms.rotation.local import STATE_FILE, LocalRotation
-    from auto_quant.algorithms.transforms.rotation.record import checkpoint_rotation
+    from auto_quant.algorithms.transforms.rotation.record import checkpoint_rotation, needs_online_transforms
     from auto_quant.modeling.analyzer import ModelAnalyzer
 
-    local = LocalRotation.needed_by(path)
+    local, recorded = LocalRotation.needed_by(path), checkpoint_rotation(path) or {}
     if not (ckpt_cfg.rotate or local):
+        if needs_online_transforms(recorded):
+            logger.warning(
+                "Loading %s WITHOUT the online rotations that are the other half of the ones in its weights, as asked for "
+                "(rotate=False): this is not the model that was quantized.", path,
+            )
         return
     if local:
         # The weights are in rotated coordinates whatever the settings say.
@@ -52,24 +38,18 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
         n = LocalRotation.of_checkpoint(ModelAnalyzer(model), path).wrap_model()
         logger.info("Restored the online rotations of %d linears from %s", n, STATE_FILE)
         return
-    if (checkpoint_rotation(path) or {}).get("scheme") == "local" or ModelAnalyzer(model).has_hyper_connections:
+    if recorded.get("scheme") == "local" or ModelAnalyzer(model).has_hyper_connections:
         raise FileNotFoundError(
             f"{path} was quantized with rotations around its linears, but {STATE_FILE} is missing: its weights "
             "cannot be used without it."
         )
 
     if ckpt_cfg.rotation_mode == "spinquant":
+        from auto_quant.algorithms.transforms.rotation.spinquant import restore_spinquant_hooks_for_inference
         from auto_quant.modeling.moe_unfuse import require_unfused_experts
 
         require_unfused_experts(model, "SpinQuant restore")
-        try:
-            from auto_quant.algorithms.transforms.rotation.spinquant import (
-                restore_spinquant_hooks_for_inference,
-            )
-        except ImportError as exc:
-            logger.warning("SpinQuant restore unavailable: %s", exc)
-            return
-        n = restore_spinquant_hooks_for_inference(model)
+        n = restore_spinquant_hooks_for_inference(model, ckpt_cfg.spinquant or recorded.get("spinquant"))
         if n:
             logger.info("Restored SpinQuant online hooks (%d)", n)
         return
@@ -79,41 +59,53 @@ def _restore_rotation_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str 
             wrap_online_hadamard_for_inference,
         )
 
-        n = wrap_online_hadamard_for_inference(model)
-        logger.info("Restored %d online Hadamard wrappers (mode=%s)", n, ckpt_cfg.rotation_mode)
+        n = wrap_online_hadamard_for_inference(
+            model, down_proj=ckpt_cfg.online_compensation, cross_head=ckpt_cfg.cross_head_hadamard
+        )
+        logger.info(
+            "Restored %d online Hadamard wrappers (mode=%s, down_proj=%s, across the attention heads=%s)",
+            n, ckpt_cfg.rotation_mode, ckpt_cfg.online_compensation, ckpt_cfg.cross_head_hadamard,
+        )
 
 
 def effective_act_quant_config(ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> SimpleNamespace | None:
-    """Activation-quantization settings :func:`load_eval_model` restores for ``path``.
+    """Settings of the activation and K cache quantizers :func:`load_eval_model` restores for ``path``, ``None`` for neither.
 
-    The checkpoint config's ``a_bits`` first, else the ``quant_config.json``
-    sidecar (which ``config.yaml`` checkpoints may also carry).
+    Each of the two is the one of ``ckpt_cfg``, or, where that has none (16 bits), the one recorded with the checkpoint.
     """
-    return ckpt_cfg.act_quant_config or _load_act_quant_config(path)
+    from auto_quant.algorithms.transforms.rotation.record import QUANTIZER_SETTINGS, checkpoint_settings
+
+    recorded = use_exported_settings(EvalCheckpointConfig(quant_model=str(path)), checkpoint_settings(path))
+    settled = dataclasses.replace(ckpt_cfg)
+    for prefix, names in QUANTIZER_SETTINGS.items():
+        if int(getattr(ckpt_cfg, names[0])) >= 16:
+            for name in (*names, *(("qk_hadamard",) if prefix == "k" else ())):
+                setattr(settled, name, getattr(recorded, name))
+    return settled.act_quant_config
 
 
 def _restore_act_quant(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:
     aq_cfg = effective_act_quant_config(ckpt_cfg, path)
     if aq_cfg is None:
         return
-    try:
-        from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
-    except ImportError:
-        logger.warning(
-            "Checkpoint requests a_bits=%s but AutoQuant-MoE has no act-quant "
-            "module; skipping ActQuant restore.",
-            aq_cfg.a_bits,
-        )
-        return
+    from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
+    from auto_quant.algorithms.quantization.key_cache import key_quantizers
 
     n_aq = wrap_actquant_for_inference(model, aq_cfg)
-    logger.info(
-        "Restored ActQuant on %d linears (a_bits=%s a_asym=%s a_clip_ratio=%s)",
-        n_aq,
-        aq_cfg.a_bits,
-        aq_cfg.a_asym,
-        aq_cfg.a_clip_ratio,
-    )
+    if n_aq:
+        logger.info(
+            "Restored ActQuant on %d linears (a_bits=%s a_asym=%s a_clip_ratio=%s)",
+            n_aq,
+            aq_cfg.a_bits,
+            aq_cfg.a_asym,
+            aq_cfg.a_clip_ratio,
+        )
+    if n_keys := len(key_quantizers(model)):
+        logger.info(
+            "Restored the K cache quantization of %d attentions (k_bits=%s k_asym=%s k_clip_ratio=%s k_groupsize=%s, "
+            "queries and keys rotated=%s)",
+            n_keys, aq_cfg.k_bits, aq_cfg.k_asym, aq_cfg.k_clip_ratio, aq_cfg.k_groupsize, aq_cfg.qk_hadamard,
+        )
 
 
 def restore_inference_wrappers(model, ckpt_cfg: EvalCheckpointConfig, path: str | Path) -> None:

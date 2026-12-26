@@ -35,8 +35,10 @@ quant:
   rotation:
     enabled: true
     # auto: the residual stream of Qwen4 has no rotation that leaves the model's function alone, so the inputs of
-    # the quantized linears are rotated (local); the checkpoint carries the online transforms it needs.
+    # the quantized linears are rotated (local) instead of R1, R2, R4 and the heads; the checkpoint carries the
+    # online transforms it needs.
     scheme: auto
+    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16)
 
 calibration:
   dataset: wikitext2

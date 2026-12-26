@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Qwen3.5-35B RTN + ReQuant + Hadamard rotation (disk-layerwise + torchrun).
+# Qwen3.5-35B RTN + ReQuant + QuaRot (disk-layerwise + torchrun).
 # Same launch pattern as the norotate run; rotation is applied per-block on hydrate.
 set -euo pipefail
 

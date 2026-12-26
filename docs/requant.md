@@ -70,7 +70,8 @@ with `g = g_hat = 1` and without `Z` where the branch has no gate or no routed e
 
 ## 4. Rotated coordinates
 
-A linear behind an online transform `S` stores `W S^-1` and reads `S (x - m)`. All statistics are collected behind the transform, for both streams:
+A linear behind an online transform `S` stores `W S^-1` and reads `S (x - m)`. With QuaRot, the default, that is every `down_proj` (R4: `S = H`, `m = 0`)
+and every attention output projection (`S = H ⊗ I` across the heads, `m = 0`). All statistics are collected behind the transform, for both streams:
 `H' = S H S^T` of the shifted input, `cross' = cross S^T`, `dXXT' = S dXXT S^T`; `T`, `energy` and token weights do not depend on the coordinates of the input.
 The objective is the same function of the output, on another grid. A rotation folded into the weights (QuaRot's R1) also rotates the output, and with it both
 sides of `T - Q D`. Derivations: [QWEN4_ROTATION_THEORY.md](QWEN4_ROTATION_THEORY.md).
