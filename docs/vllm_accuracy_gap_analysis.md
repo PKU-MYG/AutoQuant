@@ -146,7 +146,7 @@ Implemented on top of `ec37dd9` (uncommitted). The analysis above is unchanged; 
 
 ### Not executed (no GPU, vLLM or Ray here)
 
-- Real vLLM: engine construction, bf16 HF / vLLM log-likelihood parity and changed predictions, tensor parallelism (NCCL), replicas on several GPUs, `--qa-dp-mode harness` (Ray), `limit_mm_per_prompt` on Qwen3.5, a GPTQ checkpoint reported with `low_bit_kernels: true`, and every throughput number. `tests/test_eval_qa_vllm_gpu.py` covers parity, replicas, TP and harness DP but has not run.
+- Real vLLM: engine construction, bf16 HF / vLLM log-likelihood parity and changed predictions, tensor parallelism (NCCL), replicas on several GPUs, `--qa-dp-mode harness` (Ray), `limit_mm_per_prompt` on Qwen3.5, a GPTQ checkpoint reported with `low_bit_kernels: true`, and every throughput number. (Since 26 December 2026 `tests/test_eval_qa_vllm_gpu.py` has run on two GPUs: parity, replicas and TP pass, harness DP was skipped without Ray. See `eval/README.md`, "Serving with vLLM", for the numbers.)
 - lm-eval with the default task set (piqa ... ceval-valid) on real models; only local tasks were run. Their lm-eval configs were checked: nine are `multiple_choice` or `loglikelihood` and ceval-valid groups 52 `multiple_choice` subtasks, so the adapter issues log-likelihood requests only.
 - A real `vllm` conda env: its discovery, the probe importing real vLLM, and activation scripts beyond `conda env config vars` (not applied; set them with `--qa-vllm-env`). Default tensor parallelism over all visible GPUs on a real multi-GPU host.
 - Worker cleanup of vLLM's own engine-core / TP processes is by process group; processes that leave the group (e.g. Ray daemons in `harness` mode) are not covered, and `PR_SET_PDEATHSIG` exists only on Linux.

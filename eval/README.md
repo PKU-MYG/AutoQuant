@@ -352,12 +352,10 @@ extra) in the environment that runs the workers; `[eval-vllm-ray]` adds Ray for
 vLLM test double of `tests/_fake_vllm` (real adapter and evaluator, CPU
 engine): HF / vLLM-adapter parity of per-request log-likelihoods and
 generations, replica distribution, coverage, counters, cleanup. Real vLLM on
-GPUs is covered by `tests/test_eval_qa_vllm_gpu.py`. Its tests for one GPU passed
-with vLLM 0.35.0 on an RTX 5090 on 25 December 2026, before the plugin below
-replaced the adapter of that time. Since then the file has not been run, and its
-tests for two GPUs (tensor parallelism, replicas, Ray data parallelism) never.
-The results in the next section come from vLLM engines that loaded the checkpoint
-directly, not through `--qa-backend vllm` or the vLLM speed backend.
+GPUs is covered by `tests/test_eval_qa_vllm_gpu.py`. They passed with
+vLLM 0.35.0 on two RTX 5090 on 26 December 2026: one GPU, tensor parallelism over
+two, two replicas, eager and compiled engines, and the speed backend. The test of
+`--qa-dp-mode harness` was skipped, as Ray was not installed.
 
 What the plugin applies is tested at four levels: the plan against the inputs that the eval loader's wrappers produce, bit
 for bit (`tests/test_serving_plan.py`); the operations and kernels against those wrappers, on 1 to 8 ranks
@@ -412,6 +410,21 @@ the mean per token; "HF" compares two attention kernels of transformers with eac
 | Qwen3.5-35B-A3B | W4 | 2 GPUs, eager, weights partly in CPU memory | 0.0048 | 9.21 / 9.17 |
 | Qwen3.5-35B-A3B | W4A8K8 with R3 | 2 GPUs, eager, weights partly in CPU memory | 0.0061 | 9.25 / 9.22 |
 | its first 4 layers | W4 / W4A8K8 | 1 and 2 GPUs, compiled | 0.0002 / 0.0003 | |
+
+These engines loaded the checkpoint directly. The accuracy backend was compared with `--qa-backend hf` on 300 questions
+(100 each of ARC-easy, PIQA and WinoGrande), as the mean difference of the answers' log-likelihoods and the number of
+other answers chosen. "HF" again compares two attention kernels of transformers, "original" is the unquantized model:
+
+| Model | Engine | Relative difference | Other answers | Accuracy HF / vLLM |
+| --- | --- | --- | --- | --- |
+| Qwen3-8B, original | 2 GPUs | 0.6 % | 0 | 81.7 / 81.3 |
+| Qwen3-8B W4 | 1 GPU | 0.7 % (HF: 0.6 %) | 6 (HF: 3) | 80.3 / 80.0 |
+| Qwen3-8B W4 | 2 GPUs | 0.7 % (HF: 0.6 %) | 3 (HF: 3) | 80.3 / 80.7 |
+| Qwen3-8B W4A4K4 with R3 | 2 GPUs | 12.4 % (HF: 11.9 %) | 64 (HF: 68) | 72.0 / 71.0 |
+| first 4 layers of Qwen3.5-35B-A3B, W4A8K8 with R3 | 2 GPUs | 0.2 % (HF: 0.1 %) | 9 (HF: 5) | 42.7 / 42.0 |
+
+Against a float32 run of transformers, W4 in vLLM is off by 0.6 % and in transformers' own bf16 by 0.7 %: what is left
+is the rounding of bf16.
 
 At 4 bits a rounding difference moves many activations to the next level, also between two runs of transformers: compare
 W4A4 results over whole datasets, not token by token.
