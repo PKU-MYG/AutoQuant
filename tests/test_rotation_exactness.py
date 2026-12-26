@@ -13,6 +13,7 @@ import logging
 import shutil
 import sys
 import types
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -365,8 +366,9 @@ def _divergence(logits, reference):
     return float((p.exp() * (p - q)).sum(-1).mean())
 
 
-def test_a_checkpoint_says_that_it_needs_its_transforms(source, checkpoint, caplog):
+def test_a_checkpoint_says_that_it_needs_its_transforms(source, checkpoint):
     import transformers
+    from transformers.quantizers import auto
 
     reference = _logits(_loaded(source))
     assert _divergence(_logits(_loaded(checkpoint)), reference) < 0.01
@@ -374,13 +376,9 @@ def test_a_checkpoint_says_that_it_needs_its_transforms(source, checkpoint, capl
     rotation = LocalRotation.load(ModelAnalyzer(_loaded(source)), checkpoint)
     assert marker == {"quant_method": QUANT_METHOD, "rotation": rotation.describe()} and marked_rotation(source) is None
     # Without them it is another model, and transformers says that something is missing.
-    logger = logging.getLogger("transformers")
-    logger.addHandler(caplog.handler)
-    try:
+    with patch.object(auto.logger, "warning") as warning:  # not caplog: other tests change the level of this logger
         bare = transformers.AutoModelForCausalLM.from_pretrained(checkpoint, dtype=torch.bfloat16).eval()
-    finally:
-        logger.removeHandler(caplog.handler)
-    assert _divergence(_logits(bare), reference) > 0.5 and QUANT_METHOD in caplog.text
+    assert _divergence(_logits(bare), reference) > 0.5 and QUANT_METHOD in str(warning.call_args_list)
 
 
 @pytest.mark.parametrize("without", ((STATE_FILE,), (STATE_FILE, "config.yaml", "quant_config.json")))
