@@ -364,7 +364,7 @@ for bit (`tests/test_serving_plan.py`); the operations and kernels against those
 (`tests/test_serving_rows.py`); vLLM's own layers with their weight loaders and collectives, in 1 to 8 processes on the CPU
 (`tests/test_serving_vllm_layers.py`); the worker path through lm-eval, with an engine that leaves a transform out
 (`tests/test_eval_vllm_serving_harness.py`). Real engines: `tests/test_eval_qa_vllm_gpu.py`
-(`AUTOQUANT_TEST_VLLM_ATTENTION=TRITON_ATTN` where vLLM's flash attention does not run).
+(`AUTOQUANT_TEST_VLLM_ARGS='{"attention_config": {"backend": "TRITON_ATTN"}}'` where vLLM's flash attention does not run).
 
 ## Serving with vLLM
 
@@ -449,7 +449,8 @@ batches per repeat (split across replicas), `--speed-input-len` prompt tokens
 generates exactly that many), `--speed-warmup` untimed generate calls per
 replica and `--speed-repeats` timed passes. `--speed-backend hf` (default) uses
 transformers `generate`; `--speed-backend vllm` uses the vLLM offline engine
-(prefix caching off) when vLLM is installed.
+(prefix caching off) when vLLM is installed. `--speed-vllm-arg KEY=VALUE` passes
+any other `vllm.LLM` argument, like `--qa-vllm-arg` does for accuracy.
 
 **Benchmark boundaries.** Each replica loads and warms up untimed, then waits
 for a common start signal. Per repeat it synchronizes its GPUs, starts its

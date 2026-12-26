@@ -265,8 +265,8 @@ class _VLLMRunner:
             enforce_eager=cfg.vllm_enforce_eager,
             enable_prefix_caching=False,  # repeats must not reuse cached prefills
             max_num_seqs=max(cfg.batch_size, 1),
-            trust_remote_code=True,
             seed=0,
+            **{"trust_remote_code": True, **cfg.vllm_engine_args},
         )))
         self.evidence = None if self.plan is None else EngineEvidence(self.llm, self.plan)
         self.SamplingParams = SamplingParams

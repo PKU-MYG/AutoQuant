@@ -56,7 +56,7 @@ import statistics
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Sequence
@@ -67,6 +67,11 @@ logger = logging.getLogger("auto_quant.eval")
 
 SPEED_REPORT_SCHEMA = "autoquant-speed-v1"
 BACKENDS = ("hf", "vllm")
+#: Engine arguments that the speed options, or the measurement itself, determine.
+VLLM_FIXED_ARGS = frozenset({
+    "model", "tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size", "dtype", "max_model_len", "max_num_seqs",
+    "gpu_memory_utilization", "enforce_eager", "enable_prefix_caching", "seed",
+})
 SHARDINGS = ("tensor", "layers")
 DEVICE_TYPES = ("cuda", "cpu")
 DTYPES = ("bfloat16", "float16", "float32")
@@ -118,6 +123,8 @@ class SpeedConfig:
     vllm_max_model_len: int | None = None
     vllm_gpu_memory_utilization: float = 0.9
     vllm_enforce_eager: bool = False
+    #: Extra ``vllm.LLM`` engine arguments, like ``QAConfig.engine_args``.
+    vllm_engine_args: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name, value, allowed in (
@@ -138,6 +145,12 @@ class SpeedConfig:
             raise ValueError(f"speed warmup must be a non-negative integer, got {self.warmup!r}")
         if self.timeout_s <= 0:
             raise ValueError("speed timeout_s must be positive")
+        self.vllm_engine_args = dict(self.vllm_engine_args or {})
+        if self.vllm_engine_args and self.backend != "vllm":
+            raise ValueError("speed vllm_engine_args apply to the vllm backend")
+        fixed = sorted(VLLM_FIXED_ARGS & self.vllm_engine_args.keys())
+        if fixed:
+            raise ValueError(f"the vLLM engine arguments {fixed} follow from the other speed options")
         if self.gpus is not None:
             gpus = tuple(int(g) for g in self.gpus)
             if not gpus or min(gpus) < 0 or len(set(gpus)) != len(gpus):
@@ -649,10 +662,12 @@ def check_speed_support(model_path: str | Path, cfg: SpeedConfig, ckpt_cfg=None)
             import vllm  # noqa: F401
         except ImportError as exc:
             raise RuntimeError("--speed-backend vllm needs the vllm package in this environment") from exc
-        from eval.vllm_serving import check_ranks, plan_vllm
+        from eval.vllm_serving import check_ranks, engine_conflicts, plan_vllm
 
-        check_ranks(plan_vllm(model_path, ckpt_cfg, option="--speed-backend"),
-                    cfg.gpus_per_replica if cfg.sharding == "tensor" else 1)
+        plan = plan_vllm(model_path, ckpt_cfg, option="--speed-backend")
+        check_ranks(plan, cfg.gpus_per_replica if cfg.sharding == "tensor" else 1)
+        if plan is not None:
+            engine_conflicts(cfg.vllm_engine_args)
     if cfg.backend == "hf" and cfg.model_sharding == "tensor_parallel":
         if wrappers:
             raise ValueError(

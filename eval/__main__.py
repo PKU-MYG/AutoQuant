@@ -267,6 +267,8 @@ def _parse_args(argv: list[str] | None = None):
     s.add_argument("--speed-vllm-max-model-len", type=int, default=None)
     s.add_argument("--speed-vllm-gpu-memory-utilization", type=float, default=0.9)
     s.add_argument("--speed-vllm-enforce-eager", action="store_true")
+    s.add_argument("--speed-vllm-arg", action="append", default=None, metavar="KEY=VALUE",
+                   help="vllm: extra engine argument (repeatable; VALUE parsed as JSON when possible)")
     return p.parse_args(argv)
 
 
@@ -294,6 +296,7 @@ def build_speed_config(args):
         vllm_max_model_len=args.speed_vllm_max_model_len,
         vllm_gpu_memory_utilization=args.speed_vllm_gpu_memory_utilization,
         vllm_enforce_eager=args.speed_vllm_enforce_eager,
+        vllm_engine_args=_key_values(args.speed_vllm_arg, json_values=True),
     )
 
 

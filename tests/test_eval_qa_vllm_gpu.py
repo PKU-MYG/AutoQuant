@@ -12,6 +12,7 @@ its interpreter (lm-eval must be installed there too). Checks:
 * copies with the default rotation, without and with 8-bit activations and keys: with torch.compile and CUDA graphs the
   engine applies everything the eval loader restores, on one GPU and on two, and agrees with the HF eval far more
   closely than an engine that is told to leave it out; ``vllm.LLM(path)`` finds it by itself;
+* the speed backend runs the same operations, on one GPU and on two;
 * two replicas (2 GPUs): the same metrics as one, every request run once;
 * one tensor-parallel engine over 2 GPUs (NCCL): the same predictions as TP=1;
 * ``dp_mode="harness"`` (2 GPUs, needs Ray in the worker environment);
@@ -47,6 +48,11 @@ from _tiny_lm import write_tiny_checkpoint  # noqa: E402
 TASKS = ["aq_mc", "aq_mc_norm", "aq_gen"]
 
 
+def _engine_args() -> dict:
+    """``AUTOQUANT_TEST_VLLM_ARGS``: engine arguments as JSON, for a machine where vLLM's default attention does not run or GPUs are shared."""
+    return json.loads(os.environ.get("AUTOQUANT_TEST_VLLM_ARGS") or "{}")
+
+
 @pytest.fixture(scope="module")
 def setup(tmp_path_factory):
     root = tmp_path_factory.mktemp("qa-gpu")
@@ -57,7 +63,7 @@ def setup(tmp_path_factory):
 def _vllm(setup, out: Path, **overrides):
     ckpt, data = setup
     fields = dict(backend="vllm", dtype="bfloat16", log_samples=True, gpu_memory_utilization=0.3,
-                  max_length=512, timeout_s=1800, num_gpus=1)
+                  max_length=512, timeout_s=1800, num_gpus=1, engine_args=_engine_args())
     fields.update(overrides)
     return run_vllm_qa(ckpt, QAConfig(**fields), tasks=TASKS, work_dir=out / "work", dataset_root=data,
                        output_dir=out / "lm_eval")
@@ -137,19 +143,13 @@ def rotated(request, tmp_path_factory, setup):
     return path, bool(request.param), hf, _samples(root / "hf")
 
 
-def _engine_args():
-    """``AUTOQUANT_TEST_VLLM_ATTENTION``: the attention backend, where vLLM's default does not run on the machine."""
-    backend = os.environ.get("AUTOQUANT_TEST_VLLM_ATTENTION")
-    return {"engine_args": {"attention_config": {"backend": backend}}} if backend else {}
-
-
 @pytest.mark.parametrize("ranks", [1, pytest.param(2, marks=requires_cuda_devices(2))])
 @requires_cuda
 def test_the_engine_applies_what_the_hf_loader_does(rotated, setup, tmp_path, ranks):
     path, quantized, hf, hf_docs = rotated
-    vllm = _vllm((path, setup[1]), tmp_path / "vllm", num_gpus=ranks, **_engine_args())
+    vllm = _vllm((path, setup[1]), tmp_path / "vllm", num_gpus=ranks)
     without = run_vllm_qa(path, QAConfig(backend="vllm", dtype="bfloat16", log_samples=True, gpu_memory_utilization=0.3, max_length=512,
-                                         num_gpus=1, **_engine_args()),
+                                         num_gpus=1, engine_args=_engine_args()),
                           tasks=TASKS, work_dir=tmp_path / "without", dataset_root=setup[1], output_dir=tmp_path / "wrong", rotate=False)
 
     record = vllm.report["serving_plan"]
@@ -174,11 +174,28 @@ def test_the_engine_applies_what_the_hf_loader_does(rotated, setup, tmp_path, ra
 @requires_cuda
 def test_eager_and_compiled_engines_agree(rotated, setup, tmp_path):
     path, *_ = rotated
-    eager, compiled = (_vllm((path, setup[1]), tmp_path / name, enforce_eager=name == "eager", **_engine_args()) for name in ("eager", "compiled"))
+    eager, compiled = (_vllm((path, setup[1]), tmp_path / name, enforce_eager=name == "eager") for name in ("eager", "compiled"))
     assert [r["operations"] for r in eager.report["serving_plan"]["replicas"][0]["ranks"]] \
         == [r["operations"] for r in compiled.report["serving_plan"]["replicas"][0]["ranks"]]
     gap = _mean_ll_gap(_samples(tmp_path / "eager" / "lm_eval"), _samples(tmp_path / "compiled" / "lm_eval"))
     assert gap < 0.05
+
+
+@pytest.mark.skipif(importlib.util.find_spec("vllm") is None, reason="the speed backend runs vLLM in this environment")
+@pytest.mark.parametrize("ranks", [1, pytest.param(2, marks=requires_cuda_devices(2))])
+@requires_cuda
+def test_the_speed_backend_times_the_model_the_hf_loader_builds(rotated, tmp_path, ranks):
+    from eval.speed import SpeedConfig, random_prompt_batches, run_speed_benchmark
+
+    path, quantized, *_ = rotated
+    cfg = SpeedConfig(backend="vllm", num_gpus=ranks, gpus_per_replica=ranks, batch_size=4, num_batches=2, input_len=64, gen_tokens=8,
+                      repeats=1, vllm_gpu_memory_utilization=0.3, vllm_engine_args=_engine_args())
+    prompts = random_prompt_batches(200, batch_size=4, input_len=64, num_batches=2)
+    report = run_speed_benchmark(path, cfg, prompts, work_dir=tmp_path / "speed")
+    runtime = report["runtime_format"]
+    assert len(runtime["serving_plan"]["ranks"]) == ranks and runtime["low_bit_kernels"] is False
+    for applied in runtime["serving_plan"]["ranks"]:
+        assert applied["operations"] == applied["fused_kernels"] == (12 if quantized else 4) and applied["rows_per_operation"] > 0
 
 
 @requires_cuda_devices(2)
