@@ -538,25 +538,35 @@ def _wrap_block_online_hadamard(analyzer, block, *, down_proj: bool, cross_head:
 def wrap_online_hadamard_for_inference(
     model: "torch.nn.Module", *, down_proj: Optional[bool] = None, cross_head: Optional[bool] = None
 ) -> int:
-    """Put the online Hadamard transforms back after loading a rotated checkpoint, or after exporting a model.
+    """Put the online Hadamard transforms back after loading a rotated checkpoint; returns their number.
 
-    Disk-layerwise assemble writes standard Linear / fused-expert weights. After
+    A checkpoint holds standard Linear / fused-expert weights. After
     unfuse, call this so the Hadamard matrices in the weights are cancelled at runtime:
     ``down_proj`` (R4) and ``cross_head`` (in front of the attention output projection)
     as ``rotation.online_compensation`` and ``rotation.cross_head_hadamard`` of the checkpoint
-    say. Left out, they are what ``model`` was exported with or what the mark in its
-    ``config.json`` says; a checkpoint without the mark is older than ``cross_head`` and has R4.
+    say. Left out, they are what :func:`unwrap_online_hadamard_for_export` took off ``model``, those of the rotation that
+    was applied to it in this process, or what the mark in its ``config.json`` says; a checkpoint without the mark is older
+    than ``cross_head`` and has R4. A linear that has its transform keeps it: a model is never transformed twice, and one
+    that was only exported still has them all.
     """
     from auto_quant.algorithms.transforms.rotation.online_hadamard import OnlineHadamardLinear
-    from auto_quant.algorithms.transforms.rotation.record import online_transforms
+    from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, hadamard_sites, loaded_mark
     from auto_quant.modeling.analyzer import ModelAnalyzer
     from auto_quant.modeling.moe_unfuse import require_unfused_experts
 
+    marker = loaded_mark(model)
+    if marker is not None and marker["quant_method"] != ONLINE_HADAMARD_METHOD:
+        raise AutoQuantConfigurationError(
+            f"This checkpoint has other online transforms than QuaRot's ({marker['quant_method']}). "
+            "eval.model_loader.restore_inference_wrappers finds out which."
+        )
     require_unfused_experts(model, "The online Hadamard")
     if down_proj is None and cross_head is None and any(isinstance(m, OnlineHadamardLinear) for m in model.modules()):
         return 0  # it still has them
-    known = getattr(model, "_exported_hadamard", None) or online_transforms(getattr(model, "config", None))
-    known = known or {"down_proj": True, "cross_head": False}
+    known, applied = getattr(model, "_exported_hadamard", None), getattr(model, "_applied_rotation", None)
+    if known is None and applied is not None:
+        known = {"down_proj": applied.rotates_down_input, "cross_head": applied.mixes_heads}
+    known = known or (marker and hadamard_sites(marker.get("rotation"))) or {"down_proj": True, "cross_head": False}
     return _wrap_online_hadamard(
         ModelAnalyzer(model),
         down_proj=known["down_proj"] if down_proj is None else bool(down_proj),
@@ -565,12 +575,11 @@ def wrap_online_hadamard_for_inference(
 
 
 def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
-    """Replace ``OnlineHadamardLinear`` wrappers with the inner ``nn.Linear``.
+    """Replace ``OnlineHadamardLinear`` wrappers with the inner ``nn.Linear``, for good.
 
-    HF ``save_pretrained`` otherwise writes ``down_proj.module.weight``, which
-    fails to reload as a plain ``down_proj.weight``. Callers that still need
-    FP-equivalent forward after export should re-wrap with
-    :func:`wrap_online_hadamard_for_inference`, which finds out here what to put back.
+    The model computes something else until :func:`wrap_online_hadamard_for_inference`, which finds out here what to
+    put back. ``export_model`` does without: it takes the wrappers off only while it writes
+    (:func:`auto_quant.export.exporter.plain_linears`).
     """
     from auto_quant.algorithms.transforms.rotation.local import OUTPUT_HOOK
     from auto_quant.algorithms.transforms.rotation.online_hadamard import (
@@ -589,6 +598,61 @@ def unwrap_online_hadamard_for_export(model: "torch.nn.Module") -> int:
     if count:
         model._exported_hadamard = found
     return count
+
+
+def online_hadamard_sites(model: "torch.nn.Module") -> dict[str, bool]:
+    """Which of QuaRot's online transforms the weights of ``model`` need, told by the model (:func:`.record.hadamard_sites`).
+
+    They are in front of its linears. If there are none, :func:`unwrap_online_hadamard_for_export` took them away, or the
+    model was loaded without them from a checkpoint whose ``config.json`` names them, or it needs none.
+    """
+    from auto_quant.algorithms.transforms.rotation.online_hadamard import OnlineHadamardLinear
+    from auto_quant.algorithms.transforms.rotation.record import hadamard_sites, loaded_mark
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+
+    transforms = [module.transform for module in model.modules() if isinstance(module, OnlineHadamardLinear)]
+    if not transforms:
+        marker = loaded_mark(model) or {"rotation": {"enabled": False}}
+        return dict(getattr(model, "_exported_hadamard", None) or hadamard_sites(marker.get("rotation")))
+    if any(transform.scale is not None or transform.shift is not None for transform in transforms):
+        raise AutoQuantConfigurationError(
+            "The model has scaled online transforms, but not the LocalRotation they belong to: nothing could store them."
+        )
+    analyzer = ModelAnalyzer(model)
+    layers = analyzer.get_layers()
+    places = {
+        "down_proj": sum(len(analyzer.get_down_proj_owners(block)) for block in layers),
+        "cross_head": sum(len(analyzer.get_attn_head_outputs(block)) for block in layers),
+    }
+    heads = sum(transform.heads is not None for transform in transforms)
+    found = {"down_proj": len(transforms) - heads, "cross_head": heads}
+    for site, count in found.items():
+        if count not in (0, places[site]):
+            raise AutoQuantConfigurationError(
+                f"Only {count} of {places[site]} linears have the online Hadamard transform of rotation."
+                f"{'online_compensation' if site == 'down_proj' else 'cross_head_hadamard'}: no checkpoint can say which."
+            )
+    return {site: count > 0 for site, count in found.items()}
+
+
+def refuse_second_rotation(model: "torch.nn.Module") -> None:
+    """No rotation on top of online transforms: a linear would get two of them, of which a checkpoint could name one.
+
+    A rotation that is folded into the weights is no obstacle.
+    """
+    from auto_quant.algorithms.transforms.rotation.online_hadamard import OnlineHadamardLinear
+
+    applied, spinquant = getattr(model, "_applied_rotation", None), getattr(model, "_spinquant_config", None)
+    if (
+        getattr(model, "_local_rotation", None) is not None
+        or applied is not None and applied.needs_runtime_hadamard
+        or any(getattr(spinquant, part, False) for part in ("r3", "r4", "online_r1_rotation"))
+        or any(isinstance(module, OnlineHadamardLinear) for module in model.modules())
+    ):
+        raise AutoQuantConfigurationError(
+            "This model has online rotations already. Start from the original model, or quantize it with the rotation it "
+            "has: rotation.enabled=false (--no-rotate)."
+        )
 
 
 def _fuse_block_layer_norms(analyzer, block) -> None:
@@ -838,6 +902,7 @@ class RotationTransform:
         from auto_quant.modeling.analyzer import ModelAnalyzer
 
         check_mode(self.config.mode)
+        refuse_second_rotation(model)
         if self.config.mode == "spinquant":
             return self._apply_spinquant(
                 model, device=device, calib_batches=calib_batches, checked=checked
@@ -897,10 +962,16 @@ class RotationTransform:
             if not tie_gated and R1 is not None:
                 _rotate_mtp_head(model, self.config, R1, head_scale, dev)
                 _rotate_vision_writers_(model, _compact(R1), dev)
-                model._residual_rotation = _compact(R1)  # the export rotates source tensors this class does not hold
+                # The export rotates source tensors this class does not hold.
+                earlier = getattr(model, "_residual_rotation", None)
+                model._residual_rotation = (
+                    _compact(R1) if earlier is None else _times_r1(_times_r1(torch.eye(len(R1)), earlier), R1.cpu())
+                )
             n = _wrap_online_hadamard(
                 analyzer, down_proj=self.config.rotates_down_input, cross_head=self.config.mixes_heads
             )
+        # What an export records, whatever configuration it is given.
+        model._applied_rotation, model._spinquant_config = self.config, None
         logger.info(
             "Applied QuaRot rotation (mode=%s) + online Hadamard transforms in front of %d linears.",
             self.config.mode, n,
@@ -976,5 +1047,5 @@ class RotationTransform:
         finally:
             torch.random.set_rng_state(rng_state)
 
-        model._spinquant_config = sq_cfg
+        model._applied_rotation, model._spinquant_config = None, sq_cfg
         return model

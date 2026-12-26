@@ -171,9 +171,10 @@ def test_rotation_keeps_image_inputs(source):
 
 def test_disk_layerwise_export_keeps_text_mtp_and_image_inputs(source, tmp_path):
     model, ctx = _streamed(source, save_dir=tmp_path / "run" / "layers")
-    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation(**_online(False))), CPU, ctx)
+    config = RTNConfig(rotation=_rotation(**_online(False)))
+    driver._setup_streaming_rotation(model, config, CPU, ctx)
     ctx.plan_resume(len(LAYER_TYPES), needs_activations=False)
-    driver._store_rotation(SimpleNamespace(model=model, disk_ctx=ctx))
+    driver._store_settings(SimpleNamespace(model=model, disk_ctx=ctx, config=config))
     layers = model.model.layers
     for i in range(len(layers)):
         ctx.finalize_block(layers, i, ctx.load_block(layers, i, CPU), {})
@@ -222,7 +223,6 @@ def test_reload_quantizes_the_inputs_that_calibration_quantized(source, tmp_path
 def test_packed_int4_evaluation_restores_the_wrappers(source, tmp_path):
     """The packed weights are those of the transformed model: evaluating them needs its Hadamards and input quantizers."""
     from auto_quant import AutoQuant, CalibrationConfig
-    from auto_quant.export.exporter import write_quant_settings
     from auto_quant.export.int4_runtime import apply_int4_dir_to_model, pack_model_from_layer_dir
     from eval.checkpoint import load_eval_checkpoint_config
     from eval.model_loader import load_eval_model, restore_inference_wrappers
@@ -238,7 +238,6 @@ def test_packed_int4_evaluation_restores_the_wrappers(source, tmp_path):
     AutoQuant(model, config, calibration, calib_data=[ids], device="cpu", disk_ctx=ctx).quantize()
     ctx.close()
     assemble_hf_checkpoint(source, out / "layers", out)
-    write_quant_settings(out, "auto_quant", config)
 
     pack_model_from_layer_dir(out, tmp_path / "int4")
     packed = _load(out, dtype=torch.bfloat16)
@@ -291,12 +290,12 @@ def test_wrappers_refuse_fused_experts(source, monkeypatch):
 
 
 def test_settings_survive_without_config_yaml(tmp_path):
-    from auto_quant.export.exporter import _format_quant_config
+    from auto_quant.export.exporter import write_quant_settings
     from eval.checkpoint import load_eval_checkpoint_config
     from eval.speed import needs_online_wrappers
 
     config = RTNConfig(a_bits=4, a_groupsize=128, rotation=_rotation(online_compensation=True))
-    (tmp_path / "quant_config.json").write_text(_format_quant_config("auto_quant", config))
+    write_quant_settings(tmp_path, "auto_quant", config)
     got = load_eval_checkpoint_config(tmp_path)
     assert (got.rotate, got.rotation_mode, got.online_compensation, got.a_bits, got.a_groupsize) == (True, "quarot", True, 4, 128)
     (tmp_path / "quant_config.json").unlink()

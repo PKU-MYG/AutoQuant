@@ -436,18 +436,26 @@ class LocalRotation:
         return count
 
     def wrap_model(self) -> int:
-        """Install the online transforms on a loaded checkpoint whose weights are rewritten already.
+        """Install the online transforms on a loaded checkpoint whose weights are rewritten already; returns their number.
 
         Experts that were packed tensors when the model was rotated kept their coordinates, although loading may have
-        split them into linears since.
+        split them into linears since. A model that has these transforms, like one that was only exported, keeps them.
         """
+        model = self.analyzer.model
+        present = getattr(model, "_local_rotation", None)
+        if present is not None and any(isinstance(module, OnlineHadamardLinear) for module in model.modules()):
+            if present.digest() != self.digest():
+                raise RuntimeError("this model has the online transforms of another checkpoint")
+            return 0
         missing = (self.rewritten or set()) - self.linears()
         if missing:
             raise RuntimeError(
                 f"the weights of {sorted(missing)} are stored in rotated coordinates, but this model has no such linears: "
                 "split its experts first (prepare_fused_moe_after_load)"
             )
-        return sum(self.wrap(block, index, self.rewritten) for index, block in enumerate(self.analyzer.get_layers()))
+        count = sum(self.wrap(block, index, self.rewritten) for index, block in enumerate(self.analyzer.get_layers()))
+        model._local_rotation = self  # for its next export
+        return count
 
     def has_rotated(self, index: int) -> bool:
         return index in self._applied
@@ -508,7 +516,7 @@ class LocalRotation:
         metadata = {
             "format": _FORMAT, "sites": ",".join(self.sites), "blocks": str(len(self.analyzer.get_layers())),
             "digest": self.digest(), "origin": json.dumps(self.origin, sort_keys=True),
-            "linears": ",".join(sorted(self.linears())),
+            "linears": ",".join(sorted(self.linears() if self.rewritten is None else self.rewritten)),
         }
         temporary = path.with_name(f".{path.name}.tmp")
         save_file(self._tensors(), str(temporary), metadata=metadata)

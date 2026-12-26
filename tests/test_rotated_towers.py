@@ -204,7 +204,7 @@ def test_the_disk_export_rotates_what_the_text_model_does_not_hold(source, tmp_p
     config = QuantConfig(rotation=_rotation(**OFFLINE))
     driver._setup_streaming_rotation(model, config, CPU, context)
     context.plan_resume(len(LAYER_TYPES), needs_activations=False)
-    driver._store_rotation(SimpleNamespace(model=model, disk_ctx=context))
+    driver._store_settings(SimpleNamespace(model=model, disk_ctx=context, config=config))
     layers = model.model.layers
     for index in range(len(layers)):
         context.finalize_block(layers, index, context.load_block(layers, index, CPU), {})
@@ -246,6 +246,20 @@ def test_the_export_of_a_text_model_restores_a_rotated_tower(sources, tmp_path):
     export_model(model, str(tmp_path), "auto_quant", config)
     assert _rel(_image_logits(_multimodal(tmp_path)), _image_logits(_multimodal(source))) < REL_TOL
     _assert_same_text_and_mtp(_text(tmp_path), source)
+
+
+def test_an_export_can_take_the_place_of_its_source(sources, tmp_path):
+    """And again: by then the tower that is there has been rotated. Before, the export went without the tower."""
+    source, config = shutil.copytree(sources["qwen3_5"], tmp_path / "source"), QuantConfig(rotation=_rotation(**OFFLINE))
+    model = _text(source)
+    driver._maybe_rotate(model, config, "cpu")
+    export_model(model, str(tmp_path / "elsewhere"), "auto_quant", config)
+    want = _source_tensors(tmp_path / "elsewhere")
+    assert any(key.startswith("model.visual.") for key in want)
+    for _ in range(3):
+        export_model(model, str(source), "auto_quant", config)
+        got = _source_tensors(source)
+        assert got.keys() == want.keys() and all(torch.equal(got[key], tensor) for key, tensor in want.items())
 
 
 # -- MTP heads of the MoE ----------------------------------------------------------------

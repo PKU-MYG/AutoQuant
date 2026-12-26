@@ -157,7 +157,7 @@ Not supported (rejected explicitly): A4 activations, a quantized K cache, RTN + 
 | **Multi-GPU** | Data-parallel calibration via `torchrun` (Hessian all-reduce); optional `expert_parallel_solve` shards solves by expert; `solve_intra_parallel` runs owned experts concurrently per rank |
 | **Disk-layerwise** | Meta-model skeleton; hydrate one block at a time; assemble HF checkpoint at end |
 | **Resume** | Continue from `layers/layer_*.pt` + `activations/` |
-| **Export** | HF safetensors + `quantizers.pt`; optional int4 pack |
+| **Export** | HF safetensors with a record of what they need at inference ([details](#exporting-and-loading)), `quantizers.pt` with `--disk-layerwise`; optional int4 pack |
 | **Eval** | Layer-wise PPL / KL, lm-eval accuracy and inference speed (replicas, tensor parallelism) in one `python -m eval --eval-mode all` run |
 
 ---
@@ -225,9 +225,9 @@ Differences from the published code:
 
 Before a run the rotation is applied to a copy of one block of every kind, and what the copy adds to the stream is compared with what the original adds. A rotation that changes it is not used: an explicit `--rotate` (`rotation.enabled: true`) is refused with the reason, and the default goes on without rotation and warns. Where the comparison is impossible (blocks that do not run on the CPU) the default stays off as well, and `--rotate` goes on with a warning.
 
-**The checkpoint needs its online transforms.** They cost one Hadamard transform per attention and per MLP input at inference, and the stored weights are wrong without them. `quant_config.json` records every part that was applied, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM refuses and transformers warns about. The loaders of this repository restore the transforms, and the vLLM accuracy backend runs them inside the engine (`eval/README.md`); the tools that cannot apply them refuse the checkpoint, and so does another quantization run. For an engine that knows no online transforms, quantize with `--no-online-compensation --no-cross-head-hadamard`: R1 and R2 are in the weights and need nothing. Checkpoints of earlier releases keep their meaning (what they do not record they do not have). Earlier releases, though, know only R4: evaluate new checkpoints with this one.
+**The checkpoint needs its online transforms.** They cost one Hadamard transform per attention and per MLP input at inference, and the stored weights are wrong without them. `quant_config.json` records every part that was applied, and `config.json` names a quantization method of its own (`auto_quant_online_hadamard`), which vLLM refuses and transformers warns about. The loaders of this repository restore the transforms, and the vLLM accuracy backend runs them inside the engine (`eval/README.md`); the tools that cannot apply them refuse the checkpoint, and so does another quantization run. For an engine that knows no online transforms, quantize with `--no-online-compensation --no-cross-head-hadamard`: R1 and R2 are in the weights and need nothing. Checkpoints of earlier releases keep their meaning (what they do not record they do not have). Earlier releases, though, know only R4: evaluate new checkpoints with this one. How the records are read: [Exporting and loading](#exporting-and-loading).
 
-**K cache.** `--k-bits` below 16 fake-quantizes the keys behind the position embedding, where they enter the cache, in the evaluation and, with `--requant`, on the quantized calibration stream (like `--a-bits`). By default the range is symmetric and spans all keys of a token (`--k-asym`, `--k-clip-ratio`, `--k-groupsize`). R3 rotates queries and keys first, which the attention scores do not see. How few bits work depends on the model, so measure it: with nothing but the keys of Qwen3-0.6B quantized (WikiText-2, 8 × 1024 tokens; PPL 28.2 unquantized), 8 bits give 28.3 with R3 and 32.4 without, 6 bits 28.9 with R3 and a broken model without. 4 bits break it either way; one range per head (`--k-groupsize 128`) and R3 leave a PPL of 110.
+**K cache.** `--k-bits` below 16 fake-quantizes the keys behind the position embedding, where they enter the cache, in the evaluation and, with `--requant`, on the quantized calibration stream (like `--a-bits`). By default the range is symmetric and spans all keys of a token (`--k-asym`, `--k-clip-ratio`, `--k-groupsize`); one bit needs `--k-asym` (weights: `--w-asym`), because the levels of a symmetric grid would be −1 and 0. R3 rotates queries and keys first, which the attention scores do not see. How few bits work depends on the model, so measure it: with nothing but the keys of Qwen3-0.6B quantized (WikiText-2, 8 × 1024 tokens; PPL 28.2 unquantized), 8 bits give 28.3 with R3 and 32.4 without, 6 bits 28.9 with R3 and a broken model without. 4 bits break it either way; one range per head (`--k-groupsize 128`) and R3 leave a PPL of 110.
 
 What stands next to the text model follows the stream: the last linear of the vision tower (Qwen2-VL to Qwen3.5; a tower of another kind speaks against the rotation) and the MTP head of Qwen3.5, dense and MoE, which gets an adapter (`mtp.rotation_adapter.*`). Only this repository applies the adapter: use `--no-rotate` for an engine that drafts with the MTP head. The main model needs nothing.
 
@@ -235,7 +235,7 @@ Up to 23 December 2026 there was no such check: rotation ignored the bias of `v_
 
 Another mode has to be asked for (`--rotation-mode`, `rotation.mode`):
 
-- `spinquant`: R1/R2 offline, optional R3/R4 online (off by default; `--online-compensation` adds R4); dense and homogeneous MoE models with full attention; hybrid models and `--disk-layerwise` unsupported.
+- `spinquant`: R1/R2 offline, optional R3/R4 online (off by default; `--online-compensation` adds R4), which the loader restores; dense and homogeneous MoE models with full attention; hybrid models and `--disk-layerwise` unsupported. An online R1 (`spinquant_online_r1`) works for a model that stays in memory: no checkpoint can hold it, and an export is refused.
 
 Train learned R1/R2 (Meta-style Cayley) then quantize:
 
@@ -523,8 +523,22 @@ quant = AutoQuant(
     device="cuda:0",
 )
 quantizers = quant.quantize()
-quant.export("./outputs/my-model-w4")
+quant.export("./outputs/my-model-w4")  # `model` stays usable, with its online transforms
+
+# The weights need their online transforms: from_pretrained alone loads another model.
+from eval.model_loader import load_eval_model
+
+model, settings = load_eval_model("./outputs/my-model-w4", device_map="cuda:0")
 ```
+
+### Exporting and loading
+
+An export leaves the model in memory as it is and writes a checkpoint of plain linears, with two records of what these need at inference: `quant_config.json` holds every setting, and `config.json` repeats the online transforms and the quantizers of activations and of the K cache. `load_eval_model`, `python -m eval` and the command line restore both. For the model in memory, `wrap_actquant_for_inference(model, quant.quant_config)` (`auto_quant.algorithms.quantization.act`) installs the quantizers; it replaces those of an earlier call, and 16 bits take them away.
+
+- **A directory that is used again.** The new checkpoint takes the place of the old one when it is complete, so there has to be room for both until then; a failed export leaves the old one untouched. Everything that belonged to the old one goes: its weight files and their index, and what it recorded about rotations and quantizers. A `config.yaml` or `run_summary.json` of a run with other quantizers is renamed to `config.earlier.yaml` or `run_summary.earlier.json`.
+- **Records that disagree.** `quant_config.json` and `config.json` are written together with the weights and decide. `config.yaml` and `run_summary.json` describe the run and fill in what checkpoints of earlier releases lack. A quantizer that two files describe differently, a file that cannot be read, or a rotation for a quantized K cache without its bits is an error that names the files: one of them describes another model than the one that was quantized.
+- **One rotation.** A model that has online transforms, or is loaded from a checkpoint with them, cannot be rotated again: the weights would need both transforms, and a checkpoint names one.
+- **Disk-layerwise runs.** `quant.export(...)` assembles their layer files (`assemble_hf_checkpoint`), with the settings that the run left in `layers/quant_config.json`. The layers of a rotated run of an earlier release lack that file: resume the run, which writes it, or pass `quant_config=`, the configuration as it was executed.
 
 ---
 
@@ -599,7 +613,7 @@ torchrun --nproc_per_node=8 scripts/run_quantization.py \
 - **Must match** the original run: same `torchrun` world size, `n_samples`, `seq_len`, and calibration data
 - The quantization settings must compute the same thing, not be spelled the same way: configurations whose effective Phase-2 objective and remaining settings agree resume each other (under `mismatch: none`, `threshold: exact` and `threshold: surrogate` are the same rule; `alpha` is not read outside GPTAQ). Anything that changes the computation is refused, with the two objectives named. Run identities record the Phase-2 targets and `min_gain_eps`, so runs that differ in the margin or the targets never resume each other
 - **Checkpoints written by an earlier release.** Run identities are version 8. A version-7 checkpoint (the coefficient-free commits, up to `203ebe7`) that refined paired linears fitted them to the full reference targets: it is refused unless the run computes the same, with `--requant-compensation 1 --requant-arithmetic historical`, and then continues under its own identity. One that never read a reference target (`mismatch: none`, or no ReQuant) resumes without an option. A version-8 checkpoint whose paired statistics were scaled before the subtraction (written before 23 December 2026) needs `--requant-arithmetic historical`. A checkpoint directory whose manifest records a version below 7 is refused before anything is adopted or pruned, for RTN, GPTQ and GPTAQ, with or without ReQuant: its configuration fingerprint covers the removed `requant.beta`, so it cannot be matched to a configuration of this release, and where it refined it did so under an objective that no longer exists (a coefficient-weighted paired target, block-wide RTN statistics). The message names the saved version; start from an empty checkpoint directory. This includes checkpoints from before the Phase-2 statistics fix, before the calibration order was recorded and before Phase-2 scored stored weights. The refusal has no override: `AUTOQUANT_RESUME_PRE_PHASE2_FIX=1` and `AUTOQUANT_RESUME_PRE_STORED_WEIGHT_FIX=1` do not lift it
-- **Defaults changed on 24 and 25 December 2026.** A directory written with the former defaults is continued by a run that states them: `--no-rotate` (rotation was off), `--requant-reference-scope paired` (GPTQ / GPTAQ + ReQuant without residual sums), `--no-online-compensation` and `--no-cross-head-hadamard` (QuaRot without the online transforms), `--tie-gating` (tied embeddings without R1). The refusal names the options. Three kinds of run from that time cannot be continued, because the remaining blocks would be computed differently: rotated models with a bias in `v_proj` (it was not rotated); Qwen4 refined with `--requant` below 16 activation bits (its control projections read quantized inputs); and GPTQ / GPTAQ + ReQuant with `reference_scope` `writers`, `writers_stream` or `stream_and_readers` on models with a gated shared expert (solved in another order)
+- **Defaults changed on 24 and 25 December 2026.** A directory written with the former defaults is continued by a run that states them: `--no-rotate` (rotation was off), `--requant-reference-scope paired` (GPTQ / GPTAQ + ReQuant without residual sums), `--no-online-compensation` and `--no-cross-head-hadamard` (QuaRot without the online transforms), `--tie-gating` (tied embeddings without R1). The refusal names the options. Four kinds of run from that time cannot be continued, because the remaining blocks would be computed differently: rotated models with a bias in `v_proj` (it was not rotated); rotated models with sliding-window attention (a disk-layerwise run left their values unrotated and gave the other blocks other matrices than a run in memory); Qwen4 refined with `--requant` below 16 activation bits (its control projections read quantized inputs); and GPTQ / GPTAQ + ReQuant with `reference_scope` `writers`, `writers_stream` or `stream_and_readers` on models with a gated shared expert (solved in another order)
 - The research switches of the environment that are in force (`AQ_ABLATION_ARM`, `AQ_EXP_DROP_MISMATCH`, `AQ_EXP_DROP_MISMATCH_AT`, `AQ_EXP_READER_WEIGHT_CLASS`) are part of the run identity: blocks solved under one are not completed without it
 - **Calibration order.** The run identity records how a block's statistics collection is ordered where that changes results: `rtn_dependency_stages` for RTN + ReQuant with refinement, `dependency` for GPTQ / GPTAQ on a model whose dependency order differs from its module registration order (Qwen3.5 linear attention), nothing otherwise. A run that records an order, and any run that refines with ReQuant, refuses a checkpoint directory that records no run identity at all (directories written before manifests included): nothing tells which order or objective wrote it
 - The source checkpoint is identified by content, once per run: each safetensors shard's size, header and a strided data sample (about 1 MiB read per shard), plus `config.json` and the shard index. Replacing the weights at the same path (even keeping the modification time) stops the resume before anything is adopted or pruned. The path the model was given by is compared as well, because the sample can miss a change in a few tensors: continue with the path of the first start, also when the files have moved (a link of that name is enough)
@@ -631,7 +645,7 @@ python scripts/eval_int4_model.py \
   --max-batches 16
 ```
 
-Packing verifies that each quantizer's scale / zero reproduces the fake-quant weight and raises otherwise. Group-wise GPTQ / GPTAQ checkpoints written before quantizers kept every group's parameters fail this check; re-quantize them. Older per-element group metadata still loads: it is compacted when its groups are contiguous and stored per element otherwise; older int4 packs dequantize unchanged. Asymmetric zero points are stored as `uint8` when they fit `[0, 255]`, otherwise as `float32` (group-wise fits can produce zero points outside the code range). `eval_int4_model.py` refuses a pack that was not made from the layer files beside the checkpoint (a later run in the same directory replaces them): pack again with `--pack`.
+Packing verifies that each quantizer's scale / zero reproduces the fake-quant weight and raises otherwise. Group-wise GPTQ / GPTAQ checkpoints written before quantizers kept every group's parameters fail this check; re-quantize them. Older per-element group metadata still loads: it is compacted when its groups are contiguous and stored per element otherwise; older int4 packs dequantize unchanged. Asymmetric zero points are stored as `uint8` when they fit `[0, 255]`, otherwise as `float32` (group-wise fits can produce zero points outside the code range). `eval_int4_model.py` refuses a pack that was not made from the layer files beside the checkpoint (a later run in the same directory replaces them): pack again with `--pack`. Layer files whose weights are not those of the checkpoint beside them, because an export from memory has replaced it, are not packed at all.
 
 After packing, evaluate with the in-tree eval package:
 
@@ -698,12 +712,13 @@ split, benchmark boundaries, report fields).
 outputs/my-run/
   config.yaml              # resolved run config
   run_summary.json         # timing, layer count, optional PPL subset
-  quant_config.json        # what the loaders need: activation and K cache quantization, every part of the rotation
+  quant_config.json        # what the loaders need: activation and K cache quantization, every part of the rotation; also in layers/
   online_rotation.safetensors  # local rotation (Qwen4) only: the transforms the checkpoint needs; also in layers/
   layers/
     layer_0000.pt          # quantized block state + quantizers
     layer_0001.pt
     ...
+    non_block.pt           # rotated embeddings, norm and lm_head (QuaRot only)
   checkpoint_manifest.json # committed resume generations (rank 0)
   activations/             # per-rank shards (for resume)
     layer_0000_acts_rank0.bin
@@ -994,6 +1009,9 @@ PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_activation_kernel.py t
 # QuaRot: every part against the formulas of the published code, through every stage against a double-precision
 # reference, export and reload, the K cache (CPU, and CUDA when visible); Qwen3.5 rotation
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_quarot.py
+# Checkpoints: what is loaded is what was exported, from memory and from disk, in directories that other runs used, with
+# records missing or changed (CPU; two cases per kind of checkpoint use two GPUs when they are visible)
+PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_checkpoint_integrity.py
 # the same models through the published code itself (git clone https://github.com/spcl/QuaRot) (CPU)
 AUTOQUANT_QUAROT_DIR=/path/to/QuaRot PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_quarot_official.py
 PYTHONPATH=$PWD python tests/test_qwen35_rotation.py

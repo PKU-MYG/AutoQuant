@@ -48,7 +48,8 @@ from auto_quant.modeling.disk_layerwise import (  # noqa: E402
     build_meta_model,
     hydrate_non_block_modules_,
 )
-from auto_quant.modeling.qwen35_mtp import ROTATION_CONFIG_KEY, _read_weight_map  # noqa: E402
+from auto_quant.modeling.qwen35_mtp import ROTATION_CONFIG_KEY  # noqa: E402
+from auto_quant.utils.checkpoint_files import weight_map  # noqa: E402
 
 HIDDEN = 64
 VOCAB = 128
@@ -159,7 +160,7 @@ def source(tmp_path_factory):
 
 def _source_tensors(path: Path) -> dict[str, torch.Tensor]:
     out = {}
-    for shard in sorted(set(_read_weight_map(path).values())):
+    for shard in sorted(set(weight_map(path).values())):
         with safe_open(str(path / shard), framework="pt") as handle:
             for key in handle.keys():
                 out[key] = handle.get_tensor(key).double()
@@ -500,9 +501,10 @@ def test_regular_export_reload_keeps_rotated_mtp(source, tmp_path):
 def _commit_rotated_layers(source, run_dir):
     """Rotation-only disk-layerwise run: rotate-on-hydrate, save every block, commit."""
     model, ctx = _streamed_model(source, save_dir=run_dir / "layers")
-    driver._setup_streaming_rotation(model, SimpleNamespace(rotation=_rotation()), torch.device("cpu"), ctx)
+    config = RTNConfig(rotation=_rotation())
+    driver._setup_streaming_rotation(model, config, torch.device("cpu"), ctx)
     ctx.plan_resume(len(LAYER_TYPES), needs_activations=False)
-    driver._store_rotation(SimpleNamespace(model=model, disk_ctx=ctx))
+    driver._store_settings(SimpleNamespace(model=model, disk_ctx=ctx, config=config))
     layers = model.model.layers
     rotated = []
     for i in range(len(layers)):

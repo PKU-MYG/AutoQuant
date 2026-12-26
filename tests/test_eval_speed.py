@@ -379,14 +379,16 @@ def test_effective_settings_come_from_the_checkpoint_when_not_given(tmp_path):
 
 
 def test_quant_config_sidecar_activation_quantization_counts_as_a_wrapper(tmp_path):
-    """The loader also restores act-quant from quant_config.json next to a config.yaml."""
+    """The settings in quant_config.json count next to a config.yaml that does not mention them."""
     ckpt = _write_yaml(tmp_path / "q")
     (ckpt / "quant_config.json").write_text(json.dumps({"a_bits": 8}), encoding="utf-8")
     resolved = speed.effective_checkpoint_config(ckpt)
-    assert resolved.a_bits == 16  # config.yaml wins for the dataclass field ...
-    assert speed.needs_online_wrappers(resolved, ckpt) == ["activation quantization (a_bits=8)"]
-    with pytest.raises(ValueError, match="activation quantization"):  # ... the loader's fallback still counts
-        speed.check_speed_support(ckpt, SpeedConfig(device_type="cpu", num_gpus=2, gpus_per_replica=2), resolved)
+    assert resolved.a_bits == 8
+    # Also for a caller whose settings do not name them: the loader restores what is recorded.
+    for settings in (resolved, EvalCheckpointConfig(quant_model=str(ckpt))):
+        assert speed.needs_online_wrappers(settings, ckpt) == ["activation quantization (a_bits=8)"]
+        with pytest.raises(ValueError, match="activation quantization"):
+            speed.check_speed_support(ckpt, SpeedConfig(device_type="cpu", num_gpus=2, gpus_per_replica=2), settings)
 
 
 def test_support_check_resolves_settings_when_none_are_given(tmp_path):

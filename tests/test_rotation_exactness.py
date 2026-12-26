@@ -544,8 +544,8 @@ def test_what_applies_to_a_run_is_part_of_its_identity(source):
 
 
 @pytest.mark.parametrize("sites", ("auto", "branch_input,attention_output,down_input,branch_output"))
-def test_an_exported_model_can_be_wrapped_again(source, tmp_path, sites):
-    """What --eval-ppl does with the model it holds; every export also cleans up after the one before."""
+def test_an_exported_model_computes_what_it_did(source, tmp_path, sites):
+    """It keeps its transforms, so there are none to put back; every export also cleans up after the one before."""
     from transformers import AutoModelForCausalLM
 
     reference = _logits(_loaded(source))
@@ -557,13 +557,15 @@ def test_an_exported_model_can_be_wrapped_again(source, tmp_path, sites):
         model = AutoModelForCausalLM.from_pretrained(source, dtype=torch.bfloat16).eval()
         run = AutoQuant(model, _config(rotation), CalibrationConfig(nsamples=5, seqlen=40), calib_data=list(IDS), device="cpu")
         run.quantize()
-        want = _logits(model)
+        want, wrapped = _logits(model), [m for m in model.modules() if isinstance(m, OnlineHadamardLinear)]
         run.export(str(tmp_path))
-        if LocalRotation.needed_by(tmp_path):
-            assert LocalRotation.of_checkpoint(ModelAnalyzer(model), tmp_path).wrap_model()
-        elif transforms:
-            assert wrap_online_hadamard_for_inference(model) == transforms
         assert torch.equal(_logits(model), want) and _divergence(want, reference) < 0.01
+        if LocalRotation.needed_by(tmp_path):
+            assert wrapped and LocalRotation.of_checkpoint(ModelAnalyzer(model), tmp_path).wrap_model() == 0
+        elif rotation.enabled:
+            assert len(wrapped) == transforms and wrap_online_hadamard_for_inference(model) == 0
+        kept = [m for m in model.modules() if isinstance(m, OnlineHadamardLinear)]
+        assert list(map(id, kept)) == list(map(id, wrapped)) and torch.equal(_logits(model), want)
         assert torch.equal(_logits(_loaded(tmp_path)), want)
         recorded = json.loads((tmp_path / "quant_config.json").read_text())
         assert recorded["a_groupsize"] == -1 and recorded["rotation"]["enabled"] is rotation.enabled

@@ -111,10 +111,12 @@ and batch size; an OOM is recorded as `{"skipped": "oom"}`). The results go to
 `fp_results.json`, `summary["fp"]` and the structured `summary["fp_metrics"]`,
 with `phases.fp_ppl` / `phases.fp_qa` durations. This baseline is separate
 from the KL teacher, which is loaded again for the KL phase.
-`config.yaml` beside the quant checkpoint auto-fills rotate / dataset_root /
-eval_seqlen when present. The rotation recorded in `quant_config.json`, which is
-written with the weights, comes first. If that file is missing, `config.json` still
-tells whether the weights need QuaRot's online Hadamard.
+`config.yaml` beside the quant checkpoint auto-fills dataset_root / eval_seqlen
+when present. What the model needs besides its weights (rotation, quantizers of
+activations and of the K cache) is read from `quant_config.json` and `config.json`,
+which are written with the weights; `config.yaml` and `run_summary.json` fill in what
+checkpoints of earlier releases do not record there. Files that contradict each other
+or cannot be read are an error that names them.
 
 Teacher identities of in-memory models (all `--ref-cache-identity` modes)
 include the model class and a digest of its effective configuration, without
@@ -144,8 +146,8 @@ one invocation:
 
 The speed entry point (`eval.speed.run_speed_benchmark`, also used directly
 from Python) resolves the restore settings itself, exactly like the eval
-loader: the given checkpoint config, or the checkpoint's own `config.yaml` /
-sidecars when none is given, with an explicit `rotate` / `--[no-]rotate`
+loader: the given checkpoint config, or the checkpoint's own records when
+none is given, with an explicit `rotate` / `--[no-]rotate`
 override applied. That one resolved configuration drives the support checks
 and every worker; workers re-check it before loading. The report records it
 under `checkpoint.restore`. Local model paths and `--output-dir` may be
@@ -282,8 +284,8 @@ engines (Ray actors) inside every request-type call, so engine construction
 is part of the measured inference time (`backend_config.effective` says so).
 
 **Compatibility.** vLLM loads the stored weights as they are. What else a
-checkpoint needs, by its resolved settings including a `quant_config.json`
-sidecar, is settled before any phase starts:
+checkpoint needs, by its resolved settings including the quantizers recorded
+with it, is settled before any phase starts:
 
 * *QuaRot's online Hadamard transforms*, which the default rotation has in front
   of every `down_proj` and across the heads in front of every attention output
@@ -440,7 +442,7 @@ checkpoint whose transformers or vLLM integration supplies low-bit kernels
 Refusals (they would time a model different from the evaluated one):
 tensor parallelism (transformers) or vLLM for checkpoints that need online
 rotation / activation-quantization wrappers (from the resolved settings,
-including a `quant_config.json` activation-quantization sidecar) or whose MoE
+including the quantizers recorded with the checkpoint) or whose MoE
 experts the eval loader unfuses (use `--speed-sharding layers`), architectures
 without a transformers tensor-parallel plan, a layer split that would offload
 to CPU. They are raised before any worker starts; if a launch or setup step

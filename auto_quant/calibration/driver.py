@@ -52,7 +52,12 @@ from auto_quant.algorithms.transforms.rotation.config import check_mode
 from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
 from auto_quant.algorithms.transforms.rotation.local import LocalRotation, parse_sites
 from auto_quant.algorithms.transforms.rotation.record import refuse_rotated_source
-from auto_quant.algorithms.transforms.rotation.transform import available_rotation, describe_rotation
+from auto_quant.algorithms.transforms.rotation.transform import (
+    available_rotation,
+    describe_rotation,
+    refuse_second_rotation,
+)
+from auto_quant.export.exporter import write_quant_settings
 from auto_quant.kernels.hessian import (
     accumulate_target_,
     configure_residual_arithmetic,
@@ -1099,9 +1104,11 @@ def _setup_streaming_rotation(model, config, device, disk_ctx) -> None:
     logger.info("disk-layerwise: streaming rotation enabled (rotate-on-hydrate): %s.", exactness.rotation_name(rotation))
 
 
-def _store_rotation(session: _Session) -> None:
-    """Write what the checkpoint needs of this run's rotation next to its layer files, and nothing of another run's.
+def _store_settings(session: _Session) -> None:
+    """Write what the checkpoint needs besides its layer files next to them, and nothing of another run's.
 
+    That is all ``assemble_hf_checkpoint`` has to go by: the tensors and online transforms of the rotation, and in
+    ``quant_config.json`` the configuration as it is executed, with the rotation the model really gets.
     Called once the run may continue in this directory: a refused one must not leave its files behind.
     """
     disk_ctx = session.disk_ctx
@@ -1119,6 +1126,8 @@ def _store_rotation(session: _Session) -> None:
     elif rotation is not None:
         R1 = None if rotation.skip_r1 else rotation.R1
         save_rotated_non_block(session.model, disk_ctx.save_dir, disk_ctx.loader, residual_rotation=R1)
+    disk_ctx.save_dir.mkdir(parents=True, exist_ok=True)
+    write_quant_settings(disk_ctx.save_dir, "auto_quant", session.config, rotation if local else None)
 
 
 def _setup_local_rotation(model, config, batches, seqlen, device, disk_ctx) -> LocalRotation:
@@ -2466,6 +2475,8 @@ def _open_session(
     analyzer = ModelAnalyzer(model)
     keys = key_cache_settings(config)
     check_key_cache(analyzer.get_layers(), **{key: value for key, value in keys.items() if key != "hadamard"})
+    if getattr(getattr(config, "rotation", None), "enabled", False):
+        refuse_second_rotation(model)
     for layer in analyzer.get_layers():  # an evaluation may have left its quantizers; no run calibrates behind those
         unwrap_block_actquant(layer)
     scheme = _rotation_scheme(analyzer, config)
@@ -2591,7 +2602,7 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
 
     start = disk_ctx.plan_resume(session.n_layers, needs_activations=needs_activations, validate=validate)
     session.start_layer = start
-    _store_rotation(session)
+    _store_settings(session)
     if start == 0:
         return
     if needs_activations and start < session.n_layers:

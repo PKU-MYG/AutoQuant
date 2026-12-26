@@ -347,8 +347,8 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--spinquant-online-r1",
         action="store_true",
-        help="[rotation-mode spinquant] Use online (hooked) R1 instead of offline-fused R1. "
-        "Online R1 is NOT serialized by save_pretrained.",
+        help="[rotation-mode spinquant] Online (hooked) R1 instead of offline-fused R1. Refused here: a checkpoint cannot "
+        "hold the hooks. For a model that stays in memory (AutoQuant.quantize) only.",
     )
     parser.add_argument(
         "--spinquant-train",
@@ -1140,6 +1140,7 @@ def _build_standalone_quant_config(args: argparse.Namespace):
 
     from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig
     from auto_quant.config import check_quant_config_supported
+    from auto_quant.exceptions import AutoQuantConfigurationError
 
     quant = _experiment_from_args(args).quant
     values = {f.name: copy.deepcopy(getattr(quant, f.name)) for f in dataclasses.fields(quant)}
@@ -1156,6 +1157,11 @@ def _build_standalone_quant_config(args: argparse.Namespace):
     check_quant_config_supported(config)
     _validate_joint_qk(config)
     resolve_requant_policy(config).check_supported(config)
+    if config.rotation.enabled and config.rotation.mode == "spinquant" and config.rotation.spinquant_online_r1:
+        raise AutoQuantConfigurationError(
+            "--spinquant-online-r1 keeps R1 in hooks in front of the linears, which no checkpoint can hold: what this script "
+            "writes could not be used. Leave it out: R1 is then folded into the weights."
+        )
     return config
 
 
@@ -1290,13 +1296,12 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
     import inspect
 
     from auto_quant import AutoQuant, CalibrationConfig
-    from auto_quant.algorithms.transforms.rotation.local import LocalRotation
-    from auto_quant.export.exporter import write_quant_settings
-
+    from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
     from auto_quant.modeling.moe_unfuse import (
         patch_fused_moe_loading,
         prepare_fused_moe_after_load,
     )
+    from eval.model_loader import load_eval_model
 
     device = args.device or "cuda:0"
     device_map = _standalone_device_map(args)
@@ -1410,14 +1415,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
 
     print(f"Elapsed time: {elapsed_min:.2f} minutes. Quantized {len(quantizers)} layers.")
 
-    if disk_layerwise:
-        from auto_quant.modeling.disk_layerwise import assemble_hf_checkpoint
-
-        assemble_hf_checkpoint(args.pretrained_model, layers_dir, out_dir)
-        local = disk_ctx.streaming_rotation if isinstance(disk_ctx.streaming_rotation, LocalRotation) else None
-        write_quant_settings(out_dir, args.format, quant_config, local)
-    else:
-        quant.export(str(out_dir))
+    quant.export(str(out_dir), format=args.format)
     # From here on config.yaml describes these weights, whatever happens to the evaluation.
     for path in {out_dir / "config.yaml", Path(args.save_config or out_dir / "config.yaml")}:
         _experiment_from_args(args).save(str(path))
@@ -1443,8 +1441,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         device_map = ",".join(str(i) for i in range(dp.get_world_size()))
 
     if args.eval_ppl:
-        # Export unwraps OnlineHadamardLinear for HF-compatible keys; re-wrap
-        # before PPL so that the rotated weights see the inputs they are made for.
+        # The model in memory has its online rotations, the assembled checkpoint gets them from its loader.
         if disk_layerwise:
             del model
             torch.cuda.empty_cache()
@@ -1453,15 +1450,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
                 f"[Info] disk-layerwise: reloading assembled checkpoint from "
                 f"{out_dir} (device_map={reload_map})"
             )
-            model = AutoModelForCausalLM.from_pretrained(
-                str(out_dir),
-                config=AutoConfig.from_pretrained(str(out_dir), trust_remote_code=True),
-                dtype=torch.bfloat16,
-                device_map=reload_map,
-                trust_remote_code=True,
-            )
-            if LocalRotation.needed_by(out_dir):  # the other wrappers split packed experts themselves
-                prepare_fused_moe_after_load(model, False)
+            model, _ = load_eval_model(out_dir, dtype=torch.bfloat16, device_map=reload_map)
             eval_device = _resolve_eval_device(model, device)
         elif device_map:
             try:
@@ -1482,31 +1471,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         else:
             eval_device = _resolve_eval_device(model, device)
 
-        if LocalRotation.needed_by(out_dir):
-            from auto_quant.modeling.analyzer import ModelAnalyzer
-
-            n = LocalRotation.of_checkpoint(ModelAnalyzer(model), out_dir).wrap_model()
-            print(f"[Info] restored the online rotations of {n} linears for PPL eval")
-        elif args.rotate and getattr(args, "rotation_mode", "quarot") == "spinquant":
-            from auto_quant.algorithms.transforms.rotation.spinquant import (
-                restore_spinquant_hooks_for_inference,
-            )
-
-            n = restore_spinquant_hooks_for_inference(model)
-            if n:
-                print(f"[Info] restored SpinQuant online hooks ({n}) for PPL eval")
-        elif rotation.enabled and rotation.needs_runtime_hadamard:
-            from auto_quant.algorithms.transforms.rotation.transform import (
-                wrap_online_hadamard_for_inference,
-            )
-
-            n = wrap_online_hadamard_for_inference(
-                model, down_proj=rotation.rotates_down_input, cross_head=rotation.mixes_heads
-            )
-            print(f"[Info] restored {n} online Hadamard wrappers for PPL eval")
-        if min(quant_config.a_bits, quant_config.k_bits) < 16:
-            from auto_quant.algorithms.quantization.act import wrap_actquant_for_inference
-
+        if not disk_layerwise and min(quant_config.a_bits, quant_config.k_bits) < 16:
             n_aq = wrap_actquant_for_inference(model, quant_config)
             print(
                 f"[Info] restored ActQuant on {n_aq} linears for PPL eval "

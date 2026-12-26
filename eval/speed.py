@@ -588,8 +588,8 @@ QUAROT_ONLINE_WRAPPERS = ("online Hadamard (down_proj)", "online Hadamard across
 def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> list[str]:
     """Inference-time wrappers the eval loader restores under ``ckpt_cfg`` (resolved settings).
 
-    ``model_path`` adds the ``quant_config.json`` activation-quantization
-    fallback the loader also applies.
+    ``model_path`` adds the quantizers recorded with the checkpoint that
+    ``ckpt_cfg`` does not name, as in the loader.
     """
     from auto_quant.algorithms.transforms.rotation.local import LocalRotation
 
@@ -602,7 +602,7 @@ def needs_online_wrappers(ckpt_cfg, model_path: str | Path | None = None) -> lis
         needed = (ckpt_cfg.online_compensation, ckpt_cfg.cross_head_hadamard)
         wrappers += [wrapper for wrapper, is_needed in zip(QUAROT_ONLINE_WRAPPERS, needed) if is_needed]
     act_quant = ckpt_cfg.act_quant_config
-    if act_quant is None and model_path is not None:
+    if model_path is not None:
         from eval.model_loader import effective_act_quant_config
 
         act_quant = effective_act_quant_config(ckpt_cfg, model_path)
