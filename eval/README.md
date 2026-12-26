@@ -352,10 +352,12 @@ extra) in the environment that runs the workers; `[eval-vllm-ray]` adds Ray for
 vLLM test double of `tests/_fake_vllm` (real adapter and evaluator, CPU
 engine): HF / vLLM-adapter parity of per-request log-likelihoods and
 generations, replica distribution, coverage, counters, cleanup. Real vLLM on
-GPUs is covered by `tests/test_eval_qa_vllm_gpu.py`. Its tests for one GPU, parity
-in bf16 and the online transforms below, pass with vLLM 0.35.0 on an RTX 5090
-(25 December 2026). Those for two GPUs (tensor parallelism, replicas, Ray data
-parallelism) have not been run yet.
+GPUs is covered by `tests/test_eval_qa_vllm_gpu.py`. Its tests for one GPU passed
+with vLLM 0.35.0 on an RTX 5090 on 25 December 2026, before the plugin below
+replaced the adapter of that time. Since then the file has not been run, and its
+tests for two GPUs (tensor parallelism, replicas, Ray data parallelism) never.
+The results in the next section come from vLLM engines that loaded the checkpoint
+directly, not through `--qa-backend vllm` or the vLLM speed backend.
 
 What the plugin applies is tested at four levels: the plan against the inputs that the eval loader's wrappers produce, bit
 for bit (`tests/test_serving_plan.py`); the operations and kernels against those wrappers, on 1 to 8 ranks
