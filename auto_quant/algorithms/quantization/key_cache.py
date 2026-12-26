@@ -13,6 +13,7 @@ takes the place of that function, in a copy of the forward that belongs to the o
 
 from __future__ import annotations
 
+import copy
 import functools
 import types
 from typing import Any, Callable
@@ -93,37 +94,74 @@ def _with_rotary(function: Callable, wrap: Callable[[Callable], Callable]) -> Ca
     return functools.update_wrapper(copied, function)
 
 
+#: Where the forward of a module is: accelerate keeps that of one whose inputs it moves under the second name.
+_SLOTS = ("forward", "_old_forward")
+
+
+class _Forward:
+    """The forward of ``attention`` that calls ``wrapper``, which is ``wrap(rotary)``, instead of its position embedding.
+
+    A method would do, but a deep copy keeps the functions of the original: a copied model would then go by the quantizers
+    of the one it was copied from, whatever becomes of its own.
+    """
+
+    __slots__ = ("__func__", "attention", "original", "wrapper")
+
+    def __init__(self, attention: nn.Module, original: Callable, wrap: Callable[[Callable], Callable]) -> None:
+        def remember(rotary: Callable) -> Callable:
+            self.wrapper = wrap(rotary)
+            return self.wrapper
+
+        self.attention, self.original = attention, original
+        self.__func__ = _with_rotary(original, remember)
+
+    def __call__(self, *args, **kwargs):
+        return self.__func__(self.attention, *args, **kwargs)
+
+    def __deepcopy__(self, memo: dict) -> "_Forward":
+        wrapper = copy.deepcopy(self.wrapper, memo)
+        return _Forward(copy.deepcopy(self.attention, memo), self.original, lambda rotary: wrapper)
+
+
+def _forward_with(attention: nn.Module, wrap: Callable[[Callable], Callable]) -> tuple[str, _Forward]:
+    """Where the forward of ``attention`` is, and the one that calls ``wrap(rotary)`` to put there."""
+    slot = _SLOTS["_old_forward" in attention.__dict__]
+    forward = _Forward(attention, getattr(getattr(attention, slot), "__func__", None), wrap)
+    if forward.__func__ is None:
+        raise AutoQuantConfigurationError(
+            f"quant.k_bits below 16 quantizes keys behind the position embedding, and {type(attention).__name__} does not "
+            f"apply it with {ROTARY}(q, k, cos, sin)."
+        )
+    return slot, forward
+
+
 def replace_rotary(attention: nn.Module, wrap: Callable[[Callable], Callable]):
     """Let ``attention`` call ``wrap(function)`` instead of its position embedding ``function``; returns the wrapper.
 
     Only this module changes: its forward becomes an attribute of its own (:func:`restore_rotary` takes it away). What
     already took the place of the function, like the R3 of SpinQuant, is the ``function`` that is wrapped.
     """
-    #: accelerate keeps the forward of a module it moves the inputs of under another name.
-    slot, wrappers = "_old_forward" if "_old_forward" in attention.__dict__ else "forward", []
-
-    def remember(rotary: Callable) -> Callable:
-        wrappers.append(wrap(rotary))
-        return wrappers[-1]
-
-    forward = _with_rotary(getattr(getattr(attention, slot), "__func__", None), remember)
-    if forward is None:
-        raise AutoQuantConfigurationError(
-            f"quant.k_bits below 16 quantizes keys behind the position embedding, and {type(attention).__name__} does not "
-            f"apply it with {ROTARY}(q, k, cos, sin)."
-        )
-    attention._forward_before_key_cache = (slot, attention.__dict__.get(slot))
-    setattr(attention, slot, types.MethodType(forward, attention))
-    return wrappers[0]
+    slot, forward = _forward_with(attention, wrap)
+    attention._forward_before_key_cache = (forward, attention.__dict__.get(slot))
+    setattr(attention, slot, forward)
+    return forward.wrapper
 
 
 def restore_rotary(attention: nn.Module) -> None:
-    """Undo :func:`replace_rotary`."""
-    slot, before = attention.__dict__.pop("_forward_before_key_cache")
-    if before is None:
-        delattr(attention, slot)
-    else:
-        setattr(attention, slot, before)
+    """Undo :func:`replace_rotary`, wherever accelerate moved the forward when it added or removed its hooks since.
+
+    A forward that something else has replaced since is left alone.
+    """
+    installed, before = attention.__dict__.pop("_forward_before_key_cache")
+    for slot in _SLOTS:
+        if attention.__dict__.get(slot) is not installed:
+            continue
+        if before is not None:
+            setattr(attention, slot, before)
+        elif slot == "forward":
+            del attention.forward  # that of the class is back
+        else:
+            setattr(attention, slot, types.MethodType(type(attention).forward, attention))
 
 
 def _key_features(attention: nn.Module) -> int:
@@ -158,13 +196,17 @@ def wrap_block_key_cache(
     block: nn.Module, *, k_bits: int, k_asym: bool = False, k_clip_ratio: float = 1.0, k_groupsize: int = -1,
     hadamard: bool = True,
 ) -> int:
-    """Quantize what the attention of ``block`` puts into the K cache; returns the number of attentions changed (0 or 1)."""
+    """Quantize what the attention of ``block`` puts into the K cache; returns the number of quantizers there (0 or 1).
+
+    With these settings and no others: a quantizer from before goes first, and 16 bits put none in its place.
+    """
+    _check_settings(k_bits=k_bits, k_asym=k_asym, k_clip_ratio=k_clip_ratio, k_groupsize=k_groupsize)
+    unwrap_block_key_cache(block)
     attention = key_attention(block)
     if attention is None or int(k_bits) >= 16:
         return 0
-    if "_key_quantizer" not in attention.__dict__:
-        features = _key_features(attention)
-        attention._key_quantizer = replace_rotary(attention, lambda rotary: KeyQuantizer(rotary, hadamard, features))
+    features = _key_features(attention)
+    attention._key_quantizer = replace_rotary(attention, lambda rotary: KeyQuantizer(rotary, bool(hadamard), features))
     attention._key_quantizer.quantizer.configure(
         bits=int(k_bits), groupsize=int(k_groupsize), sym=not k_asym, clip_ratio=float(k_clip_ratio)
     )
@@ -174,9 +216,11 @@ def wrap_block_key_cache(
 def unwrap_block_key_cache(block: nn.Module) -> int:
     """Undo :func:`wrap_block_key_cache`."""
     attention = key_attention(block)
-    if attention is None or attention.__dict__.pop("_key_quantizer", None) is None:
+    wrapper = None if attention is None else attention.__dict__.pop("_key_quantizer", None)
+    if wrapper is None:
         return 0
     restore_rotary(attention)
+    wrapper.quantizer.bits = 16  # a forward that was put around this one still calls it
     return 1
 
 
@@ -188,9 +232,17 @@ def key_quantizers(module: nn.Module) -> dict[str, ActQuantizer]:
     }
 
 
-def check_key_cache(layers, *, k_bits: int, k_clip_ratio: float = 1.0, k_groupsize: int = -1) -> None:
+def _check_settings(*, k_bits: int, k_asym: bool, k_clip_ratio: float, k_groupsize: int) -> None:
+    check_act_quant_settings(
+        a_bits=k_bits, a_asym=k_asym, a_clip_ratio=k_clip_ratio, a_groupsize=k_groupsize, prefix="k"
+    )
+
+
+def check_key_cache(
+    layers, *, k_bits: int, k_asym: bool = False, k_clip_ratio: float = 1.0, k_groupsize: int = -1
+) -> None:
     """Refuse a K cache quantization that the attention of a block does not allow, before any block has run."""
-    check_act_quant_settings(a_bits=k_bits, a_clip_ratio=k_clip_ratio, a_groupsize=k_groupsize, prefix="k")
+    _check_settings(k_bits=k_bits, k_asym=k_asym, k_clip_ratio=k_clip_ratio, k_groupsize=k_groupsize)
     if int(k_bits) >= 16:
         return
     attentions = [attention for attention in map(key_attention, layers) if attention is not None]
@@ -198,5 +250,4 @@ def check_key_cache(layers, *, k_bits: int, k_clip_ratio: float = 1.0, k_groupsi
         raise AutoQuantConfigurationError("quant.k_bits below 16 has nothing to quantize: this model has no K cache.")
     for attention in {type(attention): attention for attention in attentions}.values():
         _key_features(attention)
-        replace_rotary(attention, lambda rotary: rotary)
-        restore_rotary(attention)
+        _forward_with(attention, lambda rotary: rotary)

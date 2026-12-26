@@ -29,9 +29,24 @@ def replace_weight_(module: torch.nn.Module, values: torch.Tensor, dtype: torch.
         module.weight.data = values
 
 
+def check_grid(bits, sym, name: str = "bits", asymmetric: str = "sym=False") -> None:
+    """
+    Raise ``ValueError`` for a bit width that has no grid: every value would become a NaN.
+
+    A range is divided by the largest level, which is 0 for a symmetric grid of one bit (its levels are -1 and 0) and
+    for any grid of no bits. ``name`` and ``asymmetric``: what the caller calls the setting and its way out.
+    """
+    if bits < 1:
+        raise ValueError(f"{name} must be at least 1; got {bits}")
+    if sym and bits < 2:
+        raise ValueError(
+            f"{name}={bits} has no symmetric grid (its levels would be -1 and 0). Use {asymmetric}, or at least 2 bits."
+        )
+
+
 def get_minq_maxq(bits, sym):
     """
-    Return integer grid bounds for ``bits``-bit quantization.
+    Return integer grid bounds for ``bits``-bit quantization (``ValueError`` where there is none, see ``check_grid``).
 
     Args:
         bits: Bit width.
@@ -40,6 +55,7 @@ def get_minq_maxq(bits, sym):
     Returns:
         ``(minq, maxq)`` tensors on CPU (moved to the weight device later).
     """
+    check_grid(bits, sym)
     if sym:
         maxq = torch.tensor(2 ** (bits - 1) - 1)
         minq = -maxq - 1

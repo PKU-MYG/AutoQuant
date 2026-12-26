@@ -2459,7 +2459,9 @@ def _open_session(
     refuse_rotated_source(model)
     analyzer = ModelAnalyzer(model)
     keys = key_cache_settings(config)
-    check_key_cache(analyzer.get_layers(), **{key: keys[key] for key in ("k_bits", "k_clip_ratio", "k_groupsize")})
+    check_key_cache(analyzer.get_layers(), **{key: value for key, value in keys.items() if key != "hadamard"})
+    for layer in analyzer.get_layers():  # an evaluation may have left its quantizers; no run calibrates behind those
+        unwrap_block_actquant(layer)
     scheme = _rotation_scheme(analyzer, config)
     _check_hyper_connections(analyzer, config)
     if scheme == "local":
@@ -2658,6 +2660,7 @@ def _check_act_quant(config) -> None:
     """Validate the activation-quant settings of a run that wraps its blocks."""
     check_act_quant_settings(
         a_bits=int(getattr(config, "a_bits", 16)),
+        a_asym=bool(getattr(config, "a_asym", True)),
         a_clip_ratio=float(getattr(config, "a_clip_ratio", 0.9)),
         a_groupsize=int(getattr(config, "a_groupsize", -1)),
     )

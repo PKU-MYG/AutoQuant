@@ -1186,9 +1186,19 @@ def check_quant_config_supported(config: Any) -> None:
             raise AutoQuantConfigurationError(
                 f"quant.{name} must be -1 (one {what} range per token) or a positive feature-group size; got {size!r}."
             )
-    k_bits, k_clip = getattr(config, "k_bits", 16), getattr(config, "k_clip_ratio", 1.0)
-    if isinstance(k_bits, bool) or not isinstance(k_bits, int) or k_bits < 1:
-        raise AutoQuantConfigurationError(f"quant.k_bits must be a positive integer; got {k_bits!r}.")
+    for name, symmetric, asymmetric in (
+        ("bits", getattr(config, "sym", True), "quant.sym: false (--w-asym)"),
+        ("a_bits", not getattr(config, "a_asym", True), "quant.a_asym: true (--a-asym)"),
+        ("k_bits", not getattr(config, "k_asym", False), "quant.k_asym: true (--k-asym)"),
+    ):
+        bits = getattr(config, name, 16)
+        if isinstance(bits, bool) or not isinstance(bits, int) or bits < 1:
+            raise AutoQuantConfigurationError(f"quant.{name} must be a positive integer; got {bits!r}.")
+        if bits == 1 and symmetric:
+            raise AutoQuantConfigurationError(
+                f"quant.{name}=1 has no symmetric grid (its levels would be -1 and 0). Use {asymmetric}, or at least 2 bits."
+            )
+    k_clip = getattr(config, "k_clip_ratio", 1.0)
     if isinstance(k_clip, bool) or not isinstance(k_clip, (int, float)) or not 0.0 < float(k_clip) <= 1.0:
         raise AutoQuantConfigurationError(f"quant.k_clip_ratio must be a number in (0, 1]; got {k_clip!r}.")
     if str(_enum_value(getattr(config, "algorithm", "rtn"))) in (Algorithm.gptq.value, Algorithm.gptaq.value):

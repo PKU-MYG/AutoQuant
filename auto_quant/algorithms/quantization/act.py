@@ -35,6 +35,7 @@ from auto_quant.kernels import activation_triton
 from auto_quant.kernels.quant_primitives import (
     AsymSTEQuantize,
     STEQuantize,
+    check_grid,
     get_minq_maxq,
 )
 from auto_quant.utils.last_input import LastInput
@@ -108,12 +109,12 @@ class ActQuantizer(nn.Module):
         sym: bool = False,
         clip_ratio: float = 1.0,
     ) -> None:
+        check_act_quant_settings(a_clip_ratio=clip_ratio, a_bits=bits, a_groupsize=groupsize, a_asym=not sym)
         _, self.maxq = get_minq_maxq(bits, sym)
         self.bits = int(bits)
         self.groupsize = int(groupsize)
         self.sym = bool(sym)
         self.clip_ratio = float(clip_ratio)
-        check_act_quant_settings(a_clip_ratio=self.clip_ratio, a_groupsize=self.groupsize)
 
     def find_params(self, x) -> None:
         if self.bits >= 16:
@@ -235,7 +236,7 @@ def unwrap_weight_module(mod: nn.Module) -> nn.Module:
 
 
 def check_act_quant_settings(
-    *, a_clip_ratio: float, a_bits: int | None = None, a_groupsize: int | None = None, prefix: str = "a"
+    *, a_clip_ratio: float, a_bits: int | None = None, a_groupsize: int | None = None, a_asym: bool = True, prefix: str = "a"
 ) -> None:
     """Raise ``ValueError`` for activation-quant settings no quantizer accepts.
 
@@ -245,8 +246,8 @@ def check_act_quant_settings(
     """
     if not (0.0 < float(a_clip_ratio) <= 1.0):
         raise ValueError(f"clip_ratio must be in (0, 1]; got {float(a_clip_ratio)}")
-    if a_bits is not None and int(a_bits) < 1:
-        raise ValueError(f"{prefix}_bits must be at least 1; got {a_bits}")
+    if a_bits is not None:
+        check_grid(int(a_bits), not a_asym, f"{prefix}_bits", f"{prefix}_asym=true (--{prefix}-asym)")
     if a_groupsize is not None and (int(a_groupsize) == 0 or int(a_groupsize) < -1):
         raise ValueError(
             f"{prefix}_groupsize must be -1 (one range per token) or a positive feature-group size; got {a_groupsize}"
@@ -381,24 +382,29 @@ def wrap_actquant_for_inference(model: nn.Module, aq_cfg) -> int:
 
     Packed experts are split into linears first: calibration quantized the inputs of
     every routed expert, with or without rotation, so inference has to as well.
-    ``k_bits`` below 16 also quantizes the K cache.
+    ``k_bits`` below 16 also quantizes the K cache. The model has exactly these quantizers afterwards: 16 bits take
+    those away that it had. Returns the number of linears whose inputs are quantized.
     """
-    from auto_quant.algorithms.quantization.key_cache import key_cache_settings, wrap_block_key_cache
+    from auto_quant.algorithms.quantization.key_cache import check_key_cache, key_cache_settings, wrap_block_key_cache
     from auto_quant.modeling.analyzer import ModelAnalyzer
     from auto_quant.modeling.moe_unfuse import require_unfused_experts
 
-    a_bits, n = int(getattr(aq_cfg, "a_bits", 16)), 0
-    if a_bits < 16:
+    inputs, keys, n = {
+        "a_bits": int(getattr(aq_cfg, "a_bits", 16)),
+        "a_asym": bool(getattr(aq_cfg, "a_asym", True)),
+        "a_clip_ratio": float(getattr(aq_cfg, "a_clip_ratio", 0.9)),
+        "a_groupsize": int(getattr(aq_cfg, "a_groupsize", -1)),
+    }, key_cache_settings(aq_cfg), 0
+    # Before anything changes: a model with the quantizers of two settings would be evaluated as one with either.
+    check_act_quant_settings(**inputs)
+    check_key_cache(ModelAnalyzer(model).get_layers(), **{key: value for key, value in keys.items() if key != "hadamard"})
+    if inputs["a_bits"] < 16:
         require_unfused_experts(model, "Activation quantization")
     for layer in ModelAnalyzer(model).get_layers():
-        if a_bits < 16:
-            n += wrap_block_actquant(layer)
-            configure_block_actquant(
-                layer,
-                a_bits=a_bits,
-                a_asym=bool(getattr(aq_cfg, "a_asym", True)),
-                a_clip_ratio=float(getattr(aq_cfg, "a_clip_ratio", 0.9)),
-                a_groupsize=int(getattr(aq_cfg, "a_groupsize", -1)),
-            )
-        wrap_block_key_cache(layer, **key_cache_settings(aq_cfg))
+        if inputs["a_bits"] < 16:
+            wrap_block_actquant(layer)
+            n += configure_block_actquant(layer, **inputs)
+        else:
+            unwrap_block_actquant(layer)
+        wrap_block_key_cache(layer, **keys)
     return n
