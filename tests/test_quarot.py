@@ -68,6 +68,10 @@ R4, HEADS, QUAROT = RotationConfig(cross_head_hadamard=False), RotationConfig(on
 SIZES = {
     "qwen3": dict(intermediate_size=192),
     "qwen3_5_moe_text": dict(moe_intermediate_size=48, shared_expert_intermediate_size=192),
+    "qwen3 windows": dict(
+        intermediate_size=192, use_sliding_window=True, sliding_window=12,
+        layer_types=["sliding_attention", "full_attention", "sliding_attention"],
+    ),
 }
 #: Error of a statistic collected in float32, and the least error of one collected in the other coordinates.
 EXACT, WRONG = 2e-4, 0.1
@@ -102,7 +106,7 @@ def online_matrix(name, width, rotation=QUAROT, heads=4):
 
 
 def _original(kind, dtype=torch.float32, **fields):
-    return _model(kind, dtype=dtype, **{**SIZES[kind], **fields})
+    return _model(kind.partition(" ")[0], dtype=dtype, **{**SIZES[kind], **fields})
 
 
 def _rotated(model, rotation):
@@ -583,7 +587,7 @@ def test_every_stage_works_in_the_rotated_coordinates(algorithm, target, kind, k
     wrap_actquant_for_inference(model.to(device), run.quant_config)
     want = _outputs(model)
     assert relative_error(want, final_logits) < exact
-    assert len(key_cache.key_quantizers(model)) == (0 if k_bits == 16 else 3 if kind == "qwen3" else 1)
+    assert len(key_cache.key_quantizers(model)) == (0 if k_bits == 16 else 1 if "moe" in kind else 3)
     run.export(str(tmp_path))
     assert not any(".module." in name for name in _tensors(tmp_path))
     reloaded, settings = load_eval_model(tmp_path, dtype=torch.float32)

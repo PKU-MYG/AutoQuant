@@ -350,6 +350,34 @@ def _rotate_attention_outputs(o_proj, outputs, R2, head_dim) -> None:
         apply_exact_had_to_linear(o_proj, had_dim=head_dim, output=False, R2=R2)
 
 
+def draw_rotations(analyzer, config: RotationConfig):
+    """``(R1, [R2 of every block])`` in float64 on the CPU, with ``None`` for a block whose values cannot be rotated.
+
+    Every way to run a model takes its matrices from here, so that one seed means one rotation: R1 is drawn first, also
+    where it is not applied, then an R2 for each block that gets one, in the order of the blocks. The draws come from the
+    CPU generator and depend neither on the device that applies them nor on whether the weights are there already.
+    """
+    import torch
+
+    from auto_quant.algorithms.transforms.rotation.hadamard import is_pow2, random_hadamard_matrix
+
+    learned, cpu = None, torch.device("cpu")
+    if config.optimized_rotation_path is not None:
+        learned = torch.load(config.optimized_rotation_path, map_location="cpu")
+
+    def matrix(name: str, size: int):
+        drawn = random_hadamard_matrix(size, cpu) if learned is None else learned[name]
+        return drawn.to(device=cpu, dtype=torch.float64)
+
+    R1 = matrix("R1", analyzer.hidden_size)
+    possible = config.rotate_attention and is_pow2(analyzer.head_dim)
+    return R1, [
+        # See rotates_values for why an output gate rules R2 out.
+        matrix(f"model.layers.{idx}.self_attn.R2", analyzer.head_dim) if possible and analyzer.rotates_values(block) else None
+        for idx, block in enumerate(analyzer.get_layers())
+    ]
+
+
 def _rotate_model(
     analyzer,
     config: RotationConfig,
@@ -363,48 +391,19 @@ def _rotate_model(
 
     import torch
 
-    from auto_quant.algorithms.transforms.rotation.hadamard import (
-        apply_exact_had_to_linear,
-        is_pow2,
-        random_hadamard_matrix,
-    )
+    from auto_quant.algorithms.transforms.rotation.hadamard import apply_exact_had_to_linear
 
-    hidden = analyzer.hidden_size
     head_dim = analyzer.head_dim
-    cpu = torch.device("cpu")
-
-    # Rotation matrices come from the CPU RNG (``random_hadamard_matrix`` draws
-    # ``torch.randint`` on CPU, then moves the result), so they do not depend on
-    # which GPU runs the matmuls.  Building R1 + every R2 up front, in block
-    # order, reproduces the exact draw sequence of the single-GPU path, so the
-    # parallel apply below is bit-identical to it.  R1 is drawn even when
-    # ``skip_r1`` so the per-block R2 draw order is preserved.
-    if config.optimized_rotation_path is not None:
-        ckpt = torch.load(config.optimized_rotation_path, map_location="cpu")
-        R1_cpu = ckpt["R1"].to(device=cpu, dtype=torch.float64)
-    else:
-        ckpt = None
-        R1_cpu = random_hadamard_matrix(hidden, cpu).to(torch.float64)
+    # Every matrix is drawn before the first is applied, so the parallel apply
+    # below is bit-identical to the single-GPU path.
+    R1_cpu, R2s = draw_rotations(analyzer, config)
     R1_apply = R1_cpu if skip_r1 else _compact(R1_cpu)
 
-    layers = analyzer.get_layers()
-    can_r2 = config.rotate_attention and is_pow2(head_dim)
-
-    # Single-threaded: resolve each block's module references and draw its R2.
-    # All analyzer traversal + RNG happens here so the parallel workers below stay
+    # Single-threaded: resolve each block's module references. All analyzer
+    # traversal + RNG happens before the parallel workers below, which stay
     # pure tensor math (no shared analyzer state, no RNG touched from threads).
     plans = []
-    for idx, block in enumerate(layers):
-        v_proj = analyzer.get_v_proj(block)
-        o_proj = analyzer.get_o_proj(block)
-        # head-wise R2 on value/output projections; see is_gated_attention for why
-        # an output gate rules it out.
-        R2_cpu = None
-        if can_r2 and analyzer.rotates_values(block):
-            if ckpt is not None:
-                R2_cpu = ckpt[f"model.layers.{idx}.self_attn.R2"].to(device=cpu, dtype=torch.float64)
-            else:
-                R2_cpu = random_hadamard_matrix(head_dim, cpu).to(torch.float64)
+    for block, R2_cpu in zip(analyzer.get_layers(), R2s):
         plans.append(
             {
                 "block": block,
@@ -420,8 +419,8 @@ def _rotate_model(
                 # down_proj input-side exact Hadamard (matched by the online
                 # wrapper); one per expert (+ shared) on MoE blocks.
                 "down_projs": list(analyzer.get_down_projs(block)) if config.rotates_down_input else [],
-                "v_proj": v_proj,
-                "o_proj": o_proj,
+                "v_proj": analyzer.get_v_proj(block),
+                "o_proj": analyzer.get_o_proj(block),
                 "R2_cpu": R2_cpu,
                 # Attention output projections whose input is mixed across the
                 # heads, undone by an online wrapper as well.
@@ -614,11 +613,6 @@ class StreamingRotation:
     def __init__(self, analyzer, config: RotationConfig, *, seed: int = 0):
         import torch
 
-        from auto_quant.algorithms.transforms.rotation.hadamard import (
-            is_pow2,
-            random_hadamard_matrix,
-        )
-
         self.config = config
         self.analyzer = analyzer
         self.skip_r1 = bool(config.tie_gating and analyzer.tie_word_embeddings)
@@ -627,45 +621,28 @@ class StreamingRotation:
         self._non_block_done = False
         self._rotated_blocks: set[int] = set()
 
-        n_layers = len(analyzer.get_layers())
-        hidden = analyzer.hidden_size
-        cpu = torch.device("cpu")
-        # Match full-model RNG order: R1 first, then R2 for each block in order.
         # Seed so every DP rank draws the same matrices without broadcasting.
         rng_state = torch.random.get_rng_state()
         torch.manual_seed(seed)
         try:
-            if config.optimized_rotation_path is not None:
-                ckpt = torch.load(config.optimized_rotation_path, map_location="cpu")
-                self.R1 = ckpt["R1"].to(device=cpu, dtype=torch.float64)
-            else:
-                ckpt = None
-                self.R1 = random_hadamard_matrix(hidden, cpu).to(torch.float64)
-            self._R1_apply = self.R1 if self.skip_r1 else _compact(self.R1)
-
-            can_r2 = config.rotate_attention and is_pow2(self.head_dim)
-            layer_types = getattr(analyzer.text_config, "layer_types", None)
-            gated = bool(getattr(analyzer.text_config, "attn_output_gate", False))
-            self.R2s: list = []
-            for idx in range(n_layers):
-                is_full = True
-                if layer_types is not None and idx < len(layer_types):
-                    is_full = str(layer_types[idx]) == "full_attention"
-                # R2 is independent of skip_r1 (tie-gating keeps OV rotation).
-                # When layer_types is unknown, still reserve an R2 slot but apply_block
-                # skips if v/o are missing or attention is gated.
-                do_r2 = bool(can_r2 and is_full and not gated)
-                R2 = None
-                if do_r2:
-                    if ckpt is not None:
-                        R2 = ckpt[f"model.layers.{idx}.self_attn.R2"].to(
-                            device=cpu, dtype=torch.float64
-                        )
-                    else:
-                        R2 = random_hadamard_matrix(self.head_dim, cpu).to(torch.float64)
-                self.R2s.append(R2)
+            self.R1, self.R2s = draw_rotations(analyzer, config)
         finally:
             torch.random.set_rng_state(rng_state)
+        self._R1_apply = self.R1 if self.skip_r1 else _compact(self.R1)
+
+    def differs_from_earlier_releases(self) -> bool:
+        """Whether earlier releases gave the values of this model other matrices when its blocks were read from disk.
+
+        They went by ``layer_types``: attention with a sliding window got no R2, and the blocks behind it got other
+        matrices than from the same seed in memory. The result was a valid rotation, but not this one.
+        """
+        text = self.analyzer.text_config
+        types, gated = getattr(text, "layer_types", None) or [], bool(getattr(text, "attn_output_gate", False))
+        now = [R2 is not None for R2 in self.R2s]
+        if not any(now):
+            return False
+        before = [not gated and (i >= len(types) or str(types[i]) == "full_attention") for i in range(len(now))]
+        return any(new and (not old or sum(now[:i]) != sum(before[:i])) for i, (new, old) in enumerate(zip(now, before)))
 
     def apply_non_block(self, device) -> None:
         """Fuse final norm into lm_head, R1-rotate embed / head and adapt an MTP head (once)."""
@@ -746,14 +723,13 @@ class StreamingRotation:
                 if self.rotate_down:
                     for down in analyzer.get_down_projs(block):
                         apply_exact_had_to_linear(down, had_dim=-1, output=False)
-                per_head = R2 if analyzer.rotates_values(block) else None
-                if per_head is not None:
+                if R2 is not None:
                     apply_exact_had_to_linear(
-                        analyzer.get_v_proj(block), had_dim=self.head_dim, output=True, R2=per_head
+                        analyzer.get_v_proj(block), had_dim=self.head_dim, output=True, R2=R2
                     )
                 outputs = [(module, heads) for _, _, module, heads in analyzer.get_attn_head_outputs(block)]
                 _rotate_attention_outputs(
-                    analyzer.get_o_proj(block), outputs if self.mix_heads else [], per_head, self.head_dim
+                    analyzer.get_o_proj(block), outputs if self.mix_heads else [], R2, self.head_dim
                 )
 
             _staged(block, device, _apply)

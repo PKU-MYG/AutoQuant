@@ -1818,6 +1818,10 @@ def _as_written(disk_ctx, identity: dict, config) -> tuple[dict, dict | None]:
 _COMPUTED_OTHERWISE = {
     "online_rotation": "a run without rotations around the quantized linears",
     "rotated_value_bias": "a release whose rotation left out the bias of v_proj, which changes the model",
+    "rotated_window_values": (
+        "a release that did not rotate the values (R2) of sliding-window attention when it read the blocks from disk, and "
+        "gave the other blocks other matrices than the same run in memory"
+    ),
     "unquantized_inputs": (
         "a release that also quantized the activations that the gates, hyper-connection mixers and routers read"
     ),
@@ -2046,6 +2050,8 @@ def _computed_otherwise(analyzer: ModelAnalyzer, config, rotation=None) -> dict:
         values = (analyzer.get_v_proj(block) for block in rotated if not analyzer.is_gated_attention(block))
         if any(getattr(value, "bias", None) is not None for value in values):
             fields["rotated_value_bias"] = True
+        if rotation.differs_from_earlier_releases():
+            fields["rotated_window_values"] = True
     policy = resolve_requant_policy(config)
     if policy.use_requant and policy.calib_act_quant and policy.a_bits < 16 and analyzer.has_hyper_connections:
         fields["unquantized_inputs"] = "control"
