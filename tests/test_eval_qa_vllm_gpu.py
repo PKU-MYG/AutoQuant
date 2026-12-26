@@ -27,6 +27,7 @@ import importlib.util
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -41,9 +42,9 @@ if importlib.util.find_spec("vllm") is None and not os.environ.get("AUTOQUANT_VL
     pytest.skip("needs vllm here, AUTOQUANT_VLLM_PYTHON or a conda env named vllm", allow_module_level=True)
 
 from eval.qa import QAConfig, run_qa_eval  # noqa: E402
-from eval.qa_vllm import run_vllm_qa  # noqa: E402
+from eval.qa_vllm import resolve_worker_python, run_vllm_qa  # noqa: E402
 from _lm_eval_tasks import write_local_tasks  # noqa: E402
-from _tiny_lm import write_tiny_checkpoint  # noqa: E402
+from _tiny_lm import VOCAB, write_tiny_checkpoint  # noqa: E402
 
 TASKS = ["aq_mc", "aq_mc_norm", "aq_gen"]
 
@@ -190,7 +191,7 @@ def test_the_speed_backend_times_the_model_the_hf_loader_builds(rotated, tmp_pat
     path, quantized, *_ = rotated
     cfg = SpeedConfig(backend="vllm", num_gpus=ranks, gpus_per_replica=ranks, batch_size=4, num_batches=2, input_len=64, gen_tokens=8,
                       repeats=1, vllm_gpu_memory_utilization=0.3, vllm_engine_args=_engine_args())
-    prompts = random_prompt_batches(200, batch_size=4, input_len=64, num_batches=2)
+    prompts = random_prompt_batches(VOCAB, batch_size=4, input_len=64, num_batches=2)
     report = run_speed_benchmark(path, cfg, prompts, work_dir=tmp_path / "speed")
     runtime = report["runtime_format"]
     assert len(runtime["serving_plan"]["ranks"]) == ranks and runtime["low_bit_kernels"] is False
@@ -223,6 +224,8 @@ def test_tensor_parallel_engine(setup, tmp_path):
 
 @requires_cuda_devices(2)
 def test_harness_data_parallel(setup, tmp_path):
+    if subprocess.run([resolve_worker_python(QAConfig(backend="vllm"))[0], "-c", "import ray"], capture_output=True).returncode:
+        pytest.skip("needs Ray in the environment of the workers")
     result = _vllm(setup, tmp_path / "harness", num_gpus=2, dp_size=2, dp_mode="harness")
     effective = result.report["backend_config"]["effective"]
     assert effective["data_parallel_size"] == 2 and effective["batch_size"] == "auto"

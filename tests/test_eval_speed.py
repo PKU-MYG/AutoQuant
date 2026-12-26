@@ -114,6 +114,21 @@ def test_engine_arguments_reach_the_vllm_engine(monkeypatch, tmp_path):
     assert seen["tensor_parallel_size"] == 1 and seen["enable_prefix_caching"] is False
 
 
+def test_only_a_worker_without_its_last_result_fails_the_benchmark(tmp_path):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    from torch.distributed import TCPStore
+
+    store = TCPStore("127.0.0.1", 0, is_master=True, timeout=timedelta(seconds=30), wait_for_workers=False)
+    aborted = {"replica": 0, "rank": 0, "popen": SimpleNamespace(poll=lambda: -6), "log": tmp_path / "log"}
+    coordinator = speed._Coordinator(store, [aborted], 60)
+    with pytest.raises(speed.SpeedBenchmarkError, match="exited with -6"):
+        coordinator._check_workers()
+    store.set("final:0:0", "{}")
+    coordinator._check_workers()
+
+
 def test_config_round_trips_through_json():
     cfg = SpeedConfig(gpus=(1, 3), gpus_per_replica=2, batch_size=4, measure_ttft=False)
     again = SpeedConfig.from_json(json.loads(json.dumps(cfg.to_json())))

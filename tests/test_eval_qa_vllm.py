@@ -778,6 +778,22 @@ time.sleep(3600)  # an engine that never shuts down
 '''
 
 
+def test_a_worker_that_aborts_after_reporting_does_not_discard_the_results(tiny, tmp_path, caplog):
+    """Real engines do this while the interpreter shuts down; it was fatal only if another replica was still running."""
+    import sys
+
+    end = "time.sleep(3600)  # an engine that never shuts down\n"
+    assert _PROTOCOL_ONLY_WORKER.endswith(end)
+    worker = tmp_path / "worker.py"
+    worker.write_text(_PROTOCOL_ONLY_WORKER.removesuffix(end) + "time.sleep(2 * rank)\nos.abort()\n", encoding="utf-8")
+    python = _script(tmp_path / "py.sh", f'exec "{sys.executable}" "{worker}" "$@"\n')
+    cfg, _ = _cfg(tmp_path, python, dp_size=2)
+    with caplog.at_level("WARNING", logger=qa_vllm.logger.name):
+        result = qa_vllm.run_vllm_qa(tiny, cfg, tasks=["nothing"], work_dir=tmp_path / "w")
+    assert result.report["coverage"]["unmatched"] == ["nothing"]
+    assert caplog.text.count("exited with -6 after it had written its results") == 2
+
+
 def test_a_worker_that_never_exits_after_reporting_is_killed(tiny, tmp_path, monkeypatch):
     import sys
 

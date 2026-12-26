@@ -458,7 +458,7 @@ class _Coordinator:
                     f"{self.store.get(key).decode('utf-8', 'replace')}\nlog {proc['log']}"
                 )
             code = _exit_status(proc)
-            if code is not None and (code != 0 or not self.store.check([f"done:{replica}"])):
+            if code is not None and not self.store.check([f"done:{replica}"]):
                 raise QABackendError(
                     f"vLLM accuracy worker (replica {replica}) exited with {code}; "
                     f"log {proc['log']}:\n{_log_tail(proc['log'])}"
@@ -477,6 +477,9 @@ class _Coordinator:
         while time.monotonic() < deadline and any(_exit_status(p) is None for p in self.processes):
             self.check()
             time.sleep(0.05)
+        for proc in self.processes:
+            if code := _exit_status(proc):  # vLLM and PyTorch may abort while the interpreter shuts down
+                logger.warning("QA: worker %s exited with %s after it had written its results; log %s", proc["replica"], code, proc["log"])
 
     def release(self, key: str) -> None:
         self.store.set(key, "1")

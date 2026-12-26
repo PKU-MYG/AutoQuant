@@ -712,7 +712,9 @@ class _Coordinator:
                     f"{self.store.get(key).decode('utf-8', 'replace')}"
                 )
             code = proc["popen"].poll()
-            if code not in (None, 0):
+            if code and self.store.check([f"final:{proc['replica']}:{proc['rank']}"]):  # an engine may abort while the interpreter shuts down
+                logger.warning("speed: worker %s:%s exited with %s after its last result; log %s", proc["replica"], proc["rank"], code, proc["log"])
+            elif code not in (None, 0):
                 raise SpeedBenchmarkError(
                     f"speed worker (replica {proc['replica']}, rank {proc['rank']}) exited with {code}; "
                     f"log {proc['log']}:\n{_log_tail(proc['log'])}"
