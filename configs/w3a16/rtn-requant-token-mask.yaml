@@ -36,6 +36,7 @@ quant:
     tie_gating: false
     online_compensation: true     # R4, in front of down_proj
     cross_head_hadamard: false    # as in the measured runs; on by default elsewhere
+    qk_hadamard: true             # R3; acts when the K cache is quantized
 
 calibration:
   dataset: wikitext2
