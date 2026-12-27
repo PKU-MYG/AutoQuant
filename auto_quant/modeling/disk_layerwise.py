@@ -579,8 +579,8 @@ class DiskLayerwiseContext:
 
     # -- commit ---------------------------------------------------------------
 
-    def _write_activations(self, i: int, inps, fp_inps, sample_ids) -> dict:
-        """Stream this rank's banks for the boundary after block ``i`` to disk."""
+    def _write_activations(self, i: int, inps, fp_inps, sample_ids, state=None) -> dict:
+        """Stream this rank's banks (and ``state``) for the boundary after block ``i`` to disk."""
         path = self._act_file(i)
         header = {
             "kind": "activations",
@@ -594,7 +594,7 @@ class DiskLayerwiseContext:
         meta = write_tensor_file(
             path,
             header,
-            {"inps": inps, "fp_inps": fp_inps},
+            {"inps": inps, "fp_inps": fp_inps, **(state or {})},
             chunk_bytes=self.stage_bytes,
             durable=self.durable,
         )
@@ -632,7 +632,7 @@ class DiskLayerwiseContext:
                 self.manifest = Manifest(self.run_identity, self.world_size, self.needs_activations)
         return self.manifest
 
-    def checkpoint_boundary(self, i: int, inps=None, fp_inps=None, sample_ids=None, *, final: bool = False):
+    def checkpoint_boundary(self, i: int, inps=None, fp_inps=None, sample_ids=None, *, final: bool = False, state=None):
         """Commit the boundary after block ``i`` as a resume point (collective under DP).
 
         Off-cadence boundaries are skipped unless ``final``. With activations,
@@ -640,7 +640,8 @@ class DiskLayerwiseContext:
         generation only if all ranks succeeded, and files outside the
         retained generations are pruned only after that commit. The final
         boundary records completion without activations (no block consumes
-        them). Returns the committed :class:`Generation` (``None`` if skipped).
+        them). ``state`` names further tensors the blocks behind depend on; they
+        are stored, checksummed and committed with the banks. Returns the committed :class:`Generation` (``None`` if skipped).
         """
         if self.save_dir is None:
             return None
@@ -658,7 +659,7 @@ class DiskLayerwiseContext:
             error = None
             entry = None
             try:
-                entry = self._write_activations(i, inps, fp_inps, sample_ids)
+                entry = self._write_activations(i, inps, fp_inps, sample_ids, state)
             except Exception as exc:  # noqa: BLE001 - re-raised after the collective
                 error = exc
             gathered = dp.all_gather_objects(

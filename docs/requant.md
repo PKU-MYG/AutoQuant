@@ -98,3 +98,62 @@ compares the two. No official implementation was found to compare with.
 - scales and first codes come from RTN, GPTQ or GPTAQ with the clip-based scale search on `|w - q|^2.4`.
 
 Results of these settings are therefore labelled *CDQuant-style*.
+
+## 7. Cumulative token mask
+
+A few calibration tokens carry most of the mismatch `D = X_fp - X_q`: massive activations that the quantized stream holds with another
+size or at another position. One of them can outweigh thousands of ordinary tokens in `dXXT`. `requant.token_mask: cumulative`
+(`--requant-token-mask cumulative`; off by default) leaves them out of the compensation, from the projection where they show up to the end of the model.
+
+For every group of projections that share an input (`q/k/v`, `o`, `gate/up`, `down`), in calibration order:
+
+1. rank the tokens of the **whole** calibration set by `|x_fp - x_q|^2` and select the largest `token_mask_ratio` (0.001) of them. Tokens that are
+   masked already take part in the ranking; tokens without any mismatch are never selected;
+2. add them to the mask `M`. With `k_t = 0` for `t` in `M` and 1 otherwise, the target of the group is
+
+   ```
+   t_t = W x_q,t + k_t [ a W (x_fp,t - x_q,t) + b s_t ]        s_t: incoming stream error, residual writers only
+   ```
+
+   with `a = compensation` and `b = residual_compensation`. `cross` (or `dXXT`) and `energy` are computed from this one target;
+3. keep `M` for all later stages and blocks. Projections solved before are not touched.
+
+`H` and the token count keep every token. A masked token contributes `|(W - Q) x_q,t|^2`, the local objective of H-only refinement (section 6); with
+all tokens masked the whole problem is that one.
+
+**Why cumulative.** A token that a projection leaves uncompensated keeps its error in the residual stream. With a filter of its own per projection the next writer
+receives it in `s_t` and compensates it there after all; on Qwen3-8B that made `b > 0` harmful (KL 0.127 → 0.143), with the cumulative mask it helps (0.126 → 0.118).
+
+### Settings
+
+```bash
+python scripts/run_quantization.py --config configs/w3a16/rtn-requant-token-mask.yaml \
+  --pretrained-model /path/to/model --quantized-model-dir outputs/model-w3a16-token-mask
+```
+
+The preset holds everything that was measured: RTN with clip search, QuaRot R1 + R2 + R4, `compensation: 0.5`, `residual_compensation: 0.25`, `parallel_greedy`.
+`residual_compensation` is not set by the mask: without it, `b` equals `compensation`.
+
+- RTN + ReQuant with `mismatch: paired`. GPTQ, GPTAQ and the experimental options that weigh tokens or change the target are refused by name, and so are models whose
+  residual writers are gated or parallel (gated shared experts, parallel residuals, hyper-connections).
+- With several ranks the selection is over the windows of all of them, and every rank has the same mask.
+- With `--disk-layerwise` the mask is part of every activation checkpoint, with a checksum. A resumed run continues with the mask of its boundary; a boundary without one is not used.
+  Setting and ratio belong to the run identity. Runs without a mask keep the identity they had.
+- Memory: one byte per calibration token, and while a group is collected at most `token_mask_ratio` of the rows of its input.
+
+### Measured
+
+W3A16, groups of 128, 512 × 2048 WikiText-2 calibration tokens, one RTX 4090, without the Hadamard transform across the heads. WikiText-2 test, KL to the original model over the full vocabulary:
+
+| Model | Seed | Refinement | PPL | KL |
+| --- | --- | --- | --- | --- |
+| Qwen3-8B | 0 | H-only (CDQuant-style) | **10.470** | 0.1361 |
+| Qwen3-8B | 0 | cumulative token mask | 10.582 | **0.1180** |
+| Qwen3-8B | 1 | H-only (CDQuant-style) | **10.440** | 0.1393 |
+| Qwen3-8B | 1 | cumulative token mask | 10.557 | **0.1193** |
+| Llama-3.1-8B-Instruct | 0 | H-only (CDQuant-style) | 8.381 | 0.1465 |
+| Llama-3.1-8B-Instruct | 0 | paired, compensation 0.5, no stream error (`b = 0`) | 8.051 | 0.1099 |
+| Llama-3.1-8B-Instruct | 0 | cumulative token mask | **7.950** | **0.0986** |
+
+On Qwen3-8B the KL is 13–14 % lower than with H-only refinement, and the PPL about 1 % *higher*: which of the two is preferable there depends on what is asked of the model.
+Calibration and test text come from the same corpus. Other bit widths, corpora, mixture-of-experts models and downstream tasks were not measured.

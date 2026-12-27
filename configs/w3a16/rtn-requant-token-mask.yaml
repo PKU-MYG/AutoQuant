@@ -1,0 +1,45 @@
+# W3A16, groups of 128: RTN + ReQuant with the cumulative token mask (docs/requant.md, section 7).
+#
+#   python scripts/run_quantization.py --config configs/w3a16/rtn-requant-token-mask.yaml \
+#     --pretrained-model /path/to/model --quantized-model-dir outputs/model-w3a16-token-mask
+run_name: w3a16-rtn-requant-token-mask
+pretrained_model: /path/to/model
+output_dir: outputs/w3a16-rtn-requant-token-mask
+backend: standalone
+device_map: "0,cpu"
+acts_device: cpu
+eval_ppl: true
+eval_seqlen: 2048
+
+quant:
+  algorithm: rtn
+  bits: 3
+  group_size: 128
+  sym: true
+  a_bits: 16
+  clip_scale_search: true
+  use_requant: true
+  requant:
+    strategy: parallel_greedy
+    num_sweeps: 4
+    num_candidates: 2
+    min_gain_eps: 0.2
+    threshold: exact
+    mismatch: paired
+    compensation: 0.5             # alpha: a projection's own mismatch
+    residual_compensation: 0.25   # beta: the incoming stream error of a residual writer
+    token_mask: cumulative        # tokens with an extreme mismatch leave the compensation from there on
+    token_mask_ratio: 0.001       # share of all calibration tokens each projection group selects
+  rotation:
+    enabled: true
+    mode: quarot                  # R1 and R2 in the weights
+    tie_gating: false
+    online_compensation: true     # R4, in front of down_proj
+    cross_head_hadamard: false    # as in the measured runs; on by default elsewhere
+
+calibration:
+  dataset: wikitext2
+  nsamples: 512
+  seqlen: 2048
+  batch_size: 8
+  seed: 0

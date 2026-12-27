@@ -561,6 +561,21 @@ def get_args() -> argparse.Namespace:
         "token energies at the branch input. Needs --requant-mismatch paired.",
     )
     parser.add_argument(
+        "--requant-token-mask",
+        choices=("none", "cumulative"),
+        default="none",
+        help="RTN + ReQuant with --requant-mismatch paired. 'cumulative': every projection group selects the calibration "
+        "tokens with the largest input mismatch |x_fp - x_q|^2 (--requant-token-mask-ratio of them); they are left out of "
+        "its compensation and of that of every later projection and block, the incoming stream error included. The "
+        "Hessian keeps every token. Measured with --requant-residual-compensation 0.25.",
+    )
+    parser.add_argument(
+        "--requant-token-mask-ratio",
+        type=float,
+        default=0.001,
+        help="Share of the calibration tokens each projection group selects under --requant-token-mask cumulative.",
+    )
+    parser.add_argument(
         "--requant-dir-comp",
         choices=("none", "gate", "gate_up"),
         default="none",
@@ -878,6 +893,8 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "requant_arithmetic": str(getattr(e.quant.requant, "arithmetic", "corrected")),
         "requant_reference_scope": str(getattr(e.quant.requant, "reference_scope", "default")),
         "requant_reader_weight": str(getattr(e.quant.requant, "reader_weight", "none")),
+        "requant_token_mask": str(getattr(e.quant.requant, "token_mask", "none")),
+        "requant_token_mask_ratio": float(getattr(e.quant.requant, "token_mask_ratio", 0.001)),
         "requant_dir_comp": str(getattr(e.quant.requant, "dir_comp", "none")),
         "requant_dir_comp_robust": str(getattr(e.quant.requant, "dir_comp_robust", "none")),
         "requant_dir_comp_top_features": int(getattr(e.quant.requant, "dir_comp_top_features", 32)),
@@ -1008,6 +1025,8 @@ def _experiment_from_args(args: argparse.Namespace):
             "arithmetic": getattr(args, "requant_arithmetic", "corrected"),
             "reference_scope": getattr(args, "requant_reference_scope", "default"),
             "reader_weight": getattr(args, "requant_reader_weight", "none"),
+            "token_mask": getattr(args, "requant_token_mask", "none"),
+            "token_mask_ratio": float(getattr(args, "requant_token_mask_ratio", 0.001)),
             "dir_comp": getattr(args, "requant_dir_comp", "none"),
             "dir_comp_robust": getattr(args, "requant_dir_comp_robust", "none"),
             "dir_comp_top_features": int(getattr(args, "requant_dir_comp_top_features", 32)),

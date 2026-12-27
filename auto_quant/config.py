@@ -218,6 +218,18 @@ class ReQuantTokenWeight(StrEnum):
     """As ``norm_residual`` with symmetric denominator ``max(r_W,t^2, r_f,t^2)``."""
 
 
+class ReQuantTokenMask(StrEnum):
+    """Tokens whose mismatch Phase-2 does not compensate (:mod:`auto_quant.kernels.token_mask`)."""
+
+    none = "none"
+    """Every token counts (default)."""
+
+    cumulative = "cumulative"
+    """Every projection group selects the ``token_mask_ratio`` of all calibration tokens with the largest input
+    mismatch ``|x_fp - x_q|^2``. They are left out of its own compensation and of that of every later stage and
+    block, of both parts of a residual writer's target. ``H`` keeps every token."""
+
+
 class ReQuantDirComp(StrEnum):
     """Experimental direction-aware SwiGLU compensation starting from H-only."""
 
@@ -756,6 +768,13 @@ class ReQuantHParams(BaseConfig):
     reader_weight: ReQuantReaderWeight = _option(ReQuantReaderWeight.none)
     """Experimental (:class:`ReQuantReaderWeight`); ``none`` is the default objective."""
 
+    token_mask: ReQuantTokenMask = _option(ReQuantTokenMask.none)
+    """``none`` (default) or ``cumulative`` (:class:`ReQuantTokenMask`); RTN + ReQuant with ``mismatch=paired``.
+    Measured with ``compensation=0.5`` and ``residual_compensation=0.25`` (docs/requant.md)."""
+
+    token_mask_ratio: float = _option(0.001)
+    """Share of the calibration tokens each projection group selects under ``token_mask=cumulative``, in (0, 1)."""
+
     dir_comp: ReQuantDirComp = _option(ReQuantDirComp.none)
     """Experimental (:class:`ReQuantDirComp`); ``none`` is off."""
 
@@ -847,6 +866,8 @@ class ReQuantPolicy:
     precision: str = ReQuantPrecision.default.value
     reference_scope: str = ReQuantReferenceScope.default.value
     reader_weight: str = ReQuantReaderWeight.none.value
+    token_mask: str = ReQuantTokenMask.none.value
+    token_mask_ratio: float = 0.001
     dir_comp: str = ReQuantDirComp.none.value
     dir_comp_robust: str = ReQuantDirCompRobust.none.value
     dir_comp_top_features: int = 32
@@ -891,6 +912,11 @@ class ReQuantPolicy:
         return self.reader_weight if self.enabled and self.paired else ReQuantReaderWeight.none.value
 
     @property
+    def masks_tokens(self) -> bool:
+        """Tokens with an extreme mismatch are left out of the compensation, cumulatively."""
+        return self.enabled and self.paired and self.token_mask != ReQuantTokenMask.none.value
+
+    @property
     def effective_threshold(self) -> str:
         """The margin rule paired linears use; ``surrogate`` when none is paired."""
         if not (self.enabled and self.paired):
@@ -911,7 +937,7 @@ class ReQuantPolicy:
         return self.token_weight if self.enabled else ReQuantTokenWeight.none.value
 
     def experimental(self) -> dict:
-        """The experimental controls that are on (empty: the default computation)."""
+        """The optional and experimental controls that are on (empty: the default computation)."""
         out = {}
         if self.compares_paired and float(self.compensation) != REQUANT_COMPENSATION:
             out["compensation"] = float(self.compensation)
@@ -932,6 +958,8 @@ class ReQuantPolicy:
                 out["reference_scope"] = self.reference_scope
         if self.effective_reader_weight != ReQuantReaderWeight.none.value:
             out["reader_weight"] = self.reader_weight
+        if self.masks_tokens:
+            out["token_mask"], out["token_mask_ratio"] = self.token_mask, float(self.token_mask_ratio)
         if self.enabled and self.dir_comp != ReQuantDirComp.none.value:
             out["dir_comp"] = self.dir_comp
             if self.dir_comp_robust != ReQuantDirCompRobust.none.value:
@@ -1089,7 +1117,11 @@ class ReQuantPolicy:
             parts.append("threshold=exact (margin relative to the complete row loss)")
         elif self.enabled and self.paired:
             parts.append(f"threshold={self.threshold}")
+        if self.masks_tokens:
+            parts.append(f"token_mask={self.token_mask} (top {float(self.token_mask_ratio):g} per projection group)")
         for key, value in self.experimental().items():
+            if key.startswith("token_mask"):
+                continue
             parts.append(f"experimental {key}={value}")
         if self.enabled:
             parts.append(f"min_gain_eps={self.min_gain_eps:g}")
@@ -1294,6 +1326,10 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
     arithmetic = choice("arithmetic", ReQuantArithmetic)
     reference_scope = choice("reference_scope", ReQuantReferenceScope)
     reader_weight = choice("reader_weight", ReQuantReaderWeight)
+    token_mask = choice("token_mask", ReQuantTokenMask)
+    token_mask_ratio = share("token_mask_ratio", 0.001)
+    if not 0.0 < token_mask_ratio < 1.0:
+        raise AutoQuantConfigurationError(f"requant.token_mask_ratio must be in (0, 1); got {token_mask_ratio!r}.")
     dir_comp = choice("dir_comp", ReQuantDirComp)
     dir_comp_robust = choice("dir_comp_robust", ReQuantDirCompRobust)
     dir_comp_top_features = positive("dir_comp_top_features", 32)
@@ -1361,6 +1397,26 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
             raise AutoQuantConfigurationError(
                 "requant.reader_weight weights the paired-input statistics, which "
                 "requant.mismatch=none does not collect. Use mismatch=paired."
+            )
+    if enabled and token_mask != ReQuantTokenMask.none.value:
+        conflicts = [
+            text for text, bad in (
+                (f"quant.algorithm={algorithm}", algorithm != "rtn"),
+                (f"requant.mismatch={mismatch}", mismatch != ReQuantMismatch.paired.value),
+                ("requant.compensation=0", compensation == 0.0),
+                (f"requant.reference_scope={reference_scope}", reference_scope != ReQuantReferenceScope.default.value),
+                (f"requant.arithmetic={arithmetic}", arithmetic != ReQuantArithmetic.corrected.value),
+                (f"requant.precision={precision}", precision != ReQuantPrecision.default.value),
+                (f"requant.token_weight={token_weight}", token_weight != ReQuantTokenWeight.none.value),
+                (f"requant.reader_weight={reader_weight}", reader_weight != ReQuantReaderWeight.none.value),
+                (f"requant.dir_comp={dir_comp}", direction_aware),
+                (f"requant.cross_layer_val={cross_layer_val}", cross_layer_val != ReQuantCrossLayerVal.none.value),
+            ) if bad
+        ]
+        if conflicts:
+            raise AutoQuantConfigurationError(
+                f"requant.token_mask={token_mask} leaves tokens out of the compensation of RTN + ReQuant with "
+                f"requant.mismatch=paired and is not implemented with {', '.join(conflicts)}."
             )
     paired = enabled and mismatch == ReQuantMismatch.paired.value and not direction_aware
     if residual_compensation is not None and enabled:
@@ -1431,6 +1487,8 @@ def resolve_requant_policy(config: Any) -> ReQuantPolicy:
         precision=precision,
         reference_scope=reference_scope,
         reader_weight=reader_weight,
+        token_mask=token_mask,
+        token_mask_ratio=token_mask_ratio,
         dir_comp=dir_comp,
         dir_comp_robust=dir_comp_robust,
         dir_comp_top_features=dir_comp_top_features,

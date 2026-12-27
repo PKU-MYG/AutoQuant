@@ -758,6 +758,8 @@ Each `layer_XXXX.pt` holds `state_dict`, `quantizers`, and `layer_index`. After 
 | `--requant-min-gain-eps` | `0.2` | Relative acceptance margin of Phase-2 (YAML: `quant.requant.min_gain_eps`); 0 accepts every strict decrease (ties and increases are rejected; refinement stays on) |
 | `--requant-threshold` | `exact` | Loss the margin is relative to: `exact` (the complete row loss `L_i` of the Phase-2 objective; collects one value per output row of each linear with a reference target) or `surrogate` (the historical rule: the code-dependent part of that loss). The objective is the same; the two agree at `--requant-min-gain-eps 0` and on H-only linears. YAML: `quant.requant.threshold` |
 | `--requant-compensation` | `0.5` | Share of the mismatch a paired solve compensates, in [0, 1] (YAML: `quant.requant.compensation`). `1`: the full reference targets of the coefficient-free release; values other than the default are experimental |
+| `--requant-token-mask` | `none` | `cumulative`: tokens with an extreme input mismatch are left out of the compensation of the projection where they show up and of all later ones; the Hessian keeps them. RTN + ReQuant, `--requant-mismatch paired`; measured with `--requant-residual-compensation 0.25`. Definition, limits and results: [docs/requant.md](docs/requant.md), section 7 (YAML: `quant.requant.token_mask`) |
+| `--requant-token-mask-ratio` | `0.001` | Share of all calibration tokens each projection group selects under `--requant-token-mask cumulative` (YAML: `quant.requant.token_mask_ratio`) |
 | `--requant-arithmetic` | `corrected` | `corrected`: subtract the operands of a reference-stream statistic, then scale. `historical`: scale and round first, bit for bit what earlier releases computed (YAML: `quant.requant.arithmetic`) |
 | `--requant-lambda-anchor` | `0.0` | Optional GPTQ / GPTAQ + ReQuant anchor on the Phase-1 codes (YAML: `quant.requant.lambda_anchor`). 0 in every preset; refused with RTN + ReQuant |
 | `--requant-early-stop-consecutive-cols` | `0` | Cyclic ReQuant: stop refining a linear after this many consecutive columns without an accepted move (0: off; YAML: `quant.requant.early_stop_consecutive_cols`) |
@@ -852,6 +854,7 @@ configs/
   qwen3.5/        # Qwen3.5-35B-A3B (RTN+ReQuant, with/without rotation)
   qwen4/          # Qwen4-35B-A3B (RTN+ReQuant, W4 g128)
   llama2/         # Llama-2-7B (GPTQ+ReQuant, with/without rotation)
+  w3a16/          # any model, W3 g128: RTN + ReQuant with the cumulative token mask
   w4a16/          # any model, W4: RTN, GPTQ, GPTAQ, each default; + CDQuant-style and ReQuant refinement; one rotation and scale search for all
 ```
 
@@ -998,6 +1001,9 @@ PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_qwen4.py
 # their parts against a float64 reference; H-only refinement against CDQuant's published algorithm (CPU)
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_default_settings.py tests/test_residual_compensation.py \
   tests/test_cdquant_correspondence.py
+
+# Cumulative token mask: closed-form statistics, whole runs against an independent computation, resume, two ranks (CPU)
+PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_token_mask.py
 
 # Rotation: exactness check on small models of many architectures, transforms around the quantized linears (Qwen4) (CPU)
 PYTHONPATH=$PWD:$PWD/tests python -m pytest -q tests/test_rotation_exactness.py tests/test_local_rotation.py \
