@@ -345,8 +345,6 @@ def test_preset_and_command_line_name_the_same_run(monkeypatch):
     preset_run, options_run = (driver._effective_fingerprint_payload(quant) for quant in (from_preset, from_options))
     assert preset_run.pop("act_order") is not options_run.pop("act_order")  # GPTQ only
     assert preset_run == options_run
-    raw = yaml.safe_load(preset.read_text())["quant"]
-    assert raw["rotation"]["online_compensation"] is True
     assert config("--config", str(preset), "--requant-token-mask", "none").quant.requant.token_mask == "none"
 
 

@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import yaml
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from auto_quant import AutoQuant, CalibrationConfig, GPTAQConfig, GPTQConfig, RTNConfig
@@ -28,6 +29,66 @@ ROOT = Path(__file__).parents[1]
 PRESETS = sorted((ROOT / "configs").rglob("*.yaml"))
 #: Presets that leave the rotation out on purpose.
 CONTROLS = {"llama2-7b-gptq-requant-wikitext2.yaml", "qwen3.5-35b-rtn-requant-norotate.yaml"}
+#: Fingerprints (configured, effective) of the presets when they still spelled out every setting (commit e9fee0e), and
+#: whether the run insists on its rotation, which the fingerprints do not tell.
+RESOLVED = {
+    "llama2/llama2-7b-gptq-requant-rotate-wikitext2.yaml": (
+        "75ac170f8783bcdcedbc79d564a3dddf7a411a87bd7128ce97e7394e03e26215",
+        "cfa2ec054ac51936a837780adb9825f705d75b249cda65d01840fcf83686630b", True,
+    ),
+    "llama2/llama2-7b-gptq-requant-wikitext2.yaml": (
+        "d34befcb14d05b4f4bda46c416ddec09b769dc5b64e02a69094821e2f8ad07a3",
+        "db757afed339f5a2a15c8df8aaa5da4596e905510422847f4f72ef9bc963ce81", False,
+    ),
+    "qwen3.5/qwen3.5-35b-rtn-requant-norotate.yaml": (
+        "bc3875341e5fb0726d112d9edec830fd30e2f581cf02cf8cceaa74fc071a7908",
+        "bc3875341e5fb0726d112d9edec830fd30e2f581cf02cf8cceaa74fc071a7908", False,
+    ),
+    "qwen3.5/qwen3.5-35b-rtn-rotate-requant.yaml": (
+        "d35335fc95c4a67b1a29214f0ebf19561c4594e58aa3e1db36716647dff7f8ac",
+        "d35335fc95c4a67b1a29214f0ebf19561c4594e58aa3e1db36716647dff7f8ac", True,
+    ),
+    "qwen3/qwen3-0.6b-gptq-requant-rotate.yaml": (
+        "75ac170f8783bcdcedbc79d564a3dddf7a411a87bd7128ce97e7394e03e26215",
+        "cfa2ec054ac51936a837780adb9825f705d75b249cda65d01840fcf83686630b", True,
+    ),
+    "qwen3/qwen3-8b-gptq-requant-rotate.yaml": (
+        "966e981af3a106de6cdb5d476895cd76fc4734395bbe47cc1e26a0236c1208c8",
+        "90d1b3d2fb9f8ea48b20fdb2df425b55fa0055c5bd91817763dadaefe1ca3604", True,
+    ),
+    "qwen4/qwen4-35b-a3b-rtn-requant-w4.yaml": (
+        "5e26d6ee82728372c2f3fe4271f6ddbab7a36da458d3a7b118d21fa7f9d8814c",
+        "5e26d6ee82728372c2f3fe4271f6ddbab7a36da458d3a7b118d21fa7f9d8814c", True,
+    ),
+    "w3a16/rtn-requant-token-mask.yaml": (
+        "09822926561c033574bcfbf73e6e95740c1e7a838e980ebd55c7f8f3743317d1",
+        "09822926561c033574bcfbf73e6e95740c1e7a838e980ebd55c7f8f3743317d1", True,
+    ),
+    "w4a16/gptaq.yaml": (
+        "063c5fc58adefd40db071f5a8ed2d6d6d9de27470b5f8895f052910fc0eba89b",
+        "c67a1ecc922642c53648dabf15dda7db3fe84801592aa95debd4eb63a6350527", False,
+    ),
+    "w4a16/gptq-requant.yaml": (
+        "75ac170f8783bcdcedbc79d564a3dddf7a411a87bd7128ce97e7394e03e26215",
+        "cfa2ec054ac51936a837780adb9825f705d75b249cda65d01840fcf83686630b", False,
+    ),
+    "w4a16/gptq.yaml": (
+        "dfb5355ee3dc3feec8d0027d91785bec484f578c8a78876dcacd4dd530cc6138",
+        "4e1d5e9f29f9e908b689a7dd945909a4f1ec8b4bdf62f36c6b426fe111d4c739", False,
+    ),
+    "w4a16/rtn-cdquant.yaml": (
+        "f691eab23b62f7b312d32991f11648b6892c7f2eb5af4af10dd49a93a04fb734",
+        "9110d5335d52e55a2a11bd8ecca1ac83775df8df6898aa7ca0ff9e8980dd92fe", False,
+    ),
+    "w4a16/rtn-rotate-requant.yaml": (
+        "bce9cabd22433341aaffe8846abd8a1b4c9820e92b3059268d6f5c5ebe7cc58f",
+        "bce9cabd22433341aaffe8846abd8a1b4c9820e92b3059268d6f5c5ebe7cc58f", False,
+    ),
+    "w4a16/rtn.yaml": (
+        "ef839c3e0e2e11cd3caea6970db7718cf1f0f5c12c8d789829e44512b986be63",
+        "70c37675a0c24998bb693e0e2dd20378df831ccb23973c3e9770096efce2db7d", False,
+    ),
+}
 #: Presets of measured runs without one part of QuaRot, which they name.
 WITHOUT = {"rtn-requant-token-mask.yaml": "cross_head_hadamard"}
 #: Refinement after the first phase: its command-line options and the same thing as ``quant.*`` fields.
@@ -40,7 +101,7 @@ CLASSES = {"rtn": RTNConfig, "gptq": GPTQConfig, "gptaq": GPTAQConfig}
 METHODS = [(algorithm, refinement) for algorithm in CLASSES for refinement in REFINEMENTS]
 #: The parts of QuaRot and what leaves each of them out: the option of the command line and the setting.
 PARTS = {
-    "online_compensation": ("--no-online-compensation", False),
+    "online_compensation": ("--no-r4", False),
     "cross_head_hadamard": ("--no-cross-head-hadamard", False),
     "qk_hadamard": ("--no-qk-hadamard", False),
     "tie_gating": ("--tie-gating", True),
@@ -59,6 +120,12 @@ def _by_cli(cli, *options) -> ExperimentConfig:
     argv = ["run_quantization.py", "--pretrained-model", "model", "--quantized-model-dir", "out", *map(str, options)]
     with patch.object(sys, "argv", argv):
         return cli._experiment_from_args(cli.get_args())
+
+
+def _driver_config(cli, *options) -> QuantConfig:
+    argv = ["run_quantization.py", "--pretrained-model", "model", "--quantized-model-dir", "out", *map(str, options)]
+    with patch.object(sys, "argv", argv):
+        return cli._build_standalone_quant_config(cli.get_args())
 
 
 def _fields(value, name="") -> dict:
@@ -129,18 +196,123 @@ def test_presets_use_the_default_settings(cli, path):
     assert (off.rotation.enabled, off.clip_scale_search, off.requant.compensation) == (False, False, 0.25)
 
 
-def test_presets_state_what_they_do():
-    """A preset that says nothing about rotation or clip-scale search would change with the defaults."""
-    import yaml
+@pytest.mark.parametrize("path", PRESETS, ids=lambda path: path.name)
+def test_presets_resolve_to_the_runs_they_always_named(cli, path):
+    """They leave the defaults out, so a default that changes would change them: this test then fails."""
+    from auto_quant.calibration import driver
 
-    settings = {path.name: yaml.safe_load(path.read_text())["quant"] for path in PRESETS}
-    for name, quant in settings.items():
-        assert "clip_scale_search" in quant and "enabled" in quant["rotation"], name
-        if name not in CONTROLS and quant["rotation"].get("scheme") is None:
-            assert PARTS.keys() <= quant["rotation"].keys(), name
-    # Every method is compared under the same ones.
-    methods = [settings[path.name] for path in PRESETS if path.parent.name == "w4a16"]
-    assert len(methods) == 6 and all(quant["rotation"] == methods[0]["rotation"] for quant in methods)
+    quant = _by_cli(cli, "--config", path).quant
+    *prints, required = RESOLVED[path.relative_to(ROOT / "configs").as_posix()]
+    assert list(driver._fingerprints(_driver_config(cli, "--config", path)).values()) == prints
+    assert quant.rotation.required is required
+
+
+def test_the_methods_are_compared_under_the_same_settings(cli):
+    methods = [_by_cli(cli, "--config", path).quant for path in PRESETS if path.parent.name == "w4a16"]
+    varied = ("algorithm", "act_order", "use_requant", "requant.")
+    shared = [{k: v for k, v in _fields(quant).items() if not k.startswith(varied)} for quant in methods]
+    assert len(methods) == 6 and all(fields == shared[0] for fields in shared)
+
+
+def test_the_paper_preset_resolves_completely(cli, tmp_path):
+    """Its few lines, the command line and Python give one configuration, which is saved with every setting."""
+    path = ROOT / "configs" / "w3a16" / "rtn-requant-token-mask.yaml"
+    run = _by_cli(cli, "--config", path)
+    expected = _fields(RTNConfig()) | {
+        "bits": 3, "group_size": 128, "sym": True, "algorithm": "rtn", "clip_scale_search": True, "a_bits": 16, "k_bits": 16,
+        "use_requant": True, "requant.mismatch": "paired", "requant.strategy": "parallel_greedy", "requant.num_sweeps": 4,
+        "requant.num_candidates": 2, "requant.threshold": "exact", "requant.min_gain_eps": 0.2, "requant.compensation": 0.5,
+        "requant.residual_compensation": 0.25, "requant.token_mask": "cumulative", "requant.token_mask_ratio": 0.001,
+        "rotation.enabled": True, "rotation.required": True, "rotation.mode": "quarot", "rotation.seed": 0,
+        "rotation.tie_gating": False, "rotation.online_compensation": True, "rotation.cross_head_hadamard": False,
+        "rotation.qk_hadamard": True,
+    }
+    assert _fields(run.quant) == expected
+    calibration = run.calibration
+    assert (calibration.dataset, calibration.nsamples, calibration.seqlen, calibration.batch_size) == ("wikitext2", 512, 2048, 8)
+    assert (calibration.seed, run.seed) == (0, 0)
+    by_options = _by_cli(
+        cli, "--algorithm", "rtn", "--bits", 3, "--group-size", 128, "--requant", "--rotate", "--no-cross-head-hadamard",
+        "--requant-strategy", "parallel_greedy", "--requant-residual-compensation", 0.25, "--requant-token-mask", "cumulative",
+    ).quant
+    assert _fields(by_options) | {"act_order": False} == expected  # GPTQ's column order, which RTN does not read
+    python = RTNConfig(
+        bits=3, group_size=128, use_requant=True, rotation=dict(required=True, cross_head_hadamard=False),
+        requant=dict(strategy="parallel_greedy", residual_compensation=0.25, token_mask="cumulative"),
+    )
+    assert _fields(python) == expected == _fields(ExperimentConfig.load(str(path)).quant) | {"rotation.required": True}
+    run.save(str(tmp_path / "config.yaml"))
+    saved = yaml.safe_load((tmp_path / "config.yaml").read_text())["quant"]
+    assert _fields(saved).keys() == expected.keys() and _fields(saved) == {
+        k: list(v) if isinstance(v, tuple) else v for k, v in expected.items()}
+
+
+def test_options_override_the_paper_preset_also_with_zero_and_false(cli):
+    path = ROOT / "configs" / "w3a16" / "rtn-requant-token-mask.yaml"
+    before = _fields(_by_cli(cli, "--config", path).quant)
+    for options, changed in (
+        (("--requant-residual-compensation", 0), {"requant.residual_compensation": 0.0}),
+        (("--requant-min-gain-eps", 0), {"requant.min_gain_eps": 0.0}), (("--requant-sweeps", 0), {"requant.num_sweeps": 0}),
+        (("--no-clip-scale-search",), {"clip_scale_search": False}), (("--no-r4",), {"rotation.online_compensation": False}),
+        (("--requant-token-mask", "none", "--requant-compensation", 0), {"requant.token_mask": "none", "requant.compensation": 0.0}),
+        (("--cross-head-hadamard",), {"rotation.cross_head_hadamard": True}), (("--requant-calib-act-quant", "off"), {"requant.calib_act_quant": False}),
+        (("--requant-token-mask", "none", "--requant-mismatch", "none", "--requant-residual-compensation", 0),
+         {"requant.token_mask": "none", "requant.mismatch": "none", "requant.residual_compensation": 0.0}),
+    ):
+        assert _fields(_driver_config(cli, "--config", path, *options)) == before | changed, options
+
+
+def test_every_requant_setting_has_an_option_and_survives_a_preset(cli, tmp_path):
+    """The options take their defaults from the schema, and a value in a preset arrives as it is written."""
+    assert _fields(_by_cli(cli).quant.requant) == _fields(QuantConfig().requant)
+    given = {
+        "num_sweeps": 0, "num_candidates": 1, "mismatch": "none", "calib_act_quant": False, "lambda_anchor": 0.0, "min_gain_eps": 0,
+        "threshold": "surrogate", "compensation": 1, "residual_compensation": 0, "early_stop_consecutive_cols": 3, "dir_comp_refresh": False,
+        "token_mask_ratio": 0.5, "strategy": "parallel_greedy", "qk": {"rounds": 1, "tile": 4},
+    }
+    path = tmp_path / "preset.yaml"
+    path.write_text(json.dumps({"pretrained_model": "model", "output_dir": "out", "quant": {"requant": given}}))
+    got, want = _fields(_by_cli(cli, "--config", path).quant.requant), _fields(QuantConfig().requant) | _fields(given)
+    assert got == want and all(type(got[name]) is type(want[name]) for name in _fields(given))  # 1 and 1.0 have two fingerprints
+
+
+def test_a_seed_that_is_not_used_is_reported(cli, tmp_path, capsys):
+    path = tmp_path / "preset.yaml"
+    for section, text in (("calibration.seed", {"calibration": {"seed": 5}}), ("quant.rotation.seed", {"quant": {"rotation": {"seed": 5}}})):
+        path.write_text(json.dumps({"pretrained_model": "model", "output_dir": "out", **text}))
+        run = _by_cli(cli, "--config", path)
+        assert (run.seed, run.calibration.seed, run.quant.rotation.seed) == (0, 0, 0)
+        assert f"{section}=5 is not used" in capsys.readouterr().out
+
+
+def test_python_calibrates_on_the_corpus_of_the_configuration(monkeypatch):
+    """It used to load the default corpus whatever ``calibration.dataset`` said."""
+    from auto_quant.calibration import data
+
+    asked, preset = [], ExperimentConfig.load(str(ROOT / "configs" / "w3a16" / "rtn-requant-token-mask.yaml"))
+    monkeypatch.setattr(data, "get_calibration_batches", lambda tokenizer, **options: asked.append(options) or [torch.zeros(2048, dtype=torch.long)])
+    for calibration in (preset.calibration, CalibrationConfig()):
+        AutoQuant(torch.nn.Identity(), preset.quant, calibration, tokenizer=object())._build_calib_batches()
+    assert [(each["dataset"], each["nsamples"], each["seqlen"], each["seed"]) for each in asked] == [
+        ("wikitext2", 512, 2048, 0), ("neuralmagic", 128, 2048, 0)]
+
+
+def test_r4_has_one_setting(cli, tmp_path):
+    """Two names of one option, and the former second field turns the same setting off."""
+    for on, off in (("--r4", "--no-r4"), ("--online-compensation", "--no-online-compensation"), ("--r4", "--no-online-compensation")):
+        assert _by_cli(cli, off).quant.rotation.online_compensation is False
+        assert _by_cli(cli, off, on).quant.rotation.online_compensation is True  # the last one counts
+        assert _by_cli(cli, on, off).quant.rotation.online_compensation is False
+    preset = tmp_path / "preset.yaml"
+    for named in ({}, {"online_compensation": True}, {"online_compensation": False}):
+        former = {"rotate_mlp": False, "cross_head_hadamard": False, **named}
+        preset.write_text(json.dumps({"pretrained_model": "model", "output_dir": "out", "quant": {"rotation": former}}))
+        rotations = _by_cli(cli, "--config", preset).quant.rotation, RTNConfig(rotation=former).rotation
+        for rotation in (*rotations, dataclasses.replace(rotations[0])):
+            assert rotation.online_compensation is False and not rotation.needs_runtime_hadamard
+    assert RTNConfig(rotation={"rotate_mlp": True, "online_compensation": False}).rotation.online_compensation is False
+    spinquant = RTNConfig(rotation={"mode": "spinquant", "rotate_mlp": False, "online_compensation": True}).rotation
+    assert spinquant.online_compensation is True  # its own switch, which never read ``rotate_mlp``
 
 
 @pytest.mark.parametrize("name", PARTS)

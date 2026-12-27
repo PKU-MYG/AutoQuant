@@ -697,7 +697,24 @@ def _option(default):
 
 @dataclass
 class ReQuantHParams(BaseConfig):
-    """Phase-2 ReQuant coordinate-descent hyperparameters."""
+    """What Phase-2 (ReQuant) minimises and how it searches.
+
+    With ``x_fp`` / ``x_q`` the input of a projection in the reference / quantized stream, ``r_fp`` / ``r_q`` what its
+    output is added to, and ``m_t`` = 0 for a masked token ``t`` and 1 otherwise, a dense projection is refined on
+
+        min_Q  sum_t | (W - Q) x_q,t  +  m_t [ alpha W (x_fp,t - x_q,t)  +  beta (r_fp,t - r_q,t) ] |^2
+
+    (the ``beta`` term at ``o_proj`` and ``down_proj`` only, which write the residual stream).
+
+    * **Core settings**: ``mismatch`` (paired, or H-only without the bracket), ``compensation`` (alpha),
+      ``residual_compensation`` (beta), ``token_mask`` with ``token_mask_ratio`` (m), ``strategy`` (order of the moves).
+    * **Advanced solver settings**: ``num_sweeps``, ``num_candidates``, ``min_gain_eps``, ``threshold``,
+      ``lambda_anchor``, ``early_stop_consecutive_cols``, ``calib_act_quant``.
+    * **Experiments and ablations** (docs/advanced.md): ``compensation_bound``, ``token_weight``, ``reader_weight``,
+      ``reference_scope``, ``precision``, ``arithmetic``, ``dir_comp*``, ``cross_layer_val*``, ``qk``.
+
+    The defaults are those of the library. The paper's method is ``configs/w3a16/rtn-requant-token-mask.yaml``.
+    """
 
     num_sweeps: int = 4
     """Number of coordinate-descent sweeps over the columns."""
@@ -736,19 +753,21 @@ class ReQuantHParams(BaseConfig):
     controls."""
 
     compensation: float = _option(REQUANT_COMPENSATION)
-    """Share gamma of the mismatch a paired solve compensates, in [0, 1]: it fits ``W D + gamma (T - W D)``
-    (default :data:`REQUANT_COMPENSATION`, also for ``None``). ``1`` is the full reference target; ``0`` drops
+    """Input mismatch: share alpha of ``W (x_fp - x_q)`` that a paired solve compensates, in [0, 1]
+    (default :data:`REQUANT_COMPENSATION`, also for ``None``). While ``residual_compensation`` is unset it is the share
+    of the whole mismatch: the solve fits ``W D + alpha (T - W D)``. ``1`` is the full reference target; ``0`` drops
     the cross terms and keeps a weighted ``H``. Also the coefficient of the directional step of ``dir_comp``.
-    Values other than the default are experimental."""
+    GPTAQ's ``quant.alpha`` belongs to Phase 1 and is another number, and QuaRot's
+    ``rotation.online_compensation`` is no compensation in this sense."""
 
     residual_compensation: Optional[float] = _option(None)
-    """Share beta of the incoming stream error a residual-stream writer compensates, in [0, 1]. ``None``
+    """Residual mismatch: share beta of the incoming stream error a residual-stream writer compensates, in [0, 1]. ``None``
     (default): the share ``compensation`` compensates of everything else.
 
     What a writer's output misses has two parts: its own (its paired input, and the gates and injection weights
     its output is multiplied by) and the error of what that output is added to, ``T - W D = own + stream``. The
     writer fits ``W D + alpha own + beta stream`` with ``alpha = compensation``. No other projection has the
-    second part. Experimental where it differs from ``compensation``."""
+    second part. The paper preset sets 0.25."""
 
     compensation_bound: ReQuantCompensationBound = _option(ReQuantCompensationBound.none)
     """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""

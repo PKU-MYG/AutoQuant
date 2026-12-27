@@ -220,6 +220,10 @@ def test_switches_leave_both_halves_of_a_rotation_out(name, kept):
     rotated = RotationTransform(RotationConfig(**{name: False})).apply(model, device="cpu")
     wrapped = {name.rpartition(".")[2] for name, module in rotated.named_modules() if isinstance(module, OnlineHadamardLinear)}
     assert _change(rotated, want) < 1e-5 and wrapped == {kept}
+    config = RotationConfig()
+    setattr(config, name, False)  # assigned later, it counts as well
+    later = RotationTransform(config).apply(_model("llama"), device="cpu")
+    assert all(torch.equal(tensor, later.state_dict()[key]) for key, tensor in rotated.state_dict().items())
 
 
 @pytest.mark.parametrize("requant, setting", (

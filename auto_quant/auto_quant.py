@@ -78,6 +78,7 @@ class AutoQuant:
                 seqlen=seqlen,
                 model_name=model_name,
                 seed=self.calibration_config.seed,
+                dataset=self.calibration_config.dataset,
             )
             return build_calibration_batches(
                 samples,

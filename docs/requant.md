@@ -1,8 +1,31 @@
 # What ReQuant minimises
 
-The README describes the method, its options and what is guaranteed. This page has the parts one needs to check the mathematics: what a solve
-compensates, the two parts of a residual writer's mismatch, Qwen4's parallel residual streams, rotated coordinates, token weights, and how H-only
-refinement relates to CDQuant.
+This page defines the objective, its components and the paper's method, and has the parts one needs to check the mathematics. Solver settings, ablations and
+experimental options are in [advanced.md](advanced.md); guarantees, collection order, cost and earlier releases in [phase2_reference.md](phase2_reference.md).
+
+## The objective
+
+For a dense projection with original weight `W`:
+
+```
+min_Q  sum_t || (W - Q) x_q,t  +  m_t [ alpha W (x_fp,t - x_q,t)  +  beta (r_fp,t - r_q,t) ] ||^2
+```
+
+`x_fp`, `x_q`: the input in the reference and in the quantized stream; `r_fp`, `r_q`: what the output is added to in either stream; `m_t` in {0, 1}: the
+cumulative mask. Five components, each with its own setting and place in the code:
+
+| Component | Setting (`quant.requant`) | Paper preset | Code |
+| --- | --- | --- | --- |
+| Local reconstruction `(W - Q) x_q` | always on; alone with `mismatch: none` | `paired` | `H` in `kernels/hessian.py` |
+| Input mismatch `alpha W (x_fp - x_q)` | `compensation` | 0.5 | `dXXT` in `kernels/hessian.py` |
+| Residual mismatch `beta (r_fp - r_q)`, at `o_proj` and `down_proj` only | `residual_compensation` (unset: `compensation`) | 0.25 | `calibration/residual_targets.py` |
+| Cumulative token mask `m_t` (section 7) | `token_mask`, `token_mask_ratio` | `cumulative`, 0.001 | `kernels/token_mask.py` |
+| Search over the integer codes | `strategy` | `parallel_greedy` | `kernels/requant.py` |
+
+Two names that sound alike and are something else: `rotation.online_compensation` is QuaRot's R4, an online Hadamard transform that leaves the function of the
+model as it is, and `quant.alpha` is the strength of GPTAQ's correction in Phase 1.
+
+In the sections below `D` = `x_q` over all tokens, and `U` / `X` are the quantized and the reference input of a projection.
 
 ## 1. One row
 
@@ -131,7 +154,9 @@ python scripts/run_quantization.py --config configs/w3a16/rtn-requant-token-mask
   --pretrained-model /path/to/model --quantized-model-dir outputs/model-w3a16-token-mask
 ```
 
-The preset holds everything that was measured: RTN with clip search, QuaRot R1 + R2 + R4, `compensation: 0.5`, `residual_compensation: 0.25`, `parallel_greedy`.
+The preset resolves to everything that was measured. It names what defines the method (`compensation: 0.5`, `residual_compensation: 0.25`, the mask,
+`parallel_greedy`, no transform across the heads) and leaves the rest to the defaults: symmetric weights, clip-scale search, QuaRot R1 + R2 + R4, 4 sweeps,
+2 candidate steps, margin 0.2 of the exact row loss. The `config.yaml` in the output directory lists every resolved setting.
 `residual_compensation` is not set by the mask: without it, `b` equals `compensation`.
 
 - RTN + ReQuant with `mismatch: paired`. GPTQ, GPTAQ and the experimental options that weigh tokens or change the target are refused by name, and so are models whose
