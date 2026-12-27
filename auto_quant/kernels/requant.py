@@ -29,6 +29,7 @@ from auto_quant.kernels import requant_diag
 from auto_quant.kernels.column_solver import ColumnGrids, factorize, solve_columns
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import (
+    _accumulate_row_energy_,
     accumulate_target_,
     accumulate_hessian_,
     cholesky_inverse_hessian,
@@ -43,6 +44,7 @@ from auto_quant.kernels.hessian import (
     target_residual,
 )
 from auto_quant.kernels.quant_primitives import asym_dequant, replace_weight_, sym_dequant
+from auto_quant.kernels.token_mask import CumulativeTokenMask
 from auto_quant.modeling.block_replay import resize_batch_context
 from auto_quant.utils.host_memory import stored_copy
 from auto_quant.utils.last_input import LastInput
@@ -3174,6 +3176,9 @@ class _GroupStatsHook:
                 weight=pairs[0][1] if pairs else None,
                 token_weight=token_weight,
             )
+        compensated, released = None, None
+        if st.get("token_filter") is not None:
+            _, compensated, released = st["token_filter"].split(inp[0].detach(), fp_x)
         st["n_acc"] = accumulate_hessian_(
             st["H"],
             st["n_acc"],
@@ -3182,7 +3187,69 @@ class _GroupStatsHook:
             fp_inp=fp_x,
             row_energy=st.get("row_energy") or None,
             **({} if token_weight is None else {"token_weight": token_weight}),
+            **({} if compensated is None else {"compensated": compensated}),
         )
+        if released is not None:
+            _add_released_(st, released)
+
+
+def _add_released_(state: dict, released: tuple) -> None:
+    """Add the mismatch of tokens a :class:`TokenFilter` released to the statistics, whose ``H`` has counted them."""
+    if not released or not released[0].shape[0]:
+        return
+    n = state["n_acc"]
+    if state.get("site") is None:
+        scale = math.sqrt(2 / n)
+        delta, x = (rows.t().to(state["dXXT"].device) * scale for rows in released)
+        state["dXXT"].add_((delta @ x.t()).to(state["dXXT"].dtype))
+        for acc, weight in state.get("row_energy") or ():
+            _accumulate_row_energy_(acc, weight, delta)
+        return
+    delta, x, stream = released
+    own, share = state["shares"]
+    weight = state["weight"].detach().to(device=delta.device, dtype=delta.dtype)
+    gap = (delta @ weight.t()).mul_(own).add_(stream, alpha=share)
+    state["cross"].add_((gap.t() @ x).mul_(2 / n).to(state["cross"]))
+    state["site_energy"].add_((gap.double().square().sum(dim=0) * (2 / n)).to(state["site_energy"]))
+
+
+def _fold_masked_site_batch(state: dict, residual) -> None:
+    """A residual writer under ``requant.token_mask``: target ``W D + own W (X_fp - X_q) + share s``, ``W D`` for masked tokens."""
+    site, (own, share) = state["site"], state["shares"]
+    feat = state.pop("pending")
+    feat = feat.reshape(-1, feat.shape[-1])
+    work = statistics_dtype(state["H"])
+    weight = state["weight"].detach().to(device=feat.device, dtype=work)
+    stream = residual.stream_gap(site).to(work)
+    delta, compensated, released = state["token_filter"].split(feat, state.pop("pending_fp_x"), stream)
+    compensated = compensated.unsqueeze(1)
+    gap = (delta.mul_(compensated) @ weight.t()).mul_(own)
+    del delta
+    state["n_acc"] = accumulate_target_(
+        state["H"], state["cross"], state["site_energy"], state["n_acc"], feat, None, weight,
+        residual=gap.add_(stream * compensated, alpha=share),
+    )
+    _add_released_(state, released)
+
+
+def _finish_token_filters(group_states, token_mask, layer_idx: int) -> None:
+    """Settle the selections of the groups collected together, then mask them for everything that follows."""
+    selections = []
+    for state in group_states:
+        if state is None or state.get("token_filter") is None:
+            continue
+        tokens, released, described = state.pop("token_filter").finish()
+        _add_released_(state, released)
+        selections.append((state["names"], tokens, described))
+    for names, tokens, described in selections:
+        new = token_mask.add(tokens)
+        if distributed.is_main():
+            logger.info(
+                "layer %d %s: token mask: %d tokens selected, %d of them new; %d of %d masked from here on "
+                "(%.2f %% of the mismatch energy left out here)",
+                layer_idx, "/".join(names), described["selected"], new, len(token_mask), token_mask.mask.numel(),
+                100 * described["mismatch_energy_masked"],
+            )
 
 
 def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
@@ -3192,6 +3259,9 @@ def _fold_site_batch(state: dict, residual, layer_idx: int) -> None:
             f"requant_layer layers.{layer_idx}.{state['names'][0]}: the statistics forward did "
             "not run this projection, so its residual target has no input."
         )
+    if state.get("token_filter") is not None:
+        _fold_masked_site_batch(state, residual)
+        return
     site = state["site"]
     feat, target = residual.target(site, state.pop("pending"))
     shares = state.get("shares")
@@ -3332,6 +3402,8 @@ def requant_layer(
     residual: Optional[Any] = None,
     token_weight_source: Optional[Any] = None,
     early_stop: bool = False,
+    token_mask: Optional[CumulativeTokenMask] = None,
+    windows: Optional[Sequence[int]] = None,
 ):
     """Collect H/dXXT on a quantised block and run ``requant_from_config``.
 
@@ -3376,6 +3448,12 @@ def requant_layer(
     first complete one they may end at the last hooked projection's input
     (:class:`StopAfterRecording`). Passes with routed experts, and those with a
     residual sum other branches add to, always run the whole block.
+
+    ``token_mask`` (``requant.token_mask``, :mod:`auto_quant.kernels.token_mask`):
+    the masked tokens, and those every compensated group selects here, are left out
+    of its compensation; the selections are added to the mask before this
+    returns. ``windows`` names the calibration window of each entry of
+    ``input_indices``. A residual writer then needs its reference inputs too.
 
     Routed MoE experts (``.experts.`` in the name) are always H-only: the two
     streams route different token subsets, so their inputs cannot be paired.
@@ -3460,6 +3538,12 @@ def requant_layer(
     drop_at = _parse_drop_mismatch_at(os.environ.get("AQ_EXP_DROP_MISMATCH_AT", ""))
     nsamples = inps.shape[0]
     sample_indices = range(nsamples) if input_indices is None else input_indices
+    if token_mask is not None:
+        windows = list(sample_indices if windows is None else windows)
+        if len(windows) != len(sample_indices):
+            raise ValueError(f"{len(windows)} calibration windows for {len(sample_indices)} rows of the bank")
+        if requant_diag.capture_layer() or requant_diag.token_dir():
+            raise NotImplementedError("requant_diag records the statistics of unmasked targets: not with requant.token_mask.")
 
     # -- Single-pass statistics collection --------------------------------
     # Gather H / dXXT for *every* sequential group in ONE set of block forwards by
@@ -3508,6 +3592,25 @@ def requant_layer(
         shares = None
         if residual_compensation is not None and site is not None and not stream_only:
             shares = (compensation, float(residual_compensation))
+        # Masked tokens are ranked by a writer's own inputs and lose both parts of its target.
+        masked_site = token_mask is not None and site is not None
+        if masked_site:
+            if stream_only or not direct_residuals or site.gated or site.parallel or site.inject is not None:
+                for h in handles:
+                    h.remove()
+                raise NotImplementedError(
+                    f"requant_layer layers.{layer_idx}.{names[0]}: requant.token_mask covers residual writers whose output "
+                    "is added to the stream as it is: no gate, parallel branch or hyper-connection, "
+                    "requant.arithmetic=corrected and no research arm."
+                )
+            if fp_cache is None:
+                for h in handles:
+                    h.remove()
+                raise RuntimeError(
+                    f"requant_layer layers.{layer_idx}.{names[0]}: requant.token_mask ranks the tokens by the inputs of "
+                    "both streams, but no full-precision inputs were captured."
+                )
+            shares = shares or (compensation, compensation)
         skip_only_fp_cache = None
         if arm in ("R", "W") or routed or site is not None:
             if (stream_only or shares is not None) and direct_residuals:
@@ -3519,7 +3622,10 @@ def requant_layer(
                         f"requant_layer layers.{layer_idx}.{names[0]}: the incoming stream error needs the "
                         "reference states this writer's output is added to (ResidualTargets(stream_only=True))."
                     )
-                unread_caches += [fp_cache] if fp_cache is not None else []
+                if masked_site:
+                    skip_only_fp_cache = fp_cache
+                else:
+                    unread_caches += [fp_cache] if fp_cache is not None else []
             elif stream_only:
                 # The writer's own paired term is taken out of its residual target.
                 skip_only_fp_cache = fp_cache
@@ -3619,6 +3725,8 @@ def requant_layer(
                 "(this writer is scored against its paired output here)."
             )
         state["deferred_weight"] = None
+        if token_mask is not None and (use_dxxt or site is not None):
+            state["token_filter"] = token_mask.filter(windows, statistics_dtype(state["H"]))
         if (
             weight_site is not None and site is None
             and token_weight_source.weight_base(token_weight_mode) is not None
@@ -3784,6 +3892,8 @@ def requant_layer(
                 f"{len(state['fp_cache'])} full-precision input batches for "
                 f"{state['cache_pos']} quantized calibration forwards; the streams are not paired."
             )
+    if token_mask is not None:
+        _finish_token_filters(group_states, token_mask, layer_idx)
 
     world = distributed.get_world_size()
     rank = distributed.get_rank()

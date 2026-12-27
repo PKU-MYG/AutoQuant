@@ -28,6 +28,8 @@ ROOT = Path(__file__).parents[1]
 PRESETS = sorted((ROOT / "configs").rglob("*.yaml"))
 #: Presets that leave the rotation out on purpose.
 CONTROLS = {"llama2-7b-gptq-requant-wikitext2.yaml", "qwen3.5-35b-rtn-requant-norotate.yaml"}
+#: Presets of measured runs without one part of QuaRot, which they name.
+WITHOUT = {"rtn-requant-token-mask.yaml": "cross_head_hadamard"}
 #: Refinement after the first phase: its command-line options and the same thing as ``quant.*`` fields.
 REFINEMENTS = {
     "none": ([], {}),
@@ -68,10 +70,10 @@ def _fields(value, name="") -> dict:
     return {k: v for key, inner in value.items() for k, v in _fields(inner, f"{name}.{key}" if name else key).items()}
 
 
-def _assert_quarot(rotation) -> None:
+def _assert_quarot(rotation, without=None) -> None:
     assert rotation.enabled is True and str(rotation.scheme) == "auto" and str(rotation.mode) == "quarot"
     assert rotation.rotate_embeddings and rotation.rotate_attention and rotation.rotate_mlp and rotation.rotate_head
-    assert {name: getattr(rotation, name) for name in PARTS} == {name: not off for name, (_, off) in PARTS.items()}
+    assert {name: getattr(rotation, name) for name in PARTS} == {name: (not off) != (name == without) for name, (_, off) in PARTS.items()}
 
 
 def _assert_default_settings(quant: QuantConfig) -> None:
@@ -122,7 +124,7 @@ def test_presets_use_the_default_settings(cli, path):
     if path.name in CONTROLS:
         assert quant.rotation.enabled is False
     else:
-        _assert_quarot(quant.rotation)
+        _assert_quarot(quant.rotation, WITHOUT.get(path.name))
     off = _by_cli(cli, "--config", path, "--no-rotate", "--no-clip-scale-search", "--requant-compensation", 0.25).quant
     assert (off.rotation.enabled, off.clip_scale_search, off.requant.compensation) == (False, False, 0.25)
 

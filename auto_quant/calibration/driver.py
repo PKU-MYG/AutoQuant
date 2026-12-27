@@ -66,6 +66,7 @@ from auto_quant.kernels.hessian import (
     target_residual,
 )
 from auto_quant.kernels import requant_diag
+from auto_quant.kernels.token_mask import CumulativeTokenMask
 from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
@@ -1375,7 +1376,7 @@ def _effective_fingerprint_payload(config) -> dict:
             requant.pop("threshold", None)
         for key in (
             "compensation", "residual_compensation", "compensation_bound", "token_weight", "precision",
-            "reference_scope", "reader_weight", "dir_comp_compensation", "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
+            "reference_scope", "reader_weight", "token_mask", "token_mask_ratio", "dir_comp_compensation", "dir_comp", "dir_comp_robust", "dir_comp_top_features", "dir_comp_chunk_features",
             "dir_comp_rounds", "dir_comp_refresh", "cross_layer_val",
             "cross_layer_val_tokens", "cross_layer_val_samples",
         ):
@@ -1439,10 +1440,12 @@ def _fingerprint_payload(config) -> dict:
         ):
             requant.pop("reference_scope")  # what these runs computed before the option; see ``_identity_targets``
         for key, default in (("compensation_bound", "none"), ("token_weight", "none"), ("precision", "default"),
-                             ("reference_scope", "default"), ("reader_weight", "none"),
+                             ("reference_scope", "default"), ("reader_weight", "none"), ("token_mask", "none"),
                              ("dir_comp", "none"), ("dir_comp_robust", "none"), ("cross_layer_val", "none")):
             if str(_plain(requant.get(key, default))) == default:
                 requant.pop(key, None)
+        if "token_mask" not in requant:
+            requant.pop("token_mask_ratio", None)
         if "dir_comp" not in requant:
             for _k in ("dir_comp_top_features", "dir_comp_chunk_features", "dir_comp_rounds", "dir_comp_refresh"):
                 requant.pop(_k, None)
@@ -2076,14 +2079,18 @@ def _describe_ids(ids: Sequence[int]) -> str:
     return f"{ids[:4]}... ({len(ids)} samples)"
 
 
+#: Name of ``CumulativeTokenMask.mask`` among the tensors of an activation checkpoint.
+_TOKEN_MASK = "token_mask"
+
+
 def _activation_checkpoint_problems(
-    checkpoint, boundary, rank, inps, fp_inps, sample_ids, run_identity=None
+    checkpoint, boundary, rank, inps, fp_inps, sample_ids, run_identity=None, token_mask=None
 ) -> list[Problem]:
     """Why ``checkpoint`` cannot seed block ``boundary + 1`` on this rank.
 
     Checks the boundary, rank, exact sample ids, every tensor this run needs
     (quantized activations always; FP activations whenever this run keeps an
-    FP bank) with matching shapes, and the run identity. Different sample
+    FP bank; the token mask of a run with one) with matching shapes, and the run identity. Different sample
     ids or run identity mean an incompatible run (fatal); the rest marks the
     checkpoint incomplete, so resume may fall back to an older boundary.
     """
@@ -2118,6 +2125,11 @@ def _activation_checkpoint_problems(
                     f"expected {tuple(bank.shape)}"
                 )
             )
+    if token_mask is not None:
+        expected = tuple(token_mask.mask.shape), token_mask.mask.dtype
+        info = checkpoint.tensor_info(_TOKEN_MASK)
+        if info is None or (tuple(info[0] or ()), info[1]) != expected:
+            problems.append(Problem("the token mask of requant.token_mask is missing or has another shape"))
     changed = identity_changes(checkpoint.get("run_identity"), run_identity)
     if changed:
         hint = _identity_hint(checkpoint.get("run_identity"), run_identity, changed)
@@ -2133,9 +2145,9 @@ def _activation_checkpoint_problems(
 
 
 def _restore_inps(
-    disk_ctx, start_layer, inps, fp_inps, sample_ids, run_identity=None
+    disk_ctx, start_layer, inps, fp_inps, sample_ids, run_identity=None, token_mask=None
 ) -> None:
-    """Overwrite this rank's activation banks from the agreed resume checkpoint.
+    """Overwrite this rank's activation banks (and ``token_mask``) from the agreed resume checkpoint.
 
     The block-0 capture already populated ``inps`` for kwargs; here we replace
     the banks with the activations that fed block ``start_layer`` on the
@@ -2156,7 +2168,7 @@ def _restore_inps(
         checkpoint = ActivationCheckpoint.from_payload(checkpoint, disk_ctx.activation_path(boundary))
     where = f"{checkpoint.path or disk_ctx.activation_path(boundary)} (rank {disk_ctx.rank})"
     problems = _activation_checkpoint_problems(
-        checkpoint, boundary, disk_ctx.rank, inps, fp_inps, sample_ids, run_identity
+        checkpoint, boundary, disk_ctx.rank, inps, fp_inps, sample_ids, run_identity, token_mask
     )
     if run_identity is not None and checkpoint.get("run_identity") is None:
         logger.warning(
@@ -2183,6 +2195,8 @@ def _restore_inps(
     checkpoint.copy_into_("inps", inps, chunk_bytes=chunk_bytes)
     if fp_inps is not None:
         checkpoint.copy_into_("fp_inps", fp_inps, chunk_bytes=chunk_bytes)
+    if token_mask is not None:
+        token_mask.restore_(checkpoint.read(_TOKEN_MASK))
 
 
 @contextmanager
@@ -2316,6 +2330,8 @@ class _Session:
     start_layer: int = 0
     #: Candidate selection of ``requant.cross_layer_val`` with its validation streams.
     cross_layer_validator: object = None
+    #: Tokens left out of the compensation so far (``requant.token_mask``).
+    token_mask: CumulativeTokenMask | None = None
     #: One record per block refined by ``requant.dir_comp``.
     dir_comp_logs: list = dataclasses.field(default_factory=list)
 
@@ -2598,6 +2614,7 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
                 session.fp_inps,
                 session.local_js,
                 disk_ctx.run_identity,
+                session.token_mask,
             )
 
     start = disk_ctx.plan_resume(session.n_layers, needs_activations=needs_activations, validate=validate)
@@ -2607,7 +2624,8 @@ def _resume_session(session: _Session, batches, seqlen, *, needs_activations: bo
         return
     if needs_activations and start < session.n_layers:
         _restore_inps(
-            disk_ctx, start, session.inps, session.fp_inps, session.local_js, disk_ctx.run_identity
+            disk_ctx, start, session.inps, session.fp_inps, session.local_js, disk_ctx.run_identity,
+            session.token_mask,
         )
     disk_ctx.release_hydrated_below(session.layers, start)
     cleanup_memory()
@@ -2704,6 +2722,7 @@ def _persist_block(session: _Session, block: _Block) -> None:
             session.fp_inps,
             session.local_js,
             final=i + 1 == session.n_layers,
+            state=None if session.token_mask is None else {_TOKEN_MASK: session.token_mask.mask},
         )
     else:
         session.layers[i] = block.layer.to(session.plan.home[i])
@@ -3660,14 +3679,14 @@ def _solve_expert_stage(session: _Session, policy: _GPTQPolicy, block: _Block, g
         _free_group_wrappers(wrappers, empty_cache=False)
 
 
-def _stream_error_writers(residual_compensation: float | None = None) -> bool:
+def _stream_error_writers(residual_compensation: float | None = None, masks_tokens: bool = False) -> bool:
     """The solves of the residual writers need the incoming stream error by itself, measured from the recorded states.
 
     (Arms ``R`` / ``RP``, and a share of that error of its own. The historical arithmetic
     recovers it for the arms from the full target and the writer's own reference inputs instead.)
     """
     alone = _ablation_arm() in ("R", "RP")
-    return (alone or residual_compensation is not None) and get_residual_arithmetic() == "corrected"
+    return (alone or masks_tokens or residual_compensation is not None) and get_residual_arithmetic() == "corrected"
 
 
 def _weighted_paired_sites(policy, arm: str) -> bool:
@@ -4207,6 +4226,8 @@ class _RTNPolicy:
     token_weight: str = "none"
     #: Experimental token weights of the paired input-side statistics (``none``: off).
     reader_weight: str = "none"
+    #: ``requant.token_mask``: a residual writer reads its reference inputs as well.
+    masks_tokens: bool = False
     #: Experimental controls (all ``none`` by default).
     dir_comp: str = "none"
     dir_comp_robust: str = "none"
@@ -4251,17 +4272,17 @@ def _reference_groups(block: _Block, config) -> list:
     ]
 
 
-def _reads_reference_inputs(names, residual: ResidualTargets | None) -> bool:
+def _reads_reference_inputs(names, residual: ResidualTargets | None, masks_tokens: bool = False) -> bool:
     """The statistics of the paired group ``names`` read its reference inputs.
 
     A verified residual writer is scored against the reference sum it writes
-    into instead. The stream-only arms once took its paired term from its inputs.
+    into instead, except that ``requant.token_mask`` ranks its tokens by them. The stream-only arms once took its paired term from its inputs.
     The arms ``R`` and ``W`` solve everything but the writers on shared inputs.
     """
     arm = _ablation_arm()
     if residual is None or residual.site_for(names) is None:
         return arm not in ("R", "W")
-    return arm in ("R", "RP") and not residual.stream_only
+    return masks_tokens or (arm in ("R", "RP") and not residual.stream_only)
 
 
 def _probe_sites(session: _Session, block: _Block, residual: ResidualTargets | None) -> None:
@@ -4425,7 +4446,7 @@ def _stage_reads(stage, policy: _RTNPolicy, paired: set, residual, weight_source
 
     ``(anything at all, groups whose inputs are read, the ResidualTargets whose states are read)``.
     """
-    groups = [names for names in stage if tuple(names) in paired and _reads_reference_inputs(names, residual)]
+    groups = [names for names in stage if tuple(names) in paired and _reads_reference_inputs(names, residual, policy.masks_tokens)]
     sited = residual is not None and any(residual.site_for(names) is not None for names in stage)
     weighted = weight_source is not None and any(
         (policy.token_weight != "none" and weight_source.site_for(names) is not None)
@@ -4576,6 +4597,8 @@ def _refine_rtn_block_by_stage(
                 residual=residual,
                 token_weight_source=weight_source,
                 early_stop=True,
+                token_mask=session.token_mask,
+                windows=[session.local_js[row] for row in session.local_rows],
             )
         finally:
             if reference is not None:
@@ -4686,7 +4709,7 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     session.analyzer, layer, full, [name for name in full if not _skip(name, config)],
                     keep=policy.reference == "cache", store_device=session.plan.inps_device, compute_device=dev,
                     inputs=policy.reader_weight != "none",
-                    stream_only=_stream_error_writers(policy.rq_args.requant_residual_compensation),
+                    stream_only=_stream_error_writers(policy.rq_args.requant_residual_compensation, policy.masks_tokens),
                     work_dtype=_reference_dtype(policy.rq_args), label=f"layer {i}: ",
                 )
             if policy.reference == "cache":
@@ -4699,7 +4722,10 @@ def _quantize_rtn_block(session: _Session, policy: _RTNPolicy, block: _Block) ->
                     block.fp_cache = _capture_fp_block_inputs(
                         layer,
                         full,
-                        [names for names in _reference_groups(block, config) if _reads_reference_inputs(names, targets)],
+                        [
+                            names for names in _reference_groups(block, config)
+                            if _reads_reference_inputs(names, targets, policy.masks_tokens)
+                        ],
                         session.fp_inps,
                         session.local_rows,
                         session.ctx,
@@ -4970,6 +4996,10 @@ def _run_rtn(
             f"requant.token_weight={rq_policy.token_weight} changes the residual-sum target of the writers, which "
             f"the paired-only research arm AQ_ABLATION_ARM={_ablation_arm()} does not solve."
         )
+    if rq_policy.masks_tokens and _ablation_arm():
+        raise AutoQuantConfigurationError(
+            f"requant.token_mask is not implemented for the research arm AQ_ABLATION_ARM={_ablation_arm()}."
+        )
     validation_tokens = None
     if rq_policy.enabled and rq_policy.cross_layer_val != "none" and cross_layer_val_batches is None:
         validation_tokens = _load_validation_tokens(rq_policy)
@@ -5004,6 +5034,7 @@ def _run_rtn(
         rq_args=_requant_args(config, solve_intra_parallel) if use_requant else None,
         token_weight=rq_policy.effective_token_weight,
         reader_weight=rq_policy.effective_reader_weight,
+        masks_tokens=rq_policy.masks_tokens,
         dir_comp=rq_policy.dir_comp if use_requant else "none",
         dir_comp_robust=rq_policy.dir_comp_robust if use_requant else "none",
         dir_comp_top_features=rq_policy.dir_comp_top_features,
@@ -5042,6 +5073,9 @@ def _run_rtn(
         # The FP bank exists when paired stats, direction-aware comp, or cross-layer val is active.
         _need_fp_bank = policy.paired or policy.dir_comp != "none" or policy.cross_layer_val != "none"
         _capture_calibration(session, batches, seqlen, keep_fp=_need_fp_bank)
+        if policy.masks_tokens:
+            windows = sum(batch.shape[0] for batch in batches)
+            session.token_mask = CumulativeTokenMask(windows, session.inps.shape[1], rq_policy.token_mask_ratio)
         if policy.cross_layer_val != "none":
             from auto_quant.kernels.cross_layer_val import CrossLayerValidator
             val_b = cross_layer_val_batches

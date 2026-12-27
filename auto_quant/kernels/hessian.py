@@ -178,6 +178,7 @@ def accumulate_hessian_(
     fp_inp: torch.Tensor | None = None,
     row_energy=None,
     token_weight: torch.Tensor | None = None,
+    compensated: torch.Tensor | None = None,
 ) -> int:
     """Fold one batch of layer inputs into running ``H`` (and ``dXXT``) in place.
 
@@ -186,6 +187,10 @@ def accumulate_hessian_(
     scaled by its square root, so ``H``, ``dXXT`` and the row energies are the
     statistics of one weighted least-squares problem. The token count is
     unchanged (a common factor moves no decision).
+
+    ``compensated`` (boolean, ``[tokens]``; ``requant.token_mask``): tokens where it is
+    False count as if both streams agreed on them, in ``dXXT`` and the row
+    energies alike. ``H`` and the token count keep every token.
 
     ``H`` is the token-normalized ``2/n * sum(x x^T)`` shared by GPTQ, GPTAQ and
     ReQuant: counting tokens (``batch * seq``) makes batched and window-at-a-
@@ -271,6 +276,8 @@ def accumulate_hessian_(
             fp_row = fp_row * root
         delta = fp_row * scale - inp
         del fp_row
+    if compensated is not None:
+        delta.mul_(compensated.reshape(1, -1).to(device=hdev))
     if dXXT is not None and fp_inp is not None:
         if dXXT.device != hdev:
             raise ValueError(
