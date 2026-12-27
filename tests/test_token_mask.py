@@ -124,6 +124,72 @@ def test_a_token_is_a_window_and_a_position():
     assert group.finish()[0].numel() == 0 and keep.tolist() == (~token_mask.mask.view(-1)).tolist()
 
 
+def _select(x, fp, seqlen, ratio, sizes, order, already=None, device="cpu"):
+    """The selection over windows collected in ``order`` and batches of ``sizes`` windows, and the statistics rows it keeps."""
+    token_mask = _mask(len(order), seqlen, ratio, already)
+    group, rows = token_mask.filter(order), torch.cat([torch.arange(w * seqlen, (w + 1) * seqlen) for w in order])
+    kept = []
+    for part in rows.split([size * seqlen for size in sizes]):
+        delta, keep, released = group.split(x[part][None].to(device), fp[part].t().to(device))
+        kept += [delta[keep], released[0]]
+    tokens, released, _ = group.finish()
+    return sorted(tokens.tolist()), torch.cat([*kept, released[0]]).cpu()
+
+
+@pytest.mark.parametrize("device", ("cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))))
+def test_equal_mismatches_are_ranked_by_token_whatever_the_batches(device):
+    windows, seqlen, ratio = 6, 50, 0.1
+    count, g = round(windows * seqlen * ratio), torch.Generator().manual_seed(3)
+    size = torch.randint(0, 4, (windows * seqlen,), generator=g).float()  # four values: the boundary is always a tie
+    x = torch.zeros(windows * seqlen, 3)
+    fp = torch.cat([size[:, None], x[:, 1:]], 1)
+    already = torch.rand(windows * seqlen, generator=g) < 0.3
+    want = sorted(sorted(range(len(size)), key=lambda t: (-size[t], t))[:count])
+    assert size[want].min() > 0 and int((size == size[want].min()).sum()) > int((size[want] == size[want].min()).sum())
+    left = already.clone()
+    left[want] = True
+    for sizes in ((6,), (1,) * 6, (2, 2, 2), (4, 2), (1, 3, 2)):
+        for order in (range(6), (5, 2, 0, 1, 4, 3)):
+            tokens, rows = _select(x, fp, seqlen, ratio, sizes, list(order), already, device)
+            assert tokens == want, (sizes, order)
+            assert rows.shape[0] == int((~left).sum()) and rows.sum() == size[~left].sum()
+
+
+@pytest.mark.parametrize("split", (([0, 1, 2], [3, 4, 5]), ([4, 1], [0, 5, 3, 2]), ([0], [1, 2], [3, 4, 5]), ([0, 1, 2, 3, 4, 5], [])))
+def test_equal_mismatches_are_ranked_by_token_whatever_the_ranks(split, monkeypatch):
+    from auto_quant.utils import distributed
+
+    g = torch.Generator().manual_seed(3)
+    size = torch.randint(0, 4, (300,), generator=g).float()
+    x, fp = torch.zeros(300, 2), torch.stack([size, torch.zeros(300)], 1)
+    whole, rest = _select(x, fp, 50, 0.1, (6,), list(range(6)))
+
+    def finish(windows, gather):
+        monkeypatch.setattr(distributed, "all_gather_objects", gather)
+        group, rows = _mask(6, 50, 0.1).filter(windows), []
+        for w in windows:
+            delta, keep, released = group.split(x[w * 50 : (w + 1) * 50][None], fp[w * 50 : (w + 1) * 50].t())
+            rows += [delta[keep], released[0]]
+        tokens, released, _ = group.finish()
+        return sorted(tokens.tolist()), sum(float(r.sum()) for r in (*rows, *released[:1]))
+
+    parts = []
+    for windows in split:
+        finish(windows, lambda mine: parts.append(mine) or [mine])
+    results = [finish(windows, lambda mine: parts) for windows in split]
+    assert all(tokens == whole for tokens, _ in results)
+    assert sum(kept for _, kept in results) == float(rest.sum())
+
+
+def test_fewer_mismatches_than_the_mask_selects():
+    """Tokens both streams agree on are never selected, not even to fill the share up."""
+    x, fp = torch.zeros(80, 2), torch.zeros(80, 2)
+    fp[[7, 61], 0] = 1.0
+    for sizes in ((4,), (1, 1, 1, 1), (3, 1)):
+        tokens, rows = _select(x, fp, 20, 0.1, sizes, [0, 1, 2, 3])
+        assert tokens == [7, 61] and rows.shape[0] == 78 and not rows.any()
+
+
 def test_unusable_statistics_are_refused():
     token_mask = _mask(2, 4, 0.25)
     group = token_mask.filter([0, 1])
