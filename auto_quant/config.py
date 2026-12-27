@@ -839,7 +839,20 @@ class ReQuantHParams(BaseConfig):
         for key in overrides:
             if key in REMOVED_REQUANT_OPTIONS:
                 raise removed_requant_option_error(key, f"quant.requant.{key}")
-        return super()._merge(overrides)
+        merged = super()._merge(overrides)
+        merged._settle()
+        return merged
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._settle()
+
+    def _settle(self) -> None:
+        """``None``, an empty value in YAML, is the default. (``mismatch`` and ``threshold`` have to be named: the policy
+        refuses ``None`` for them.)"""
+        for each in fields(self):
+            if getattr(self, each.name) is None and each.default is not MISSING and each.name not in ("mismatch", "threshold"):
+                setattr(self, each.name, each.default)
 
 
 @dataclass(frozen=True)
@@ -956,7 +969,11 @@ class ReQuantPolicy:
         return self.token_weight if self.enabled else ReQuantTokenWeight.none.value
 
     def experimental(self) -> dict:
-        """The optional and experimental controls that are on (empty: the default computation)."""
+        """The experimental controls that are on: :meth:`non_default` without the settings of the objective itself."""
+        return {key: value for key, value in self.non_default().items() if key not in OBJECTIVE_SETTINGS}
+
+    def non_default(self) -> dict:
+        """What differs from the default computation (empty: nothing), as run identities record it."""
         out = {}
         if self.compares_paired and float(self.compensation) != REQUANT_COMPENSATION:
             out["compensation"] = float(self.compensation)
@@ -1092,6 +1109,8 @@ class ReQuantPolicy:
             "k_bits": self.k_bits,
             "calib_act_quant": self.calib_act_quant,
             "min_gain_eps": self.min_gain_eps,
+            "token_mask": self.token_mask if self.masks_tokens else ReQuantTokenMask.none.value,
+            "token_mask_ratio": float(self.token_mask_ratio) if self.masks_tokens else None,
             "threshold": self.effective_threshold,
             "requested_threshold": self.threshold,
             "experimental": self.experimental(),
@@ -1118,10 +1137,10 @@ class ReQuantPolicy:
             target = "paired (W X; routed experts H-only)"
         parts = [f"mismatch={target}"]
         if self.paired:
-            if float(self.compensation) == REQUANT_COMPENSATION:
-                parts.append(f"compensation={REQUANT_COMPENSATION:g} (default)")
-            else:
-                parts.append(f"compensation={float(self.compensation):g} (experimental)")
+            default = " (default)" if float(self.compensation) == REQUANT_COMPENSATION else ""
+            parts.append(f"compensation={float(self.compensation):g}{default}")
+            if self.residual_compensation is not None:
+                parts.append(f"residual_compensation={float(self.residual_compensation):g}")
         if self.direction_aware:
             parts.append(f"direction-aware compensation={float(self.compensation):g}")
         if self.compares_paired or self.direction_aware:
@@ -1139,8 +1158,6 @@ class ReQuantPolicy:
         if self.masks_tokens:
             parts.append(f"token_mask={self.token_mask} (top {float(self.token_mask_ratio):g} per projection group)")
         for key, value in self.experimental().items():
-            if key.startswith("token_mask"):
-                continue
             parts.append(f"experimental {key}={value}")
         if self.enabled:
             parts.append(f"min_gain_eps={self.min_gain_eps:g}")
@@ -1264,6 +1281,9 @@ def check_quant_config_supported(config: Any) -> None:
                 f"quant.block_size must be a positive integer; got {block_size!r}."
             )
 
+
+#: Settings of the ReQuant objective itself: recorded where they differ from the defaults, but no experiments.
+OBJECTIVE_SETTINGS = ("compensation", "residual_compensation", "token_mask", "token_mask_ratio")
 
 #: ``requant.dir_comp_chunk_features`` of runs whose identity does not name it.
 _DIR_COMP_CHUNK_FEATURES = 8

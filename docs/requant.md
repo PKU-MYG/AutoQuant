@@ -131,21 +131,22 @@ size or at another position. One of them can outweigh thousands of ordinary toke
 For every group of projections that share an input (`q/k/v`, `o`, `gate/up`, `down`), in calibration order:
 
 1. rank the tokens of the **whole** calibration set by `|x_fp - x_q|^2` and select the largest `token_mask_ratio` (0.001) of them. Tokens that are
-   masked already take part in the ranking; tokens without any mismatch are never selected;
-2. add them to the mask `M`. With `k_t = 0` for `t` in `M` and 1 otherwise, the target of the group is
+   masked already take part in the ranking; tokens without any mismatch are never selected. Of equal mismatches the token with the lowest
+   `window * seqlen + position` comes first, so neither the calibration batch size nor the number of ranks changes the choice;
+2. add them to the mask `M`. With `m_t = 0` for `t` in `M` and 1 otherwise, the target of the group is
 
    ```
-   t_t = W x_q,t + k_t [ a W (x_fp,t - x_q,t) + b s_t ]        s_t: incoming stream error, residual writers only
+   t_t = W x_q,t + m_t [ alpha W (x_fp,t - x_q,t) + beta s_t ]        s_t = r_fp,t - r_q,t, residual writers only
    ```
 
-   with `a = compensation` and `b = residual_compensation`. `cross` (or `dXXT`) and `energy` are computed from this one target;
+   with `alpha = compensation` and `beta = residual_compensation`. `cross` (or `dXXT`) and `energy` are computed from this one target;
 3. keep `M` for all later stages and blocks. Projections solved before are not touched.
 
 `H` and the token count keep every token. A masked token contributes `|(W - Q) x_q,t|^2`, the local objective of H-only refinement (section 6); with
 all tokens masked the whole problem is that one.
 
 **Why cumulative.** A token that a projection leaves uncompensated keeps its error in the residual stream. With a filter of its own per projection the next writer
-receives it in `s_t` and compensates it there after all; on Qwen3-8B that made `b > 0` harmful (KL 0.127 → 0.143), with the cumulative mask it helps (0.126 → 0.118).
+receives it in `s_t` and compensates it there after all; on Qwen3-8B that made `beta > 0` harmful (KL 0.127 → 0.143), with the cumulative mask it helps (0.126 → 0.118).
 
 ### Settings
 
@@ -157,7 +158,7 @@ python scripts/run_quantization.py --config configs/w3a16/rtn-requant-token-mask
 The preset resolves to everything that was measured. It names what defines the method (`compensation: 0.5`, `residual_compensation: 0.25`, the mask,
 `parallel_greedy`, no transform across the heads) and leaves the rest to the defaults: symmetric weights, clip-scale search, QuaRot R1 + R2 + R4, 4 sweeps,
 2 candidate steps, margin 0.2 of the exact row loss. The `config.yaml` in the output directory lists every resolved setting.
-`residual_compensation` is not set by the mask: without it, `b` equals `compensation`.
+`residual_compensation` is not set by the mask: without it, `beta` equals `alpha`.
 
 - RTN + ReQuant with `mismatch: paired`. GPTQ, GPTAQ and the experimental options that weigh tokens or change the target are refused by name, and so are models whose
   residual writers are gated or parallel (gated shared experts, parallel residuals, hyper-connections).
@@ -177,7 +178,7 @@ W3A16, groups of 128, 512 × 2048 WikiText-2 calibration tokens, one RTX 4090, w
 | Qwen3-8B | 1 | H-only (CDQuant-style) | **10.440** | 0.1393 |
 | Qwen3-8B | 1 | cumulative token mask | 10.557 | **0.1193** |
 | Llama-3.1-8B-Instruct | 0 | H-only (CDQuant-style) | 8.381 | 0.1465 |
-| Llama-3.1-8B-Instruct | 0 | paired, compensation 0.5, no stream error (`b = 0`) | 8.051 | 0.1099 |
+| Llama-3.1-8B-Instruct | 0 | paired, compensation 0.5, no stream error (`beta = 0`) | 8.051 | 0.1099 |
 | Llama-3.1-8B-Instruct | 0 | cumulative token mask | **7.950** | **0.0986** |
 
 On Qwen3-8B the KL is 13–14 % lower than with H-only refinement, and the PPL about 1 % *higher*: which of the two is preferable there depends on what is asked of the model.

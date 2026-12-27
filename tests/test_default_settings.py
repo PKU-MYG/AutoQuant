@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -285,6 +286,77 @@ def test_a_seed_that_is_not_used_is_reported(cli, tmp_path, capsys):
         assert f"{section}=5 is not used" in capsys.readouterr().out
 
 
+@pytest.fixture
+def corpora(monkeypatch, tmp_path):
+    """A loader whose windows tell the corpus, and what it was asked for: ``[(corpus, seed, name of the cache)]``."""
+    from auto_quant.calibration import data
+
+    names, asked = list(data.SUPPORTED_DATASETS), []
+
+    def load(name, split, tokenizer, seqlen, nsamples, *, datasets_root=None, save_path=None, seed=0):
+        asked.append((name, seed, None if save_path is None else save_path.name))
+        windows = [torch.full((seqlen,), names.index(name)) for _ in range(nsamples)]
+        if save_path is not None:
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(windows, save_path)
+        return windows
+
+    monkeypatch.setattr(data, "load_text_tokens", load)
+    monkeypatch.setenv("AUTOQUANT_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("AUTOQUANT_DATA_ROOT", str(tmp_path))
+    return SimpleNamespace(names=names, asked=asked)
+
+
+def test_every_interface_calibrates_on_the_corpus_it_names(cli, corpora):
+    """Down to the tokens, with a cache of its own for every corpus. Python used to load the default one always."""
+    model = torch.nn.Identity()
+    model.config = SimpleNamespace(_name_or_path="models/tiny")
+    for name in (None, *corpora.names):
+        calibration = CalibrationConfig(nsamples=3, seqlen=4, batch_size=2, **({} if name is None else {"dataset": name}))
+        argv = ["x", "--pretrained-model", "m", "--quantized-model-dir", "out", "--n-samples", "3", "--seq-len", "4", "--batch-size", "2"]
+        with patch.object(sys, "argv", argv + ([] if name is None else ["--dataset", name])):
+            args = cli.get_args()
+        assert cli._experiment_from_args(args).calibration == calibration
+        want = corpora.names.index(name or "neuralmagic")
+        for _ in range(2):  # loaded, then from the cache
+            by_python = AutoQuant(model, RTNConfig(), calibration, tokenizer=object())._build_calib_batches()
+            by_options = cli._load_calibration_dataset(args, object(), "other")
+            for batches in (by_python, by_options):
+                assert [batch.tolist() for batch in batches] == [[[want] * 4] * 2, [[want] * 4]]
+    assert sorted(corpora.asked) == sorted(
+        (name, 0, f"{model}-{name}_s3_blk4.pt") for name in corpora.names for model in ("tiny", "other"))
+    with pytest.raises(ValueError, match="Unsupported dataset 'c4'"):
+        AutoQuant(model, RTNConfig(), CalibrationConfig(dataset="c4"), tokenizer=object())._build_calib_batches()
+
+
+def test_a_cache_says_that_it_does_not_follow_the_seed(corpora, caplog):
+    from auto_quant.calibration.data import get_calibration_batches
+
+    settings = dict(nsamples=2, seqlen=4, model_name="tiny", dataset="wikitext2")
+    with caplog.at_level("WARNING", logger="auto_quant"):
+        get_calibration_batches(object(), seed=1, **settings)
+        get_calibration_batches(object(), seed=0, **settings)
+        assert not caplog.records
+        get_calibration_batches(object(), seed=2, **settings)
+    assert "the calibration seed 2 does not change them" in caplog.text and len(corpora.asked) == 1
+
+
+def test_a_python_run_exports_what_it_calibrated_on(corpora, tmp_path):
+    from eval.model_loader import load_eval_model
+    from test_checkpoint_integrity import _quantize
+    from test_quarot import _original
+
+    calibration = CalibrationConfig(dataset="wikitext2", nsamples=2, seqlen=16, seed=3)
+    run = AutoQuant(_original("qwen3"), RTNConfig(use_requant=True), calibration, tokenizer=object(), device="cpu")
+    run.quantize()
+    run.export(str(tmp_path / "loaded"))
+    recorded = json.loads((tmp_path / "loaded" / "quant_config.json").read_text())["calibration"]
+    assert recorded == {"dataset": "wikitext2", "nsamples": 2, "seqlen": 16, "batch_size": 1, "seed": 3}
+    load_eval_model(tmp_path / "loaded", dtype=torch.float32)
+    _quantize(_original("qwen3")).export(str(tmp_path / "given"))  # windows of the caller: nothing is claimed about them
+    assert "calibration" not in json.loads((tmp_path / "given" / "quant_config.json").read_text())
+
+
 def test_python_calibrates_on_the_corpus_of_the_configuration(monkeypatch):
     """It used to load the default corpus whatever ``calibration.dataset`` said."""
     from auto_quant.calibration import data
@@ -295,6 +367,69 @@ def test_python_calibrates_on_the_corpus_of_the_configuration(monkeypatch):
         AutoQuant(torch.nn.Identity(), preset.quant, calibration, tokenizer=object())._build_calib_batches()
     assert [(each["dataset"], each["nsamples"], each["seqlen"], each["seed"]) for each in asked] == [
         ("wikitext2", 512, 2048, 0), ("neuralmagic", 128, 2048, 0)]
+
+
+def test_an_empty_requant_setting_is_its_default(cli, tmp_path):
+    empty = [f.name for f in dataclasses.fields(QuantConfig().requant) if f.name not in ("mismatch", "threshold", "qk")]
+    default, path = QuantConfig().requant, tmp_path / "preset.yaml"
+    path.write_text(json.dumps({"pretrained_model": "m", "output_dir": "out", "quant": {"requant": dict.fromkeys(empty)}}))
+    python = RTNConfig(requant=dict.fromkeys(empty)).requant
+    assert python == default == _by_cli(cli, "--config", path).quant.requant == type(default)(**dict.fromkeys(empty))
+    # 0 and False are values.
+    zeros = dict(num_sweeps=0, min_gain_eps=0.0, compensation=0.0, residual_compensation=0.0, calib_act_quant=False, dir_comp_refresh=False)
+    assert {name: _fields(RTNConfig(requant=zeros).requant)[name] for name in zeros} == zeros
+    for name in ("mismatch", "threshold"):
+        with pytest.raises(AutoQuantConfigurationError, match=f"requant.{name}"):
+            resolve_requant_policy(RTNConfig(requant={name: None}))
+
+
+def _settings(name="w3a16/rtn-requant-token-mask.yaml", model="qwen3", **rotation):
+    """The settings a run of a preset reports, behind what the model does not get."""
+    from auto_quant.algorithms.transforms.rotation.transform import available_rotation
+    from auto_quant.calibration.run_settings import effective_settings
+    from auto_quant.modeling.analyzer import ModelAnalyzer
+    from test_quarot import _original
+
+    config = ExperimentConfig.load(str(ROOT / "configs" / name)).quant
+    config.rotation = config.rotation.update_with(**rotation)
+    if config.rotation.enabled:
+        config.rotation = available_rotation(ModelAnalyzer(_original(model)), config.rotation)
+    return config, effective_settings(config)
+
+
+def test_the_paper_run_reports_its_settings():
+    assert _settings()[1] == {
+        "Quantization": "RTN", "Weight precision": "W3A16", "Group size": "128", "Rotation": "QuaRot", "R1": "enabled",
+        "R2": "enabled", "R3": "inactive (K16)", "R4": "enabled", "Cross-head Hadamard": "disabled",
+        "Clip-scale search": "enabled", "ReQuant": "enabled", "Solver": "parallel_greedy",
+        "Input mismatch compensation (alpha)": "0.5", "Residual mismatch compensation (beta)": "0.25",
+        "Token mask": "cumulative", "Token mask ratio": "0.001",
+    }
+
+
+def test_only_what_is_in_force_is_reported():
+    from auto_quant.calibration.run_settings import effective_settings
+
+    config, settings = _settings(rotate_mlp=False)
+    assert settings["R4"] == "disabled"
+    config.rotation.enabled = False
+    config.requant.num_sweeps = 0
+    assert effective_settings(config) == {
+        "Quantization": "RTN", "Weight precision": "W3A16", "Group size": "128", "Rotation": "none",
+        "Clip-scale search": "enabled", "ReQuant": "disabled",
+    }
+    settings = _settings("w4a16/rtn-cdquant.yaml")[1]
+    assert settings["Mismatch compensation"].startswith("none") and "Token mask" not in settings
+    config, settings = _settings("w4a16/gptaq.yaml")
+    assert settings["Quantization"] == "GPTAQ (alpha 0.25)" and settings["ReQuant"] == "disabled"
+    config.k_bits, config.a_bits = 4, 8
+    assert effective_settings(config)["R3"] == "enabled" and effective_settings(config)["Weight precision"] == "W4A8K4"
+    stream = RTNConfig(use_requant=True, requant=dict(compensation=0.0, residual_compensation=0.75))
+    settings = effective_settings(stream)
+    assert settings["Input mismatch compensation (alpha)"] == "none"
+    assert settings["Residual mismatch compensation (beta)"] == "0.75" and "writers_stream" in settings["Experimental"]
+    spinquant = effective_settings(RTNConfig(rotation=dict(mode="spinquant", spinquant_r4=True)))
+    assert spinquant["Rotation"] == "SpinQuant" and spinquant["R4"] == "enabled" and "Cross-head Hadamard" not in spinquant
 
 
 def test_r4_has_one_setting(cli, tmp_path):
@@ -310,7 +445,11 @@ def test_r4_has_one_setting(cli, tmp_path):
         rotations = _by_cli(cli, "--config", preset).quant.rotation, RTNConfig(rotation=former).rotation
         for rotation in (*rotations, dataclasses.replace(rotations[0])):
             assert rotation.online_compensation is False and not rotation.needs_runtime_hadamard
+            assert rotation.rotates_down_input is False
     assert RTNConfig(rotation={"rotate_mlp": True, "online_compensation": False}).rotation.online_compensation is False
+    assert RTNConfig().rotation.rotates_down_input is True
+    with pytest.raises(AttributeError):
+        RTNConfig().rotation.rotates_down_input = False  # for reading only
     spinquant = RTNConfig(rotation={"mode": "spinquant", "rotate_mlp": False, "online_compensation": True}).rotation
     assert spinquant.online_compensation is True  # its own switch, which never read ``rotate_mlp``
 

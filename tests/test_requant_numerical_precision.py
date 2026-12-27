@@ -694,10 +694,10 @@ def plain_identity(monkeypatch):
 
 def test_the_directional_coefficient_is_part_of_the_run(plain_identity):
     default, quarter = _dir_comp(0.5), _dir_comp(0.25)
-    assert "dir_comp_compensation" not in resolve_requant_policy(default).experimental()
+    assert "dir_comp_compensation" not in resolve_requant_policy(default).non_default()
     policy = resolve_requant_policy(quarter)
-    assert policy.experimental()["dir_comp_compensation"] == 0.25
-    assert "compensation" not in policy.experimental()  # nothing is paired
+    assert policy.non_default()["dir_comp_compensation"] == 0.25
+    assert "compensation" not in policy.non_default()  # nothing is paired
     assert policy.summary()["dir_comp_compensation"] == 0.25 and policy.summary()["compensation"] is None
     assert "direction-aware compensation=0.25" in policy.describe()
     assert _effective_config_fingerprint(quarter) != _effective_config_fingerprint(default)
@@ -718,17 +718,17 @@ def test_the_directional_coefficient_is_part_of_the_run(plain_identity):
 def test_a_coefficient_nobody_reads_is_not_part_of_the_run():
     for requant in ({"mismatch": "none"},):
         a, b = _greedy(compensation=0.25, **requant), _greedy(**requant)
-        assert resolve_requant_policy(a).experimental() == {}
+        assert resolve_requant_policy(a).non_default() == {}
         assert _effective_config_fingerprint(a) == _effective_config_fingerprint(b)
     # Validation candidates are paired even where the run's own mismatch is none.
     clv = _greedy(mismatch="none", cross_layer_val="existing", compensation=0.25)
-    assert resolve_requant_policy(clv).experimental()["compensation"] == 0.25
+    assert resolve_requant_policy(clv).non_default()["compensation"] == 0.25
 
 
 def test_the_chunk_size_is_part_of_the_run():
     base, chunk = _dir_comp(0.5, dir_comp_chunk_features=8), _dir_comp(0.5, dir_comp_chunk_features=4)
-    assert "dir_comp_chunk_features" not in resolve_requant_policy(base).experimental()
-    assert resolve_requant_policy(chunk).experimental()["dir_comp_chunk_features"] == 4
+    assert "dir_comp_chunk_features" not in resolve_requant_policy(base).non_default()
+    assert resolve_requant_policy(chunk).non_default()["dir_comp_chunk_features"] == 4
     assert _effective_config_fingerprint(base) != _effective_config_fingerprint(chunk)
 
 
@@ -802,5 +802,5 @@ def test_command_line_options_reach_the_policy(monkeypatch):
     monkeypatch.setattr(sys, "argv", argv)
     config = cli._experiment_from_args(cli.get_args()).quant
     policy = resolve_requant_policy(config)
-    assert policy.experimental()["dir_comp_compensation"] == 0.125
+    assert policy.non_default()["dir_comp_compensation"] == 0.125
     assert policy.effective_arithmetic == "historical"

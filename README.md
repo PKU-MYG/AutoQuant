@@ -91,6 +91,8 @@ quant:
 | `strategy` | `cyclic` | `parallel_greedy` |
 | `cross_head_hadamard` | on | off |
 
+Every run logs the settings that are in force, behind the check of what the model supports, and saves them (`effective_settings` in `run_summary.json`, every field in `config.yaml`).
+
 The mask is implemented for RTN + ReQuant on models with a plain dense residual stream; other combinations are refused by name.
 
 ### Choosing a method
@@ -503,6 +505,10 @@ from auto_quant.config import ExperimentConfig
 preset = ExperimentConfig.load("configs/w3a16/rtn-requant-token-mask.yaml")
 quant = AutoQuant(model, quant_config=preset.quant, calibration_config=preset.calibration, tokenizer=tokenizer, device="cuda:0")
 ```
+
+The calibration corpus is `CalibrationConfig.dataset`, by default `neuralmagic` as on the command line, and `quant_config.json` records it. **Up to 26 December 2026 the Python API ignored `dataset`** and always loaded the default one: a script that names another corpus now calibrates on it, and its results change. The command line and windows given as `calib_data` are not concerned.
+
+**Two defaults differ between the interfaces**, as they always have: the command line starts from `--algorithm gptq` with `act_order` on, `QuantConfig()` from `rtn` with it off. Equal settings give equal runs, so name both where it matters. RTN reads no column order.
 
 ### Exporting and loading
 

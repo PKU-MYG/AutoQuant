@@ -273,6 +273,11 @@ def get_calibration_batches(
         )
         if cache_path is not None:
             logger.info("Using token cache %s", cache_path)
+            if seed:
+                logger.warning(
+                    "The windows in %s were drawn when it was written: the calibration seed %d does not change them. Remove "
+                    "the cache, or name another one, to draw new ones.", cache_path, seed,
+                )
             return load_tokens_cache(cache_path, nsamples=nsamples)
 
     data_root = resolve_data_root(dataset_root)

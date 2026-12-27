@@ -194,6 +194,11 @@ class RotationConfig(BaseConfig):
         return merged
 
     @property
+    def rotates_down_input(self) -> bool:
+        """Former name of ``online_compensation`` for reading, with the value it always had. Not used in this repository."""
+        return bool(self.online_compensation and self.rotate_mlp)
+
+    @property
     def mixes_heads(self) -> bool:
         """An online Hadamard transform across the heads in front of the attention output projection."""
         return bool(self.cross_head_hadamard and self.rotate_attention)

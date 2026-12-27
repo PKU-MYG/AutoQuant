@@ -53,6 +53,8 @@ class AutoQuant:
         self.hessian_device = hessian_device
         self.expert_parallel_solve = expert_parallel_solve
         self.solve_intra_parallel = solve_intra_parallel
+        #: What :meth:`quantize` loaded for the calibration; ``None`` for windows that were handed over (``calib_data``).
+        self._calibrated_on: dict | None = None
 
     def _build_calib_batches(self):
         """Return a list of token-id batches, or ``None`` if not needed/available."""
@@ -93,6 +95,9 @@ class AutoQuant:
         quantizer = quantizer_cls(self.model, self.quant_config)
         logger.info("Running %s quantization", self.quant_config.algorithm)
         batches = self._build_calib_batches()
+        if batches is not None and self.calib_data is None:
+            names = ("dataset", "nsamples", "seqlen", "batch_size", "seed")
+            self._calibrated_on = {name: getattr(self.calibration_config, name) for name in names}
         return quantizer.quantize(
             calib_batches=batches,
             device=self.device,
@@ -106,7 +111,8 @@ class AutoQuant:
         )
 
     def export(self, output_dir: str, format: str = "auto_quant") -> None:
-        """Write the quantized checkpoint, with a record of what its weights need at inference.
+        """Write the quantized checkpoint, with a record of what its weights need at inference and of the
+        calibration data that were loaded for it (``quant_config.json``).
 
         The model stays as it is, with its online rotations. A disk-layerwise run has its results in the files of its
         layers instead, which are assembled.
@@ -115,6 +121,7 @@ class AutoQuant:
             from auto_quant.export import export_model
 
             export_model(self.model, output_dir, format=format, quant_config=self.quant_config)
+            self._record_calibration(output_dir)
             return
         if self.disk_ctx.save_dir is None:
             raise RuntimeError("Nothing to export: this disk-layerwise run was not given a save_dir to keep its layers in.")
@@ -123,3 +130,10 @@ class AutoQuant:
         assemble_hf_checkpoint(
             self.disk_ctx.model_path, self.disk_ctx.save_dir, output_dir, format=format, quant_config=self.quant_config
         )
+        self._record_calibration(output_dir)
+
+    def _record_calibration(self, output_dir: str) -> None:
+        from auto_quant.algorithms.transforms.rotation.record import update_settings
+
+        if self._calibrated_on is not None:
+            update_settings(output_dir, calibration=self._calibrated_on)

@@ -218,8 +218,8 @@ def test_compensation_fingerprint_and_validation():
     f5 = _config_fingerprint(paired(0.5))
     assert len({f0, f125, f25, f5}) == 4
 
-    assert resolve_requant_policy(paired(0.25)).experimental()["compensation"] == 0.25
-    assert "compensation" not in resolve_requant_policy(paired(0.5)).experimental()
+    assert resolve_requant_policy(paired(0.25)).non_default()["compensation"] == 0.25
+    assert "compensation" not in resolve_requant_policy(paired(0.5)).non_default()
 
     for bad in (-0.01, 1.01, float("nan"), float("inf")):
         with pytest.raises(AutoQuantConfigurationError):

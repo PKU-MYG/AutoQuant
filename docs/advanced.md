@@ -10,6 +10,8 @@ All `quant.requant` fields, by what they are for. `python scripts/run_quantizati
 | Advanced solver settings | `num_sweeps`, `num_candidates`, `min_gain_eps`, `threshold`, `lambda_anchor`, `early_stop_consecutive_cols`, `calib_act_quant` |
 | Experiments and ablations | `compensation_bound`, `token_weight`, `reader_weight`, `reference_scope`, `precision`, `arithmetic`, `dir_comp*`, `cross_layer_val*`, `qk.*` |
 
+An empty value (`null`) of a `quant.requant` field is its default, `0` and `false` are values. `mismatch` and `threshold` have to be named. A checkpoint of an earlier release that recorded an empty `strategy` or `token_mask` is continued.
+
 ## Ablations of the paper preset
 
 Each line takes one component out of `configs/w3a16/rtn-requant-token-mask.yaml`, and with it what cannot run without it:
@@ -102,7 +104,7 @@ Why `logit` is no longer the default: on Qwen2.5-1.5B (GPTQ W4), the `logit` obj
 
 ## Rotation
 
-One setting decides about QuaRot's R4: `rotation.online_compensation` (`--r4` / `--no-r4`; `--online-compensation` is the former name of the option). `rotation.rotate_mlp: false` in an older configuration turns it off.
+One setting decides about QuaRot's R4: `rotation.online_compensation` (`--r4` / `--no-r4`; `--online-compensation` is the former name of the option). `rotation.rotate_mlp: false` in an older configuration turns it off, also next to `online_compensation: true`, as it always did; `rotate_mlp: true` changes nothing. In Python `rotation.rotates_down_input` still reads the result.
 None of the rotation settings has to do with ReQuant's `compensation`.
 
 | Flag | Default | Description |

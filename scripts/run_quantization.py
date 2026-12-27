@@ -1243,6 +1243,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         patch_fused_moe_loading,
         prepare_fused_moe_after_load,
     )
+    from auto_quant.calibration.run_settings import effective_settings
     from eval.model_loader import load_eval_model
 
     device = args.device or "cuda:0"
@@ -1303,6 +1304,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         seqlen=args.seq_len,
         batch_size=args.batch_size,
         seed=args.seed,
+        dataset=args.dataset,
     )
 
     aq_kwargs = dict(
@@ -1371,6 +1373,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         "disk_layerwise": disk_layerwise,
         # Effective phase-2 objective and calibration policy of this run.
         "requant_objective": resolve_requant_policy(quant_config).summary(),
+        "effective_settings": effective_settings(quant_config),
         # The configuration the driver executed (every quant field, as resolved
         # from the CLI, the --config preset and the defaults).
         "quant_config": quant_config.asdict(),
@@ -1519,6 +1522,8 @@ def main() -> None:
             "rotate": args.rotate,
             "requant": args.requant,
             "requant_qk_mode": args.requant_qk_mode if args.requant else None,
+            "dataset": args.dataset,
+            "seed": args.seed,
             "n_samples": args.n_samples,
             "seq_len": args.seq_len,
             "tokens_cache": str(cache_path) if cache_path else None,

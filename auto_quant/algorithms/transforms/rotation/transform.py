@@ -306,7 +306,7 @@ def available_rotation(analyzer, config: RotationConfig) -> RotationConfig:
             if config.required:
                 raise AutoQuantConfigurationError(
                     f"rotation.online_compensation, the R4 of QuaRot, is not available for this model: {problem}. "
-                    "--no-online-compensation (rotation.online_compensation=false) rotates it without."
+                    "--no-r4 (rotation.online_compensation=false) rotates it without."
                 )
             logger.warning("Rotating WITHOUT R4, which is on by default: %s.", problem)
             down = False
@@ -324,20 +324,6 @@ def available_rotation(analyzer, config: RotationConfig) -> RotationConfig:
     config = dataclasses.replace(config, online_compensation=down, cross_head_hadamard=heads)
     config.applied = applied
     return config
-
-
-def describe_rotation(config: RotationConfig, k_bits: int = 16) -> str:
-    """One line on what a run applies, given what :func:`available_rotation` returned."""
-    parts = {
-        "R1 (residual stream)": config.applied["r1"],
-        "R2 (values, per head)": config.applied["r2"],
-        "R3 (queries and keys)": config.qk_hadamard if k_bits < 16 else None,
-        "R4 (down_proj)": config.online_compensation,
-        "across the attention heads (o_proj)": config.cross_head_hadamard,
-    }
-    said = {True: "on", False: "off", None: "not needed without K cache quantization"}
-    head = "; lm_head gets a weight of its own, since R1 cannot act on tied embeddings" if config.applied["untied_head"] else ""
-    return ", ".join(f"{name} {said[state]}" for name, state in parts.items()) + head
 
 
 def _rotate_attention_outputs(o_proj, outputs, R2, head_dim) -> None:

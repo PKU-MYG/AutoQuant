@@ -379,9 +379,9 @@ def test_settings_are_checked(monkeypatch):
     assert not resolve_requant_policy(_config(token_mask="cumulative", use_requant=False)).masks_tokens
     policy = resolve_requant_policy(_config(token_mask="cumulative", residual_compensation=0.25))
     assert policy.masks_tokens and policy.token_mask_ratio == 0.001
-    assert policy.summary()["experimental"] == {
-        "residual_compensation": 0.25, "token_mask": "cumulative", "token_mask_ratio": 0.001,
-    }
+    recorded = {"residual_compensation": 0.25, "token_mask": "cumulative", "token_mask_ratio": 0.001}
+    assert policy.non_default() == recorded and policy.experimental() == policy.summary()["experimental"] == {}
+    assert {name: policy.summary()[name] for name in recorded} == recorded and "experimental" not in policy.describe()
     monkeypatch.setenv("AQ_ABLATION_ARM", "W")
     with pytest.raises(AutoQuantConfigurationError, match="AQ_ABLATION_ARM"):
         _run(build_native_model(mlp="dense"), **MASKED)
