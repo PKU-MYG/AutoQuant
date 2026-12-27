@@ -184,6 +184,8 @@ W3A16, groups of 128, 512 × 2048 WikiText-2 calibration tokens, one RTX 4090, w
 On Qwen3-8B the KL is 13–14 % lower than with H-only refinement, and the PPL about 1 % *higher*: which of the two is preferable there depends on what is asked of the model.
 The table comes from the experimental code the option was developed with. For seed 0 this implementation repeats both cumulative-mask rows exactly
 (10.58151 / 0.118024 and 7.94958 / 0.098635 on the same GPU type), with the same statistics and number of accepted moves in every solve.
+Repeated on 27 December 2026 with nothing but the preset and the rule for equal mismatches: the same selections and bit-identical weights, in memory and
+after a reload in a new process.
 The mask adds no measurable time to paired refinement (64 against 65 s per block on Llama-3.1-8B-Instruct); paired refinement itself takes about twice as long as H-only.
 
 Calibration and test text come from the same corpus. Other bit widths, corpora, mixture-of-experts models and downstream tasks were not measured.
