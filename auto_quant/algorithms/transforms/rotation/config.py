@@ -101,7 +101,8 @@ class RotationConfig(BaseConfig):
     both out. R1 acts on the attention projections either way."""
 
     rotate_mlp: bool = True
-    """R4 (``online_compensation``); False leaves it out. R1 acts on the MLP / MoE projections either way."""
+    """Former second switch of R4, kept for configurations that name it: with ``mode=quarot``, False turns
+    ``online_compensation`` off, which alone is read. R1 acts on the MLP / MoE projections either way."""
 
     rotate_head: bool = True
     """Apply R1 to the LM head."""
@@ -110,8 +111,9 @@ class RotationConfig(BaseConfig):
     """Path to a checkpoint of learned R1/R2 matrices (None = random Hadamard)."""
 
     online_compensation: bool | None = None
-    """R4: rotate the input of every ``down_proj`` by a Hadamard matrix. The weight holds one half, an online
-    transform in front of the linear is the other (CLI ``--no-online-compensation`` to leave it out).
+    """R4, and the only setting that decides about it: rotate the input of every ``down_proj`` by a Hadamard matrix.
+    The weight holds one half, an online transform in front of the linear is the other (CLI ``--no-r4`` to leave it
+    out). It has nothing to do with ReQuant's ``requant.compensation``.
     ``None`` becomes True with ``mode=quarot`` and False with ``mode=spinquant``, which has ``spinquant_r4``.
     ``scheme=local`` ignores it and transforms the input of ``down_proj`` anyway."""
 
@@ -175,9 +177,12 @@ class RotationConfig(BaseConfig):
 
     def _settle_online(self) -> None:
         """The switches of the online rotations nobody set: on with QuaRot, whose parts they are."""
+        quarot = self.mode == RotationMode.quarot
         for name in _ONLINE_SWITCHES:
             if getattr(self, name) is None:
-                setattr(self, name, self.mode == RotationMode.quarot)
+                setattr(self, name, quarot)
+        if quarot and not self.rotate_mlp:
+            self.online_compensation = False
 
     def _merge(self, overrides):
         # A few configurations of December 2026 name this field of another mode, unset.
@@ -190,7 +195,7 @@ class RotationConfig(BaseConfig):
 
     @property
     def rotates_down_input(self) -> bool:
-        """R4: an online Hadamard transform in front of every ``down_proj``."""
+        """Former name of ``online_compensation`` for reading, with the value it always had. Not used in this repository."""
         return bool(self.online_compensation and self.rotate_mlp)
 
     @property
@@ -207,4 +212,4 @@ class RotationConfig(BaseConfig):
         """
         if self.scheme == RotationScheme.around_linears:
             return True
-        return self.mode == RotationMode.quarot and (self.rotates_down_input or self.mixes_heads)
+        return self.mode == RotationMode.quarot and bool(self.online_compensation or self.mixes_heads)

@@ -12,8 +12,9 @@ them:
   energies are those of this one target. ``H`` and the token count keep every token;
 * the selection joins the mask when the stage is solved. No earlier projection is solved again.
 
-Groups of one dependency stage see the same mask. A token is one position of one calibration window, so the mask does
-not depend on how the windows are spread over ranks.
+Groups of one dependency stage see the same mask. A token is one position of one calibration window, and of equally large
+mismatches the one of the lower ``window * seqlen + position`` counts as larger, so the selection depends neither on the
+calibration batches nor on how the windows are spread over ranks.
 """
 from __future__ import annotations
 
@@ -25,6 +26,13 @@ import torch
 from auto_quant.utils import distributed
 
 logger = logging.getLogger("auto_quant")
+
+
+def _largest(norm: torch.Tensor, tokens: torch.Tensor, count: int) -> torch.Tensor:
+    """Indices of the ``count`` largest ``norm``; of equal ones, those of the lowest ``tokens``. A total order, so a choice
+    among some tokens is the same whether they are ranked at once or in parts."""
+    order = tokens.argsort()
+    return order[norm[order].argsort(descending=True, stable=True)[:count]]
 
 
 class CumulativeTokenMask:
@@ -80,6 +88,7 @@ class TokenFilter:
         self._seen = 0
         self._norm: Optional[torch.Tensor] = None  # of the current selection, masked tokens included
         self._index: Optional[torch.Tensor] = None  # its positions in collection order
+        self._first: Optional[torch.Tensor] = None  # token of the first position of each window
         self._rows: Optional[tuple] = None  # its rows, without those of masked tokens
         self._energy = self._masked_energy = 0.0
 
@@ -98,7 +107,7 @@ class TokenFilter:
         norm = torch.linalg.vector_norm(delta, dim=1)
         new = (delta, x) if stream is None else (delta, x, stream)
         if self._rows is None:
-            self._masked = self._masked.to(x.device)
+            self._masked, self._first = self._masked.to(x.device), (self._windows * self._seqlen).to(x.device)
             self._norm, self._index = norm[:0], torch.empty(0, dtype=torch.long, device=x.device)
             self._rows = tuple(rows[:0] for rows in new)
         start, held = self._seen, self._norm.numel()
@@ -111,8 +120,9 @@ class TokenFilter:
         self._masked_energy = self._masked_energy + energy[masked].sum()
 
         every = torch.cat([self._norm, norm])
+        index = torch.cat([self._index, torch.arange(start, self._seen, device=x.device)])
         chosen = torch.zeros(every.numel(), dtype=torch.bool, device=x.device)
-        chosen[every.topk(min(self._count, every.numel())).indices] = True
+        chosen[_largest(every, self._tokens(index), self._count)] = True
         chosen &= every != 0  # equal streams: no outlier, only a tie of the ranking
         stay, enter = chosen[:held], chosen[held:]
         stored = stay[~self._masked[self._index]]  # of the rows held back so far: the ones that stay
@@ -120,13 +130,12 @@ class TokenFilter:
         fresh = enter & ~masked
         self._rows = tuple(torch.cat([rows[stored], added[fresh]]) for rows, added in zip(self._rows, new))
         self._norm = torch.cat([self._norm[stay], norm[enter]])
-        self._index = torch.cat([self._index[stay], start + enter.nonzero().flatten()])
+        self._index = index[chosen]
         return delta, ~(enter | masked), released
 
-    def _tokens(self) -> torch.Tensor:
-        """The current selection as ``window * seqlen + position``."""
-        index = self._index.cpu()
-        return self._windows[index // self._seqlen] * self._seqlen + index % self._seqlen
+    def _tokens(self, index: torch.Tensor) -> torch.Tensor:
+        """Positions in collection order as ``window * seqlen + position``."""
+        return self._first[index // self._seqlen] + index % self._seqlen
 
     def finish(self) -> tuple[torch.Tensor, tuple, dict]:
         """``(tokens, released, described)`` once every batch was split; collective under data parallelism.
@@ -138,9 +147,10 @@ class TokenFilter:
             raise RuntimeError(f"token mask: {self._seen} tokens were collected, expected {self._masked.numel()}.")
         if self._rows is None:  # a rank without a window
             self._norm, self._index, self._rows = torch.empty(0), torch.empty(0, dtype=torch.long), ()
+            self._first = self._windows * self._seqlen
         stored = ~self._masked[self._index]
         mine = {
-            "tokens": self._tokens(), "norm": self._norm.cpu(), "masked": (~stored).cpu(),
+            "tokens": self._tokens(self._index).cpu(), "norm": self._norm.cpu(), "masked": (~stored).cpu(),
             "energy": float(self._energy), "masked_energy": float(self._masked_energy),
         }
         ranks = distributed.all_gather_objects(mine)
@@ -150,8 +160,7 @@ class TokenFilter:
             raise FloatingPointError("token mask: the mismatch of a calibration token is NaN or infinite.")
         released = tuple(rows[:0] for rows in self._rows)
         if tokens.numel() > self._count:  # more than one rank: the largest of all candidates
-            order = tokens.argsort()  # ties go to the same token whatever the shards
-            best = order[norm[order].argsort(descending=True, stable=True)][: self._count]
+            best = _largest(norm, tokens, self._count)
             tokens, norm, masked = tokens[best], norm[best], masked[best]
             drop = ~torch.isin(mine["tokens"], tokens).to(stored.device)[stored]
             released = tuple(rows[drop] for rows in self._rows)

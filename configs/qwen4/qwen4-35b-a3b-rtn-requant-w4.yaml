@@ -18,27 +18,16 @@ eval_ppl: true
 eval_seqlen: 2048
 
 quant:
-  algorithm: requant
+  algorithm: rtn
   bits: 4
   group_size: 128
-  sym: true
-  clip_scale_search: true
-  clip_scale_search_chunk: 16
   use_requant: true
   requant:
-    num_sweeps: 4
-    num_candidates: 2
     strategy: parallel_greedy
-    mismatch: paired
-    compensation: 0.5
-    min_gain_eps: 0.2
+  # Qwen4's residual stream has no rotation that leaves the model's function alone. The default scheme (auto) rotates the
+  # inputs of the quantized linears instead (local); the checkpoint carries the online transforms it needs.
   rotation:
-    enabled: true
-    # auto: the residual stream of Qwen4 has no rotation that leaves the model's function alone, so the inputs of
-    # the quantized linears are rotated (local) instead of R1, R2, R4 and the heads; the checkpoint carries the
-    # online transforms it needs.
-    scheme: auto
-    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16)
+    enabled: true         # naming it makes the run fail where the model does not support it
 
 calibration:
   dataset: wikitext2

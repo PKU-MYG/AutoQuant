@@ -402,7 +402,7 @@ def test_equal_configurations_give_equal_bits(models, monkeypatch, algorithm, ki
 def test_every_initialiser_has_the_complete_objective(algorithm):
     policy = resolve_requant_policy(_config(algorithm))
     assert policy.residual_targets and policy.compensation == 0.5 and policy.residual_compensation is None
-    assert not policy.experimental() and "residual sum" in policy.describe()
+    assert not policy.non_default() and "residual sum" in policy.describe()
     assert policy.summary()["targets"]["residual_writer"].startswith("reference residual sum")
     assert policy.summary()["residual_compensation"] == 0.5
     paired = resolve_requant_policy(_config(algorithm, reference_scope="paired"))
@@ -415,8 +415,8 @@ def test_shares_are_canonical():
     assert resolve(compensation=0.25, residual_compensation=0.25) == resolve(compensation=0.25)
     assert resolve(compensation=0.0, residual_compensation=0.25) == resolve(compensation=0.25, reference_scope="writers_stream")
     both = resolve(compensation=0.25, residual_compensation=0.75)
-    assert both.experimental() == {"compensation": 0.25, "residual_compensation": 0.75}
-    assert resolve(residual_compensation=0.0).experimental() == {"residual_compensation": 0.0}
+    assert both.non_default() == {"compensation": 0.25, "residual_compensation": 0.75}
+    assert resolve(residual_compensation=0.0).non_default() == {"residual_compensation": 0.0}
     assert resolve(mismatch="none", residual_compensation=0.0) == resolve(mismatch="none")
     assert resolve(reference_scope="paired", residual_compensation=0.0) == resolve(reference_scope="paired")
 
@@ -482,10 +482,10 @@ def test_a_changed_default_is_explained(algorithm):
     assert "--no-rotate" in hint and "--requant-reference-scope" not in hint
     # Parts of the rotation that were not on by default, or did not exist, until 25 December 2026.
     for former, options in (
-        (dict(online_compensation=False, cross_head_hadamard=False), "--no-online-compensation --no-cross-head-hadamard"),
+        (dict(online_compensation=False, cross_head_hadamard=False), "--no-r4 --no-cross-head-hadamard"),
         (dict(cross_head_hadamard=False), "--no-cross-head-hadamard"),
         (dict(online_compensation=False, cross_head_hadamard=False, tie_gating=True),
-         "--no-online-compensation --tie-gating --no-cross-head-hadamard"),
+         "--no-r4 --tie-gating --no-cross-head-hadamard"),
     ):
         rotated.rotation = RotationConfig(**former)
         before = driver._checkpoint_run_identity(model, rotated, batches, 4, 1)

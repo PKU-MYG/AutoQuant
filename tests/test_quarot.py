@@ -284,7 +284,7 @@ def test_a_part_without_a_hadamard_matrix_is_left_out(fields, missing, message, 
     assert record[kept] and not record[missing] and record["r1"] and record["r2"]
     assert _divergence(_logits(_loaded(tmp_path)), want) < 0.01
     if missing == "online_compensation":  # asked for, the rotation comes with R4 or not at all
-        with pytest.raises(AutoQuantConfigurationError, match="--no-online-compensation"):
+        with pytest.raises(AutoQuantConfigurationError, match="--no-r4"):
             run(RotationConfig(required=True))
         run(RotationConfig(required=True, online_compensation=False))
     else:
@@ -750,7 +750,7 @@ def test_a_run_with_the_former_defaults_is_continued_by_name(tied, tmp_path, mon
     with pytest.raises(RuntimeError, match="different run") as refusal:
         _disk_run(tmp_path / "source", tmp_path / "out", _config(QUAROT), resume=True)
     message = str(refusal.value)
-    assert "--no-online-compensation" in message and "--no-cross-head-hadamard" in message
+    assert "--no-r4" in message and "--no-cross-head-hadamard" in message
     assert ("--tie-gating" in message) == tied and "--no-rotate" not in message
     named = RotationConfig(online_compensation=False, cross_head_hadamard=False, tie_gating=tied)
     assert _same(whole, _tensors(_disk_run(tmp_path / "source", tmp_path / "out", _config(named), resume=True)))

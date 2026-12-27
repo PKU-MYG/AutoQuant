@@ -9,28 +9,15 @@ device_map: "0"
 eval_ppl: true
 eval_seqlen: 2048
 
+# QuaRot and clip-scale search are on by default, as for every method (ablations: --no-rotate, --no-r4, ...).
 quant:
-  algorithm: requant                  # RTN phase-1 + coordinate descent; algorithm: gptq / gptaq + use_requant likewise
+  algorithm: rtn
   bits: 4
-  group_size: -1
+  group_size: -1          # per output channel
   use_requant: true
   requant:
-    num_sweeps: 4
-    num_candidates: 2
     strategy: parallel_greedy
-    mismatch: none                    # H-only
-  # The settings all methods share, on by default and written out here. For an ablation, change them or pass the option
-  # in brackets: clip-scale search [--no-clip-scale-search] and QuaRot [--no-rotate], that is R1 and R2 folded into the
-  # weights, and the online Hadamard transforms below. `required: false`: what a model does not support is left out,
-  # with a warning.
-  clip_scale_search: true
-  rotation:
-    enabled: true
-    required: false
-    tie_gating: false           # R1 for tied embeddings, too: lm_head gets a weight of its own [--tie-gating]
-    online_compensation: true   # R4, in front of down_proj [--no-online-compensation]
-    cross_head_hadamard: true   # across the attention heads, in front of o_proj [--no-cross-head-hadamard]
-    qk_hadamard: true           # R3, for a quantized K cache (k_bits < 16) [--no-qk-hadamard]
+    mismatch: none        # H-only: local reconstruction, no compensation
 
 calibration:
   nsamples: 128

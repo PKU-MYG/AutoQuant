@@ -697,7 +697,24 @@ def _option(default):
 
 @dataclass
 class ReQuantHParams(BaseConfig):
-    """Phase-2 ReQuant coordinate-descent hyperparameters."""
+    """What Phase-2 (ReQuant) minimises and how it searches.
+
+    With ``x_fp`` / ``x_q`` the input of a projection in the reference / quantized stream, ``r_fp`` / ``r_q`` what its
+    output is added to, and ``m_t`` = 0 for a masked token ``t`` and 1 otherwise, a dense projection is refined on
+
+        min_Q  sum_t | (W - Q) x_q,t  +  m_t [ alpha W (x_fp,t - x_q,t)  +  beta (r_fp,t - r_q,t) ] |^2
+
+    (the ``beta`` term at ``o_proj`` and ``down_proj`` only, which write the residual stream).
+
+    * **Core settings**: ``mismatch`` (paired, or H-only without the bracket), ``compensation`` (alpha),
+      ``residual_compensation`` (beta), ``token_mask`` with ``token_mask_ratio`` (m), ``strategy`` (order of the moves).
+    * **Advanced solver settings**: ``num_sweeps``, ``num_candidates``, ``min_gain_eps``, ``threshold``,
+      ``lambda_anchor``, ``early_stop_consecutive_cols``, ``calib_act_quant``.
+    * **Experiments and ablations** (docs/advanced.md): ``compensation_bound``, ``token_weight``, ``reader_weight``,
+      ``reference_scope``, ``precision``, ``arithmetic``, ``dir_comp*``, ``cross_layer_val*``, ``qk``.
+
+    The defaults are those of the library. The paper's method is ``configs/w3a16/rtn-requant-token-mask.yaml``.
+    """
 
     num_sweeps: int = 4
     """Number of coordinate-descent sweeps over the columns."""
@@ -736,19 +753,21 @@ class ReQuantHParams(BaseConfig):
     controls."""
 
     compensation: float = _option(REQUANT_COMPENSATION)
-    """Share gamma of the mismatch a paired solve compensates, in [0, 1]: it fits ``W D + gamma (T - W D)``
-    (default :data:`REQUANT_COMPENSATION`, also for ``None``). ``1`` is the full reference target; ``0`` drops
+    """Input mismatch: share alpha of ``W (x_fp - x_q)`` that a paired solve compensates, in [0, 1]
+    (default :data:`REQUANT_COMPENSATION`, also for ``None``). While ``residual_compensation`` is unset it is the share
+    of the whole mismatch: the solve fits ``W D + alpha (T - W D)``. ``1`` is the full reference target; ``0`` drops
     the cross terms and keeps a weighted ``H``. Also the coefficient of the directional step of ``dir_comp``.
-    Values other than the default are experimental."""
+    GPTAQ's ``quant.alpha`` belongs to Phase 1 and is another number, and QuaRot's
+    ``rotation.online_compensation`` is no compensation in this sense."""
 
     residual_compensation: Optional[float] = _option(None)
-    """Share beta of the incoming stream error a residual-stream writer compensates, in [0, 1]. ``None``
+    """Residual mismatch: share beta of the incoming stream error a residual-stream writer compensates, in [0, 1]. ``None``
     (default): the share ``compensation`` compensates of everything else.
 
     What a writer's output misses has two parts: its own (its paired input, and the gates and injection weights
     its output is multiplied by) and the error of what that output is added to, ``T - W D = own + stream``. The
     writer fits ``W D + alpha own + beta stream`` with ``alpha = compensation``. No other projection has the
-    second part. Experimental where it differs from ``compensation``."""
+    second part. The paper preset sets 0.25."""
 
     compensation_bound: ReQuantCompensationBound = _option(ReQuantCompensationBound.none)
     """Experimental (:class:`ReQuantCompensationBound`); ``none`` is the default objective."""
@@ -820,7 +839,20 @@ class ReQuantHParams(BaseConfig):
         for key in overrides:
             if key in REMOVED_REQUANT_OPTIONS:
                 raise removed_requant_option_error(key, f"quant.requant.{key}")
-        return super()._merge(overrides)
+        merged = super()._merge(overrides)
+        merged._settle()
+        return merged
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._settle()
+
+    def _settle(self) -> None:
+        """``None``, an empty value in YAML, is the default. (``mismatch`` and ``threshold`` have to be named: the policy
+        refuses ``None`` for them.)"""
+        for each in fields(self):
+            if getattr(self, each.name) is None and each.default is not MISSING and each.name not in ("mismatch", "threshold"):
+                setattr(self, each.name, each.default)
 
 
 @dataclass(frozen=True)
@@ -937,7 +969,11 @@ class ReQuantPolicy:
         return self.token_weight if self.enabled else ReQuantTokenWeight.none.value
 
     def experimental(self) -> dict:
-        """The optional and experimental controls that are on (empty: the default computation)."""
+        """The experimental controls that are on: :meth:`non_default` without the settings of the objective itself."""
+        return {key: value for key, value in self.non_default().items() if key not in OBJECTIVE_SETTINGS}
+
+    def non_default(self) -> dict:
+        """What differs from the default computation (empty: nothing), as run identities record it."""
         out = {}
         if self.compares_paired and float(self.compensation) != REQUANT_COMPENSATION:
             out["compensation"] = float(self.compensation)
@@ -1073,6 +1109,8 @@ class ReQuantPolicy:
             "k_bits": self.k_bits,
             "calib_act_quant": self.calib_act_quant,
             "min_gain_eps": self.min_gain_eps,
+            "token_mask": self.token_mask if self.masks_tokens else ReQuantTokenMask.none.value,
+            "token_mask_ratio": float(self.token_mask_ratio) if self.masks_tokens else None,
             "threshold": self.effective_threshold,
             "requested_threshold": self.threshold,
             "experimental": self.experimental(),
@@ -1099,10 +1137,10 @@ class ReQuantPolicy:
             target = "paired (W X; routed experts H-only)"
         parts = [f"mismatch={target}"]
         if self.paired:
-            if float(self.compensation) == REQUANT_COMPENSATION:
-                parts.append(f"compensation={REQUANT_COMPENSATION:g} (default)")
-            else:
-                parts.append(f"compensation={float(self.compensation):g} (experimental)")
+            default = " (default)" if float(self.compensation) == REQUANT_COMPENSATION else ""
+            parts.append(f"compensation={float(self.compensation):g}{default}")
+            if self.residual_compensation is not None:
+                parts.append(f"residual_compensation={float(self.residual_compensation):g}")
         if self.direction_aware:
             parts.append(f"direction-aware compensation={float(self.compensation):g}")
         if self.compares_paired or self.direction_aware:
@@ -1120,8 +1158,6 @@ class ReQuantPolicy:
         if self.masks_tokens:
             parts.append(f"token_mask={self.token_mask} (top {float(self.token_mask_ratio):g} per projection group)")
         for key, value in self.experimental().items():
-            if key.startswith("token_mask"):
-                continue
             parts.append(f"experimental {key}={value}")
         if self.enabled:
             parts.append(f"min_gain_eps={self.min_gain_eps:g}")
@@ -1245,6 +1281,9 @@ def check_quant_config_supported(config: Any) -> None:
                 f"quant.block_size must be a positive integer; got {block_size!r}."
             )
 
+
+#: Settings of the ReQuant objective itself: recorded where they differ from the defaults, but no experiments.
+OBJECTIVE_SETTINGS = ("compensation", "residual_compensation", "token_mask", "token_mask_ratio")
 
 #: ``requant.dir_comp_chunk_features`` of runs whose identity does not name it.
 _DIR_COMP_CHUNK_FEATURES = 8

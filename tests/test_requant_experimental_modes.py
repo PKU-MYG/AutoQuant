@@ -417,7 +417,7 @@ def test_policy_and_identity_record_only_active_controls():
     assert _effective_config_fingerprint(base) == _effective_config_fingerprint(explicit)
     identity = _requant_objective_identity(base)
     assert "experimental" not in identity and identity["threshold"] == "exact"
-    assert resolve_requant_policy(base).experimental() == {}
+    assert resolve_requant_policy(base).non_default() == {}
 
     seen = {_config_fingerprint(base)}
     for kw in (dict(compensation_bound="local"), dict(token_weight="rmsnorm"), dict(token_weight="rms"),
@@ -438,12 +438,12 @@ def test_policy_and_identity_record_only_active_controls():
 
     # A scope without a paired linear changes nothing and is not recorded.
     no_pair = _quant_config(mismatch="none", reference_scope="writers_stream")
-    assert resolve_requant_policy(no_pair).experimental() == {}
+    assert resolve_requant_policy(no_pair).non_default() == {}
     assert _effective_config_fingerprint(no_pair) == _effective_config_fingerprint(_quant_config(mismatch="none"))
 
     # A bound without a paired linear changes nothing and is not recorded.
     h_only = _quant_config(mismatch="none", compensation_bound="local")
-    assert resolve_requant_policy(h_only).experimental() == {}
+    assert resolve_requant_policy(h_only).non_default() == {}
     assert _effective_config_fingerprint(h_only) == _effective_config_fingerprint(_quant_config(mismatch="none"))
 
 
@@ -1735,7 +1735,7 @@ def test_reader_weight_is_recorded_and_refused_where_it_weights_nothing():
         with pytest.raises(AutoQuantConfigurationError, match="reader_weight"):
             resolve_requant_policy(_quant_config(reader_weight="mismatch", **kw))
     scoped = resolve_requant_policy(_quant_config(reader_weight="mismatch", reference_scope="stream_and_readers"))
-    assert scoped.experimental() == {"reference_scope": "stream_and_readers", "reader_weight": "mismatch"}
+    assert scoped.non_default() == {"reference_scope": "stream_and_readers", "reader_weight": "mismatch"}
 
 
 def test_reader_weights_restore_the_response_shared_with_relocated_tokens():

@@ -290,7 +290,8 @@ def available_rotation(analyzer, config: RotationConfig) -> RotationConfig:
     """
     from auto_quant.algorithms.transforms.rotation.hadamard import has_hadamard, is_pow2
 
-    layers, down, heads = analyzer.get_layers(), config.rotates_down_input, config.mixes_heads
+    config = dataclasses.replace(config)  # settles switches that were assigned after construction
+    layers, down, heads = analyzer.get_layers(), config.online_compensation, config.mixes_heads
     tied = analyzer.tie_word_embeddings
     applied = {
         "scheme": "global",
@@ -305,7 +306,7 @@ def available_rotation(analyzer, config: RotationConfig) -> RotationConfig:
             if config.required:
                 raise AutoQuantConfigurationError(
                     f"rotation.online_compensation, the R4 of QuaRot, is not available for this model: {problem}. "
-                    "--no-online-compensation (rotation.online_compensation=false) rotates it without."
+                    "--no-r4 (rotation.online_compensation=false) rotates it without."
                 )
             logger.warning("Rotating WITHOUT R4, which is on by default: %s.", problem)
             down = False
@@ -323,20 +324,6 @@ def available_rotation(analyzer, config: RotationConfig) -> RotationConfig:
     config = dataclasses.replace(config, online_compensation=down, cross_head_hadamard=heads)
     config.applied = applied
     return config
-
-
-def describe_rotation(config: RotationConfig, k_bits: int = 16) -> str:
-    """One line on what a run applies, given what :func:`available_rotation` returned."""
-    parts = {
-        "R1 (residual stream)": config.applied["r1"],
-        "R2 (values, per head)": config.applied["r2"],
-        "R3 (queries and keys)": config.qk_hadamard if k_bits < 16 else None,
-        "R4 (down_proj)": config.online_compensation,
-        "across the attention heads (o_proj)": config.cross_head_hadamard,
-    }
-    said = {True: "on", False: "off", None: "not needed without K cache quantization"}
-    head = "; lm_head gets a weight of its own, since R1 cannot act on tied embeddings" if config.applied["untied_head"] else ""
-    return ", ".join(f"{name} {said[state]}" for name, state in parts.items()) + head
 
 
 def _rotate_attention_outputs(o_proj, outputs, R2, head_dim) -> None:
@@ -418,7 +405,7 @@ def _rotate_model(
                 "output_mods": [] if skip_r1 else [m for grp in analyzer.get_output_module_groups(block) for m in grp],
                 # down_proj input-side exact Hadamard (matched by the online
                 # wrapper); one per expert (+ shared) on MoE blocks.
-                "down_projs": list(analyzer.get_down_projs(block)) if config.rotates_down_input else [],
+                "down_projs": list(analyzer.get_down_projs(block)) if config.online_compensation else [],
                 "v_proj": analyzer.get_v_proj(block),
                 "o_proj": analyzer.get_o_proj(block),
                 "R2_cpu": R2_cpu,
@@ -565,7 +552,7 @@ def wrap_online_hadamard_for_inference(
         return 0  # it still has them
     known, applied = getattr(model, "_exported_hadamard", None), getattr(model, "_applied_rotation", None)
     if known is None and applied is not None:
-        known = {"down_proj": applied.rotates_down_input, "cross_head": applied.mixes_heads}
+        known = {"down_proj": applied.online_compensation, "cross_head": applied.mixes_heads}
     known = known or (marker and hadamard_sites(marker.get("rotation"))) or {"down_proj": True, "cross_head": False}
     return _wrap_online_hadamard(
         ModelAnalyzer(model),
@@ -681,7 +668,7 @@ class StreamingRotation:
         self.analyzer = analyzer
         self.skip_r1 = bool(config.tie_gating and analyzer.tie_word_embeddings)
         self.head_dim = analyzer.head_dim
-        self.rotate_down, self.mix_heads = config.rotates_down_input, config.mixes_heads
+        self.rotate_down, self.mix_heads = config.online_compensation, config.mixes_heads
         self._non_block_done = False
         self._rotated_blocks: set[int] = set()
 
@@ -968,7 +955,7 @@ class RotationTransform:
                     _compact(R1) if earlier is None else _times_r1(_times_r1(torch.eye(len(R1)), earlier), R1.cpu())
                 )
             n = _wrap_online_hadamard(
-                analyzer, down_proj=self.config.rotates_down_input, cross_head=self.config.mixes_heads
+                analyzer, down_proj=self.config.online_compensation, cross_head=self.config.mixes_heads
             )
         # What an export records, whatever configuration it is given.
         model._applied_rotation, model._spinquant_config = self.config, None

@@ -475,7 +475,7 @@ def test_config_validation_and_fingerprint_invariance():
     assert _config_fingerprint(legacy_cfg) == "9862ec1ffbd07d3aad7c87582172677a9b05e09033ef6b6e4e38975d4a70fd9b"
     # Default new options must keep experimental() empty and fingerprints invariant
     pol = resolve_requant_policy(base)
-    assert pol.experimental() == {}
+    assert pol.non_default() == {}
     assert pol.dir_comp == "none" and pol.cross_layer_val == "none"
 
     # Invalid combinations refused explicitly

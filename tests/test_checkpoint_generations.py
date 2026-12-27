@@ -222,6 +222,33 @@ def test_incompatible_run_is_rejected_before_anything_is_pruned(source, tmp_path
     assert (out / MANIFEST_NAME).read_bytes() == manifest
 
 
+@pytest.mark.parametrize("bits", [None, 2], ids=["same-run", "other-bits"])
+def test_a_plain_run_that_recorded_an_empty_strategy_is_continued(source, tmp_path, expected_plain, bits):
+    """Releases before 27 December 2026 kept ``requant.strategy: null``, which a run without refinement never reads."""
+    reference, src = source
+    out = tmp_path / "out"
+    fingerprints, changed = driver._fingerprints, []
+
+    def former(config, **rotation):
+        old = copy.copy(config)
+        old.requant = copy.copy(config.requant)
+        old.requant.strategy = None  # behind the constructor, which fills it in now
+        changed.append(fingerprints(old, **rotation) != fingerprints(config, **rotation))
+        return fingerprints(old, **rotation)
+
+    with patch.object(driver, "_fingerprints", former):
+        _crash(reference, src, out, crash_at=2, config=_plain())
+    assert any(changed)
+
+    if bits is not None:
+        with pytest.raises(RuntimeError, match="different run"):
+            _run(reference, src, out, resume=True, config=dataclasses.replace(_plain(), bits=bits))
+        return
+    resumed, _ = _run(reference, src, out, resume=True, config=_plain())
+    assert resumed.start_layer == 2
+    _assert_same_layers(out, expected_plain)
+
+
 def _replace_source(reference, src, *, keep_mtime=False):
     """Overwrite the source checkpoint in place with blocks 0 and 2 changed."""
     path = src / "model.safetensors"

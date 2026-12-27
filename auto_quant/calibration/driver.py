@@ -7,6 +7,7 @@ per-block math architecture-generic (dense + MoE).
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import functools
 import hashlib
@@ -47,6 +48,7 @@ from auto_quant.calibration.qk_phase2 import (
 )
 from auto_quant.calibration.quantizer_store import QuantizerStore
 from auto_quant.calibration.residual_targets import ResidualTargets, find_residual_sites
+from auto_quant.calibration.run_settings import effective_settings
 from auto_quant.algorithms.transforms.rotation import exactness
 from auto_quant.algorithms.transforms.rotation.config import check_mode
 from auto_quant.algorithms.transforms.rotation.local import STATE_FILE as LOCAL_ROTATION_FILE
@@ -54,7 +56,6 @@ from auto_quant.algorithms.transforms.rotation.local import LocalRotation, parse
 from auto_quant.algorithms.transforms.rotation.record import refuse_rotated_source
 from auto_quant.algorithms.transforms.rotation.transform import (
     available_rotation,
-    describe_rotation,
     refuse_second_rotation,
 )
 from auto_quant.export.exporter import write_quant_settings
@@ -67,7 +68,7 @@ from auto_quant.kernels.hessian import (
 )
 from auto_quant.kernels import requant_diag
 from auto_quant.kernels.token_mask import CumulativeTokenMask
-from auto_quant.config import REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
+from auto_quant.config import OBJECTIVE_SETTINGS, REQUANT_COMPENSATION, check_quant_config_supported, resolve_requant_policy
 from auto_quant.kernels.gptaq import GPTAQ
 from auto_quant.kernels.gptq import GPTQ
 from auto_quant.kernels.hessian import cleanup_memory, configure_hessian_device
@@ -1381,8 +1382,8 @@ def _effective_fingerprint_payload(config) -> dict:
             "cross_layer_val_tokens", "cross_layer_val_samples",
         ):
             # Experimental controls: canonical where they change nothing.
-            if key in policy.experimental():
-                requant[key] = policy.experimental()[key]
+            if key in policy.non_default():
+                requant[key] = policy.non_default()[key]
             else:
                 requant.pop(key, None)
     if policy.algorithm != "gptaq":
@@ -1528,8 +1529,8 @@ def _requant_objective_identity(config) -> dict | None:
             {"threshold": policy.effective_threshold}
             if policy.effective_threshold != "surrogate" else {}
         ),
-        # Experimental controls, recorded only where one is on.
-        **({"experimental": policy.experimental()} if policy.experimental() else {}),
+        # Whatever differs from the default objective. The name is that of the first releases, which checkpoints hold.
+        **({"experimental": policy.non_default()} if policy.non_default() else {}),
     }
 
 
@@ -1593,7 +1594,8 @@ def _describe_objective(objective: dict | None) -> str:
     if objective.get("threshold", "surrogate") != "surrogate":
         text += ", threshold=%s" % objective["threshold"]
     for key, value in (objective.get("experimental") or {}).items():
-        text += ", experimental %s=%s" % (key, value)
+        if key != "compensation":  # said above
+            text += ", %s%s=%s" % ("" if key in OBJECTIVE_SETTINGS else "experimental ", key, value)
     return text + ", a_bits=%s, calibration act-quant=%s" % (
         objective.get("a_bits"), "on" if objective.get("calib_act_quant") else "off"
     )
@@ -1775,7 +1777,7 @@ def _coefficient_free_identity(identity: dict, config, **rotation) -> dict | Non
         not policy.paired
         or policy.compensation != 1.0
         or policy.effective_arithmetic != "historical"
-        or set(policy.experimental()) != {"compensation"}
+        or set(policy.non_default()) != {"compensation"}
         or _research_environment(policy)
     ):
         return None
@@ -1809,20 +1811,36 @@ def _saved_run_identity(disk_ctx) -> dict | None:
     return manifest.run_identity if manifest is not None else None
 
 
+def _with_empty_strategy(config) -> list:
+    """``config`` as releases before 27 December 2026 kept ``requant.strategy: null``: as it is, or as the text "None".
+
+    Only for a run that does not refine and so never reads the strategy. A refining one stopped at such a value.
+    """
+    if resolve_requant_policy(config).enabled or not dataclasses.is_dataclass(getattr(config, "requant", None)):
+        return []
+    spelled = []
+    for strategy in (None, "None"):
+        spelled.append(copy.copy(config))
+        spelled[-1].requant = copy.copy(config.requant)
+        spelled[-1].requant.strategy = strategy
+    return spelled
+
+
 def _as_written(disk_ctx, identity: dict, config) -> tuple[dict, dict | None]:
     """``identity`` and :func:`_coefficient_free_identity`, in the words of the checkpoint ``disk_ctx`` would resume from.
 
     Fingerprints also cover settings of the rotation that a run does not read (:func:`_unread_rotation_settings`), like
     ``rotation.online_compensation`` without a rotation. It used to be on in the configuration class and off on the
-    command line, so older checkpoints say either.
+    command line, so older checkpoints say either. Without refinement the same goes for an empty ``requant.strategy``.
     """
     saved, unread = _saved_run_identity(disk_ctx) or {}, _unread_rotation_settings(config)
-    for values in itertools.product(*((value, not value) for value in unread.values())):
-        rotation = dict(zip(unread, values))
-        own = dict(identity, **_fingerprints(config, **rotation))
-        both = own, _coefficient_free_identity(own, config, **rotation)
-        if any(each and each["config_effective"] == saved.get("config_effective") for each in both):
-            return both
+    for spelled in (config, *_with_empty_strategy(config)):
+        for values in itertools.product(*((value, not value) for value in unread.values())):
+            rotation = dict(zip(unread, values))
+            own = dict(identity, **_fingerprints(spelled, **rotation))
+            both = own, _coefficient_free_identity(own, spelled, **rotation)
+            if any(each and each["config_effective"] == saved.get("config_effective") for each in both):
+                return both
     return identity, _coefficient_free_identity(identity, config)
 
 
@@ -1941,7 +1959,10 @@ def _changed_default_hint(saved: dict, current: dict, config) -> str:
             )
         elif config.rotation.enabled and (settings := next((s for s in combinations if written_with(**s)), None)):
             other = {name: value for name, value in settings.items() if name in read and getattr(config.rotation, name) != value}
-            options = " ".join(f"--{'' if value else 'no-'}{name.replace('_', '-')}" for name, value in other.items())
+            names = {"online_compensation": "r4"}
+            options = " ".join(
+                f"--{'' if value else 'no-'}{names.get(name, name).replace('_', '-')}" for name, value in other.items()
+            )
             fields = ", ".join(f"rotation.{name}={str(value).lower()}" for name, value in other.items())
             hints.append(
                 f"It was written with other parts of the rotation, whose defaults have changed: {options} ({fields}) "
@@ -2519,8 +2540,8 @@ def _open_session(
         )
     scheme = _exact_rotation_scheme(scheme, model, analyzer, config, plan.primary, disk_ctx)
     _settle_qk_rotation(model, analyzer, config, plan.primary, disk_ctx)
-    if dp.is_main() and scheme == "global" and config.rotation.applied is not None:  # not with SpinQuant
-        logger.info("Rotation: %s.", describe_rotation(config.rotation, k_bits=keys["k_bits"]))
+    if dp.is_main():
+        logger.info("Settings of this run:%s", "".join(f"\n    {name}: {value}" for name, value in effective_settings(config).items()))
     if scheme == "local":
         _setup_local_rotation(model, config, batches, seqlen, plan.primary, disk_ctx)
     elif disk_ctx is None:

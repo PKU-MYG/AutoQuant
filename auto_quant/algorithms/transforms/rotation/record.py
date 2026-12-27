@@ -148,6 +148,12 @@ def write_settings(directory: str | Path, settings: dict) -> None:
     _write_json(path, config)
 
 
+def update_settings(directory: str | Path, **notes) -> None:
+    """Add ``notes`` for the reader, which no loader needs, to the ``quant_config.json`` of a checkpoint."""
+    path = Path(directory) / SETTINGS_FILE
+    _write_json(path, {**_read_json(path), **notes})
+
+
 def hadamard_sites(rotation: dict | None) -> dict[str, bool]:
     """Which of QuaRot's online transforms weights with this ``rotation`` record need: ``{"down_proj", "cross_head"}``.
 

@@ -31,7 +31,7 @@ def main() -> None:
     # quantized linears). For an ablation:
     #   config.clip_scale_search = False
     #   config.rotation = RotationConfig(enabled=False)
-    #   config.rotation = RotationConfig(online_compensation=False, cross_head_hadamard=False)  # R1 and R2 alone
+    #   config.rotation = RotationConfig(online_compensation=False, cross_head_hadamard=False)  # R1 and R2 alone (no R4)
     # Quantize the keys in the K cache as well, behind R3:
     #   config.k_bits = 8
 

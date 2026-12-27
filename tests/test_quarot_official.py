@@ -106,7 +106,7 @@ def _ours(model, monkeypatch, settings):
         rotation = RotationTransform(config.rotation)
         model = rotation.apply(copy.deepcopy(model), device="cpu")
     config.rotation = rotation.config
-    assert config.rotation.rotates_down_input and config.rotation.mixes_heads
+    assert config.rotation.online_compensation and config.rotation.mixes_heads
     if min(config.a_bits, config.k_bits) < 16:
         wrap_actquant_for_inference(model, config)
     return model, drawn[-1]

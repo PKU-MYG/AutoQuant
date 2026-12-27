@@ -14,6 +14,7 @@ Use ``--backend standalone`` for the single-process ``AutoQuant`` driver.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import sys
@@ -64,7 +65,8 @@ from auto_quant.calibration.data import (
 )
 from auto_quant.config import (
     REMOVED_REQUANT_OPTIONS,
-    REQUANT_COMPENSATION,
+    QKRefineHParams,
+    ReQuantHParams,
     parse_calib_act_quant,
     resolve_requant_policy,
     resolve_requant_selector,
@@ -95,7 +97,20 @@ def _reject_removed_options(parser: argparse.ArgumentParser, argv) -> None:
 
 
 def get_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Run AutoQuant PTQ on a causal LM.")
+    parser = argparse.ArgumentParser(
+        description="Run AutoQuant PTQ on a causal LM: QuaRot, clip-scale search with RTN / GPTQ / GPTAQ, optional ReQuant "
+        "refinement (--requant), export and evaluation. The paper's method is configs/w3a16/rtn-requant-token-mask.yaml."
+    )
+    rotation = parser.add_argument_group("QuaRot rotation", "On by default, with every part the model supports.")
+    requant = parser.add_argument_group(
+        "ReQuant", "Phase-2 refinement of the integer codes: what is compensated, for which tokens, and the order of the moves."
+    )
+    solver = parser.add_argument_group("ReQuant, advanced solver settings", "How the integer codes are searched. A normal run leaves them alone.")
+    experimental = parser.add_argument_group(
+        "ReQuant, experiments and ablations", "Not needed for a normal run; see docs/advanced.md. Each is part of the run identity."
+    )
+    local_rotation = parser.add_argument_group("rotation around the linears (--rotation-scheme local)")
+    spinquant = parser.add_argument_group("SpinQuant (--rotation-mode spinquant)")
     parser.add_argument(
         "--pretrained-model",
         type=str,
@@ -229,7 +244,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--batch-size", type=int, default=1, help="Calibration batch size.")
     parser.add_argument("--seed", type=int, default=0, help="Calibration and rotation seed.")
     parser.add_argument("--format", type=str, default="auto_quant", help="Export format.")
-    parser.add_argument(
+    rotation.add_argument(
         "--rotate",
         default=True,
         action=_RotateAction,
@@ -237,7 +252,7 @@ def get_args() -> argparse.Namespace:
         "--no-rotate for ablations). A model without a supported rotation is quantized unrotated "
         "with a warning, or refused if --rotate is given.",
     )
-    parser.add_argument(
+    rotation.add_argument(
         "--rotation-scheme",
         default="auto",
         choices=("auto", "global", "local"),
@@ -246,40 +261,40 @@ def get_args() -> argparse.Namespace:
         "transforms the checkpoint needs at inference. 'auto' (default): local for models with "
         "hyper-connections (Qwen4), whose stream has no rotation, global for all others.",
     )
-    parser.add_argument(
+    local_rotation.add_argument(
         "--rotation-sites",
         default="auto",
         help="[rotation-scheme local] Comma-separated inputs to transform: branch_input, "
         "attention_output, down_input, branch_output. 'auto': the first three.",
     )
-    parser.add_argument(
+    local_rotation.add_argument(
         "--rotation-equalize",
         default=True,
         action=argparse.BooleanOptionalAction,
         help="[rotation-scheme local] Balance features against the weights that read them before each "
         "transform, on the original model's activations; --no-rotation-equalize: random signs.",
     )
-    parser.add_argument(
+    local_rotation.add_argument(
         "--rotation-center",
         default=True,
         action=argparse.BooleanOptionalAction,
         help="[rotation-scheme local] Subtract the original model's mean activation before each transform "
         "and add its effect as a constant bias.",
     )
-    parser.add_argument(
+    local_rotation.add_argument(
         "--rotation-windows",
         type=int,
         default=32,
         help="[rotation-scheme local] Calibration windows --rotation-equalize and --rotation-center measure.",
     )
-    parser.add_argument(
+    local_rotation.add_argument(
         "--rotation-state",
         type=str,
         default=None,
         help="[rotation-scheme local] Reuse the transforms of an earlier run (its "
         "online_rotation.safetensors) instead of measuring them.",
     )
-    parser.add_argument(
+    rotation.add_argument(
         "--rotation-mode",
         type=str,
         default="quarot",
@@ -287,83 +302,85 @@ def get_args() -> argparse.Namespace:
         help="With --rotate, choose the rotation backend: 'quarot' (QuaRot, "
         "default) or 'spinquant'.",
     )
-    parser.add_argument(
+    rotation.add_argument(
+        "--r4",
         "--online-compensation",
+        dest="online_compensation",
         default=None,
         action=argparse.BooleanOptionalAction,
         help="R4 of QuaRot: a Hadamard matrix in front of every down_proj, half in the weight, half an online "
-        "transform of its input. On by default with --rotation-mode quarot (--no-online-compensation for "
-        "ablations), off with spinquant.",
+        "transform of its input. On by default with --rotation-mode quarot (--no-r4 for ablations), off with "
+        "spinquant. --online-compensation is the former name of the same switch.",
     )
-    parser.add_argument(
+    rotation.add_argument(
         "--cross-head-hadamard",
         default=None,
         action=argparse.BooleanOptionalAction,
         help="[rotation-mode quarot] A Hadamard matrix across the attention heads in front of the output "
         "projection, half in the weight, half online (on by default).",
     )
-    parser.add_argument(
+    rotation.add_argument(
         "--qk-hadamard",
         default=None,
         action=argparse.BooleanOptionalAction,
         help="[rotation-mode quarot] R3: with --k-bits < 16, rotate queries and keys behind the position "
         "embedding before the keys are quantized (on by default).",
     )
-    parser.add_argument(
+    rotation.add_argument(
         "--optimized-rotation-path",
         type=str,
         default=None,
         help="Path to a fixed R1/R2 rotation checkpoint.",
     )
-    parser.add_argument(
+    rotation.add_argument(
         "--tie-gating",
         default=False,
         action=argparse.BooleanOptionalAction,
         help="For a model with tied embeddings, keep them tied and leave R1 out. By default lm_head gets a weight of "
         "its own and the whole rotation is applied.",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-r1",
         default=True,
         action=argparse.BooleanOptionalAction,
         help="[rotation-mode spinquant] Apply R1 residual/hidden rotation (offline-fused).",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-r2",
         default=True,
         action=argparse.BooleanOptionalAction,
         help="[rotation-mode spinquant] Apply R2 head-dim rotation on v/o (offline-fused).",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-r3",
         action="store_true",
         help="[rotation-mode spinquant] Apply R3 online Q/K post-RoPE rotation (registers hooks).",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-r4",
         action="store_true",
         help="[rotation-mode spinquant] Apply R4 online down_proj-input rotation (registers hooks).",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-online-r1",
         action="store_true",
         help="[rotation-mode spinquant] Online (hooked) R1 instead of offline-fused R1. Refused here: a checkpoint cannot "
         "hold the hooks. For a model that stays in memory (AutoQuant.quantize) only.",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-train",
         action="store_true",
         help="[rotation-mode spinquant] Learn R1/R2 with Cayley SGD before quantization "
         "(requires calibration data). Prefer scripts/optimize_spinquant_rotation.py "
         "then --optimized-rotation-path for production.",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-train-iters",
         type=int,
         default=200,
         help="[rotation-mode spinquant] Cayley training iterations.",
     )
-    parser.add_argument(
+    spinquant.add_argument(
         "--spinquant-train-lr",
         type=float,
         default=1e-4,
@@ -383,7 +400,7 @@ def get_args() -> argparse.Namespace:
         help="AWQ scaling search mode: 'true' (duo), 'false' (activation-only), or 'both'.",
     )
     parser.add_argument("--awq-n-grid", type=int, default=20, help="AWQ scaling-ratio grid-search points.")
-    parser.add_argument("--requant", action="store_true", help="Enable ReQuant phase-2 refinement.")
+    requant.add_argument("--requant", action="store_true", help="Enable ReQuant phase-2 refinement.")
     parser.add_argument(
         "--a-bits",
         type=int,
@@ -461,12 +478,12 @@ def get_args() -> argparse.Namespace:
         default=0.25,
         help="GPTAQ phase-1 correction strength (phase 1 only).",
     )
-    parser.add_argument("--requant-sweeps", type=int, default=4)
-    parser.add_argument("--requant-candidates", type=int, default=2)
-    parser.add_argument(
+    solver.add_argument("--requant-sweeps", type=int, help="Sweeps over the columns (greedy: at most this many times "
+                        "in_features steps). Default: %(default)s.")
+    solver.add_argument("--requant-candidates", type=int, help="Largest number of grid steps of one move. Default: %(default)s.")
+    requant.add_argument(
         "--requant-mismatch",
         choices=("paired", "none"),
-        default="paired",
         help="Reference of ReQuant's phase-2 objective, the same for RTN, GPTQ and GPTAQ. "
         "'paired' (default): dense linears and the shared expert are scored against the "
         "full-precision reference stream on fresh quantized-stream inputs: a projection "
@@ -476,56 +493,51 @@ def get_args() -> argparse.Namespace:
         "experts stay H-only (their token sets differ between the streams). 'none': H-only "
         "everywhere (target W U).",
     )
-    parser.add_argument(
+    solver.add_argument(
         "--requant-calib-act-quant",
         choices=("auto", "on", "off"),
-        default="auto",
         help="Activation fake-quant on the quantized calibration stream of a --requant run "
         "with --a-bits or --k-bits < 16. auto/on: calibrate on the deployed (quantized) activations; "
         "off: calibrate on unquantized activations. The full-precision reference stream is "
         "never activation-quantized; evaluation always uses --a-bits and --k-bits.",
     )
-    parser.add_argument(
+    solver.add_argument(
         "--requant-min-gain-eps",
         type=float,
-        default=0.2,
         help="Relative acceptance margin of phase 2: a move must gain more than this fraction "
         "of loss / in_features (see --requant-threshold). 0 accepts every strict decrease.",
     )
-    parser.add_argument(
+    requant.add_argument(
         "--requant-compensation",
         type=float,
-        default=REQUANT_COMPENSATION,
-        help="Share gamma of the mismatch a paired solve compensates, in [0, 1]: it fits W D + gamma (T - W D). "
-        "1: the full reference target; 0: weighted H with zero cross term. Also the coefficient of the "
-        "directional step of --requant-dir-comp. Default: %(default)s; other values are experimental.",
+        metavar="ALPHA",
+        help="Input mismatch: share alpha of W (x_fp - x_q) that a solve compensates, in [0, 1]. Without "
+        "--requant-residual-compensation it is the share of the whole mismatch. 1: the full reference target; 0: "
+        "weighted H with zero cross term. Also the coefficient of the directional step of --requant-dir-comp. Not the "
+        "--alpha of GPTAQ. Default: %(default)s.",
     )
-    parser.add_argument(
+    requant.add_argument(
         "--requant-residual-compensation",
         type=float,
-        default=None,
         metavar="BETA",
-        help="Share beta of the incoming stream error that a projection writing the residual stream compensates, in "
-        "[0, 1]: it fits W D + gamma (its own mismatch) + beta (the error of what its output is added to). Every other "
-        "projection only has the first part. Default: the same share as --requant-compensation; other values are "
-        "experimental.",
+        help="Residual mismatch: share beta of the incoming stream error that a projection writing the residual stream "
+        "(attention o_proj, MLP down_proj) compensates, in [0, 1]. Every other projection only has the input mismatch. "
+        "Default: the same share as --requant-compensation; the paper preset uses 0.25.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-compensation-bound",
         choices=("none", "local"),
-        default="none",
         help="Experimental. 'local': a paired row compensates a_i = min(1, sqrt(E0_i / K_i)) of "
         "its mismatch (E0 its local quantization error, K its compensated mismatch energy), so "
         "that energy never exceeds E0. Needs --requant-strategy parallel_greedy.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-token-weight",
         choices=(
             "none", "rmsnorm", "rms", "radial", "rmsnorm_radial", "rms_radial",
             "rmsnorm_sym", "rms_sym", "rmsnorm_sym_radial", "rms_sym_radial", "mismatch",
             "norm_residual", "norm_residual_sym",
         ),
-        default="none",
         help="Experimental. Token weights of the Phase-2 statistics of residual-stream writers: "
         "'rmsnorm' b / (b + r_t^2), 'rms' b / r_t^2, r_t^2 the mean square of the reference "
         "residual sum at the token and b its calibration-wide median. 'radial' (alone or as a "
@@ -535,10 +547,9 @@ def get_args() -> argparse.Namespace:
         "original weight. 'mismatch' is b / (b + m_t^2), m_t^2 the mean square of the residual-sum "
         "mismatch of the token (one Cauchy reweighting step with scale b).",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-reference-scope",
         choices=("default", "paired", "writers", "writers_stream", "stream_and_readers"),
-        default="default",
         help="Which Phase-2 solves read the reference stream. 'default': the complete objective, residual writers "
         "against the reference residual sum and every other projection against its paired output, for RTN, GPTQ and "
         "GPTAQ alike. 'paired': the writers against their paired output as well (the former default of GPTQ and GPTAQ; "
@@ -549,10 +560,9 @@ def get_args() -> argparse.Namespace:
         "projection is shared-input. 'stream_and_readers': the writers as in 'writers_stream', "
         "every other projection against its paired input. Needs --requant-mismatch paired.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-reader-weight",
         choices=("none", "mismatch", "energy_ratio"),
-        default="none",
         help="Experimental. Token weights of the paired-input statistics of the projections that "
         "read the residual stream (attention q/k/v, MLP gate/up): 'mismatch' is b / (b + m_t^2), "
         "m_t^2 the mean square of the difference of the two streams' states at the branch input "
@@ -560,100 +570,89 @@ def get_args() -> argparse.Namespace:
         "'energy_ratio' is min(e_t, ehat_t) / max(e_t, ehat_t), the ratio of the two streams' "
         "token energies at the branch input. Needs --requant-mismatch paired.",
     )
-    parser.add_argument(
+    requant.add_argument(
         "--requant-token-mask",
         choices=("none", "cumulative"),
-        default="none",
         help="RTN + ReQuant with --requant-mismatch paired. 'cumulative': every projection group selects the calibration "
         "tokens with the largest input mismatch |x_fp - x_q|^2 (--requant-token-mask-ratio of them); they are left out of "
         "its compensation and of that of every later projection and block, the incoming stream error included. The "
-        "Hessian keeps every token. Measured with --requant-residual-compensation 0.25.",
+        "Hessian keeps every token. Measured with --requant-residual-compensation 0.25. Default: %(default)s.",
     )
-    parser.add_argument(
+    requant.add_argument(
         "--requant-token-mask-ratio",
         type=float,
-        default=0.001,
-        help="Share of the calibration tokens each projection group selects under --requant-token-mask cumulative.",
+        help="Share of the calibration tokens each projection group selects under --requant-token-mask cumulative. "
+        "Default: %(default)s.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-dir-comp",
         choices=("none", "gate", "gate_up"),
-        default="none",
         help="Experimental, RTN + ReQuant. Refine the gate ('gate') or the gate and up ('gate_up') features of a SwiGLU "
         "MLP along the direction in which they change the next RMSNorm's output, starting from an H-only block.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-dir-comp-robust",
         choices=("none", "mean", "rms", "median_pos", "mismatch"),
-        default="none",
         help="Experimental. Robust token weights b / (b + ell_t) of --requant-dir-comp; names the scale b.",
     )
-    parser.add_argument("--requant-dir-comp-top-features", type=int, default=32,
+    experimental.add_argument("--requant-dir-comp-top-features", type=int,
                         help="Intermediate features refined per block.")
-    parser.add_argument("--requant-dir-comp-chunk-features", type=int, default=8,
+    experimental.add_argument("--requant-dir-comp-chunk-features", type=int,
                         help="Features whose statistics are held at once.")
-    parser.add_argument("--requant-dir-comp-rounds", type=int, default=1, help="Gate / up rounds of 'gate_up'.")
-    parser.add_argument(
+    experimental.add_argument("--requant-dir-comp-rounds", type=int, help="Gate / up rounds of 'gate_up'.")
+    experimental.add_argument(
         "--requant-dir-comp-refresh",
         action=argparse.BooleanOptionalAction,
-        default=True,
         help="Refresh block residual y_0 between feature chunks in direction-aware compensation.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-cross-layer-val",
         choices=("none", "dir_comp", "existing"),
-        default="none",
         help="Experimental, RTN + ReQuant, not with --disk-layerwise. Keep, per block, the candidate with the smallest "
         "error after the next block on the windows of --requant-cross-layer-val-tokens: H-only against "
         "--requant-dir-comp ('dir_comp') or against the paired objective ('existing').",
     )
-    parser.add_argument("--requant-cross-layer-val-tokens", type=str, default="",
+    experimental.add_argument("--requant-cross-layer-val-tokens", type=str,
                         help="Saved token windows of the validation (torch file); never the test set.")
-    parser.add_argument("--requant-cross-layer-val-samples", type=int, default=64,
+    experimental.add_argument("--requant-cross-layer-val-samples", type=int,
                         help="Number of validation windows used.")
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-precision",
         choices=("default", "high", "mixed"),
-        default="default",
         help="Experimental. 'high': float64 Phase-2 statistics and solves. 'mixed': float32 "
         "per-batch products accumulated in float64, float64 solves.",
     )
-    parser.add_argument(
+    experimental.add_argument(
         "--requant-arithmetic",
         choices=("corrected", "historical"),
-        default="corrected",
         help="Reference-stream statistics: 'corrected' subtracts the operands before scaling them "
         "(equal streams give exactly 0); 'historical' reproduces commit 15ffe45 bit for bit, for "
         "comparisons and to continue its checkpoints. H-only runs are identical under both.",
     )
-    parser.add_argument(
+    solver.add_argument(
         "--requant-threshold",
         choices=("exact", "surrogate", "local", "reducible"),
-        default="exact",
         help="Loss --requant-min-gain-eps is relative to. 'exact' (default): the complete row "
         "loss (2/n)|T - q D|^2 (one extra value per output row is collected). 'surrogate' "
         "(the historical rule): the tracked part of the objective, which leaves out the "
         "move-independent part of that loss and can be far below it. The objective itself is "
         "the same; the modes agree at --requant-min-gain-eps 0 and on H-only linears.",
     )
-    parser.add_argument(
+    solver.add_argument(
         "--requant-lambda-anchor",
         type=float,
-        default=0.0,
         help="Optional anchor lambda*|Q - Q_start|^2 of GPTQ / GPTAQ + ReQuant (default 0: the "
         "unregularized objective, used by every preset). Not supported with --algorithm rtn.",
     )
-    parser.add_argument(
+    solver.add_argument(
         "--requant-early-stop-consecutive-cols",
         type=int,
-        default=0,
         help="Cyclic ReQuant: stop a linear after this many consecutive columns without an "
         "accepted move (0 = off; ignored by --requant-strategy parallel_greedy).",
     )
-    parser.add_argument(
+    requant.add_argument(
         "--requant-strategy",
         choices=("cyclic", "parallel_greedy"),
-        default="cyclic",
         help="ReQuant descent order: 'cyclic' sweeps columns --requant-sweeps times; "
         "'parallel_greedy' applies every output channel's best move per step until "
         "none improves (at most --requant-sweeps * in_features steps).",
@@ -669,7 +668,6 @@ def get_args() -> argparse.Namespace:
     qk.add_argument(
         "--requant-qk-mode",
         choices=("independent", "alternating"),
-        default="independent",
         help="'independent': q_proj / k_proj get ordinary ReQuant like every linear "
         "(default). 'alternating': replace it with joint refinement of their integer "
         "codes against the full-precision attention (Q sweep with K fixed, then K with "
@@ -679,7 +677,6 @@ def get_args() -> argparse.Namespace:
     qk.add_argument(
         "--requant-qk-objective",
         type=_qk_objective_arg,
-        default="attention_kl",
         metavar="{attention_kl,attention_prob_mse,teacher_topk_kl_surrogate,logit}",
         help="'attention_kl' (default): full teacher-to-student attention KL over every "
         "visible key, exact acceptance. 'attention_prob_mse': post-softmax probability "
@@ -688,35 +685,34 @@ def get_args() -> argparse.Namespace:
         "pre-softmax logit MSE; can wreck attention when q/k carry large biases). The "
         "old name 'softmax' is rejected as ambiguous.",
     )
-    qk.add_argument("--requant-qk-acceptance", choices=("scalar", "block"), default=None,
+    qk.add_argument("--requant-qk-acceptance", choices=("scalar", "block"),
                     help="Full objectives: 'scalar' (default) verifies every proposed code alone "
                     "against the latest committed state and commits it only on a strict decrease; "
                     "'block' commits a whole proposed block on one endpoint check.")
-    qk.add_argument("--requant-qk-topk", type=int, default=None,
+    qk.add_argument("--requant-qk-topk", type=int,
                     help="teacher_topk_kl_surrogate only: teacher keys kept per query (default 32).")
-    qk.add_argument("--requant-qk-tile", type=int, default=32)
-    qk.add_argument("--requant-qk-max-displacement", type=int, default=None)
-    qk.add_argument("--requant-qk-proposal-budget", type=int, default=0)
-    qk.add_argument("--requant-qk-exact-budget", type=int, default=0)
-    qk.add_argument("--requant-qk-diagnostic-limit", type=int, default=0)
-    qk.add_argument("--requant-qk-near-zero", type=float, default=1e-10)
-    qk.add_argument("--requant-qk-accept-atol", type=float, default=1e-12)
-    qk.add_argument("--requant-qk-temperature", type=float, default=None,
+    qk.add_argument("--requant-qk-tile", type=int)
+    qk.add_argument("--requant-qk-max-displacement", type=int)
+    qk.add_argument("--requant-qk-proposal-budget", type=int)
+    qk.add_argument("--requant-qk-exact-budget", type=int)
+    qk.add_argument("--requant-qk-diagnostic-limit", type=int)
+    qk.add_argument("--requant-qk-near-zero", type=float)
+    qk.add_argument("--requant-qk-accept-atol", type=float)
+    qk.add_argument("--requant-qk-temperature", type=float,
                     help="teacher_topk_kl_surrogate only: flattening of the teacher weights within "
                     "the top-k (inf: uniform; default 1).")
-    qk.add_argument("--requant-qk-proj-weight", type=float, default=0.0,
+    qk.add_argument("--requant-qk-proj-weight", type=float,
                     help="Legacy objectives: weight of a term keeping the q/k projections near the "
                     "teacher's, relative to the attention term's curvature (0: off).")
     qk.add_argument("--requant-qk-guard", dest="requant_qk_guard", action=argparse.BooleanOptionalAction,
-                    default=None,
                     help="Roll back a joint Q/K sweep when it raises the block's attention-output "
                     "error on the calibration windows (default: on for the legacy objectives, off "
                     "for the full ones, whose acceptance loss is the objective itself).")
-    qk.add_argument("--requant-qk-rounds", type=int, default=4,
+    qk.add_argument("--requant-qk-rounds", type=int,
                     help="Joint Q/K rounds (one Q sweep + one K sweep each; stops early when idle).")
-    qk.add_argument("--requant-qk-radius", type=int, default=2,
+    qk.add_argument("--requant-qk-radius", type=int,
                     help="Largest integer step |delta code| of one joint Q/K move.")
-    qk.add_argument("--requant-qk-block", type=int, default=64,
+    qk.add_argument("--requant-qk-block", type=int,
                     help="Columns per statistics block of the joint solver (full objectives: columns "
                     "sharing one g/H; acceptance is set by --requant-qk-acceptance).")
     parser.add_argument(
@@ -787,6 +783,8 @@ def get_args() -> argparse.Namespace:
         default=None,
         help="Write the resolved ExperimentConfig here (default: {output_dir}/config.yaml).",
     )
+    # The schema holds the defaults of everything under ``quant.requant``.
+    parser.set_defaults(**_requant_option_values(ReQuantHParams()))
     # A --config preset seeds argparse defaults, so any explicit CLI flag still
     # wins. A minimal pre-parser reads --config without triggering the main
     # parser's required-argument checks; then a full parse applies defaults.
@@ -819,8 +817,12 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
     # ``algorithm: requant`` alone turns refinement on; next to an explicit
     # ``use_requant: false`` it is a contradiction and raises.
     with open(config_path) as fh:
-        raw_quant = (yaml.safe_load(fh) or {}).get("quant") or {}
+        raw = yaml.safe_load(fh) or {}
+    raw_quant = raw.get("quant") or {}
     raw_rotation = raw_quant.get("rotation") or {}
+    for name, section in (("calibration", raw.get("calibration") or {}), ("quant.rotation", raw_rotation)):
+        if section.get("seed", e.seed) != e.seed:
+            print(f"[Warn] {config_path}: {name}.seed={section['seed']} is not used. The top-level seed (here {e.seed}) sets all.")
     algorithm, use_requant = resolve_requant_selector(
         e.quant.algorithm, raw_quant.get("use_requant") if "use_requant" in raw_quant else None
     )
@@ -877,53 +879,7 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
         "spinquant_train": e.quant.rotation.spinquant_trainable,
         "spinquant_train_iters": e.quant.rotation.spinquant_train_iters,
         "spinquant_train_lr": e.quant.rotation.spinquant_train_lr,
-        "requant_sweeps": e.quant.requant.num_sweeps,
-        "requant_candidates": e.quant.requant.num_candidates,
-        "requant_mismatch": _mismatch_choice(e.quant.requant.mismatch),
-        "requant_calib_act_quant": _CALIB_ACT_QUANT_CHOICE[
-            parse_calib_act_quant(e.quant.requant.calib_act_quant)
-        ],
-        "requant_min_gain_eps": e.quant.requant.min_gain_eps,
-        "requant_threshold": str(getattr(e.quant.requant, "threshold", "exact")),
-        "requant_compensation": e.quant.requant.compensation,
-        "requant_residual_compensation": getattr(e.quant.requant, "residual_compensation", None),
-        "requant_compensation_bound": str(getattr(e.quant.requant, "compensation_bound", "none")),
-        "requant_token_weight": str(getattr(e.quant.requant, "token_weight", "none")),
-        "requant_precision": str(getattr(e.quant.requant, "precision", "default")),
-        "requant_arithmetic": str(getattr(e.quant.requant, "arithmetic", "corrected")),
-        "requant_reference_scope": str(getattr(e.quant.requant, "reference_scope", "default")),
-        "requant_reader_weight": str(getattr(e.quant.requant, "reader_weight", "none")),
-        "requant_token_mask": str(getattr(e.quant.requant, "token_mask", "none")),
-        "requant_token_mask_ratio": float(getattr(e.quant.requant, "token_mask_ratio", 0.001)),
-        "requant_dir_comp": str(getattr(e.quant.requant, "dir_comp", "none")),
-        "requant_dir_comp_robust": str(getattr(e.quant.requant, "dir_comp_robust", "none")),
-        "requant_dir_comp_top_features": int(getattr(e.quant.requant, "dir_comp_top_features", 32)),
-        "requant_dir_comp_chunk_features": int(getattr(e.quant.requant, "dir_comp_chunk_features", 8)),
-        "requant_dir_comp_rounds": int(getattr(e.quant.requant, "dir_comp_rounds", 1)),
-        "requant_dir_comp_refresh": e.quant.requant.dir_comp_refresh,
-        "requant_cross_layer_val": str(getattr(e.quant.requant, "cross_layer_val", "none")),
-        "requant_cross_layer_val_tokens": str(getattr(e.quant.requant, "cross_layer_val_tokens", "")),
-        "requant_cross_layer_val_samples": int(getattr(e.quant.requant, "cross_layer_val_samples", 64)),
-        "requant_lambda_anchor": e.quant.requant.lambda_anchor,
-        "requant_early_stop_consecutive_cols": e.quant.requant.early_stop_consecutive_cols,
-        "requant_strategy": str(getattr(e.quant.requant, "strategy", "cyclic")),
-        "requant_qk_mode": str(e.quant.requant.qk.mode),
-        "requant_qk_rounds": e.quant.requant.qk.rounds,
-        "requant_qk_radius": e.quant.requant.qk.radius,
-        "requant_qk_block": e.quant.requant.qk.block,
-        "requant_qk_objective": str(e.quant.requant.qk.objective),
-        "requant_qk_topk": e.quant.requant.qk.topk,
-        "requant_qk_temperature": e.quant.requant.qk.temperature,
-        "requant_qk_proj_weight": e.quant.requant.qk.proj_weight,
-        "requant_qk_guard": e.quant.requant.qk.guard,
-        "requant_qk_tile": e.quant.requant.qk.tile,
-        "requant_qk_max_displacement": e.quant.requant.qk.max_displacement,
-        "requant_qk_proposal_budget": e.quant.requant.qk.proposal_budget,
-        "requant_qk_exact_budget": e.quant.requant.qk.exact_budget,
-        "requant_qk_diagnostic_limit": e.quant.requant.qk.diagnostic_limit,
-        "requant_qk_near_zero": e.quant.requant.qk.near_zero,
-        "requant_qk_accept_atol": e.quant.requant.qk.accept_atol,
-        "requant_qk_acceptance": getattr(e.quant.requant.qk, "acceptance", None),
+        **_requant_option_values(e.quant.requant),
         "n_samples": e.calibration.nsamples,
         "seq_len": e.calibration.seqlen,
         "batch_size": e.calibration.batch_size,
@@ -950,14 +906,41 @@ def _apply_config_defaults(parser: argparse.ArgumentParser, config_path: str):
 _CALIB_ACT_QUANT_CHOICE = {None: "auto", True: "on", False: "off"}
 
 
-def _mismatch_choice(value) -> str:
-    """``quant.requant.mismatch`` of a preset as the ``--requant-mismatch`` choice."""
-    return str(getattr(value, "value", value)).strip().lower()
+#: Types that option values are converted to. The other numbers stay as a preset spells them: a run identity tells 1 from 1.0.
+_REQUANT_TYPES = {
+    "lambda_anchor": float, "token_mask_ratio": float, "early_stop_consecutive_cols": int, "dir_comp_top_features": int,
+    "dir_comp_chunk_features": int, "dir_comp_rounds": int, "cross_layer_val_samples": int,
+}
+_QK_TYPES = {
+    "rounds": int, "radius": int, "block": int, "tile": int, "topk": int, "proposal_budget": int, "exact_budget": int,
+    "diagnostic_limit": int, "temperature": float, "proj_weight": float, "near_zero": float, "accept_atol": float, "guard": bool,
+}
 
 
-def _calib_act_quant_value(args: argparse.Namespace):
-    """``--requant-calib-act-quant`` as ``quant.requant.calib_act_quant`` (``None`` = auto)."""
-    return parse_calib_act_quant(getattr(args, "requant_calib_act_quant", "auto"))
+def _requant_option(name: str) -> str:
+    """The option (argparse ``dest``) of the field ``quant.requant.<name>``."""
+    return "requant_" + {"num_sweeps": "sweeps", "num_candidates": "candidates"}.get(name, name)
+
+
+def _requant_option_values(requant: ReQuantHParams) -> dict:
+    """``quant.requant`` as values of the ``--requant-*`` options, one per field; :func:`_requant_fields` is the way back."""
+    values = {name: getattr(value, "value", value) for name, value in vars(requant).items() if name != "qk"}
+    values["mismatch"] = str(values["mismatch"]).strip().lower()
+    values["calib_act_quant"] = _CALIB_ACT_QUANT_CHOICE[parse_calib_act_quant(values["calib_act_quant"])]
+    values.update({f"qk_{name}": getattr(value, "value", value) for name, value in vars(requant.qk).items()})
+    return {_requant_option(name): value for name, value in values.items()}
+
+
+def _requant_fields(args: argparse.Namespace) -> dict:
+    """The ``--requant-*`` options as fields of ``quant.requant``; ``None`` stays (the solver's own default)."""
+
+    def read(schema, types, prefix=""):
+        values = {f.name: getattr(args, _requant_option(prefix + f.name)) for f in dataclasses.fields(schema) if f.name != "qk"}
+        return {name: types[name](value) if name in types and value is not None else value for name, value in values.items()}
+
+    values = read(ReQuantHParams, _REQUANT_TYPES)
+    values["calib_act_quant"] = parse_calib_act_quant(values["calib_act_quant"])
+    return {**values, "qk": read(QKRefineHParams, _QK_TYPES, "qk_")}
 
 
 def _resolve_solve_intra_parallel_arg(args: argparse.Namespace) -> int:
@@ -1010,37 +993,7 @@ def _experiment_from_args(args: argparse.Namespace):
         "a_clip_ratio": getattr(args, "a_clip_ratio", 0.9),
         "alpha": float(getattr(args, "alpha", 0.25)),
         "use_requant": args.requant,
-        "requant": {
-            "num_sweeps": args.requant_sweeps,
-            "num_candidates": args.requant_candidates,
-            "mismatch": getattr(args, "requant_mismatch", "paired"),
-            "calib_act_quant": _calib_act_quant_value(args),
-            "min_gain_eps": args.requant_min_gain_eps,
-            "threshold": getattr(args, "requant_threshold", "exact"),
-            "compensation": getattr(args, "requant_compensation", REQUANT_COMPENSATION),
-            "residual_compensation": getattr(args, "requant_residual_compensation", None),
-            "compensation_bound": getattr(args, "requant_compensation_bound", "none"),
-            "token_weight": getattr(args, "requant_token_weight", "none"),
-            "precision": getattr(args, "requant_precision", "default"),
-            "arithmetic": getattr(args, "requant_arithmetic", "corrected"),
-            "reference_scope": getattr(args, "requant_reference_scope", "default"),
-            "reader_weight": getattr(args, "requant_reader_weight", "none"),
-            "token_mask": getattr(args, "requant_token_mask", "none"),
-            "token_mask_ratio": float(getattr(args, "requant_token_mask_ratio", 0.001)),
-            "dir_comp": getattr(args, "requant_dir_comp", "none"),
-            "dir_comp_robust": getattr(args, "requant_dir_comp_robust", "none"),
-            "dir_comp_top_features": int(getattr(args, "requant_dir_comp_top_features", 32)),
-            "dir_comp_chunk_features": int(getattr(args, "requant_dir_comp_chunk_features", 8)),
-            "dir_comp_rounds": int(getattr(args, "requant_dir_comp_rounds", 1)),
-            "dir_comp_refresh": getattr(args, "requant_dir_comp_refresh", True),
-            "cross_layer_val": getattr(args, "requant_cross_layer_val", "none"),
-            "cross_layer_val_tokens": str(getattr(args, "requant_cross_layer_val_tokens", "") or ""),
-            "cross_layer_val_samples": int(getattr(args, "requant_cross_layer_val_samples", 64)),
-            "lambda_anchor": float(getattr(args, "requant_lambda_anchor", 0.0)),
-            "early_stop_consecutive_cols": int(getattr(args, "requant_early_stop_consecutive_cols", 0)),
-            "strategy": getattr(args, "requant_strategy", "cyclic"),
-            "qk": _qk_hparams_dict(args),
-        },
+        "requant": _requant_fields(args),
         "rotation": {
             "enabled": args.rotate,
             "required": bool(args.rotate and getattr(args, "rotation_required", False)),
@@ -1107,10 +1060,6 @@ def _experiment_from_args(args: argparse.Namespace):
     )
 
 
-def _optional(value, kind):
-    return None if value is None else kind(value)
-
-
 def _qk_objective_arg(value: str) -> str:
     """``--requant-qk-objective``; the ambiguous ``softmax`` gets an explanation."""
     from auto_quant.kernels.qk_refine import normalize_qk_objective
@@ -1119,31 +1068,6 @@ def _qk_objective_arg(value: str) -> str:
         return normalize_qk_objective(value)
     except ValueError as err:
         raise argparse.ArgumentTypeError(str(err)) from err
-
-
-def _qk_hparams_dict(args: argparse.Namespace) -> dict:
-    """``quant.requant.qk`` from the ``--requant-qk-*`` options."""
-    return {
-        "mode": getattr(args, "requant_qk_mode", "independent"),
-        "rounds": int(getattr(args, "requant_qk_rounds", 4)),
-        "radius": int(getattr(args, "requant_qk_radius", 2)),
-        "block": int(getattr(args, "requant_qk_block", 64)),
-        "objective": getattr(args, "requant_qk_objective", "attention_kl"),
-        # None: the objective's default (see resolve_qk_objective); never a value
-        # that would conflict with the full objectives.
-        "topk": _optional(getattr(args, "requant_qk_topk", None), int),
-        "temperature": _optional(getattr(args, "requant_qk_temperature", None), float),
-        "proj_weight": float(getattr(args, "requant_qk_proj_weight", 0.0)),
-        "guard": _optional(getattr(args, "requant_qk_guard", None), bool),
-        "acceptance": getattr(args, "requant_qk_acceptance", None),
-        "tile": int(getattr(args, "requant_qk_tile", 32)),
-        "max_displacement": getattr(args, "requant_qk_max_displacement", None),
-        "proposal_budget": int(getattr(args, "requant_qk_proposal_budget", 0)),
-        "exact_budget": int(getattr(args, "requant_qk_exact_budget", 0)),
-        "diagnostic_limit": int(getattr(args, "requant_qk_diagnostic_limit", 0)),
-        "near_zero": float(getattr(args, "requant_qk_near_zero", 1e-10)),
-        "accept_atol": float(getattr(args, "requant_qk_accept_atol", 1e-12)),
-    }
 
 
 def _build_standalone_quant_config(args: argparse.Namespace):
@@ -1155,7 +1079,6 @@ def _build_standalone_quant_config(args: argparse.Namespace):
     outside GPTAQ (only GPTAQ reads it), so run fingerprints are unchanged.
     """
     import copy
-    import dataclasses
 
     from auto_quant import GPTAQConfig, GPTQConfig, RTNConfig
     from auto_quant.config import check_quant_config_supported
@@ -1320,6 +1243,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         patch_fused_moe_loading,
         prepare_fused_moe_after_load,
     )
+    from auto_quant.calibration.run_settings import effective_settings
     from eval.model_loader import load_eval_model
 
     device = args.device or "cuda:0"
@@ -1380,6 +1304,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         seqlen=args.seq_len,
         batch_size=args.batch_size,
         seed=args.seed,
+        dataset=args.dataset,
     )
 
     aq_kwargs = dict(
@@ -1448,6 +1373,7 @@ def _run_standalone(args: argparse.Namespace, out_dir: Path, model_name: str, ca
         "disk_layerwise": disk_layerwise,
         # Effective phase-2 objective and calibration policy of this run.
         "requant_objective": resolve_requant_policy(quant_config).summary(),
+        "effective_settings": effective_settings(quant_config),
         # The configuration the driver executed (every quant field, as resolved
         # from the CLI, the --config preset and the defaults).
         "quant_config": quant_config.asdict(),
@@ -1596,6 +1522,8 @@ def main() -> None:
             "rotate": args.rotate,
             "requant": args.requant,
             "requant_qk_mode": args.requant_qk_mode if args.requant else None,
+            "dataset": args.dataset,
+            "seed": args.seed,
             "n_samples": args.n_samples,
             "seq_len": args.seq_len,
             "tokens_cache": str(cache_path) if cache_path else None,

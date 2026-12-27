@@ -208,7 +208,7 @@ def rotation_record(quant_config, local_rotation=None, applied=None) -> dict:
         **({"scheme": "global"} if mode == "quarot" else {}),
         **(getattr(rotation, "applied", None) or {}),  # R1 and R2, which are in the weights: for the reader
         **r3,
-        "online_compensation": bool(rotation.rotates_down_input),  # R4
+        "online_compensation": bool(rotation.online_compensation),  # R4
         "cross_head_hadamard": bool(rotation.mixes_heads),
         "seed": int(getattr(rotation, "seed", 0)),
     }

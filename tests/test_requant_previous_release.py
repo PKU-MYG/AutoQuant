@@ -333,7 +333,7 @@ def test_option_values_a_yaml_file_can_hold(tmp_path):
 
     for config in load(compensation=None, reader_weight=None, token_weight=None, dir_comp_refresh=None):
         policy = resolve_requant_policy(config)
-        assert policy.compensation == REQUANT_COMPENSATION and policy.experimental() == {}
+        assert policy.compensation == REQUANT_COMPENSATION and policy.non_default() == {}
         assert policy.reader_weight == policy.token_weight == "none"
         args = driver._requant_args(config, 1)
         assert args.requant_compensation == REQUANT_COMPENSATION
