@@ -1,0 +1,48 @@
+# Qwen3.5-35B-A3B: W2A16, symmetric G128, QuaRot R1+R2+R4 (cross_head_hadamard=false),
+# clip-scale search, RTN + standard paired ReQuant (alpha=0.5, beta=0.25, token_mask=none).
+run_name: qwen3.5-35b-a3b-w2a16-rtn-requant
+pretrained_model: /path/to/Qwen3.5-35B-A3B
+dataset_root: datasets
+output_dir: outputs/qwen3.5-35b-a3b-w2a16-rtn-requant
+backend: standalone
+device_map: "0,1"
+acts_device: cpu
+hessian_device: cuda
+disk_layerwise: true
+expert_parallel_solve: auto
+solve_intra_parallel: 0
+eval_ppl: false
+eval_seqlen: 2048
+seed: 0
+
+quant:
+  algorithm: rtn
+  bits: 2
+  group_size: 128
+  sym: true
+  clip_scale_search: true
+  clip_scale_search_chunk: 16
+  a_bits: 16
+  k_bits: 16
+  use_requant: true
+
+  rotation:
+    enabled: true
+    cross_head_hadamard: false
+
+  requant:
+    strategy: parallel_greedy
+    mismatch: paired
+    compensation: 0.5
+    residual_compensation: 0.25
+    token_mask: none
+    num_sweeps: 4
+    num_candidates: 2
+    min_gain_eps: 0.2
+    threshold: exact
+
+calibration:
+  dataset: wikitext2
+  nsamples: 512
+  seqlen: 2048
+  batch_size: 8
