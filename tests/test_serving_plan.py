@@ -11,9 +11,11 @@ does with it (:mod:`eval.vllm_serving`), without an engine.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import types
+from pathlib import Path
 
 import pytest
 import torch
@@ -63,6 +65,11 @@ def checkpoints(tmp_path_factory):
     }
 
 
+def _rows(plan, name):
+    spec = plan.linears[name]
+    return Rows(spec, scale=plan.vector(spec.scale), shift=plan.vector(spec.shift))
+
+
 def _check_against_the_loader(path, model=None):
     """Run the loader's model, and compare what reaches the weights with what the plan makes of the wrapped inputs."""
     plan = serving_plan(path)
@@ -81,7 +88,7 @@ def _check_against_the_loader(path, model=None):
     for name, x in outer.items():
         entry = re.sub(r"\.experts\.\d+\.", ".experts.*.", name)
         planned.add(entry)
-        expected = Rows(plan.linears[entry])(x) if entry in plan.linears else x
+        expected = _rows(plan, entry)(x) if entry in plan.linears else x
         assert torch.equal(inner[name], expected), name
     assert set(plan.linears) <= planned
     return plan
@@ -133,6 +140,62 @@ def test_a_mixture_of_experts(tmp_path, monkeypatch):
     turned = {name.split(".", 2)[2] for name, spec in plan.linears.items() if spec.size}
     assert {"mlp.experts.*.down_proj", "mlp.shared_expert.down_proj"} <= turned
     assert plan.source["wrappers"]["online_hadamard"] > sum(bool(spec.size) for spec in plan.linears.values())
+
+
+@pytest.fixture(scope="module")
+def qwen4(tmp_path_factory):
+    """A tiny Qwen4 with a local rotation, W4 and A4."""
+    pytest.importorskip("transformers.models.qwen4_moe", reason="needs transformers >= 5.26")
+    from _qwen4_models import build_checkpoint
+    from test_local_rotation import _config, _run
+
+    root = tmp_path_factory.mktemp("qwen4")
+    return Path(_run(build_checkpoint(root / "source"), root / "w4a4", _config(a_bits=4)))
+
+
+def test_a_local_rotation(qwen4, monkeypatch):
+    """The scales, shifts and constants of Qwen4; the token index, the router, the gates and the n-gram layer have none."""
+    monkeypatch.setattr(SharedRows, "__init__", lambda self, modules: self.__dict__.update(operation=None, products={}))
+    model, _ = load_eval_model(qwen4, dtype=torch.bfloat16)
+    plan = _check_against_the_loader(qwen4, model)
+    kinds = {name.split(".", 2)[2]: spec for name, spec in plan.linears.items()}
+    branch = {"mlp.experts.*.gate_proj", "mlp.experts.*.up_proj", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj",
+              *(f"self_attn.{name}_proj" for name in "qkvo"),
+              *(f"linear_attn.{name}" for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"))}
+    assert set(kinds) == branch | {"mlp.experts.*.down_proj", "mlp.shared_expert.down_proj"}
+    assert all(kinds[name].scale and kinds[name].shift for name in branch)
+    assert (kinds["mlp.shared_expert.down_proj"].scale, bool(kinds["mlp.shared_expert.down_proj"].shift)) == (None, True)
+    assert kinds["mlp.experts.*.down_proj"] == Spec(32, 32, 1, kinds["mlp.experts.*.down_proj"].quantizer)
+    # one constant for every linear with a shift, of every expert
+    assert set(plan.offsets) == {name for name, spec in plan.linears.items() if spec.shift}
+    assert plan.offsets["layers.0.mlp.experts.*.up_proj"] == 6
+    modules = {layer_name(full): module for full, module in model.named_modules() if layer_name(full)}
+    for name in plan.offsets:
+        for expert, constant in enumerate(plan.offsets_of(name)):
+            assert torch.equal(constant, unwrap_weight_module(modules[name.replace("*", str(expert))]).bias)
+
+
+def test_the_file_of_a_local_rotation(qwen4, tmp_path):
+    import shutil
+
+    from auto_quant.algorithms.transforms.rotation.local import STATE_FILE
+
+    path = shutil.copytree(qwen4, tmp_path / "moved")
+    plan = serving_plan(path)
+    copy = Plan.from_json(json.loads(json.dumps(plan.to_json())))
+    assert copy == plan and copy.digest == plan.digest == serving_plan(qwen4).digest  # not where the file is
+    assert plan.summary()["offsets"] == sum(plan.offsets.values()) and len(json.dumps(plan.summary())) < 4000
+    vllm_serving.check_ranks(plan, 2)
+    with pytest.raises(ValueError, match="needs the file"):
+        Plan(plan.linears, {})
+    data = (path / STATE_FILE).read_bytes()
+    (path / STATE_FILE).write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    copy = dataclasses.replace(copy, state=dataclasses.replace(copy.state, file=str(path / "." / ".." / "moved" / STATE_FILE)))
+    with pytest.raises(RuntimeError, match="changed after the serving plan was made"):
+        copy.vector(next(iter(copy.linears.values())).scale)
+    (path / STATE_FILE).unlink()
+    with pytest.raises((AutoQuantConfigurationError, FileNotFoundError), match="missing"):
+        serving_plan(path)
 
 
 def test_json_and_the_digest(checkpoints):

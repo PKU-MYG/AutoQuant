@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Launch the resumable Qwen4-35B-A3B quantization & 10+3 evaluation benchmark.
-# Requires transformers >= 5.26 (Python >= 3.11) and tiktoken.
+# Requires transformers >= 5.26 (Python >= 3.11) and tiktoken, and vLLM >= 0.36 for the evaluation
+# (or EVAL_BACKEND=hf for transformers on several GPUs, about 4-5x slower).
 #
 # Example:
 #   MODEL_PATH=/share/models/Qwen4-35B-A3B \
 #   DATASET_ROOT=/path/to/datasets \
 #   RC_DATA_DIR=/path/to/rc_data \
-#   GPUS=0,1 EVAL_GPUS=0,1 \
+#   GPUS=0,1 EVAL_GPUS=0,1 VLLM_PYTHON=/path/to/vllm-0.36/bin/python \
 #   bash scripts/run_qwen4_35b_a3b_benchmark.sh --precisions W3A16,W4A16,W4A4,W2A16
 set -euo pipefail
 
@@ -46,6 +47,18 @@ ARGS=(
   --hf-max-mem-gib "$HF_MAX_MEM_GIB"
 )
 
+if [[ -n "${EVAL_BACKEND:-}" ]]; then
+  ARGS+=(--eval-backend "$EVAL_BACKEND")
+fi
+if [[ -n "${VLLM_PYTHON:-}" ]]; then
+  ARGS+=(--vllm-python "$VLLM_PYTHON")
+fi
+if [[ -n "${VLLM_CPU_OFFLOAD_GB:-}" ]]; then
+  ARGS+=(--vllm-cpu-offload-gb "$VLLM_CPU_OFFLOAD_GB")
+fi
+if [[ -n "${VLLM_GPU_MEM_UTIL:-}" ]]; then
+  ARGS+=(--vllm-gpu-memory-utilization "$VLLM_GPU_MEM_UTIL")
+fi
 if [[ -n "${METHODS:-}" ]]; then
   ARGS+=(--methods "$METHODS")
 fi

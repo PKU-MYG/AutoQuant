@@ -2,7 +2,7 @@
 
 Reproducible quantization and evaluation scripts for large MoE models on AutoQuant (`main` @ `de715b35+`):
 
-- **Models**: `Qwen3.5-35B-A3B` (QuaRot R1+R2+R4 + vLLM TP evaluation with `EngineEvidence`) and `Qwen4-35B-A3B` (architecture-specific local rotation + HF multi-GPU evaluation with CPU-pinned `HostNGramEmbedding`).
+- **Models**: `Qwen3.5-35B-A3B` (QuaRot R1+R2+R4 + vLLM TP evaluation with `EngineEvidence`) and `Qwen4-35B-A3B` (architecture-specific local rotation + vLLM TP evaluation with `EngineEvidence`; needs vLLM >= 0.36, or `--eval-backend hf` for HF multi-GPU evaluation with CPU-pinned `HostNGramEmbedding`).
 - **Precisions**: `W3A16`, `W4A16`, `W4A4`, `W2A16` (symmetric weight quantization, `group_size=128`, `clip_scale_search=true`, WikiText-2 `512 × 2048`, `batch_size=8`, `seed=0`).
 - **Methods**:
   - `A0`: BF16 reference
@@ -53,8 +53,11 @@ RC_DATA_DIR=/path/to/rc_data \
 OUT_DIR=outputs/qwen4_35b_a3b_bench \
 GPUS=0,1 \
 EVAL_GPUS=0,1 \
-HF_BATCH_SIZE=24 \
+VLLM_PYTHON=/path/to/vllm-0.36/bin/python \
+VLLM_CPU_OFFLOAD_GB=16 \
 bash scripts/run_qwen4_35b_a3b_benchmark.sh
 ```
+
+Arms of one table must share an engine: pass `--eval-backend hf` to continue a table whose earlier rows came from HF.
 
 Single-arm YAML configs are also provided under `configs/qwen3.5/` and `configs/qwen4/` for direct `torchrun ... scripts/run_quantization.py --config ...` launches.

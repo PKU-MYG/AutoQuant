@@ -2,10 +2,10 @@
 """Deterministic 3-RC evaluation (GSM8K 1,319 | MATH-500 500 | HumanEval+ 164).
 
 Integrates AutoQuant's official `eval.vllm_serving` (`plan_vllm`, `engine_kwargs`,
-`EngineEvidence`) so QuaRot R4 online Hadamard transforms and W4A4 ActQuant wrappers
-are guaranteed active and cryptographically verified on every vLLM rank.
-Falls back to HF `eval.model_loader.load_eval_model` when requested or when vLLM
-cannot serve a checkpoint (e.g., Qwen4 `rotation.scheme=local`), pinning huge
+`EngineEvidence`) so the online transforms (QuaRot R4, Qwen4's `rotation.scheme=local`)
+and W4A4 ActQuant wrappers are guaranteed active and cryptographically verified on every vLLM rank.
+Falls back to HF `eval.model_loader.load_eval_model` when requested
+(`--backend hf`), pinning huge
 `HostNGramEmbedding` tables on CPU while dispatching decoder layers across GPUs.
 
 Protocol:

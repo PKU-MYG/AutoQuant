@@ -27,8 +27,8 @@ them (``tp_size`` = GPUs, one replica).
 Compatibility: vLLM loads the stored weights as they are. The online transforms and fake quantizers that the eval
 loader restores around them are planned (:func:`eval.vllm_serving.plan_vllm`) before any model or worker starts, applied
 inside the engine by :mod:`auto_quant.serving.vllm_plugin`, and proven afterwards: a phase fails unless every rank ran
-the whole plan during the tasks (:class:`eval.vllm_serving.EngineEvidence`). SpinQuant's and local rotations are
-refused. A dense fake-quant checkpoint runs as dense weights; ``runtime_format`` states whether vLLM used low-bit
+the whole plan during the tasks (:class:`eval.vllm_serving.EngineEvidence`). QuaRot's and local rotations are applied
+(Qwen4 needs vLLM 0.36), SpinQuant's are refused. A dense fake-quant checkpoint runs as dense weights; ``runtime_format`` states whether vLLM used low-bit
 kernels and what was applied.
 
 Interpreter (:func:`resolve_worker_python`): vLLM usually lives in another

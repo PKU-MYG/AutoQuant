@@ -1,4 +1,4 @@
-"""The vLLM quantization method of AutoQuant's checkpoints: QuaRot's online transforms and the quantizers of activations and keys.
+"""The vLLM quantization method of AutoQuant's checkpoints: online transforms and the quantizers of activations and keys.
 
 vLLM calls :func:`register` through the entry point ``vllm.general_plugins`` of this package, in every process it starts.
 A checkpoint names the method in its ``config.json``, so ``LLM(path)`` and ``vllm serve path`` need no further argument. What
@@ -11,11 +11,17 @@ Where the plan takes effect, all of it through interfaces of vLLM:
   the input. An MLP that offers its SwiGLU for fusion (``maybe_fused_act_quant``) gets all three in one kernel;
 * **experts**: :class:`RowsMoEMethod` runs vLLM's Triton experts with the input quantized once in front, and the operations
   of the ``down_proj`` input fused with the SwiGLU between the two grouped GEMMs;
+* **constants** ``W m`` behind the linears of a local rotation: the ``bias`` of vLLM's linear, which the architecture does
+  not have. vLLM's own loaders split it over the ranks and its layers add it, on one rank only if their outputs are summed.
+  The experts have one each, which the kernel between the two GEMMs adds to the row of every expert;
 * **K cache**: a :class:`KeyCacheMethod` on vLLM's ``Attention``, which every model calls with queries and keys behind the
   position embedding. Linear attention has no such layer and no quantizer.
 
 Each operation is one opaque custom op to ``torch.compile``. In a CUDA graph it is a launch of a kernel (and of NCCL) like any
 other, with a counter in GPU memory that the graph increments too.
+
+A linear that vLLM would merge with one that reads another input (Qwen4's token index with q, k and v: only the latter read
+the transformed activation) keeps a method of another type, which is what vLLM goes by.
 
 Nothing is left out silently: a checkpoint without a plan, a planned place that the model does not have, a layer type or an
 engine setting that the method cannot serve stop the engine while it loads. Every engine also compares each kind of operation,
@@ -45,6 +51,8 @@ from vllm.model_executor.layers.fusion import fused_act_quant
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import (
     LinearBase,
+    MergedColumnParallelLinear,
+    QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
@@ -56,14 +64,14 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod, VocabParallelEmbedding
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, QUANTIZERS_METHOD
+from auto_quant.algorithms.transforms.rotation.record import ONLINE_HADAMARD_METHOD, QUANT_METHOD, QUANTIZERS_METHOD
 from auto_quant.serving import rows_triton
 from auto_quant.serving.plan import Plan, layer_name, serving_plan
 from auto_quant.serving.rows import Rows, Spec, is_plain
 
 logger = logging.getLogger("vllm.auto_quant")
 
-METHODS = (ONLINE_HADAMARD_METHOD, QUANTIZERS_METHOD)
+METHODS = (ONLINE_HADAMARD_METHOD, QUANTIZERS_METHOD, QUANT_METHOD)
 _FUSED = "auto_quant_rows"  # what a linear advertises to the SwiGLU in front of it
 
 
@@ -90,12 +98,25 @@ def _maximum(x: torch.Tensor) -> torch.Tensor:
     return pynccl.all_reduce(x, op=torch.distributed.ReduceOp.MAX)
 
 
+def _gather(x: torch.Tensor, ranks: int) -> torch.Tensor:
+    """The slices of all ranks side by side (for checks)."""
+    if ranks == 1:
+        return x
+    parts = [torch.empty_like(x) for _ in range(ranks)]
+    torch.distributed.all_gather(parts, x, group=get_tp_group().device_group)
+    return torch.cat(parts, 1)
+
+
 class Site:
     """One place of the model where rows are processed, with its constants and its counter on the GPU."""
 
-    def __init__(self, name: str, role: str, spec: Spec, ranks: int = 1, rank: int = 0) -> None:
+    def __init__(self, name: str, role: str, spec: Spec, ranks: int = 1, rank: int = 0, scale=None, shift=None) -> None:
         self.name, self.role, self.spec = name, role, spec
-        self.rows = Rows(spec, ranks, rank, _exchange, _maximum)
+        self.vectors = {"scale": scale, "shift": shift}  # of all features, on the CPU
+        self.rows = Rows(spec, ranks, rank, _exchange, _maximum, **self.vectors)
+        self.rows.require_vectors()
+        #: Constants added to ``[gate, up]`` in front of the SwiGLU, one line per expert.
+        self.offsets: torch.Tensor | None = None
         self.kernel = rows_triton.supported(self.rows)
         self.count: torch.Tensor | None = None
         self.id = -1
@@ -108,12 +129,23 @@ class Site:
         if self.count is None or self.count.device != device:
             self.rows.to(device)
             self.count = torch.zeros((), dtype=torch.int64, device=device)
+            if self.offsets is not None:
+                self.offsets = self.offsets.to(device)
 
-    def __call__(self, x: torch.Tensor, swiglu: bool = False, out: torch.Tensor | None = None) -> torch.Tensor:
+    def __call__(
+        self, x: torch.Tensor, swiglu: bool = False, out: torch.Tensor | None = None, experts: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """``experts``: the expert of every row, for the constants behind its first two linears."""
         self.to(x.device)
+        if swiglu and (self.offsets is None) != (experts is None):
+            raise RuntimeError(f"{self.name} ({self.role}): the constants of the experts and the experts of the rows go together")
+        offsets = None if experts is None else (self.offsets, experts)
         if self.kernel and x.is_cuda:
-            return rows_triton.process(self.rows, x, self.count, swiglu=swiglu, out=out)
+            return rows_triton.process(self.rows, x, self.count, swiglu=swiglu, out=out, offsets=offsets)
         if swiglu:
+            if offsets is not None:
+                table = self.offsets.float()[experts.reshape(-1).long()]
+                x = (x.reshape(-1, x.shape[-1]).float() + table).to(x.dtype).view(x.shape)
             gate, up = x.chunk(2, -1)
             x = (torch.nn.functional.silu(gate.float()).to(x.dtype).float() * up.float()).to(x.dtype)
         self.count.add_(x.numel() // x.shape[-1])
@@ -125,25 +157,56 @@ class Site:
         rows = self.rows
         x = torch.randn(9, self.spec.features, generator=torch.Generator("cpu").manual_seed(26), device="cpu")
         x = (x * torch.logspace(-2, 2, 9, device="cpu")[:, None]).to(dtype)
-        expected = Rows(self.spec)(x)
+        expected = Rows(self.spec, **self.vectors)(x)
         if (columns := rows.columns()) is not None:
             expected = expected[:, columns]
         expected = expected.chunk(rows.ranks, 1)[rows.rank].float()
         before = self.count.clone()
         found = self(x.chunk(rows.ranks, 1)[rows.rank].contiguous().to(self.count.device)).cpu().float()
         self.count.copy_(before)
+        # The largest feature of a row where the transform reads it, behind the shift and the scales.
+        read = x.float()
+        if self.vectors["shift"] is not None:
+            read = read - self.vectors["shift"].float()
+        if self.vectors["scale"] is not None:
+            read = read * self.vectors["scale"].float()
+        self._compare(found, expected, read.abs().amax(1, keepdim=True), "")
+        if self.offsets is not None:
+            self._check_offsets(dtype)
+
+    def _check_offsets(self, dtype: torch.dtype) -> None:
+        """The same for the constants of the experts and the SwiGLU behind them, with rows of the first and the last ones."""
+        rows, table = self.rows, self.offsets
+        experts = (torch.arange(9, device="cpu") * 5 - 4) % table.shape[0]
+        x = torch.randn(9, 2, self.spec.features, generator=torch.Generator("cpu").manual_seed(27), device="cpu").to(dtype)
+        local = x.chunk(rows.ranks, 2)[rows.rank].reshape(9, -1)
+        before = self.count.clone()
+        found = self(local.contiguous().to(self.count.device), swiglu=True, experts=experts.to(self.count.device)).cpu().float()
+        self.count.copy_(before)
+        # every rank has the constants of its own features only: the product is formed here, and put together over the ranks
+        gate, up = (local.float() + table.cpu().float()[experts]).to(dtype).chunk(2, 1)
+        product = (torch.nn.functional.silu(gate.float()).to(dtype).float() * up.float()).to(dtype)
+        whole = _gather(product.contiguous().to(self.count.device), rows.ranks).cpu()
+        expected = Rows(self.spec, **self.vectors)(whole)
+        if (columns := rows.columns()) is not None:
+            expected = expected[:, columns]
+        expected = expected.chunk(rows.ranks, 1)[rows.rank].float()
+        self._compare(found, expected, whole.float().abs().amax(1, keepdim=True), " with the constants of the experts")
+
+    def _compare(self, found: torch.Tensor, expected: torch.Tensor, largest: torch.Tensor, what: str) -> None:
         # Sums in another order round differently, which moves a few values to the next code of the quantizer.
-        wrong = (found - expected).abs() / x.float().abs().amax(1, keepdim=True)
+        wrong = (found - expected).abs() / largest
         quantizer = self.spec.quantizer
         limit = 0.02 if quantizer is None else 0.02 + 2.2 / quantizer.levels
         if not (wrong.max() <= limit and (wrong > 0.02).float().mean() < 0.02):
             raise RuntimeError(
-                f"{self.name} ({self.role}): {rows.describe()} computes something else on this GPU than the tensor operations "
+                f"{self.name} ({self.role}){what}: {self.rows.describe()} computes something else on this GPU than the tensor operations "
                 f"on the CPU: features differ by up to {float(wrong.max()):.3g} of the largest one of their row."
             )
 
     def describe(self) -> dict:
-        return {"name": self.name, "role": self.role, "kernel": self.kernel, **self.rows.describe()}
+        constants = {} if self.offsets is None else {"offsets": self.offsets.shape[0]}
+        return {"name": self.name, "role": self.role, "kernel": self.kernel, **self.rows.describe(), **constants}
 
 
 #: The sites of this process. Their numbers are part of compiled graphs, which vLLM keeps on disk: a number stands for the
@@ -197,11 +260,14 @@ def _permuted(loader, columns: torch.Tensor):
 
 @register_weight_loader_v2_supported_method
 class RowsLinearMethod(_Checked, UnquantizedLinearMethod):
-    """Dense weights behind the transform and the quantizer of the input. Without a site: vLLM's linear as it is."""
+    """Dense weights behind the transform and the quantizer of the input. Without a site: vLLM's linear as it is.
 
-    def __init__(self, config: "AutoQuantConfig", site: Site | None) -> None:
+    ``offsets``: the checkpoint linears whose constants are added to the output, in the order vLLM has them in this one.
+    """
+
+    def __init__(self, config: "AutoQuantConfig", site: Site | None, offsets: tuple[str, ...] = ()) -> None:
         super().__init__()
-        self.config, self.site, self.sites = config, site, () if site is None else (site,)
+        self.config, self.site, self.sites, self.offsets = config, site, () if site is None else (site,), offsets
 
     def create_weights(self, layer, *args, **kwargs) -> None:
         super().create_weights(layer, *args, **kwargs)
@@ -213,8 +279,26 @@ class RowsLinearMethod(_Checked, UnquantizedLinearMethod):
             layer._input_quant_key = _FUSED
 
     def process_weights_after_loading(self, layer) -> None:
+        if self.offsets:
+            self._load_offsets(layer)  # first: vLLM picks the GEMM by whether there is a bias
         super().process_weights_after_loading(layer)
         self._ready()
+
+    def _load_offsets(self, layer) -> None:
+        """Give ``layer`` the constants as its bias, split over the ranks by the loader it has for one."""
+        if layer.bias is not None and not getattr(layer.bias, "auto_quant", False):
+            raise RuntimeError(f"{layer.prefix}: this linear has a bias of its own, the plan adds another one")
+        weight = layer.weight
+        bias = torch.nn.Parameter(torch.full((weight.shape[0],), torch.nan, dtype=weight.dtype, device=weight.device), requires_grad=False)
+        # ``output_dim`` is what vLLM's column-parallel linears set for a bias; the other loaders copy all of it
+        bias.output_dim, bias.weight_loader, bias.auto_quant = 0, layer.weight_loader, True
+        layer.bias = bias
+        vectors = [self.config.plan.offsets_of(name)[0] for name in self.offsets]
+        for shard, vector in zip(_shards(layer, vectors), vectors, strict=True):
+            layer.weight_loader(bias, vector, *shard)
+        if bias.isnan().any():
+            raise RuntimeError(f"{layer.prefix}: the constants of {', '.join(self.offsets)} do not cover its outputs")
+        self.config.loaded_offsets.update(self.offsets)
 
     def apply(self, layer, x, bias=None) -> torch.Tensor:
         if isinstance(x, QuantizedActivation):  # the SwiGLU in front has done it
@@ -223,6 +307,39 @@ class RowsLinearMethod(_Checked, UnquantizedLinearMethod):
         elif self.site is not None:
             x = torch.ops.vllm.auto_quant_rows(x, self.site.id)
         return super().apply(layer, x, bias)
+
+
+@register_weight_loader_v2_supported_method
+class PlainLinearMethod(RowsLinearMethod):
+    """A linear outside the plan. The type of its own keeps vLLM from merging it with one whose input is transformed."""
+
+
+@register_weight_loader_v2_supported_method
+class IndexerLinearMethod(RowsLinearMethod):
+    """Qwen4's token index, whose input is another one than that of q, k and v even if it is quantized as well."""
+
+
+def _shards(layer, vectors: list[torch.Tensor]) -> list[tuple]:
+    """For each of the vectors that make up the bias of ``layer``: what its loader calls the place."""
+    if isinstance(layer, QKVParallelLinear):
+        if len(vectors) != 3:
+            raise ValueError(f"{layer.prefix}: {len(vectors)} constants for q, k and v")
+        return [("q",), ("k",), ("v",)]
+    if not isinstance(layer, MergedColumnParallelLinear):
+        if len(vectors) != 1:
+            raise ValueError(f"{layer.prefix}: {len(vectors)} constants for one linear")
+        return [()]
+    shards, at = [], 0
+    for vector in vectors:  # a checkpoint linear can be several of vLLM's outputs (q, k and v of a linear attention)
+        first, size = at, 0
+        while size < vector.numel() and at < len(layer.output_sizes):
+            size, at = size + layer.output_sizes[at], at + 1
+        if size != vector.numel():
+            raise ValueError(f"{layer.prefix}: {vector.numel()} constants do not fit the outputs {layer.output_sizes}")
+        shards.append((first,) if at == first + 1 else (tuple(range(first, at)),))
+    if at != len(layer.output_sizes):
+        raise ValueError(f"{layer.prefix}: no constants for the outputs from {at} of {layer.output_sizes}")
+    return shards
 
 
 def _fused_swiglu(x: torch.Tensor, linear) -> QuantizedActivation:
@@ -247,18 +364,24 @@ class RowsExperts(TritonExperts):
 
     reads: Site | None = None
     product: Site | None = None
+    _experts: torch.Tensor | None = None
 
-    def apply(self, output, hidden_states, *args, **kwargs):
+    def apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids, *args, **kwargs):
         if self.reads is not None:  # per token, so once for all experts that read it
             hidden_states = self.reads(hidden_states)
-        return super().apply(output, hidden_states, *args, **kwargs)
+        # The first GEMM writes the row of the k-th expert of token t to t * top_k + k, in the order of the ids.
+        self._experts = topk_ids if self.product is not None and self.product.offsets is not None else None
+        try:
+            return super().apply(output, hidden_states, w1, w2, topk_weights, topk_ids, *args, **kwargs)
+        finally:
+            self._experts = None
 
     def activation(self, activation, output, input, **kwargs) -> None:
         if self.product is None:
             return super().activation(activation, output, input, **kwargs)
         if activation != MoEActivation.SILU or self.activation_config.clamp_limit is not None:
             raise NotImplementedError(f"{self.product.name}: experts with the activation {activation} are not supported")
-        self.product(input, swiglu=True, out=output)
+        self.product(input, swiglu=True, out=output, experts=self._experts)
 
 
 class RowsMoEMethod(_Checked, UnquantizedFusedMoEMethod):
@@ -269,6 +392,7 @@ class RowsMoEMethod(_Checked, UnquantizedFusedMoEMethod):
         self.config, self.reads, self.product = config, reads, product
         self.sites = tuple(site for site in (reads, product) if site is not None)
         self.unquantized_backend, self.experts_cls = UnquantizedMoeBackend.TRITON, RowsExperts
+        self.offsets: tuple[str, ...] = ()
 
     def create_weights(self, layer, *args, **kwargs) -> None:
         super().create_weights(layer, *args, **kwargs)
@@ -285,7 +409,22 @@ class RowsMoEMethod(_Checked, UnquantizedFusedMoEMethod):
 
     def process_weights_after_loading(self, layer) -> None:
         super().process_weights_after_loading(layer)
+        if self.offsets:
+            self._load_offsets()
         self._ready()
+
+    def _load_offsets(self) -> None:
+        """``[gate, up]`` constants of every expert for the features of this rank, the lines numbered as the router does."""
+        rows, tables = self.product.rows, []
+        for name in self.offsets:
+            table = torch.stack(self.config.plan.offsets_of(name))
+            if table.shape != (self.moe.num_logical_experts, rows.spec.features):
+                raise ValueError(
+                    f"{name}: constants {tuple(table.shape)} for {self.moe.num_logical_experts} experts of {rows.spec.features} features"
+                )
+            tables.append(table.chunk(rows.ranks, 1)[rows.rank])
+        self.product.offsets = torch.cat(tables, 1).contiguous().to(self.config.device)
+        self.config.loaded_offsets.update(self.offsets)
 
 
 class _KeyCacheAttention(Attention):
@@ -365,11 +504,13 @@ class AutoQuantConfig(QuantizationConfig):
     def _forget(self) -> None:
         self.sites: dict[tuple[str, str], Site] = {}
         self.placed: set[str] = set()
+        self.placed_offsets: set[str] = set()
+        self.loaded_offsets: set[str] = set()
         self.verified = False
         self.checked: set = set()
 
     def __getstate__(self) -> dict:
-        return {**self.__dict__, "sites": {}, "placed": set(), "verified": False, "checked": set()}
+        return {**self.__dict__, "sites": {}, "placed": set(), "placed_offsets": set(), "loaded_offsets": set(), "verified": False, "checked": set()}
 
     # -- what vLLM asks ----------------------------------------------------------------------------------------------
 
@@ -417,7 +558,7 @@ class AutoQuantConfig(QuantizationConfig):
             )
         name = layer_name(prefix)
         if isinstance(layer, LinearBase):
-            return RowsLinearMethod(self, None if name is None else self._linear(layer, name))
+            return self._linear_method(layer, name)
         if isinstance(layer, RoutedExperts):
             return self._experts(layer, name)
         if isinstance(layer, Attention):
@@ -439,6 +580,8 @@ class AutoQuantConfig(QuantizationConfig):
             raise NotImplementedError("LoRA adapters are not supported with this checkpoint: they were not made for rotated weights")
         if vllm_config.speculative_config is not None:
             raise NotImplementedError("speculative decoding is not supported with this checkpoint")
+        if self.plan.offsets and vllm_config.parallel_config.enable_eplb:
+            raise NotImplementedError("expert load balancing is not supported with this checkpoint: its experts have constants of their own")
         if vllm_config.parallel_config.tensor_parallel_size > 1:
             # Two collectives of one communicator on two streams may replay in another order on every rank and deadlock.
             os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
@@ -450,7 +593,7 @@ class AutoQuantConfig(QuantizationConfig):
     def _site(self, name: str, role: str, spec: Spec, ranks: int, rank: int) -> Site | None:
         if is_plain(spec):
             return None
-        site = Site(name, role, spec, ranks, rank)
+        site = Site(name, role, spec, ranks, rank, self.plan.vector(spec.scale), self.plan.vector(spec.shift))
         key = f"{self.plan.digest}/{ranks}/{rank}/{name}/{role}"
         site.id = int.from_bytes(hashlib.sha256(key.encode()).digest()[:7], "big")
         _SITES[site.id] = self.sites[name, role] = site
@@ -464,9 +607,30 @@ class AutoQuantConfig(QuantizationConfig):
         self.placed.update(name for name in names if name in self.plan.linears)
         return specs.pop()
 
-    def _linear(self, layer, name: str) -> Site | None:
+    def _constants(self, names: list[str], where: str) -> tuple[str, ...]:
+        """Those of the checkpoint linears ``names`` that have a constant behind them: all or none."""
+        planned = tuple(name for name in names if name in self.plan.offsets)
+        if planned and len(planned) != len(names):
+            raise ValueError(f"{where} fuses {names}, and only {planned} have a constant behind them")
+        self.placed_offsets.update(planned)
+        return planned
+
+    def _parts(self, name: str) -> list[str]:
+        """The linears of the checkpoint that vLLM's linear ``name`` consists of."""
         parent, _, leaf = name.rpartition(".")
-        spec = self._planned([f"{parent}.{part}" for part in self.packed_modules_mapping.get(leaf) or [leaf]], name)
+        return [f"{parent}.{part}" for part in self.packed_modules_mapping.get(leaf) or [leaf]]
+
+    def _linear_method(self, layer, name: str | None) -> RowsLinearMethod:
+        if type(layer).__name__ == "Qwen4ExpQSAQKVIndexerLinear":
+            raise RuntimeError(f"{name}: vLLM merged the token index into q, k and v, which read another input")
+        site = None if name is None else self._linear(layer, name)
+        offsets = () if name is None else self._constants(self._parts(name), name)
+        if name is not None and name.endswith(".indexer.index_qk_proj"):
+            return IndexerLinearMethod(self, site, offsets)
+        return PlainLinearMethod(self, None) if site is None and not offsets else RowsLinearMethod(self, site, offsets)
+
+    def _linear(self, layer, name: str) -> Site | None:
+        spec = self._planned(self._parts(name), name)
         if spec is None:
             return None
         if int(layer.input_size) != spec.features:
@@ -488,10 +652,14 @@ class AutoQuantConfig(QuantizationConfig):
             raise NotImplementedError(
                 f"{name}: {ranks} ranks hold {moe.intermediate_size_per_partition} features of each expert, which has {product.features}"
             )
-        return RowsMoEMethod(
+        method = RowsMoEMethod(
             self, moe, None if reads is None else self._site(name, "expert_input", reads, 1, 0),
             None if product is None else self._site(name, "expert_product", product, ranks, rank),
         )
+        method.offsets = self._constants([f"{name}.*.gate_proj", f"{name}.*.up_proj"], name)
+        if method.offsets and method.product is None:
+            raise NotImplementedError(f"{name}: constants behind experts whose products are not transformed are not supported")
+        return method
 
     def _keys(self, layer, name: str | None) -> KeyCacheMethod | None:
         name = None if name is None else name.removesuffix(".attn")
@@ -542,6 +710,9 @@ class AutoQuantConfig(QuantizationConfig):
                 f"vLLM's model has no place for {len(missing)} of the inputs that the checkpoint needs transformed or quantized: "
                 f"{', '.join(missing[:6])}{', ...' if len(missing) > 6 else ''}. Running it would compute another function."
             )
+        missing = sorted(name for name in self.plan.offsets.keys() - self.placed_offsets if int(name.split(".")[1]) in local)
+        if missing:
+            raise RuntimeError(f"vLLM's model has no place for the constants behind {len(missing)} linears: {', '.join(missing[:6])}")
         self.verified = True
         kinds = sorted({"fused kernel" if site.kernel else "tensor operations" for site in self.sites.values()})
         logger.info(
@@ -549,8 +720,13 @@ class AutoQuantConfig(QuantizationConfig):
             "floating point: this is no low-bit acceleration.", self.plan.digest, len(self.sites), len(local), ", ".join(kinds),
         )
 
+    @property
+    def complete(self) -> bool:
+        """Whether every place of the plan was found and every constant behind a linear of this process was loaded."""
+        return self.verified and self.loaded_offsets == self.placed_offsets
+
     def check(self, site: Site) -> None:
-        kind = site.spec, site.rows.ranks
+        kind = site.spec, site.rows.ranks, None if site.offsets is None else site.name
         if kind not in self.checked:
             self.checked.add(kind)
             site.check(torch.bfloat16)
@@ -562,6 +738,12 @@ class QuantizersConfig(AutoQuantConfig):
     method = QUANTIZERS_METHOD
 
 
+class LocalRotationConfig(AutoQuantConfig):
+    """The same for a checkpoint with a local rotation, whose transforms have scales, shifts and constants."""
+
+    method = QUANT_METHOD
+
+
 class WorkerExtension:
     """``worker_extension_cls``: lets ``collective_rpc("auto_quant_report")`` ask every rank what it applied."""
 
@@ -570,7 +752,7 @@ class WorkerExtension:
         if not isinstance(config, AutoQuantConfig):
             return {"plan": None, "sites": []}
         sites = [{**s.describe(), "rows": 0 if s.count is None else int(s.count)} for s in config.sites.values()]
-        return {"plan": config.plan.digest, "verified": config.verified, "sites": sites}
+        return {"plan": config.plan.digest, "verified": config.complete, "offsets": len(config.loaded_offsets), "sites": sites}
 
 
 def register() -> None:
@@ -581,6 +763,7 @@ def register() -> None:
     direct_register_custom_op("auto_quant_swiglu_rows", _swiglu_op, fake_impl=_swiglu_fake)
     register_quantization_config(ONLINE_HADAMARD_METHOD)(AutoQuantConfig)
     register_quantization_config(QUANTIZERS_METHOD)(QuantizersConfig)
+    register_quantization_config(QUANT_METHOD)(LocalRotationConfig)
     ReplicatedLinear.register_oot(_PlannedReplicatedLinear)
     fused_act_quant._FUSED_ACT_QUANT[SiluAndMul, _FUSED] = _fused_swiglu
 

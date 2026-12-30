@@ -1,6 +1,7 @@
 """The operations of :class:`~auto_quant.serving.rows.Rows` in fused GPU kernels.
 
-One launch reads an activation once and writes it once: SwiGLU, the butterflies, the matrix across the runs (the 12 x 12
+One launch reads an activation once and writes it once: SwiGLU (behind the constants of the two factors, where a linear in
+front of it has some that its GEMM cannot add), the shift and the scales of a local rotation, the butterflies, the matrix across the runs (the 12 x 12
 factor of 12288 features), the norm, the cast and the quantizer happen in registers, row by row. Over several ranks it is
 one launch before the all-to-all and one behind it, and a third if a range spans the ranks. As in
 :mod:`~auto_quant.kernels.activation_triton` every product and sum is rounded on its own and in the same order as in the
@@ -43,12 +44,30 @@ if triton is not None:
         return (x + NEAREST) - NEAREST
 
     @triton.jit
-    def _load(x_ptr, at, keep, half, SWIGLU: tl.constexpr):
+    def _load(
+        x_ptr, offsets_ptr, ids_ptr, shift_ptr, scale_ptr, r, column, rows, stride, half,
+        SWIGLU: tl.constexpr, OFFSETS: tl.constexpr, SHIFT: tl.constexpr, SCALE: tl.constexpr,
+    ):
+        """Features ``column`` (below ``half``, the width) of the rows ``r``, in front of the butterflies."""
+        inside = column < half
+        keep = (r < rows)[:, None] & inside[None, :]
+        at = r[:, None] * stride + column[None, :]
         x = tl.load(x_ptr + at, mask=keep, other=0.0).to(tl.float32)
         if SWIGLU:  # as vLLM's silu_and_mul: SiLU is rounded to the type of the activation before the product
             up = tl.load(x_ptr + at + half, mask=keep, other=0.0).to(tl.float32)
+            if OFFSETS:  # the row of the table is that of the expert, and the sum has the type of a linear's output
+                expert = tl.load(ids_ptr + r, mask=r < rows, other=0).to(tl.int64)
+                where = expert[:, None] * stride + column[None, :]
+                x += tl.load(offsets_ptr + where, mask=keep, other=0.0).to(tl.float32)
+                up += tl.load(offsets_ptr + where + half, mask=keep, other=0.0).to(tl.float32)
+                x = x.to(x_ptr.dtype.element_ty).to(tl.float32)
+                up = up.to(x_ptr.dtype.element_ty).to(tl.float32)
             x = tl.div_rn(x, 1.0 + tl.extra.cuda.libdevice.exp(-x)).to(x_ptr.dtype.element_ty).to(tl.float32)
             x = (x * up).to(x_ptr.dtype.element_ty).to(tl.float32)
+        if SHIFT:
+            x = x - tl.load(shift_ptr + column, mask=inside, other=0.0)[None, :]
+        if SCALE:
+            x = x * tl.load(scale_ptr + column, mask=inside, other=0.0)[None, :]
         return x
 
     @triton.jit
@@ -144,9 +163,11 @@ if triton is not None:
 
     @triton.jit
     def _whole(
-        x_ptr, y_ptr, signs_ptr, bounds_ptr, count_ptr, rows, width, stride, norm, clip,
+        x_ptr, y_ptr, signs_ptr, bounds_ptr, count_ptr, offsets_ptr, ids_ptr, shift_ptr, scale_ptr,
+        rows, width, stride, norm, clip,
         RUN: tl.constexpr, RUNS: tl.constexpr, PAD: tl.constexpr, FIRST: tl.constexpr, LAST: tl.constexpr,
-        ROWS: tl.constexpr, SWIGLU: tl.constexpr, HADAMARD: tl.constexpr, LEVELS: tl.constexpr, SYM: tl.constexpr,
+        ROWS: tl.constexpr, SWIGLU: tl.constexpr, OFFSETS: tl.constexpr, SHIFT: tl.constexpr, SCALE: tl.constexpr,
+        HADAMARD: tl.constexpr, LEVELS: tl.constexpr, SYM: tl.constexpr,
         GROUP: tl.constexpr, NATIVE: tl.constexpr, BOUNDS: tl.constexpr,
     ):
         """Everything for ``ROWS`` rows that are on this GPU in full."""
@@ -154,14 +175,16 @@ if triton is not None:
         r = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
         j = tl.arange(0, RUN)
         if RUNS == 1:
-            keep = (r < rows)[:, None] & (j < width)[None, :]
-            x = _load(x_ptr, r[:, None] * stride + j[None, :], keep, width, SWIGLU)
+            x = _load(x_ptr, offsets_ptr, ids_ptr, shift_ptr, scale_ptr, r, j, rows, stride, width, SWIGLU, OFFSETS, SHIFT, SCALE)
             x = _butterflies(x, ROWS, RUN, FIRST, LAST)
         else:
             k = tl.arange(0, PAD)
             x = tl.zeros((ROWS, PAD, RUN), dtype=tl.float32)
             for s in range(0, RUNS):
-                v = _load(x_ptr, r[:, None] * stride + s * RUN + j[None, :], (r < rows)[:, None], width, SWIGLU)
+                v = _load(
+                    x_ptr, offsets_ptr, ids_ptr, shift_ptr, scale_ptr, r, s * RUN + j, rows, stride, width,
+                    SWIGLU, OFFSETS, SHIFT, SCALE,
+                )
                 v = _butterflies(v, ROWS, RUN, FIRST, LAST)
                 sign = tl.load(signs_ptr + k * RUNS + s, mask=k < RUNS, other=0.0)
                 x += sign[None, :, None] * v[:, None, :]
@@ -170,9 +193,9 @@ if triton is not None:
 
     @triton.jit
     def _spread(
-        x_ptr, y_ptr, count_ptr, rows, width, stride,
+        x_ptr, y_ptr, count_ptr, offsets_ptr, ids_ptr, shift_ptr, scale_ptr, rows, width, stride,
         RUN: tl.constexpr, PER: tl.constexpr, SHARE: tl.constexpr, FIRST: tl.constexpr, LAST: tl.constexpr,
-        ROWS: tl.constexpr, SWIGLU: tl.constexpr,
+        ROWS: tl.constexpr, SWIGLU: tl.constexpr, OFFSETS: tl.constexpr, SHIFT: tl.constexpr, SCALE: tl.constexpr,
     ):
         """:meth:`Rows.spread` of one of the ``PER`` runs on this rank."""
         _count(count_ptr, rows)
@@ -180,7 +203,9 @@ if triton is not None:
         s = tl.program_id(1)
         j = tl.arange(0, RUN)
         keep = (r < rows)[:, None]
-        x = _load(x_ptr, r[:, None] * stride + s * RUN + j[None, :], keep, width, SWIGLU)
+        x = _load(
+            x_ptr, offsets_ptr, ids_ptr, shift_ptr, scale_ptr, r, s * RUN + j, rows, stride, width, SWIGLU, OFFSETS, SHIFT, SCALE
+        )
         x = _butterflies(x, ROWS, RUN, FIRST, LAST)
         at = (((j // SHARE)[None, :] * rows + r[:, None]) * PER + s) * SHARE + (j % SHARE)[None, :]
         tl.store(y_ptr + at, x, mask=keep)
@@ -224,13 +249,22 @@ def _programs(rows: int, tile: int) -> int:
     return (rows + tile - 1) // tile
 
 
-def process(rows: Rows, x: torch.Tensor, count: torch.Tensor, *, swiglu: bool = False, out: torch.Tensor | None = None) -> torch.Tensor:
-    """``rows(x)``; with ``swiglu`` ``x`` is ``[gate, up]``, twice as wide. ``count`` (int64) grows by the number of rows."""
+def process(
+    rows: Rows, x: torch.Tensor, count: torch.Tensor, *, swiglu: bool = False, out: torch.Tensor | None = None,
+    offsets: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """``rows(x)``; with ``swiglu`` ``x`` is ``[gate, up]``, twice as wide. ``count`` (int64) grows by the number of rows.
+
+    ``offsets``: a table as wide as ``x`` and the number of its line for every row, which is added to it before the SwiGLU.
+    """
+    rows.require_vectors()
     stride = rows.width * (2 if swiglu else 1)
     shape = (*x.shape[:-1], rows.width)
     x = x.reshape(-1, stride).contiguous()
     n = x.shape[0]
     y = x.new_empty((n, rows.width)) if out is None else out.view(n, rows.width)
+    if offsets is not None and not (swiglu and offsets[0].shape[1] == stride and offsets[1].numel() == n):
+        raise ValueError(f"offsets {tuple(offsets[0].shape)} for {offsets[1].numel()} rows do not fit {n} rows of {stride}")
     if n == 0:
         return y.view(shape)
     q, hadamard = rows.spec.quantizer, bool(rows.spec.size)
@@ -238,6 +272,9 @@ def process(rows: Rows, x: torch.Tensor, count: torch.Tensor, *, swiglu: bool = 
     signs = x if rows.signs is None else rows.signs
     clip = 1.0 if q is None else q.clip_ratio
     first = _log2(rows.spec.block) if hadamard else 0
+    table, ids = (x, x) if offsets is None else (offsets[0].contiguous(), offsets[1].reshape(-1).contiguous())
+    front = (table, ids, x if rows.shift is None else rows.shift, x if rows.scale is None else rows.scale)
+    loads = {"SWIGLU": swiglu, "OFFSETS": offsets is not None, "SHIFT": rows.shift is not None, "SCALE": rows.scale is not None}
     grid = {"num_warps": 8, "enable_fp_fusion": False}
     common = {"LEVELS": 0 if q is None else q.levels, "SYM": q is not None and q.sym, "NATIVE": rows.grouped, "BOUNDS": rows.shared_range}
     with torch.cuda.device(x.device):
@@ -246,8 +283,8 @@ def process(rows: Rows, x: torch.Tensor, count: torch.Tensor, *, swiglu: bool = 
             sent = x.new_empty((rows.ranks, n, per, rows.share), dtype=torch.float32)
             tile = max(1, _TILE // rows.run)
             _spread[(_programs(n, tile), per)](
-                x, sent, count, n, rows.width, stride, RUN=rows.run, PER=per, SHARE=rows.share, FIRST=first,
-                LAST=first + rows.last, ROWS=tile, SWIGLU=swiglu, **grid,
+                x, sent, count, *front, n, rows.width, stride, RUN=rows.run, PER=per, SHARE=rows.share, FIRST=first,
+                LAST=first + rows.last, ROWS=tile, **loads, **grid,
             )
             got = rows.exchange(sent)
             wide = pad * rows.share
@@ -263,8 +300,8 @@ def process(rows: Rows, x: torch.Tensor, count: torch.Tensor, *, swiglu: bool = 
             wide = pad * run
             tile = max(1, _TILE // wide)
             _whole[(_programs(n, tile),)](
-                x, y, signs, bounds, count, n, rows.width, stride, rows.norm, clip, RUN=run, RUNS=rows.runs, PAD=pad,
-                FIRST=first, LAST=first + rows.last, ROWS=tile, SWIGLU=swiglu, HADAMARD=hadamard,
+                x, y, signs, bounds, count, *front, n, rows.width, stride, rows.norm, clip, RUN=run, RUNS=rows.runs, PAD=pad,
+                FIRST=first, LAST=first + rows.last, ROWS=tile, **loads, HADAMARD=hadamard,
                 GROUP=rows.group if rows.grouped else wide, **common, **grid,
             )
         if rows.shared_range:
