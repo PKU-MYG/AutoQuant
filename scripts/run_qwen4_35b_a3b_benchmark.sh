@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Launch the resumable Qwen4-35B-A3B quantization & 10+3 evaluation benchmark.
-# Requires transformers >= 5.26 (Python >= 3.11) and tiktoken, and vLLM >= 0.36 for the evaluation
-# (or EVAL_BACKEND=hf for transformers on several GPUs, about 4-5x slower).
+# Requires transformers >= 5.26 (Python >= 3.11) and tiktoken. The evaluation runs in transformers;
+# EVAL_BACKEND=vllm VLLM_PYTHON=/path/to/vllm-0.36/bin/python runs it in vLLM (>= 0.36).
 #
 # Example:
 #   MODEL_PATH=/share/models/Qwen4-35B-A3B \
 #   DATASET_ROOT=/path/to/datasets \
 #   RC_DATA_DIR=/path/to/rc_data \
-#   GPUS=0,1 EVAL_GPUS=0,1 VLLM_PYTHON=/path/to/vllm-0.36/bin/python \
+#   GPUS=0,1 EVAL_GPUS=0,1 \
 #   bash scripts/run_qwen4_35b_a3b_benchmark.sh --precisions W3A16,W4A16,W4A4,W2A16
 set -euo pipefail
 

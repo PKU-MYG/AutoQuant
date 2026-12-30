@@ -10,7 +10,7 @@ Runs the complete quantization & evaluation protocol on AutoQuant:
   - Evaluation:
       Stage 1: Quantize (2-GPU torchrun + disk_layerwise + timing.json)
       Stage 2: Fresh-reload WikiText-2 test PPL + Full-vocabulary KL + KL@20
-      Stage 3: Strict 10-task QA (vLLM TP=N with EngineEvidence; --eval-backend hf for transformers on several GPUs)
+      Stage 3: Strict 10-task QA (vLLM TP=N with EngineEvidence for Qwen3.5; HF multi-GPU for Qwen4, or vLLM with --eval-backend vllm)
       Stage 4: Strict 3-RC (GSM8K 1,319 + MATH-500 500 + HumanEval+ 164)
       Stage 5: Verify completion & auto-clean large checkpoint weights (unless --keep-checkpoints)
 """
@@ -53,7 +53,8 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Qwen4-35B-A3B",
         "short": "Q4",
         "rotation_scheme": "local",
-        "eval_backend": "vllm",  # needs vLLM >= 0.36 (Qwen4MoeForConditionalGeneration)
+        # --eval-backend vllm needs vLLM >= 0.36 (Qwen4MoeForConditionalGeneration). The rows of one table share an engine.
+        "eval_backend": "hf",
         "default_vllm_offload_gb": 16.0,
         "default_vllm_gpu_util": 0.86,
         "vllm_enforce_eager": True,
