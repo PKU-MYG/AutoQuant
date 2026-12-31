@@ -55,10 +55,9 @@ GPUS=0,1 \
 EVAL_GPUS=0,1 \
 EVAL_BACKEND=vllm \
 VLLM_PYTHON=/path/to/vllm-0.36/bin/python \
-VLLM_CPU_OFFLOAD_GB=16 \
 bash scripts/run_qwen4_35b_a3b_benchmark.sh
 ```
 
-Arms of one table must share an engine: leave out `EVAL_BACKEND` to continue a table whose earlier rows came from HF. `verify_vllm_parity.py` compares the two engines on one checkpoint.
+The defaults of vLLM (24 GB offloaded per GPU, memory utilization 0.95) are the fastest measured on 2x RTX 4090. Arms of one table must share an engine: leave out `EVAL_BACKEND` to continue a table whose earlier rows came from HF. `verify_vllm_parity.py` compares the two engines on one checkpoint.
 
 Single-arm YAML configs are also provided under `configs/qwen3.5/` and `configs/qwen4/` for direct `torchrun ... scripts/run_quantization.py --config ...` launches.
