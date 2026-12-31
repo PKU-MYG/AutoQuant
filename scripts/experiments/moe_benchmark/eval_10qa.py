@@ -207,7 +207,7 @@ def main() -> None:
         "raw_report_summary": {
             "coverage": report.get("coverage"),
             "runtime_format": report.get("runtime_format"),
-            "engine_evidence": report.get("engine_evidence") or (report.get("backend_config") or {}).get("engine_evidence"),
+            "engine_evidence": (report.get("serving_plan") or {}).get("replicas"),
             "average": report.get("average"),
         },
     }
