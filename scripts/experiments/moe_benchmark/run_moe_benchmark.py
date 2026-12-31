@@ -55,8 +55,11 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "rotation_scheme": "local",
         # --eval-backend vllm needs vLLM >= 0.36 (Qwen4MoeForConditionalGeneration). The rows of one table share an engine.
         "eval_backend": "hf",
-        "default_vllm_offload_gb": 16.0,
-        "default_vllm_gpu_util": 0.86,
+        # Measured on 2x RTX 4090: the hybrid cache needs many blocks per request, so more offloading serves more requests, and
+        # copying a layer in bulk is faster than reading its offloaded weights in place.
+        "default_vllm_offload_gb": 24.0,
+        "default_vllm_gpu_util": 0.95,
+        "vllm_env": {"VLLM_WEIGHT_OFFLOADING_DISABLE_UVA": "1"},
         "vllm_enforce_eager": True,
         "vllm_triton_attn": True,
         "token_mask_note": (
@@ -421,6 +424,9 @@ def run_arm(entry: dict[str, Any], args: argparse.Namespace, profile: dict[str, 
     eval_gpus = [int(g.strip()) for g in (args.eval_gpus or args.gpus).split(",") if g.strip()]
     qpy = args.quant_python or sys.executable
     vpy = args.vllm_python or qpy
+    if args.eval_backend == "vllm":
+        for name, value in profile.get("vllm_env", {}).items():
+            os.environ.setdefault(name, value)
 
     st.update({
         "exp_id": eid,
