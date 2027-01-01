@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Strict 10-Task QA evaluator for Qwen3.5-35B-A3B (vLLM + EngineEvidence) and Qwen4-35B-A3B (HF multi-GPU).
+"""Strict 10-Task QA evaluator for Qwen3.5-35B-A3B and Qwen4-35B-A3B (vLLM + EngineEvidence, or HF multi-GPU).
 
 Evaluates all 10 tasks from `eval.qa.DEFAULT_QA_TASKS`:
   piqa, hellaswag, arc_easy, arc_challenge, winogrande, openbookqa,
@@ -207,7 +207,7 @@ def main() -> None:
         "raw_report_summary": {
             "coverage": report.get("coverage"),
             "runtime_format": report.get("runtime_format"),
-            "engine_evidence": report.get("engine_evidence") or (report.get("backend_config") or {}).get("engine_evidence"),
+            "engine_evidence": (report.get("serving_plan") or {}).get("replicas"),
             "average": report.get("average"),
         },
     }

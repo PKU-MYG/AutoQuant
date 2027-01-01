@@ -10,7 +10,7 @@ Runs the complete quantization & evaluation protocol on AutoQuant:
   - Evaluation:
       Stage 1: Quantize (2-GPU torchrun + disk_layerwise + timing.json)
       Stage 2: Fresh-reload WikiText-2 test PPL + Full-vocabulary KL + KL@20
-      Stage 3: Strict 10-task QA (vLLM TP=N with EngineEvidence for Qwen3.5; HF multi-GPU for Qwen4)
+      Stage 3: Strict 10-task QA (vLLM TP=N with EngineEvidence for Qwen3.5; HF multi-GPU for Qwen4, or vLLM with --eval-backend vllm)
       Stage 4: Strict 3-RC (GSM8K 1,319 + MATH-500 500 + HumanEval+ 164)
       Stage 5: Verify completion & auto-clean large checkpoint weights (unless --keep-checkpoints)
 """
@@ -53,11 +53,15 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Qwen4-35B-A3B",
         "short": "Q4",
         "rotation_scheme": "local",
-        "eval_backend": "hf",  # vLLM refuses rotation.scheme=local by design
-        "default_vllm_offload_gb": 0.0,
-        "default_vllm_gpu_util": 0.86,
-        "vllm_enforce_eager": False,
-        "vllm_triton_attn": False,
+        # --eval-backend vllm needs vLLM >= 0.36 (Qwen4MoeForConditionalGeneration). The rows of one table share an engine.
+        "eval_backend": "hf",
+        # Measured on 2x RTX 4090: the hybrid cache needs many blocks per request, so more offloading serves more requests, and
+        # copying a layer in bulk is faster than reading its offloaded weights in place.
+        "default_vllm_offload_gb": 24.0,
+        "default_vllm_gpu_util": 0.95,
+        "vllm_env": {"VLLM_WEIGHT_OFFLOADING_DISABLE_UVA": "1"},
+        "vllm_enforce_eager": True,
+        "vllm_triton_attn": True,
         "token_mask_note": (
             "Cumulative token mask (Scheme C) is unsupported for hyper-connections and gated shared experts in Qwen4-35B-A3B; "
             "evaluating standard paired ReQuant (alpha=0.5, beta=0.25, token_mask=none)."
@@ -420,6 +424,9 @@ def run_arm(entry: dict[str, Any], args: argparse.Namespace, profile: dict[str, 
     eval_gpus = [int(g.strip()) for g in (args.eval_gpus or args.gpus).split(",") if g.strip()]
     qpy = args.quant_python or sys.executable
     vpy = args.vllm_python or qpy
+    if args.eval_backend == "vllm":
+        for name, value in profile.get("vllm_env", {}).items():
+            os.environ.setdefault(name, value)
 
     st.update({
         "exp_id": eid,
@@ -546,7 +553,7 @@ def run_arm(entry: dict[str, Any], args: argparse.Namespace, profile: dict[str, 
             qa_dir = rdir / "qa10"
             qa_sum_file = qa_dir / "qa10_summary.json"
             if not qa_sum_file.is_file():
-                backend = profile["eval_backend"]
+                backend = args.eval_backend
                 eval_py = vpy if backend == "vllm" else qpy
                 for attempt in range(1, 3):
                     if qa_dir.exists() and not qa_sum_file.is_file():
@@ -598,7 +605,7 @@ def run_arm(entry: dict[str, Any], args: argparse.Namespace, profile: dict[str, 
             rc_out = rdir / "rc3"
             rc_sum_file = rc_out / "summary.json"
             if not rc_sum_file.is_file():
-                backend = profile["eval_backend"]
+                backend = args.eval_backend
                 eval_py = vpy if backend == "vllm" else qpy
                 for attempt in range(1, 3):
                     cmd = [
@@ -678,6 +685,7 @@ def main() -> None:
     p.add_argument("--only", nargs="*", default=None, help="Explicit list of exp_ids to run in exact order")
     p.add_argument("--quant-python", default=None)
     p.add_argument("--vllm-python", default=None)
+    p.add_argument("--eval-backend", choices=("vllm", "hf"), default=None, help="Engine of the 10-QA and 3-RC stages (default: that of the model profile)")
     p.add_argument("--extra-pythonpath", default=None)
     p.add_argument("--vllm-cpu-offload-gb", type=float, default=None)
     p.add_argument("--vllm-gpu-memory-utilization", type=float, default=None)
@@ -693,6 +701,8 @@ def main() -> None:
     args = p.parse_args()
 
     profile = MODEL_PROFILES[args.model]
+    if args.eval_backend is None:
+        args.eval_backend = profile["eval_backend"]
     if args.vllm_cpu_offload_gb is None:
         args.vllm_cpu_offload_gb = profile["default_vllm_offload_gb"]
     if args.vllm_gpu_memory_utilization is None:

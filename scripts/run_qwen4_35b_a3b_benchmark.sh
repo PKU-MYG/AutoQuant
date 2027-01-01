@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Launch the resumable Qwen4-35B-A3B quantization & 10+3 evaluation benchmark.
-# Requires transformers >= 5.26 (Python >= 3.11) and tiktoken.
+# Requires transformers >= 5.26 (Python >= 3.11) and tiktoken. The evaluation runs in transformers;
+# EVAL_BACKEND=vllm VLLM_PYTHON=/path/to/vllm-0.36/bin/python runs it in vLLM (>= 0.36).
 #
 # Example:
 #   MODEL_PATH=/share/models/Qwen4-35B-A3B \
@@ -46,6 +47,18 @@ ARGS=(
   --hf-max-mem-gib "$HF_MAX_MEM_GIB"
 )
 
+if [[ -n "${EVAL_BACKEND:-}" ]]; then
+  ARGS+=(--eval-backend "$EVAL_BACKEND")
+fi
+if [[ -n "${VLLM_PYTHON:-}" ]]; then
+  ARGS+=(--vllm-python "$VLLM_PYTHON")
+fi
+if [[ -n "${VLLM_CPU_OFFLOAD_GB:-}" ]]; then
+  ARGS+=(--vllm-cpu-offload-gb "$VLLM_CPU_OFFLOAD_GB")
+fi
+if [[ -n "${VLLM_GPU_MEM_UTIL:-}" ]]; then
+  ARGS+=(--vllm-gpu-memory-utilization "$VLLM_GPU_MEM_UTIL")
+fi
 if [[ -n "${METHODS:-}" ]]; then
   ARGS+=(--methods "$METHODS")
 fi

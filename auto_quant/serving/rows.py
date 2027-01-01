@@ -1,7 +1,7 @@
 """What a checkpoint does to the rows of an activation in front of a linear or of the K cache, on one GPU or on several.
 
-A row is a token. In this order: SwiGLU (where a kernel takes it along), the Hadamard transform, the cast to the type of
-the activation, the fake quantizer. It is the arithmetic of
+A row is a token. In this order: SwiGLU (where a kernel takes it along), the shift and the scales of a local rotation, the
+Hadamard transform, the cast to the type of the activation, the fake quantizer. It is the arithmetic of
 :func:`~auto_quant.algorithms.transforms.rotation.hadamard.transform_rows` and
 :class:`~auto_quant.algorithms.quantization.act.ActQuantizer`, which define it and which the tests compare it with. The
 functions here take their settings as numbers and move nothing between the host and the GPU once :meth:`Rows.to` ran, so
@@ -18,6 +18,9 @@ one rank, then the matrix ``M`` of signs across the runs. So a rank
 The result is the same sum as on one GPU, with the features in another order: rank ``r`` holds the ``r``-th share of every
 run. Moving them back would take a second exchange. Instead the columns of the weight, which the GEMM pairs them with, are
 put into that order when it is loaded (:meth:`Rows.columns`). A range per token is the maximum over the ranks.
+
+The shift and the scales of a local rotation, ``H (scale * (x - shift))``, act on the features before any of this, so a rank
+takes its slice of them in the order the features arrive in, not in the one they leave in.
 """
 
 from __future__ import annotations
@@ -52,14 +55,19 @@ class Spec:
 
     ``size``: the Hadamard matrix acts on every ``size`` consecutive features (0: no transform), which it moves in runs of
     ``block``. R4: ``size`` is ``features`` and ``block`` 1. Across the heads: ``block`` is the size of a head. R3: ``size`` is.
+    ``scale`` and ``shift``: the names of the vectors ``d`` and ``m`` of ``H (d * (x - m))`` in the state of the plan.
     """
 
     features: int
     size: int = 0
     block: int = 1
     quantizer: Quantizer | None = None
+    scale: str | None = None
+    shift: str | None = None
 
     def __post_init__(self) -> None:
+        if (self.scale or self.shift) and not self.size:
+            raise ValueError(f"scales and shifts belong to a transform: {self}")
         if self.size and (self.features % self.size or self.size % self.block):
             raise ValueError(f"no whole number of transforms: {self}")
 
@@ -71,11 +79,13 @@ def _twos(n: int) -> int:
 class Rows:
     """:class:`Spec` on rank ``rank`` of ``ranks``, each of which holds an equal slice of the features.
 
-    ``exchange``: all-to-all over the first dimension. ``maximum``: elementwise maximum over the ranks.
+    ``exchange``: all-to-all over the first dimension. ``maximum``: elementwise maximum over the ranks. ``scale`` and
+    ``shift``: the vectors the spec names, of all features. Without them only the layout is known, and no row is processed.
     """
 
     def __init__(
-        self, spec: Spec, ranks: int = 1, rank: int = 0, exchange: Callable | None = None, maximum: Callable | None = None
+        self, spec: Spec, ranks: int = 1, rank: int = 0, exchange: Callable | None = None, maximum: Callable | None = None,
+        scale: torch.Tensor | None = None, shift: torch.Tensor | None = None,
     ) -> None:
         self.spec, self.ranks, self.rank, self.exchange, self.maximum = spec, ranks, rank, exchange, maximum
         if spec.features % ranks:
@@ -117,12 +127,31 @@ class Rows:
                 f"consecutive ones that each of {ranks} ranks holds"
             )
         self._constants: dict[tuple, torch.Tensor] = {}
+        #: The slices of the vectors for the features that arrive on this rank.
+        self.scale, self.shift = self._slice("scale", scale), self._slice("shift", shift)
+
+    def _slice(self, kind: str, vector: torch.Tensor | None) -> torch.Tensor | None:
+        name = getattr(self.spec, kind)
+        if vector is None:
+            return None
+        if name is None:
+            raise ValueError(f"a {kind} for a transform without one: {self.spec}")
+        if vector.shape != (self.spec.features,):
+            raise ValueError(f"{name} has the shape {tuple(vector.shape)}, the transform {self.spec.features} features")
+        return vector[self.rank * self.width : (self.rank + 1) * self.width].to(torch.float32).contiguous()
+
+    def require_vectors(self) -> None:
+        """Refuse to process rows without a vector that the spec names: the result would be that of another model."""
+        for kind in ("scale", "shift"):
+            if getattr(self.spec, kind) is not None and getattr(self, kind) is None:
+                raise RuntimeError(f"the {kind} {getattr(self.spec, kind)} of the transform was not loaded")
 
     def to(self, device: torch.device) -> "Rows":
         """Put the constants on ``device``: later calls copy nothing from the host."""
         device = torch.device(device)
         if self.signs is not None:
             self.signs = self.signs.to(device)
+        self.scale, self.shift = (None if vector is None else vector.to(device) for vector in (self.scale, self.shift))
         if self.spec.quantizer is not None:
             self._level(device)
         return self
@@ -147,6 +176,7 @@ class Rows:
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         """The rows ``x`` (``[..., width]``) as the linear or the cache gets them."""
+        self.require_vectors()
         rows = x.reshape(-1, self.width)
         if not rows.numel():
             return x.clone()
@@ -159,8 +189,13 @@ class Rows:
         return rows.view(x.shape)
 
     def spread(self, rows: torch.Tensor) -> torch.Tensor:
-        """The butterflies, as ``[to rank, row, run, position]`` in float32 (one rank: ``[1, row * transform, run, position]``)."""
-        y = rows.to(torch.promote_types(rows.dtype, torch.float32)).reshape(-1, self.run).contiguous()
+        """Shift, scales and butterflies, as ``[to rank, row, run, position]`` in float32 (one rank: ``[1, row * transform, run, position]``)."""
+        y = rows.to(torch.promote_types(rows.dtype, torch.float32))
+        if self.shift is not None:
+            y = y - self.shift.to(y)
+        if self.scale is not None:
+            y = y * self.scale.to(y)
+        y = y.reshape(-1, self.run).contiguous()
         for stage in range(self.first, self.last):
             y = y.view(-1, 2, self.spec.block << stage)
             y = torch.stack((y[:, 0] + y[:, 1], y[:, 0] - y[:, 1]), 1)

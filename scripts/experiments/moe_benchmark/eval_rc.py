@@ -2,10 +2,10 @@
 """Deterministic 3-RC evaluation (GSM8K 1,319 | MATH-500 500 | HumanEval+ 164).
 
 Integrates AutoQuant's official `eval.vllm_serving` (`plan_vllm`, `engine_kwargs`,
-`EngineEvidence`) so QuaRot R4 online Hadamard transforms and W4A4 ActQuant wrappers
-are guaranteed active and cryptographically verified on every vLLM rank.
-Falls back to HF `eval.model_loader.load_eval_model` when requested or when vLLM
-cannot serve a checkpoint (e.g., Qwen4 `rotation.scheme=local`), pinning huge
+`EngineEvidence`) so the online transforms (QuaRot R4, Qwen4's `rotation.scheme=local`)
+and W4A4 ActQuant wrappers are guaranteed active and cryptographically verified on every vLLM rank.
+Falls back to HF `eval.model_loader.load_eval_model` when requested
+(`--backend hf`), pinning huge
 `HostNGramEmbedding` tables on CPU while dispatching decoder layers across GPUs.
 
 Protocol:
@@ -90,7 +90,7 @@ def _to_exact_rational(s: str) -> Fraction | None:
             if len(parts) == 2:
                 return Fraction(Decimal(parts[0])) / Fraction(Decimal(parts[1]))
         return Fraction(Decimal(s))
-    except (InvalidOperation, ZeroDivisionError, ValueError):
+    except (InvalidOperation, ZeroDivisionError, ValueError, OverflowError):  # OverflowError: "Infinity"
         return None
 
 
@@ -102,7 +102,8 @@ def extract_gsm8k_answer(text: str) -> tuple[str, str]:
     if "####" in text:
         tail = text.split("####")[-1].strip()
         m = _NUM_RE.findall(tail)
-        return (m[0] if m else tail.splitlines()[0].strip()), "hash"
+        # nothing after the marker (a broken model): no answer, not a crash
+        return (m[0] if m else next(iter(tail.splitlines()), "").strip()), "hash"
     m = _NUM_RE.findall(text)
     if m:
         return m[-1], "last_num"
@@ -555,7 +556,64 @@ def run_self_test(data_dir: Path) -> None:
     print(f"[RC SELF-TEST PASS] GSM8K={gsm_ok}/1319 MATH-500={m_ok}/500 HumanEval+={he_ok}/164 sandbox_blocked=OK ({time.time()-t0:.1f}s)")
 
 
+def _vllm_processes(root: int) -> dict[int, str]:
+    """pid -> start time of the engine processes below ``root`` (Linux): vLLM's core and its workers, not this process."""
+    parents, starts = {}, {}
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            command = (entry / "cmdline").read_bytes()
+        except OSError:  # it ended meanwhile
+            continue
+        if b"resource_tracker" not in command and fields[0] != "Z":
+            parents[int(entry.name)], starts[int(entry.name)] = int(fields[1]), fields[19]
+    found, level = {}, {root}
+    while level:
+        level = {pid for pid, parent in parents.items() if parent in level and pid not in found}
+        found.update((pid, starts[pid]) for pid in level)
+    return found
+
+
+def shutdown_vllm(llm, started: dict[int, str], grace: float = 30.0) -> None:
+    """End the engine and wait for its processes; those of ``started`` that remain are killed, so none keeps a GPU."""
+    try:
+        llm.llm_engine.engine_core.shutdown()
+    except Exception as error:  # the processes are ended below in any case
+        print(f"[rc-eval] vLLM shutdown failed: {error!r}", flush=True)
+
+    def remaining() -> list[int]:
+        left = []
+        for pid, start in started.items():
+            try:
+                fields = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()
+            except OSError:
+                continue
+            if fields[19] == start and fields[0] != "Z":  # the same process, not a later one with its number
+                left.append(pid)
+        return left
+
+    deadline = time.time() + grace
+    while (left := remaining()) and time.time() < deadline:
+        time.sleep(0.2)
+    for pid in left:
+        print(f"[rc-eval] killing the vLLM process {pid}, which did not end", flush=True)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def evaluate_model(args) -> dict[str, Any]:
+    """The evaluation. Its vLLM engine is ended on every way out: a failure in between must not leave GPUs occupied."""
+    engines: list[tuple[Any, dict[int, str]]] = []
+    try:
+        return _evaluate_model(args, engines)
+    finally:
+        while engines:
+            shutdown_vllm(*engines.pop())
+
+
+def _evaluate_model(args, engines: list) -> dict[str, Any]:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     summary_file = out_dir / "summary.json"
@@ -622,7 +680,9 @@ def evaluate_model(args) -> dict[str, Any]:
             serving_plan_digest = plan.digest
             llm_kwargs = engine_kwargs(plan, llm_kwargs)
         print(f"[rc-eval] Loading vLLM model={args.model} tp={args.tp_size} is_chat={is_chat} plan={serving_plan_digest}", flush=True)
+        before = _vllm_processes(os.getpid())
         llm = LLM(**llm_kwargs)
+        engines.append((llm, {pid: start for pid, start in _vllm_processes(os.getpid()).items() if pid not in before}))
         if plan is not None:
             evidence = EngineEvidence(llm, plan)
     else:
@@ -746,7 +806,8 @@ def evaluate_model(args) -> dict[str, Any]:
         evidence_report = evidence.finish()
         print(f"[rc-eval] vLLM EngineEvidence VERIFIED: {evidence_report}", flush=True)
 
-    if llm is not None:
+    if llm is not None:  # before the grading, which needs no GPU
+        shutdown_vllm(*engines.pop())
         del llm
     if hf_model is not None:
         del hf_model
@@ -823,6 +884,7 @@ def main() -> None:
         return
     if not args.model or not args.out_dir:
         raise SystemExit("--model and --out-dir are required unless --self-test")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # a stopped evaluation ends its engine too
     evaluate_model(args)
 
 

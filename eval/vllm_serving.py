@@ -1,7 +1,7 @@
 """The online transforms and quantizers of a checkpoint in the vLLM engines of the evaluation, and the proof that they ran.
 
-vLLM loads the stored weights of a checkpoint. What the eval loader restores around them (QuaRot's online Hadamard
-transforms, the fake quantizers of activations and of the K cache) is applied by the quantization method of
+vLLM loads the stored weights of a checkpoint. What the eval loader restores around them (the online transforms of QuaRot
+and of local rotations with their scales, shifts and constants, the fake quantizers of activations and of the K cache) is applied by the quantization method of
 :mod:`auto_quant.serving.vllm_plugin`. An installed AutoQuant makes it available to every vLLM process and the checkpoint
 names it, so vLLM needs no arguments. The evaluation passes the plan nevertheless: it evaluates under resolved settings
 (``--no-rotate``, a ``--quant-model`` of an earlier release without a mark), and the environment of its workers
